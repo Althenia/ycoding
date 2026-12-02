@@ -154,7 +154,11 @@ impl Preparation {
             .implementation(),
         );
         if let Some(claude) = claude {
-            draft.oauth(claude.implementation(vec!["claude".into()], environment.clone()));
+            let executable = environment
+                .get("YCODING_CLAUDE_EXECUTABLE")
+                .cloned()
+                .unwrap_or_else(|| "claude".into());
+            draft.oauth(claude.implementation(vec![executable], environment.clone()));
         }
         for (id, name) in [
             ("openrouter", "OPENROUTER_API_KEY"),

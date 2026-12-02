@@ -131,12 +131,15 @@ export function readCatalog(value: unknown): CatalogView | undefined {
 }
 
 export function readFileFind(value: unknown): readonly FileOption[] | undefined {
-  const data = record(value)
-  if (!data || !Array.isArray(data.files)) return undefined
-  return data.files.flatMap((item: unknown) => {
+  const outer = record(value)
+  const wire = Array.isArray(outer?.data)
+  const items = wire ? outer?.data : outer?.files
+  if (!Array.isArray(items)) return undefined
+  return items.flatMap((item: unknown) => {
     const entry = record(item)
-    return entry && typeof entry.path === "string" && typeof entry.uri === "string" && (entry.kind === "file" || entry.kind === "directory")
-      ? [{ path: entry.path, uri: entry.uri, kind: entry.kind }] : []
+    const kind = wire ? entry?.type : entry?.kind
+    return entry && typeof entry.path === "string" && typeof entry.uri === "string" && (kind === "file" || kind === "directory")
+      ? [{ path: entry.path, uri: entry.uri, kind }] : []
   })
 }
 

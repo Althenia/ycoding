@@ -4,10 +4,18 @@ use ycoding_runtime::launch::{
     parse_launch, record_startup_error, run_inherited,
 };
 
+mod antigravity_catalog;
 mod resources_stdio;
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--ycoding-internal-antigravity-models-v1"] {
+        return ExitCode::from(if antigravity_catalog::run().is_ok() {
+            EXIT_OK
+        } else {
+            EXIT_FAILURE
+        });
+    }
     if args == ["--ycoding-internal-resources-v1"] {
         return ExitCode::from(if resources_stdio::run().is_ok() {
             EXIT_OK

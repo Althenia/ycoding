@@ -640,17 +640,15 @@ pub fn recover_guardrail(
 }
 
 pub fn variants(item: &ModelItem, profile: Option<&str>) -> Option<Vec<String>> {
-    let mut variants = item.variants.clone();
-    if let Some(profile) = profile {
-        for variant in &item.profiles.iter().find(|p| p.name == profile)?.variants {
-            if !variants.contains(variant) {
-                variants.push(variant.clone());
-            }
-        }
-    } else if !item.enabled {
-        return None;
+    match profile {
+        Some(name) => item
+            .profiles
+            .iter()
+            .find(|profile| profile.name == name)
+            .map(|profile| profile.variants.clone()),
+        None if item.enabled => Some(item.variants.clone()),
+        None => None,
     }
-    Some(variants)
 }
 
 pub fn switch_model(

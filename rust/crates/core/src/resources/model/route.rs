@@ -22,9 +22,19 @@ pub struct ClaudeHost {
 pub fn from_catalog_model_with_claude(
     info: &model::Info,
     value: Option<&credential::Value>,
-    _selected: Option<&super::super::credential::Info>,
-    _host: Option<&ClaudeHost>,
+    selected: Option<&super::super::credential::Info>,
+    host: Option<&ClaudeHost>,
 ) -> Result<Model, Error> {
+    use super::super::auth::claude;
+    if info.package.as_ref().and_then(|value| value.as_str()) == Some(claude::sdk::PACKAGE) {
+        let selected = selected
+            .filter(|selected| super::super::catalog::credential_matches_model(info, selected))
+            .ok_or(Error::ClaudeCliUnavailable)?;
+        return claude::sdk::model(info, host.ok_or(Error::ClaudeCliUnavailable)?, selected);
+    }
+    if selected.is_some_and(|selected| claude::ensure_inference_profile(selected).is_err()) {
+        return Err(Error::ClaudeCliUnavailable);
+    }
     from_catalog_model(info, value)
 }
 

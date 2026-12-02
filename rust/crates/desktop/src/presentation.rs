@@ -24,6 +24,11 @@ pub(crate) fn appearance_motion(progress: f32, exiting: bool) -> AppearanceMotio
 }
 
 #[cfg(any(target_os = "macos", test))]
+pub(crate) fn appearance_swipe_dismisses(dx: f32, dy: f32) -> bool {
+    dy > 64. && dx.abs() < dy / 2.
+}
+
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn appearance_easing(time: f32, exiting: bool) -> f32 {
     if time <= 0. || time >= 1. {
         return time.clamp(0., 1.);
@@ -385,6 +390,16 @@ mod tests {
         let mid = appearance_motion(0.5, true);
         assert!((mid.scale - 0.9925).abs() < 0.000_01);
         assert_eq!((mid.offset_y, mid.opacity), (4., 0.5));
+    }
+
+    #[test]
+    fn appearance_swipe_requires_a_downward_mostly_vertical_drag() {
+        assert!(appearance_swipe_dismisses(0., 65.));
+        assert!(appearance_swipe_dismisses(-30., 70.));
+        assert!(!appearance_swipe_dismisses(0., 64.));
+        assert!(!appearance_swipe_dismisses(0., -100.));
+        assert!(!appearance_swipe_dismisses(40., 80.));
+        assert!(!appearance_swipe_dismisses(-41., 80.));
     }
 
     #[test]

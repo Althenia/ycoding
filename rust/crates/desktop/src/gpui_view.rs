@@ -1188,8 +1188,9 @@ struct ReasoningCode {
     text: SharedString,
 }
 
-#[derive(Default)]
 struct ReasoningCodeState {
+    viewport_focus: FocusHandle,
+    scroll: ScrollHandle,
     wrapped: bool,
     copy_sequence: u64,
     receipt: Option<(SharedString, bool)>,
@@ -1197,11 +1198,19 @@ struct ReasoningCodeState {
 
 impl RenderOnce for ReasoningCode {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, _| {
-            ReasoningCodeState::default()
+        let state = window.use_keyed_state(format!("{}-controls", self.id), cx, |_, cx| {
+            ReasoningCodeState {
+                viewport_focus: cx.focus_handle().tab_stop(true),
+                scroll: ScrollHandle::new(),
+                wrapped: false,
+                copy_sequence: 0,
+                receipt: None,
+            }
         });
         let controls = state.read(cx);
         let wrapped = controls.wrapped;
+        let viewport_focus = controls.viewport_focus.clone();
+        let scroll = controls.scroll.clone();
         let copy_label = match &controls.receipt {
             Some((content, true)) if content == &self.text => "Copied",
             Some((content, false)) if content == &self.text => "Copy failed",
@@ -1255,7 +1264,28 @@ impl RenderOnce for ReasoningCode {
             .child(
                 div().debug_selector(|| code_region.clone()).id(code_region)
                     .w_full().flex().min_w_0()
-                    .when(!wrapped, |body| body.overflow_x_scroll())
+                    .track_focus(&viewport_focus)
+                    .focus_visible(|body| body.underline())
+                    .when(!wrapped, |body| body.overflow_x_scroll().track_scroll(&scroll))
+                    .on_key_down(move |event, window, cx| {
+                        if wrapped || !viewport_focus.is_focused(window)
+                            || event.keystroke.modifiers != gpui::Modifiers::default()
+                        {
+                            return;
+                        }
+                        let mut offset = scroll.offset();
+                        let Some(target) = crate::reasoning_markdown::code_scroll_target(
+                            &event.keystroke.key,
+                            offset.x.into(),
+                            scroll.max_offset().x.into(),
+                        ) else {
+                            return;
+                        };
+                        offset.x = px(target);
+                        scroll.set_offset(offset);
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
                     .child(
                         div().font_family("JetBrains Mono")
                             .when(!wrapped, |text| text.flex_none().whitespace_nowrap())
@@ -1301,14 +1331,33 @@ impl RenderOnce for TranscriptText {
         let state = selection.read(cx);
         let focus = state.focus.clone();
         let range = state.range(&self.text);
-        let selected = (focus.is_focused(window) && !range.is_empty()).then_some((
-            range,
-            HighlightStyle {
-                color: Some(rgb(0xffffff).into()),
-                background_color: Some(rgb(0x2459a8).into()),
-                ..Default::default()
-            },
-        ));
+        let link_targets = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                let label = link.label(&self.text)?;
+                let id = format!("{}-link-{}-{}", self.id, link.range.start, link.target);
+                let handle = window
+                    .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle().tab_stop(true));
+                Some((id, handle.read(cx).clone(), label.to_owned(), link))
+            })
+            .collect::<Vec<_>>();
+        let focused_link = link_targets
+            .iter()
+            .find(|(_, handle, _, _)| handle.is_focused(window));
+        let selected_range = focused_link
+            .map(|(_, _, _, link)| link.range.clone())
+            .or_else(|| (focus.is_focused(window) && !range.is_empty()).then_some(range));
+        let selected = selected_range.map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(rgb(0xffffff).into()),
+                    background_color: Some(rgb(0x2459a8).into()),
+                    ..Default::default()
+                },
+            )
+        });
         let text = if self.markdown.is_empty() {
             StyledText::new(self.text.clone()).with_highlights(selected)
         } else {
@@ -1360,12 +1409,36 @@ impl RenderOnce for TranscriptText {
                 .with_font_family_overrides(mono)
         };
         let layout = text.layout().clone();
+        let keyboard_links = link_targets
+            .into_iter()
+            .map(|(id, focus, label, link)| {
+                let target = link.target.clone();
+                div()
+                    .id(id)
+                    .absolute()
+                    .size(px(1.))
+                    .track_focus(&focus)
+                    .role(Role::Link)
+                    .aria_label(label)
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "enter"
+                            && !event.is_held
+                            && event.keystroke.modifiers == gpui::Modifiers::default()
+                        {
+                            cx.open_url(target.as_str());
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .collect::<Vec<_>>();
         div()
+            .relative()
             .debug_selector(|| self.id.to_string())
             .id(self.id)
             .track_focus(&focus)
             .cursor_text()
             .child(text)
+            .children(keyboard_links)
             .when(!self.links.is_empty(), |element| {
                 let layout = layout.clone();
                 let selection = selection.clone();
@@ -1469,6 +1542,35 @@ mod conversation_layout_tests {
     use gpui::{Context, TestAppContext, px, size};
 
     #[gpui::test]
+    fn reasoning_safe_links_activate_in_tab_order(cx: &mut TestAppContext) {
+        struct Fixture;
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                reasoning_evidence(
+                    "links",
+                    "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+                )
+            }
+        }
+        let platform = cx.clone();
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(platform.opened_url(), None);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            platform.opened_url().as_deref(),
+            Some("https://example.test/a")
+        );
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            platform.opened_url().as_deref(),
+            Some("mailto:user@example.test")
+        );
+    }
+
+    #[gpui::test]
     fn reasoning_disclosure_opens_from_keyboard_and_closes_with_pointer(cx: &mut TestAppContext) {
         struct Fixture;
         impl Render for Fixture {
@@ -1530,6 +1632,18 @@ mod conversation_layout_tests {
         cx.simulate_resize(size(px(320.), px(600.)));
         let first = cx.debug_bounds("first-code").unwrap();
         let second = cx.debug_bounds("second-code").unwrap();
+        let first_text_x = cx.debug_bounds("first").unwrap().origin.x;
+        let second_text_x = cx.debug_bounds("second").unwrap().origin.x;
+        cx.update(|window, cx| {
+            for _ in 0..3 {
+                window.focus_next(cx);
+            }
+        });
+        cx.simulate_keystrokes("right");
+        assert!(cx.debug_bounds("first").unwrap().origin.x < first_text_x);
+        assert_eq!(cx.debug_bounds("second").unwrap().origin.x, second_text_x);
+        cx.simulate_keystrokes("home");
+        assert_eq!(cx.debug_bounds("first").unwrap().origin.x, first_text_x);
         let wrap = cx.debug_bounds("first-wrap").unwrap();
         cx.simulate_click(wrap.center(), Default::default());
         assert!(cx.debug_bounds("first-code").unwrap().size.height > first.size.height);

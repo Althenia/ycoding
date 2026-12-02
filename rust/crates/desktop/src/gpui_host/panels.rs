@@ -585,6 +585,9 @@ impl Desktop {
     }
 
     pub(super) fn apply_model(&mut self) {
+        if self.model_profile_pending {
+            return;
+        }
         let Some(revision) = self.state.connection.revision() else {
             return;
         };
@@ -615,6 +618,19 @@ impl Desktop {
     }
 
     pub(super) fn select_model(&mut self, choice: ui::ModelChoice) {
+        let Some(item) = view::visible(&self.state.models, self.state.connection.revision())
+            .filter(|catalog| catalog.source == self.model_source())
+            .and_then(|catalog| {
+                catalog
+                    .items
+                    .iter()
+                    .find(|item| item.identity == choice.identity)
+            })
+        else {
+            return;
+        };
+        self.model_profile_pending = crate::model_picker::needs_profile(item, &choice);
+        self.model_cursor = Some(crate::model_picker::Key::from(&choice.identity));
         self.model = Some(choice.identity);
         self.profile = choice.profile;
         self.variant = choice.variant;
@@ -655,6 +671,9 @@ impl Desktop {
     }
 
     pub(super) fn model_key(&mut self, command: InputCommand) {
+        if self.model.is_some() {
+            return;
+        }
         let Some(catalog) = view::visible(&self.state.models, self.state.connection.revision())
             .filter(|catalog| catalog.source == self.model_source())
         else {
@@ -712,35 +731,29 @@ impl Desktop {
         let identity = |model: &ui::ModelIdentity| {
             format!(
                 "{} / {}",
-                view::safe_text(&model.provider_id),
+                view::safe_text(management::provider_display_name(
+                    &model.provider_id,
+                    view::visible(&state.system, revision),
+                )),
                 view::safe_text(&model.id)
             )
         };
         let mut panel = column().child(title("Models"));
         if let Some(current) = &catalog.current {
-            panel = panel.child(format!(
-                "Current model: {} · {}",
-                identity(&current.identity),
-                view::safe_text(current.profile.as_deref().unwrap_or("provider default")),
-            ));
+            panel = panel.child(format!("Current model: {}", identity(&current.identity),));
         }
         if let Some(default) = &catalog.default {
-            panel = panel.child(format!(
-                "Backend default: {} · {}",
-                identity(&default.identity),
-                view::safe_text(default.profile.as_deref().unwrap_or("provider default")),
-            ));
+            panel = panel.child(format!("Backend default: {}", identity(&default.identity),));
         }
         if let Some(choice) = self.staged_model_choice()
             && matches!(source, ui::ModelSource::Directory(_))
         {
-            let profile = view::safe_text(choice.profile.as_deref().unwrap_or("provider default"));
             let variant = choice.variant.as_deref().map_or(String::new(), |value| {
                 format!(" · {}", view::safe_text(value))
             });
             panel = panel
                 .child(format!(
-                    "New chat model: {} · {profile}{variant}",
+                    "New chat model: {}{variant}",
                     identity(&choice.identity)
                 ))
                 .child(self.button(
@@ -750,98 +763,99 @@ impl Desktop {
                     Action::DefaultModel,
                 ));
         }
-        panel = panel.child("Search models").child(self.field(
-            "model-search",
-            "Search models",
-            "",
-            None,
-            window,
-            cx,
-        ));
-        let query = self.field_text("model-search");
-        let rows = crate::model_picker::rows(&catalog.items, self.recent_models(), &query);
-        let prior = self.model_prior(catalog);
-        let mut list = div()
-            .id("model-options")
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .max_h(px(270.))
-            .overflow_y_scroll()
-            .track_scroll(&self.model_scroll);
-        let mut all_heading = false;
-        for row in &rows {
-            if row.recent.is_none() && !all_heading {
-                list = list.child(title("All Models").flex_none());
-                all_heading = true;
-            }
-            if let Some(heading) = row.heading {
-                list = list.child(title(&view::safe_text(heading)).flex_none());
-            }
-            let item = row.item;
-            let choice = crate::model_picker::choose(item, prior, row.recent);
-            let profile = match choice.profile.as_deref() {
-                Some(name) if item.profiles.iter().any(|profile| profile.name == name) => {
-                    view::safe_text(name)
+        if self.model.is_none() {
+            panel = panel.child("Search models").child(self.field(
+                "model-search",
+                "Search models",
+                "",
+                None,
+                window,
+                cx,
+            ));
+            let query = self.field_text("model-search");
+            let rows = crate::model_picker::rows(&catalog.items, self.recent_models(), &query);
+            let prior = self.model_prior(catalog);
+            let mut list = div()
+                .id("model-options")
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .max_h(px(270.))
+                .overflow_y_scroll()
+                .track_scroll(&self.model_scroll);
+            let mut all_heading = false;
+            for row in &rows {
+                if row.recent.is_none() && !all_heading {
+                    list = list.child(title("All Models").flex_none());
+                    all_heading = true;
                 }
-                Some(name) => format!("{} (unavailable)", view::safe_text(name)),
-                None if item.enabled => "provider default".to_owned(),
-                None if row.recent.is_some() => "provider default (unavailable)".to_owned(),
-                None if item.profiles.is_empty() => "Unavailable".to_owned(),
-                None => "Choose profile".to_owned(),
+                if let Some(heading) = row.heading {
+                    let display = management::provider_display_name(
+                        heading,
+                        view::visible(&state.system, revision),
+                    );
+                    list = list.child(title(&view::safe_text(display)).flex_none());
+                }
+                let item = row.item;
+                let choice = crate::model_picker::choose(item, prior, row.recent);
+                let context = item
+                    .enabled
+                    .then(|| crate::model_picker::context(item, None))
+                    .filter(|text| text != "Context unavailable");
+                let key = row.key();
+                let cursor = self.model_cursor.as_ref() == Some(&key);
+                let selected = prior.is_some_and(|(model, _, _)| model == &item.identity);
+                let name = format!(
+                    "{} · {}",
+                    view::safe_text(&item.name),
+                    view::safe_text(&item.identity.id)
+                );
+                let name = if row.recent.is_some() {
+                    format!(
+                        "{} / {name}",
+                        view::safe_text(management::provider_display_name(
+                            &item.identity.provider_id,
+                            view::visible(&state.system, revision),
+                        )),
+                    )
+                } else {
+                    name
+                };
+                let accessible = format!(
+                    "{} · {}",
+                    view::safe_text(&item.name),
+                    identity(&item.identity)
+                );
+                let sender = self.sender.clone();
+                list = list.child(
+                    gpui_view::action_button_with_body(
+                        format!("model-{key:?}"),
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(name))
+                            .when_some(context, |row, context| {
+                                row.child(div().flex_none().whitespace_nowrap().child(context))
+                            }),
+                        accessible,
+                        Some(selected),
+                        Rc::new(move || {
+                            let _ = sender.send(Action::Model(choice.clone()));
+                        }),
+                    )
+                    .flex_none()
+                    .tab_stop(false)
+                    .when(cursor, |row| row.underline()),
+                );
+            }
+            panel = if rows.is_empty() {
+                panel.child("No matching models.")
+            } else {
+                panel.child(list)
             };
-            let context = crate::model_picker::context(item, choice.profile.as_deref());
-            let key = row.key();
-            let cursor = self.model_cursor.as_ref() == Some(&key);
-            let selected = prior.is_some_and(|(model, name, _)| {
-                model == &item.identity && name == choice.profile.as_deref()
-            });
-            let name = format!(
-                "{} · {}",
-                view::safe_text(&item.name),
-                view::safe_text(&item.identity.id)
-            );
-            let accessible = format!(
-                "{} · {} · {context} · {profile}",
-                view::safe_text(&item.name),
-                identity(&item.identity)
-            );
-            let sender = self.sender.clone();
-            list = list.child(
-                gpui_view::action_button_with_body(
-                    format!("model-{key:?}"),
-                    div()
-                        .flex()
-                        .min_w_0()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_x_2()
-                                .max_w(gpui::relative(0.72))
-                                .min_w_0()
-                                .child(div().flex_none().whitespace_nowrap().child(context))
-                                .child(div().max_w_full().min_w_0().truncate().child(profile)),
-                        ),
-                    accessible,
-                    Some(selected),
-                    Rc::new(move || {
-                        let _ = sender.send(Action::Model(choice.clone()));
-                    }),
-                )
-                .flex_none()
-                .tab_stop(false)
-                .when(cursor, |row| row.underline()),
-            );
+            return panel;
         }
-        panel = if rows.is_empty() {
-            panel.child("No matching models.")
-        } else {
-            panel.child(list)
-        };
         let Some(item) = catalog
             .items
             .iter()
@@ -849,8 +863,19 @@ impl Desktop {
         else {
             return panel;
         };
-        if !item.profiles.is_empty() || self.profile.is_some() {
-            panel = panel.child(title("Profile"));
+        panel = panel
+            .child(
+                self.button(
+                    "back-to-models",
+                    "Back to models",
+                    None,
+                    Action::BackToModels,
+                )
+                .track_focus(&self.model_stage_focus),
+            )
+            .child(title(&view::safe_text(&item.name)));
+        if self.model_profile_pending || usize::from(item.enabled) + item.profiles.len() > 1 {
+            panel = panel.child(title("Select profile"));
             if let Some(profile) = &self.profile
                 && !item.profiles.iter().any(|item| &item.name == profile)
             {
@@ -872,6 +897,9 @@ impl Desktop {
                     Action::Profile(Some(profile.name.clone())),
                 ));
             }
+        }
+        if self.model_profile_pending {
+            return panel;
         }
         let variants = view::variants(item, self.profile.as_deref());
         if let Some(variants) = variants.as_ref().filter(|values| !values.is_empty()) {
@@ -1397,6 +1425,7 @@ pub(super) struct AppearanceDialog {
     motion: FocusHandle,
     scroll: ScrollHandle,
     targets: AppearanceTargets,
+    swipe_start: Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
     animate_open: bool,
     pub(super) closing: bool,
     resting_height: Rc<std::cell::Cell<Option<gpui::Pixels>>>,
@@ -1453,6 +1482,7 @@ impl AppearanceDialog {
             motion: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             targets: Default::default(),
+            swipe_start: Default::default(),
             animate_open: appearance.animations && !cx.reduce_motion(),
             closing: false,
             resting_height: Default::default(),
@@ -1626,6 +1656,61 @@ pub(super) fn appearance_panel(
     )
     .debug_selector(|| "appearance-close".into())
     .track_focus(&dialog.close);
+    let swipe_sender = sender.clone();
+    let swipe_start = dialog.swipe_start.clone();
+    let swipe_title = div()
+        .debug_selector(|| "appearance-swipe-title".into())
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .items_center()
+        .child(title("Appearance"))
+        .when(!dialog.closing, |element| {
+            element.child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        window.on_mouse_event(
+                            move |event: &gpui::TouchDragEvent, phase, window, _| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                match event.phase {
+                                    gpui::TouchPhase::Started => {
+                                        if !window.default_prevented()
+                                            && bounds.contains(&event.start_position)
+                                        {
+                                            swipe_start.set(Some(event.start_position));
+                                            window.prevent_default();
+                                        }
+                                    }
+                                    gpui::TouchPhase::Ended => {
+                                        if let Some(start) = swipe_start
+                                            .take()
+                                            .filter(|start| *start == event.start_position)
+                                        {
+                                            let delta = event.position - start;
+                                            if presentation::appearance_swipe_dismisses(
+                                                delta.x.into(),
+                                                delta.y.into(),
+                                            ) {
+                                                let _ = swipe_sender.send(Action::CloseAppearance);
+                                            }
+                                        }
+                                    }
+                                    gpui::TouchPhase::Cancelled => swipe_start.set(None),
+                                    gpui::TouchPhase::Moved => {}
+                                }
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        });
     let modal = column()
         .id("appearance-dialog")
         .gap_0()
@@ -1682,7 +1767,7 @@ pub(super) fn appearance_panel(
                 .border_color(rgb(colors.divider))
                 .justify_between()
                 .items_center()
-                .child(title("Appearance"))
+                .child(swipe_title)
                 .child(close),
         )
         .child(
@@ -2232,6 +2317,7 @@ mod appearance_tests {
                 motion: cx.focus_handle().tab_stop(true),
                 scroll: ScrollHandle::new(),
                 targets: Default::default(),
+                swipe_start: Default::default(),
                 animate_open: false,
                 closing: false,
                 resting_height: Default::default(),
@@ -2296,6 +2382,37 @@ mod appearance_tests {
         let close = cx.debug_bounds("appearance-close").unwrap();
         cx.simulate_click(close.center(), Default::default());
         assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+        let swipe = cx.debug_bounds("appearance-swipe-title").unwrap().center();
+        cx.update(|window, cx| {
+            use gpui::InputEvent as _;
+            let mut dispatch = |id, phase, position| {
+                window.dispatch_event(
+                    gpui::TouchEvent {
+                        id: gpui::TouchId(id),
+                        phase,
+                        position,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+            let below = gpui::point(swipe.x, swipe.y + px(80.));
+            dispatch(1, gpui::TouchPhase::Started, swipe);
+            dispatch(1, gpui::TouchPhase::Moved, below);
+            dispatch(1, gpui::TouchPhase::Cancelled, below);
+            assert!(sent.try_recv().is_err());
+            let diagonal = gpui::point(swipe.x + px(45.), below.y);
+            dispatch(2, gpui::TouchPhase::Started, swipe);
+            dispatch(2, gpui::TouchPhase::Moved, diagonal);
+            dispatch(2, gpui::TouchPhase::Ended, diagonal);
+            assert!(sent.try_recv().is_err());
+            dispatch(3, gpui::TouchPhase::Started, swipe);
+            dispatch(3, gpui::TouchPhase::Moved, below);
+            dispatch(3, gpui::TouchPhase::Ended, below);
+        });
+        assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
+
         let backdrop = cx.debug_bounds("appearance-backdrop").unwrap();
         assert_eq!(backdrop.size, gpui::size(px(1000.), px(600.)));
         cx.simulate_click(gpui::point(px(12.), px(12.)), Default::default());

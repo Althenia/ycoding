@@ -44,10 +44,28 @@ pub(crate) fn language_label(language: &str) -> &'static str {
     }
 }
 
+pub(crate) fn code_scroll_target(key: &str, offset: f32, maximum: f32) -> Option<f32> {
+    let target = match key {
+        "left" => offset + 40.,
+        "right" => offset - 40.,
+        "home" => 0.,
+        "end" => -maximum,
+        _ => return None,
+    };
+    Some(target.clamp(-maximum, 0.))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Link {
     pub range: Range<usize>,
     pub target: url::Url,
+}
+
+impl Link {
+    pub(crate) fn label<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.range.clone())
+            .filter(|label| !label.trim().is_empty())
+    }
 }
 
 fn allowed_target(raw: &str) -> Option<url::Url> {
@@ -403,6 +421,17 @@ mod tests {
     }
 
     #[test]
+    fn fenced_code_keyboard_scroll_stays_in_the_measured_range() {
+        assert_eq!(code_scroll_target("right", 0., 100.), Some(-40.));
+        assert_eq!(code_scroll_target("right", -90., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("left", -20., 100.), Some(0.));
+        assert_eq!(code_scroll_target("end", 0., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("home", -100., 100.), Some(0.));
+        assert_eq!(code_scroll_target("right", 0., 0.), Some(0.));
+        assert_eq!(code_scroll_target("tab", 0., 100.), None);
+    }
+
+    #[test]
     fn reasoning_fence_language_labels_match_bun_aliases() {
         for (language, label) in [
             ("TS", "TypeScript"),
@@ -419,6 +448,24 @@ mod tests {
         ] {
             assert_eq!(language_label(language), label);
         }
+    }
+
+    #[test]
+    fn keyboard_labels_preserve_unicode_and_exclude_unsafe_link_targets() {
+        let blocks = parse(
+            "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+        );
+        let [Block::Text { text, links, .. }] = blocks.as_slice() else {
+            panic!("expected one reasoning paragraph");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .filter_map(|link| link.label(text))
+                .collect::<Vec<_>>(),
+            ["🧪 source", "✉ mail"]
+        );
+        assert_eq!(links[0].label("short"), None);
     }
 
     #[test]
