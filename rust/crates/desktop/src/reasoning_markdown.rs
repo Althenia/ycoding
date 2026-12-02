@@ -44,6 +44,17 @@ pub(crate) fn language_label(language: &str) -> &'static str {
     }
 }
 
+pub(crate) fn code_scroll_target(key: &str, offset: f32, maximum: f32) -> Option<f32> {
+    let target = match key {
+        "left" => offset + 40.,
+        "right" => offset - 40.,
+        "home" => 0.,
+        "end" => -maximum,
+        _ => return None,
+    };
+    Some(target.clamp(-maximum, 0.))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Link {
     pub range: Range<usize>,
@@ -400,6 +411,17 @@ mod tests {
         };
         assert_eq!(&text[links[0].range.clone()], "🧪 proof");
         assert!(parse(">\n").is_empty());
+    }
+
+    #[test]
+    fn fenced_code_keyboard_scroll_stays_in_the_measured_range() {
+        assert_eq!(code_scroll_target("right", 0., 100.), Some(-40.));
+        assert_eq!(code_scroll_target("right", -90., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("left", -20., 100.), Some(0.));
+        assert_eq!(code_scroll_target("end", 0., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("home", -100., 100.), Some(0.));
+        assert_eq!(code_scroll_target("right", 0., 0.), Some(0.));
+        assert_eq!(code_scroll_target("tab", 0., 100.), None);
     }
 
     #[test]
