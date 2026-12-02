@@ -43,7 +43,7 @@ def package(root):
     else:
         with ZipFile(archive) as contents:
             contents.extractall(destination)
-    executable = "ycoding.exe" if sys.platform == "win32" else "ycoding"
+    executable = "ycoding.exe" if sys.platform == "win32" else "ycoding-runtime"
     [frontend] = [path for path in destination.rglob(executable) if path.is_file()]
     print(f"Verified prior package {Path(asset).name}", flush=True)
     return frontend
@@ -77,9 +77,18 @@ def rehearse(root):
         YCODING_DISABLE_MODELS_FETCH="true", YCODING_CONFIG_PROJECT_DISABLE="true",
     )
     location = ("-H", f"x-ycoding-directory:{quote(str(project), safe='')}")
-    old = api([str(frontend)], environment, project, "session.create", *location, "-d",
-              json.dumps({"id": SESSION_ID, "title": TITLE}))
-    assert old["data"]["id"] == SESSION_ID
+    current = ["bun", str(repo / "packages" / "cli" / "src" / "tui.ts")]
+    seed_session = sys.platform == "darwin"
+    if seed_session:
+        environment["YCODING_RUNTIME_EXECUTABLE"] = str(frontend)
+        old = api(current, environment, project, "session.create", *location, "-d",
+                  json.dumps({"id": SESSION_ID, "title": TITLE}))
+        assert old["data"]["id"] == SESSION_ID
+    else:
+        # This archived client cannot complete the old named Session request.
+        health = api([str(frontend)], environment, project, "get", "/health")
+        assert health["healthy"] is True
+        print("Archived Windows native service started; checking its real store without a seeded Session.", flush=True)
     assert database.is_file() and database.stat().st_size > 0
     prompts = config / "prompts"
     assert not (prompts / "project.md").exists(), "The prior package already provides canonical prompts"
@@ -101,17 +110,20 @@ def rehearse(root):
     native = target_dir / "debug" / ("ycoding-runtime.exe" if sys.platform == "win32" else "ycoding-runtime")
     assert native.is_file(), f"Candidate runtime is missing at {native}"
     environment["YCODING_RUNTIME_EXECUTABLE"] = str(native.resolve())
-    current = ["bun", str(repo / "packages" / "cli" / "src" / "tui.ts")]
     for _ in range(2):
-        restored = api(current, environment, project, "session.get", "--param", f"sessionID={SESSION_ID}")
-        assert restored["data"]["title"] == TITLE
+        if seed_session:
+            restored = api(current, environment, project, "session.get", "--param", f"sessionID={SESSION_ID}")
+            assert restored["data"]["title"] == TITLE
+        else:
+            assert api(current, environment, project, "session.list", "--param", "limit=1")["data"] == []
         api(current, environment, project, "agent.list", *location)
         assert (prompts / "project.md").is_file() and (prompts / "base.txt").is_file()
         assert (settings.read_bytes(), custom.read_bytes(), sentinel.read_bytes()) == original
         if sys.platform == "darwin":
             assert log.stat().st_mode & 0o7777 == 0o755
             assert {path.name: path.read_bytes() for path in log.iterdir() if path.is_file()} == old_logs
-    print("Prior package created a Session that survived two candidate starts; canonical prompts, customizations and log preservation verified.")
+    store_evidence = "Existing Session" if seed_session else "Existing empty native store"
+    print(f"{store_evidence} survived two candidate starts; canonical prompts, customizations and log preservation verified.")
 
 
 if __name__ == "__main__":
