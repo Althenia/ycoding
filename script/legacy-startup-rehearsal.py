@@ -160,7 +160,8 @@ def rehearse(root):
                              "limit=1", transport=transport)
                 assert listed["data"] == []
             api(current, client_environment, project, "agent.list", *location, transport=transport)
-        assert (prompts / "project.md").is_file() and (prompts / "base.txt").is_file()
+        assert (prompts / "project.md").is_file() and (prompts / "base.md").is_file()
+        assert (config / "agents" / "god.md").is_file()
         assert (settings.read_bytes(), custom.read_bytes(), sentinel.read_bytes()) == original
         if sys.platform == "darwin":
             assert log.stat().st_mode & 0o7777 == 0o755

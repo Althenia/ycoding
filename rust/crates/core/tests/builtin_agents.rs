@@ -1196,7 +1196,7 @@ fn sources() -> Vec<Source> {
     vec![
         source(
             "god",
-            "agents/builtin/god.md",
+            "agents/god.md",
             include_str!("../src/resources/agent/agents/god.md"),
             Coordinator,
             GOD,
@@ -1204,7 +1204,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "GSD",
-            "agents/builtin/GSD.md",
+            "agents/GSD.md",
             include_str!("../src/resources/agent/agents/GSD.md"),
             Coordinator,
             GSD,
@@ -1212,7 +1212,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "architech",
-            "agents/builtin/architech.md",
+            "agents/architech.md",
             include_str!("../src/resources/agent/agents/architech.md"),
             Coordinator,
             ARCHITECH,
@@ -1220,7 +1220,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "yangi",
-            "agents/builtin/yangi.md",
+            "agents/yangi.md",
             include_str!("../src/resources/agent/agents/yangi.md"),
             Coordinator,
             YANGI,
@@ -1228,7 +1228,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "zeus",
-            "agents/builtin/zeus.md",
+            "agents/zeus.md",
             include_str!("../src/resources/agent/agents/zeus.md"),
             OwnAndVerify,
             ZEUS,
@@ -1236,7 +1236,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "occam",
-            "agents/builtin/occam.md",
+            "agents/occam.md",
             include_str!("../src/resources/agent/agents/occam.md"),
             OwnAndVerify,
             OCCAM,
@@ -1244,7 +1244,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "wittgenstein",
-            "agents/builtin/wittgenstein.md",
+            "agents/wittgenstein.md",
             include_str!("../src/resources/agent/agents/wittgenstein.md"),
             OwnAndVerify,
             WITTGENSTEIN,
@@ -1252,7 +1252,7 @@ fn sources() -> Vec<Source> {
         ),
         source(
             "omoikane",
-            "agents/builtin/omoikane.md",
+            "agents/omoikane.md",
             include_str!("../src/resources/agent/agents/omoikane.md"),
             OwnAndVerify,
             OMOIKANE,
@@ -1500,7 +1500,7 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
                     .filter(|agent| {
                         sources.iter().any(|source| {
                             matches!(source.render, Render::System(id) if agent.id == id.into())
-                                && source.path.starts_with("agents/builtin/")
+                                && source.path.starts_with("agents/")
                         })
                     })
                     .map(|agent| agent.system.as_ref().unwrap().to_utf8().unwrap())

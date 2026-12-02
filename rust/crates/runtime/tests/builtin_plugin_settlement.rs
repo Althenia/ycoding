@@ -177,9 +177,9 @@ async fn settle_builtins(host: &production_owner::Host) {
             "".into(),
         );
         let expected = if active {
-            include_str!("../../core/src/session/system_prompt/anthropic.txt")
+            include_str!("../../core/src/session/system_prompt/anthropic.md")
         } else {
-            include_str!("../../../../packages/core/src/session/runner/prompt/base.txt")
+            include_str!("../../core/src/session/system_prompt/base.md")
         };
         assert_eq!(
             prompt
