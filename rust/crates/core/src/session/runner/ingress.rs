@@ -410,8 +410,10 @@ impl Local {
                     return Ok(checked);
                 }
                 let reloaded = self.require_session(id)?;
+                let changed = reloaded.model.as_ref() != Some(target);
                 let selected = target.clone();
                 let binding = resolved.binding;
+                let attempted_id = id;
                 let id = id.clone();
                 let now = self.0.services.clock.now();
                 self.0
@@ -458,6 +460,16 @@ impl Local {
                         Ok(())
                     })?
                     .await?;
+                if changed
+                    && let Some(sdk) = self
+                        .0
+                        .services
+                        .claude
+                        .as_ref()
+                        .and_then(|host| host.accounts.sdk())
+                {
+                    sdk.cancel(attempted_id.as_lossless()).await;
+                }
                 Ok(model_switch::Outcome::Switched)
             })
             .await?

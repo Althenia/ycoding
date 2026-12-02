@@ -4,7 +4,9 @@ use crate::resources::{
     discovery::{Error, markdown},
 };
 use std::path::Path;
-use ycoding_schema::{DomainDecode, JsonValue, agent, permission, session_scope::Scope};
+use ycoding_schema::{
+    DomainDecode, DomainEncode, JsonValue, agent, permission, session_scope::Scope,
+};
 
 pub fn catalog(roots: &Roots, scope: Scope) -> Result<Vec<agent::Info>, Error> {
     catalog_with_repository(roots, scope, None)
@@ -16,7 +18,7 @@ pub fn catalog_with_repository(
     repository: Option<&Path>,
 ) -> Result<Vec<agent::Info>, Error> {
     let prompt = |name: &str| prompts::load(&roots.config, repository, name);
-    let role = |name: &str| prompts::role(&roots.config, repository, name);
+    let role = |name: &str| prompts::role_document(&roots.config, repository, name);
     let project = prompt("project.md")?;
     let main = prompt("main.md")?;
     let notice = prompt("notice.md")?;
@@ -61,9 +63,11 @@ pub fn catalog_with_repository(
         agent.request.body =
             ycoding_schema::provider::Settings::decode(request.get(&"body".into()).expect("body"))
                 .expect("embedded request body");
+        apply_role_metadata(&mut agent, &source)?;
+        let body = source.content.trim();
         agent.system = Some(
             if scope == Scope::Standalone {
-                let base = source.trim();
+                let base = body;
                 let end = base
                     .char_indices()
                     .find_map(|(index, character)| {
@@ -74,15 +78,9 @@ pub fn catalog_with_repository(
                     .unwrap_or(base.len());
                 format!("{}\n\n{}", &base[..end], standalone)
             } else if agent.mode == "primary".into() {
-                [
-                    project.as_str(),
-                    source.trim(),
-                    notice.as_str(),
-                    main.as_str(),
-                ]
-                .join("\n\n")
+                [project.as_str(), body, notice.as_str(), main.as_str()].join("\n\n")
             } else {
-                [project.as_str(), source.trim(), child.as_str()].join("\n\n")
+                [project.as_str(), body, child.as_str()].join("\n\n")
             }
             .into(),
         );
@@ -103,7 +101,9 @@ pub fn catalog_with_repository(
     let mut btw = empty("btw".into());
     btw.name = "BTW".into();
     btw.mode = "subagent".into();
-    btw.system = Some(role("btw.md")?.into());
+    let source = role("btw.md")?;
+    apply_role_metadata(&mut btw, &source)?;
+    btw.system = Some(source.content.into());
     btw.permissions.extend(defaults.iter().cloned());
     btw.permissions.extend([
         rule("read", "*", "allow"),
@@ -137,12 +137,61 @@ pub fn catalog_with_repository(
         agent.name = name.into();
         agent.mode = "primary".into();
         agent.hidden = true;
-        agent.system = Some(role(&format!("{id}.md"))?.into());
+        let source = role(&format!("{id}.md"))?;
+        apply_role_metadata(&mut agent, &source)?;
+        agent.system = Some(source.content.into());
         agent.permissions.extend(defaults.iter().cloned());
         agent.permissions.push(rule("*", "*", "deny"));
         agents.push(agent);
     }
     Ok(agents)
+}
+
+pub(crate) fn apply_role_metadata(
+    agent: &mut agent::Info,
+    prompt: &markdown::Markdown,
+) -> Result<(), Error> {
+    if !prompts::is_builtin_role(&prompt.data) {
+        // Unmarked files remain ordinary agent overrides in the config layers.
+        return Ok(());
+    }
+    let fields = prompt
+        .data
+        .fields(&["description", "mode", "color", "hidden", "request"])
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    if let Some(mode) = fields.get(&"mode".into())
+        && !matches!(mode, JsonValue::String(mode) if matches!(mode.as_str(), Some("primary" | "subagent" | "all")))
+    {
+        return Err(Error::Invalid(format!(
+            "agents/{}.md: mode must be primary, subagent, or all",
+            agent.id.as_str().unwrap_or_default()
+        )));
+    }
+    let JsonValue::Object(mut encoded) = agent.encode() else {
+        unreachable!()
+    };
+    for key in ["description", "mode", "color", "hidden"] {
+        if let Some(value) = fields.get(&key.into()) {
+            encoded.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(request) = fields.get(&"request".into()) {
+        let request = crate::resources::discovery::object(request)?;
+        for (key, target) in [
+            ("settings", &mut agent.request.settings.0),
+            ("headers", &mut agent.request.headers),
+            ("body", &mut agent.request.body.0),
+        ] {
+            if let Some(values) = request.get(&key.into()) {
+                for (name, value) in crate::resources::discovery::object(values)?.iter() {
+                    target.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        encoded.insert("request".into(), agent.request.encode());
+    }
+    *agent = agent::Info::decode(&JsonValue::Object(encoded))?;
+    Ok(())
 }
 
 fn defaults(data: &Path, tmp: &Path) -> Result<Vec<permission::Rule>, Error> {

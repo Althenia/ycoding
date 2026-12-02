@@ -1,0 +1,133 @@
+use super::spec;
+use crate::{
+    dialog,
+    listing::{Item, Spec, item},
+};
+use serde_json::Value;
+use std::{process::Stdio, sync::Arc, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command};
+
+const MAX_REPLY: u64 = 1024 * 1024;
+
+pub(crate) enum State {
+    Loading(Arc<()>),
+    Settled(Result),
+}
+
+pub(crate) enum Result {
+    Ready { models: Vec<Model> },
+    Missing,
+    Unavailable,
+    RuntimeUnavailable,
+}
+
+pub(crate) struct Model {
+    pub slug: String,
+    pub label: String,
+}
+
+impl State {
+    pub fn items(&self) -> Vec<Item> {
+        let message = match self {
+            Self::Loading(_) => "Loading local models…",
+            Self::Settled(Result::Missing) => "agy was not found on an absolute PATH entry.",
+            Self::Settled(Result::Unavailable) => {
+                "The local CLI did not return a usable model list."
+            }
+            Self::Settled(Result::RuntimeUnavailable) => {
+                "The bundled runtime could not check the local CLI."
+            }
+            Self::Settled(Result::Ready { models }) => {
+                let mut items = vec![item("Back").details(vec![
+                    "Subagent unavailable".into(),
+                    "Account and isolation unverified".into(),
+                ])];
+                items.extend(models.iter().map(|model| {
+                    let mut row = item(&model.label).details(vec![model.slug.clone()]);
+                    row.keywords.clone_from(&model.slug);
+                    row
+                }));
+                return items;
+            }
+        };
+        vec![item("Back").details(vec![
+            message.into(),
+            "Subagent unavailable in YCoding.".into(),
+            "YCoding cannot verify the selected account or effective isolation.".into(),
+        ])]
+    }
+
+    pub fn spec<'a>(&self, items: &'a [Item]) -> Spec<'a> {
+        let ink = dialog::style(dialog::SUBDUED, dialog::PANEL, false);
+        Spec {
+            filter: matches!(self, Self::Settled(Result::Ready { .. })),
+            footer: vec![("Local CLI configuration".into(), ink)],
+            ..spec("Antigravity CLI", items)
+        }
+    }
+}
+
+pub(crate) async fn read() -> Result {
+    tokio::time::timeout(Duration::from_secs(15), read_bundled())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(Result::RuntimeUnavailable)
+}
+
+async fn read_bundled() -> Option<Result> {
+    let frontend = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let runtime = frontend.with_file_name(if cfg!(windows) {
+        "ycoding-runtime.exe"
+    } else {
+        "ycoding-runtime"
+    });
+    if !std::fs::symlink_metadata(&runtime)
+        .ok()?
+        .file_type()
+        .is_file()
+    {
+        return None;
+    }
+    let mut child = Command::new(runtime)
+        .arg("--ycoding-internal-antigravity-models-v1")
+        .env_remove("YCODING_PASSWORD")
+        .env_remove("YCODING_SERVER_PASSWORD")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?.take(MAX_REPLY + 1);
+    let mut bytes = Vec::new();
+    stdout.read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() as u64 > MAX_REPLY || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    decode(serde_json::from_slice(&bytes).ok()?)
+}
+
+fn decode(value: Value) -> Option<Result> {
+    match value["status"].as_str()? {
+        "ready" => {
+            let models = value["models"].as_array()?;
+            if models.is_empty() {
+                return None;
+            }
+            let models = models
+                .iter()
+                .map(|model| {
+                    Some(Model {
+                        slug: model["slug"].as_str()?.to_owned(),
+                        label: model["label"].as_str()?.to_owned(),
+                    })
+                })
+                .collect::<Option<_>>()?;
+            Some(Result::Ready { models })
+        }
+        "missing" => Some(Result::Missing),
+        "unavailable" => Some(Result::Unavailable),
+        _ => None,
+    }
+}

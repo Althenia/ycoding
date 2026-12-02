@@ -273,8 +273,8 @@ fn prompt_catalog(plugins: &str) -> Catalog {
 
 #[test]
 fn a_disabled_system_prompt_family_falls_back_to_the_base_prompt() {
-    let base = include_str!("../../../../packages/core/src/session/runner/prompt/base.txt");
-    let anthropic = include_str!("../src/session/system_prompt/anthropic.txt");
+    let base = include_str!("../src/session/system_prompt/base.md");
+    let anthropic = include_str!("../src/session/system_prompt/anthropic.md");
     let selection = model::Ref::decode(
         &parse_json(r#"{"providerID":"anthropic","id":"claude-sonnet-4"}"#).unwrap(),
     )
