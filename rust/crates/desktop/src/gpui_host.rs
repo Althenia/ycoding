@@ -3171,8 +3171,19 @@ impl Desktop {
                 .child(composer)
                 .into_any_element();
         }
+        let question = self.inline_question_open().then(|| {
+            div()
+                .id("inline-pending-question")
+                .scene_probe("inline-pending-question")
+                .role(Role::Group)
+                .aria_label("Pending question")
+                .max_h(px(224.))
+                .overflow_y_scroll()
+                .child(self.request_panel(window, cx))
+        });
         let composer = column()
             .flex_none()
+            .children(question)
             .children(self.inline_child_answer(window, cx))
             .child(composer);
         let pane = match self.pane {

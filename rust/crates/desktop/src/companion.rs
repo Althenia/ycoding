@@ -367,6 +367,27 @@ impl ContextReport {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn activity_group(status: &str) -> &'static str {
+    match status {
+        "starting" | "running" | "waiting" | "supervising" | "cancelling" => "Active",
+        "cancelled" | "completed" | "failed" | "lost" => "Done",
+        _ => "Other reported states",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn activity_groups_use_reported_task_states() {
+    assert_eq!(activity_group("waiting"), "Active");
+    assert_eq!(activity_group("cancelling"), "Active");
+    assert_eq!(activity_group("completed"), "Done");
+    assert_eq!(activity_group("failed"), "Done");
+    assert_eq!(activity_group("lost"), "Done");
+    assert_eq!(activity_group("unknown"), "Other reported states");
+    assert_eq!(activity_group("idle"), "Other reported states");
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Changes {
     pub turns: Vec<Turn>,

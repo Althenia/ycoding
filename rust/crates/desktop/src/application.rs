@@ -2958,6 +2958,36 @@ async fn refresh_with_usage(
             let _ = preferences::save_recent_models(path, &recent);
         }
     };
+    let captured_origins = async {
+        let Some(id) = request.selected.as_deref().filter(|_| {
+            request.page == ui::Page::Chat
+                && (request.reads.chat || request.reads.transcript_history)
+        }) else {
+            return;
+        };
+        let owner = companion::Owner {
+            revision: request.revision,
+            generation: lock(&snapshot).connection.generation,
+            session: id.into(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::captured_origin::read(&workspace, owner.clone()),
+        )
+        .await;
+        publish(&workspace, &snapshot, request.revision, |state| {
+            if state.page == ui::Page::Chat
+                && state.connection.generation == owner.generation
+                && state.chat.selected_session.as_ref() == Some(&owner.session)
+            {
+                state.chat.captured_origins = match result {
+                    Ok(Ok(data)) => ui::Read::Ready(Arc::new(data)),
+                    Ok(Err(error)) => ui::Read::Failed(error.to_string()),
+                    Err(_) => ui::Read::Failed("Captured changes read timed out.".into()),
+                };
+            }
+        });
+    };
     let transcript_history = async {
         let Some(id) = request
             .selected
@@ -3141,7 +3171,14 @@ async fn refresh_with_usage(
             state.workspace = to_read(result, |read| read.rows);
         });
     };
-    tokio::join!(rail, chat, directories, page, transcript_history);
+    tokio::join!(
+        rail,
+        chat,
+        directories,
+        page,
+        transcript_history,
+        captured_origins
+    );
 }
 
 fn publish(
@@ -6890,6 +6927,64 @@ mod workspace_page_tests {
             .await
             .unwrap();
         assert_eq!(client.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn captured_origins_page_the_exact_session_and_use_runtime_group_counts() {
+        use workspace_support::{operation, request_data, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    operation(&request).diagnostic_name,
+                    "session.capturedChanges.list"
+                );
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_origin"))
+                );
+                let first =
+                    request_data(&request) == workspace_support::json_domain(json!({"payload":{}}));
+                let (message, path) = if first {
+                    ("msg_first", "first.rs")
+                } else {
+                    assert_eq!(
+                        request_data(&request),
+                        workspace_support::json_domain(json!({"payload":{"cursor":"next"}})),
+                    );
+                    ("msg_second", "second.rs")
+                };
+                let mut result = json!({"data":[
+                    {"placementMessageID":message,"path":path,
+                     "status":"modified","additions":4,"deletions":2,"files":[
+                      {"path":path,"diff":"","status":"modified","additions":0,"deletions":0,"unavailable":true}
+                    ]}
+                ]});
+                if first {
+                    result["cursor"] = json!({"next":"next"});
+                }
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let owner = companion::Owner {
+            revision: 2,
+            generation: 9,
+            session: "ses_origin".into(),
+        };
+        let capture = crate::captured_origin::read(&workspace, owner.clone())
+            .await
+            .unwrap();
+        assert_eq!(capture.owner, owner);
+        assert!(!capture.partial);
+        assert_eq!(client.calls().len(), 2);
+        assert_eq!(capture.groups[0].message, "msg_first");
+        assert_eq!(capture.groups[1].message, "msg_second");
+        assert_eq!(
+            (capture.groups[1].additions, capture.groups[1].deletions),
+            (4, 2)
+        );
+        assert!(capture.groups[1].files[0].patch.is_none());
     }
 
     #[tokio::test]
