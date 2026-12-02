@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, telemetry::Operation};
 
-const PLATFORM_PROTO: &str = include_str!("../../../../protocol/ycoding/v5/platform.proto");
+const PLATFORM_PROTO: &str = include_str!("../../../protocol/ycoding/v5/platform.proto");
 const PREFIX: &str = "TELEMETRY_REQUESTSAMPLE_OPERATION_";
 const LABEL_OPTION: &str = "(ycoding.v5.domain_label) = \"";
 

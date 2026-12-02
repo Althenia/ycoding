@@ -107,7 +107,7 @@ impl Fixture {
 }
 fn info(package: &str, settings: serde_json::Value) -> ycoding_schema::model::Info {
     let source = parse_json(include_str!(
-        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+        "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let mut info = models_dev::normalize(&source).unwrap()[0].models[0].clone();
@@ -200,7 +200,7 @@ async fn configured_bundled_families_reach_real_core_resolution_and_http_wire() 
         let fixture = Fixture::new(stream).await;
         let source = models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )

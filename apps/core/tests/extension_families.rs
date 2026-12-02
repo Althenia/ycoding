@@ -52,7 +52,7 @@ fn resources(fixture: &ToolFixture) -> (Resources, Vec<JsonValue>) {
     let mut record = catalog::Catalog::new(
         catalog::models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )

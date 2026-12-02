@@ -1,5 +1,5 @@
-import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../../packages/protocol/src/v5/moq"
-import type { MoqReceive } from "../../../../../packages/protocol/src/v5/moq"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../shared/src/protocol/v5/moq"
+import type { MoqReceive } from "../../../shared/src/protocol/v5/moq"
 
 const [mode, target, count, code] = process.argv.slice(2)
 const frames = Number(count)
@@ -10,7 +10,7 @@ function say(line: string) {
   process.stdout.write(`${line}\n`)
 }
 
-function apply(socket: { send(data: Uint8Array): unknown }, received: MoqReceive) {
+function apply(socket: { send(data: Uint8Array<ArrayBuffer>): unknown }, received: MoqReceive) {
   for (const record of received.send) socket.send(record)
   if (received.failure) say(`FAILURE ${received.failure}`)
   if (received.close) say(`CLOSE ${received.close.code ?? "none"} ${received.close.reason}`)

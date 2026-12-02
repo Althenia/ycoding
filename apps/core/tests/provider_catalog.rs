@@ -71,7 +71,7 @@ fn externally_registered_upstream_provider_retains_small_model_selection() {
     let mut record = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -114,7 +114,7 @@ fn external_records_retain_normalized_variants_and_small_model_policy() {
         ),
     ] {
         let mut source: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap();
         source["openai"]["id"] = "external".into();

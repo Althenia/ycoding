@@ -437,7 +437,14 @@ fn prompt(request: &Request) -> Result<Vec<JsonValue>, Error> {
                         ("type", s("tool-result")),
                         ("toolCallId", s(result.id.clone())),
                         ("toolName", s(result.name.clone())),
-                        ("output", tool_output(&result.result, cursor(request))),
+                        (
+                            "output",
+                            tool_output(
+                                &result.result,
+                                cursor(request),
+                                request.model.route.is_antigravity_acp(request),
+                            ),
+                        ),
                     ]),
                     provider_options(result.provider_metadata.as_ref())?,
                     cache_options(request, result.cache.as_ref()),
@@ -494,13 +501,16 @@ fn file(request: &Request, media: &Media) -> JsonValue {
     part
 }
 
-fn tool_output(result: &ToolResultValue, typed_errors: bool) -> JsonValue {
+fn tool_output(result: &ToolResultValue, cursor: bool, acp: bool) -> JsonValue {
     match result {
+        ToolResultValue::Error(value) if acp && json::string(value).is_none() => {
+            json::object([("type", s("error-json")), ("value", value.clone())])
+        }
         ToolResultValue::Text(value) | ToolResultValue::Error(value) => json::object([
             (
                 "type",
                 s(
-                    if typed_errors && matches!(result, ToolResultValue::Error(_)) {
+                    if (cursor || acp) && matches!(result, ToolResultValue::Error(_)) {
                         "error-text"
                     } else {
                         "text"

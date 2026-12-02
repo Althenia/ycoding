@@ -46,6 +46,13 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    pub fn new(initialized: bool) -> Self {
+        Self {
+            initialized,
+            ..Self::default()
+        }
+    }
+
     pub fn raw(
         &mut self,
         frame: &Value,
@@ -355,8 +362,12 @@ fn provider_error(message: &Value) -> Error {
         {
             "The Claude service rejected the request's context length"
         }
-        (Some("invalid_request"), _) | (_, Some(400 | 413 | 422)) => invalid_request(message),
-        _ if message["api_error_type"] == "invalid_request_error" => invalid_request(message),
+        (Some("invalid_request"), _) | (_, Some(400 | 413 | 422)) => {
+            return invalid_request(message, status);
+        }
+        _ if message["api_error_type"] == "invalid_request_error" => {
+            return invalid_request(message, status);
+        }
         _ if message["terminal_reason"] == "turn_setup_failed" => {
             "Claude Code did not finish preparing the turn"
         }
@@ -365,56 +376,92 @@ fn provider_error(message: &Value) -> Error {
     Error::output(reason)
 }
 
-fn invalid_request(message: &Value) -> &'static str {
-    let unknown = "The Claude service rejected the request as invalid";
-    if message["type"] != "assistant"
-        || message["is_api_error_message"] != true
-        || message["api_error_status"] != 400
-        || message["api_error_type"] != "invalid_request_error"
-    {
-        return unknown;
+fn invalid_request(message: &Value, status: Option<u64>) -> Error {
+    let field = rejected_field(message, status);
+    let reason = match field {
+        Some("thinking.budget_tokens" | "thinking.enabled.budget_tokens") => {
+            "The Claude service rejected the thinking token budget"
+        }
+        Some("max_tokens") => "The Claude service rejected the output token budget",
+        Some("model") => "The Claude service rejected the request's model field",
+        Some("metadata") => "The Claude service rejected the request metadata",
+        Some("system") => "The Claude service rejected the system prompt field",
+        Some("tools[].custom.input_schema") => "The Claude service rejected a tool input schema",
+        _ => "The Claude service rejected the request as invalid",
+    };
+    let http_status = status
+        .filter(|status| (100..=599).contains(status))
+        .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+    let upstream_type = message["api_error_type"]
+        .as_str()
+        .filter(|kind| {
+            matches!(
+                *kind,
+                "invalid_request_error"
+                    | "authentication_error"
+                    | "billing_error"
+                    | "permission_error"
+                    | "not_found_error"
+                    | "request_too_large"
+                    | "rate_limit_error"
+                    | "api_error"
+                    | "timeout_error"
+                    | "overloaded_error"
+            )
+        })
+        .unwrap_or("unknown");
+    Error::output(format!(
+        "{reason} (HTTP status: {http_status}; upstream type: {upstream_type}; rejected field: {})",
+        field.unwrap_or("unknown")
+    ))
+}
+
+fn rejected_field(message: &Value, status: Option<u64>) -> Option<&str> {
+    let status = status.filter(|status| (400..=499).contains(status))?;
+    if message["type"] != "assistant" || message["is_api_error_message"] != true {
+        return None;
     }
     let part = &message["message"]["content"][0];
     if part["type"] != "text" {
-        return unknown;
+        return None;
     }
-    let Some((path, _)) = part["text"]
-        .as_str()
-        .and_then(|text| text.strip_prefix("API Error: 400 "))
-        .and_then(|text| text.split_once(':'))
-    else {
-        return unknown;
-    };
-    match path {
-        "thinking.budget_tokens" | "thinking.enabled.budget_tokens" => {
-            "The Claude service rejected the thinking token budget"
-        }
-        "max_tokens" => "The Claude service rejected the output token budget",
-        "model" => "The Claude service rejected the request's model field",
-        "metadata" => "The Claude service rejected the request metadata",
-        "system" => "The Claude service rejected the system prompt field",
-        _ if path.len() <= 192
-            && path
-                .strip_prefix("tools.")
-                .and_then(|path| path.split_once(".custom.input_schema"))
-                .is_some_and(|(index, suffix)| {
-                    !index.is_empty()
-                        && index.bytes().all(|byte| byte.is_ascii_digit())
-                        && (suffix.is_empty()
-                            || suffix.strip_prefix('.').is_some_and(|suffix| {
-                                suffix.split('.').all(|key| {
-                                    !key.is_empty()
-                                        && key.bytes().all(|byte| {
-                                            byte.is_ascii_alphanumeric()
-                                                || matches!(byte, b'_' | b'-')
-                                        })
-                                })
-                            }))
-                }) =>
+    let (code, text) = part["text"]
+        .as_str()?
+        .strip_prefix("API Error: ")?
+        .split_once(' ')?;
+    if code.len() != 3 || code.parse::<u64>().ok() != Some(status) {
+        return None;
+    }
+    match text.split_once(':')?.0 {
+        field @ ("thinking.budget_tokens"
+        | "thinking.enabled.budget_tokens"
+        | "max_tokens"
+        | "model"
+        | "metadata"
+        | "system") => Some(field),
+        field
+            if field.len() <= 192
+                && field
+                    .strip_prefix("tools.")
+                    .and_then(|path| path.split_once(".custom.input_schema"))
+                    .is_some_and(|(index, suffix)| {
+                        !index.is_empty()
+                            && index.bytes().all(|byte| byte.is_ascii_digit())
+                            && (suffix.is_empty()
+                                || suffix.strip_prefix('.').is_some_and(|suffix| {
+                                    suffix.split('.').all(|key| {
+                                        !key.is_empty()
+                                            && key.bytes().all(|byte| {
+                                                byte.is_ascii_alphanumeric()
+                                                    || matches!(byte, b'_' | b'-')
+                                            })
+                                    })
+                                }))
+                    }) =>
         {
-            "The Claude service rejected a tool input schema"
+            Some("tools[].custom.input_schema")
         }
-        _ => unknown,
+        _ => None,
     }
 }
 

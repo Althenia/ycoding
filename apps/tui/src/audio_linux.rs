@@ -269,7 +269,7 @@ mod tests {
     use super::*;
     #[test]
     fn bundled_mp3_decodes_to_scaled_wave_without_player() {
-        let bytes = include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-01.mp3");
+        let bytes = include_bytes!("../assets/audio/bip-bop-01.mp3");
         let silent = decode(bytes, 0.0).unwrap();
         let audible = decode(bytes, 1.0).unwrap();
         assert_eq!(&audible[..4], b"RIFF");

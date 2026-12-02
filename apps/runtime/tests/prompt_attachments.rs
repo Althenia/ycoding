@@ -50,6 +50,7 @@ fn prompt(session: &str, id: &str, uris: &[&str]) -> Vec<u8> {
             session_id: text(session),
         },
         payload: v5::SessionPromptRequestPayload {
+            text_upload: None,
             id: Some(text(id)),
             text: text("see attachments"),
             files: Some(v5::SessionPromptRequestPayloadFiles {
@@ -460,6 +461,167 @@ async fn local_socket_admits_an_oversized_png_with_text() {
     assert_eq!(read(&environment, &fixture.root, &files[0].0).await, image);
     drop(client);
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_client_stages_multiple_files_and_admits_large_text_once() {
+    use ycoding_client::{Client, Domain, Endpoint, Scope};
+    use ycoding_protocol::{domain_json, limits};
+    let fixture = Fixture::new().await;
+    let environment = fixture.environment(true);
+    let server = support::start(environment.services.clone(), standard().unwrap()).await;
+    let client =
+        Client::connect(Endpoint::explicit(&format!("http://{}", server.address()), None).unwrap())
+            .await
+            .unwrap();
+    let image = oversized_png();
+    let pdf = [b"%PDF-1.4\n".as_slice(), &vec![b'x'; 50_000]].concat();
+    let long_text = "synthetic text ".repeat(5_000);
+    let mut uris = Vec::new();
+    for (id, data) in [
+        ("4b4e28ba-2fa1-4d3b-9b5a-3f2b8f6c9d10", &image),
+        ("5b4e28ba-2fa1-4d3b-9b5a-3f2b8f6c9d10", &pdf),
+        (
+            "6b4e28ba-2fa1-4d3b-9b5a-3f2b8f6c9d10",
+            &long_text.as_bytes().to_vec(),
+        ),
+    ] {
+        for (index, bytes) in data.chunks(21_000).enumerate() {
+            let last = (index + 1) * 21_000 >= data.len();
+            let request = domain_json::decode(
+                "ycoding.v5.session_attachment_upload_Request",
+                &upload(id, index as u64, (index * 21_000) as u64, last, bytes),
+            )
+            .unwrap();
+            let value = client
+                .call(
+                    "session.attachment.upload",
+                    Scope::Session(fixture.root.clone()),
+                    request,
+                )
+                .await
+                .unwrap();
+            let encoded = domain_json::encode(
+                "ycoding.v5.session_attachment_upload_Result",
+                &value,
+                limits::INLINE_BODY_BYTES as usize,
+            )
+            .unwrap();
+            let result: v5::SessionAttachmentUploadResult = decode_strict(&encoded).unwrap();
+            if let Some(v5::session_attachment_upload_result::Kind::Value1(value)) = result.kind {
+                uris.push(units(&value.uri));
+            }
+        }
+    }
+    assert_eq!(uris.len(), 3);
+    let mut request: v5::SessionPromptRequest = decode_strict(&prompt(
+        &fixture.root,
+        "msg_native_multi",
+        &[&uris[0], &uris[1]],
+    ))
+    .unwrap();
+    request.payload.text = text("");
+    let mut input = domain_json::decode(
+        "ycoding.v5.session_prompt_Request",
+        &request.encode_to_vec(),
+    )
+    .unwrap();
+    let Domain::Object(fields) = &mut input else {
+        panic!("request object")
+    };
+    let Domain::Object(payload) = &mut fields
+        .iter_mut()
+        .find(|(key, _)| key == &"payload".encode_utf16().collect::<Vec<_>>())
+        .unwrap()
+        .1
+    else {
+        panic!("payload object")
+    };
+    payload.push((
+        "textUpload".encode_utf16().collect(),
+        Domain::Text(uris[2].encode_utf16().collect()),
+    ));
+    let mut invalid = input.clone();
+    let Domain::Object(fields) = &mut invalid else {
+        panic!("request object")
+    };
+    let Domain::Object(payload) = &mut fields
+        .iter_mut()
+        .find(|(key, _)| key == &"payload".encode_utf16().collect::<Vec<_>>())
+        .unwrap()
+        .1
+    else {
+        panic!("payload object")
+    };
+    payload
+        .iter_mut()
+        .find(|(key, _)| key == &"textUpload".encode_utf16().collect::<Vec<_>>())
+        .unwrap()
+        .1 = Domain::Text(uris[0].encode_utf16().collect());
+    assert!(
+        client
+            .call(
+                "session.prompt",
+                Scope::Session(fixture.root.clone()),
+                invalid
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        world()
+            .core
+            .sessions
+            .pending_list(&session::Id::new(fixture.root.as_str()).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let admitted = client
+        .call(
+            "session.prompt",
+            Scope::Session(fixture.root.clone()),
+            input.clone(),
+        )
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let client =
+        Client::connect(Endpoint::explicit(&format!("http://{}", server.address()), None).unwrap())
+            .await
+            .unwrap();
+    let retried = client
+        .call(
+            "session.prompt",
+            Scope::Session(fixture.root.clone()),
+            input,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted, retried);
+    let encoded = domain_json::encode(
+        "ycoding.v5.session_prompt_Result",
+        &admitted,
+        limits::BULK_MESSAGE_BYTES as usize,
+    )
+    .unwrap();
+    let result: v5::SessionPromptResult = decode_strict(&encoded).unwrap();
+    assert_eq!(units(&result.data.data.text), long_text);
+    let stored = files(&result);
+    assert_eq!(stored.len(), 2);
+    assert_eq!(read(&environment, &fixture.root, &stored[0].0).await, image);
+    assert_eq!(read(&environment, &fixture.root, &stored[1].0).await, pdf);
+    assert_eq!(
+        world()
+            .core
+            .sessions
+            .pending_list(&session::Id::new(fixture.root.as_str()).unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,42 +1,130 @@
-use super::{Connected, Error, Host, Selection, client::Incoming};
+use super::{
+    Connected, Error, Host, Selection,
+    client::{Client, Incoming},
+};
 use agent_client_protocol::v1::schema;
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::sync::{Mutex, mpsc};
 use ycoding_ai::{
     llm,
-    route::{LanguageAttempt, LanguageFuture, ProcessInput, Route, Transport},
+    route::{
+        LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
+    },
 };
+use ycoding_schema::JsonValue;
 
 #[cfg(unix)]
 use crate::resources::provider_mcp::{Bridge, Proposal};
 
 type Prompt =
     Pin<Box<dyn Future<Output = agent_client_protocol::Result<schema::PromptResponse>> + Send>>;
+#[cfg(unix)]
+type Permissions = std::collections::BTreeMap<String, Option<(String, Value)>>;
 
 #[cfg(unix)]
-pub(super) struct Live {
+enum PromptOutcome {
+    Tool {
+        text: bool,
+        id: String,
+        proposal: Proposal,
+    },
+    Finished {
+        text: bool,
+        reason: Result<schema::StopReason, ycoding_ai::Error>,
+    },
+}
+
+struct AcpProtocol;
+
+impl Protocol for AcpProtocol {
+    fn id(&self) -> &'static str {
+        ycoding_ai::ai_sdk::Protocol.id()
+    }
+
+    fn lower(&self, request: &llm::Request) -> Result<JsonValue, ycoding_ai::Error> {
+        let mut request = request.clone();
+        let mut system_updates = Vec::new();
+        request.messages.retain(|message| {
+            if message.role != llm::Role::System {
+                return true;
+            }
+            system_updates.extend(message.content.iter().filter_map(|part| match part {
+                llm::Part::Text(part) => Some(JsonValue::String(part.text.clone())),
+                _ => None,
+            }));
+            false
+        });
+        let mut body = ycoding_ai::ai_sdk::Protocol.lower(&request)?;
+        let JsonValue::Object(fields) = &mut body else {
+            return Err(ycoding_ai::Error::invalid("Invalid ACP request body"));
+        };
+        fields.insert("acpSystemUpdates".into(), JsonValue::Array(system_updates));
+        Ok(body)
+    }
+
+    fn parser(&self, request: &llm::Request) -> Box<dyn StreamParser> {
+        ycoding_ai::ai_sdk::Protocol.parser(request)
+    }
+
+    fn terminal(&self, event: &JsonValue) -> bool {
+        ycoding_ai::ai_sdk::Protocol.terminal(event)
+    }
+}
+
+#[cfg(unix)]
+struct Live {
     connection: Connected,
     bridge: Bridge,
     prompt: Prompt,
     session: schema::SessionId,
     pending: Option<(String, Proposal)>,
-    approved: std::collections::BTreeMap<String, (String, Value)>,
+    permissions: Permissions,
     history: Vec<Value>,
     tools: Value,
     system: String,
+    system_updates: Vec<String>,
     selection: Vec<(String, String)>,
     capacity: i64,
 }
 
 #[cfg(not(unix))]
-pub(super) struct Live;
+struct Live;
+
+#[derive(Clone, Default)]
+pub(crate) struct Conversation {
+    live: Arc<Mutex<Option<Live>>>,
+    stopped: crate::tools::code_mode::Cancellation,
+}
+
+impl Conversation {
+    pub(crate) async fn cancel(&self) {
+        self.stopped.cancel();
+        #[cfg(unix)]
+        if let Some(live) = self.live.lock().await.take() {
+            live.cancel().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Live {
+    async fn cancel(mut self) {
+        let _ = self
+            .connection
+            .client
+            .cancel_prompt(&self.session, &mut self.prompt)
+            .await;
+        let _ = self.connection.close_session(&self.session).await;
+        let _ = self.connection.shutdown().await;
+    }
+}
 
 struct Attempt {
     host: Host,
     selection: Selection,
     context: crate::tools::context::Context,
-    state: Arc<Mutex<Option<Live>>>,
+    conversation: Conversation,
     prepared: Arc<Mutex<Option<(Connected, schema::InitializeResponse, i64)>>>,
 }
 
@@ -45,6 +133,7 @@ impl Host {
         &self,
         selection: Selection,
         context: &crate::tools::context::Context,
+        conversation: &Conversation,
     ) -> Result<(llm::Model, i64), Error> {
         let id = selection
             .options
@@ -52,15 +141,13 @@ impl Host {
             .find(|(name, _)| name == "model")
             .map(|(_, id)| id.clone())
             .ok_or(Error::Options)?;
-        let key = context
-            .session_id
-            .as_lossless()
-            .as_str()
-            .ok_or(Error::Options)?
-            .to_owned();
-        let state = self.sessions.lock().await.entry(key).or_default().clone();
         #[cfg(unix)]
-        let existing = state.lock().await.as_ref().map(|live| live.capacity);
+        let existing = conversation
+            .live
+            .lock()
+            .await
+            .as_ref()
+            .map(|live| live.capacity);
         #[cfg(not(unix))]
         let existing: Option<i64> = None;
         let (capacity, prepared) = match existing {
@@ -74,12 +161,12 @@ impl Host {
         let mut route = Route::openai_chat();
         route.id = "antigravity-acp".into();
         route.provider = ycoding_schema::provider::Id("antigravity".into());
-        route.protocol = Arc::new(ycoding_ai::ai_sdk::Protocol);
+        route.protocol = Arc::new(AcpProtocol);
         route.transport = Transport::Language(Arc::new(Attempt {
             host: self.clone(),
             selection,
             context: context.clone(),
-            state,
+            conversation: conversation.clone(),
             prepared: Arc::new(Mutex::new(prepared)),
         }));
         let mut model = route.model(id);
@@ -95,23 +182,19 @@ impl LanguageAttempt for Attempt {
             let host = self.host.clone();
             let selection = self.selection.clone();
             let context = self.context.clone();
-            let state = self.state.clone();
+            let conversation = self.conversation.clone();
             let prepared = self.prepared.clone();
             tokio::spawn(async move {
-                let operation = run(
+                let result = run(
                     host,
                     selection,
-                    context.clone(),
-                    state,
+                    context,
+                    conversation,
                     prepared,
                     input,
                     &sender,
-                );
-                let result = tokio::select! {
-                    _ = context.cancellation.cancelled() => Err(ycoding_ai::Error::output("ACP session cancelled")),
-                    _ = sender.closed() => return,
-                    result = operation => result,
-                };
+                )
+                .await;
                 if let Err(error) = result {
                     let _ = sender.send(Err(error)).await;
                 }
@@ -126,7 +209,7 @@ async fn run(
     _: Host,
     _: Selection,
     _: crate::tools::context::Context,
-    _: Arc<Mutex<Option<Live>>>,
+    _: Conversation,
     _: Arc<Mutex<Option<(Connected, schema::InitializeResponse, i64)>>>,
     _: ProcessInput,
     _: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
@@ -141,74 +224,123 @@ async fn run(
     host: Host,
     selection: Selection,
     context: crate::tools::context::Context,
-    state: Arc<Mutex<Option<Live>>>,
+    conversation: Conversation,
     prepared: Arc<Mutex<Option<(Connected, schema::InitializeResponse, i64)>>>,
     input: ProcessInput,
     sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
-    let failed = || ycoding_ai::Error::output("ACP provider session failed");
+    let failed = |phase: &'static str| {
+        ycoding_ai::Error::output(format!("ACP provider session failed: {phase}"))
+    };
     if input
         .caller
         .as_ref()
         .is_some_and(|caller| caller.session_id != *context.session_id.as_lossless())
     {
-        return Err(failed());
+        return Err(failed("Session binding did not match"));
     }
-    let body: Value =
-        serde_json::from_str(&ycoding_schema::stringify_json(&input.body)).map_err(|_| failed())?;
-    let prompt = body["prompt"].as_array().ok_or_else(failed)?.clone();
-    let tools = body["tools"].as_array().ok_or_else(failed)?.clone();
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(&input.body))
+        .map_err(|_| failed("invalid request body"))?;
+    let prompt = body["prompt"]
+        .as_array()
+        .ok_or_else(|| failed("invalid prompt format"))?
+        .clone();
+    let tools = body["tools"]
+        .as_array()
+        .ok_or_else(|| failed("invalid tool list"))?
+        .clone();
     let system = prompt
         .iter()
         .filter(|message| message["role"] == "system")
-        .map(|message| message["content"].as_str().ok_or_else(failed))
+        .map(|message| {
+            message["content"]
+                .as_str()
+                .ok_or_else(|| failed("invalid system instructions"))
+        })
         .collect::<Result<Vec<_>, _>>()?
         .join("\n\n");
+    let system_updates = body["acpSystemUpdates"]
+        .as_array()
+        .ok_or_else(|| failed("invalid system instructions"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| failed("invalid system instructions"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let history = prompt
         .into_iter()
         .filter(|message| message["role"] != "system")
         .collect::<Vec<_>>();
-    let mut slot = state.lock().await;
-    let mut live = if let Some(mut previous) = slot.take() {
+    let cancelled = async {
+        tokio::select! {
+            _ = context.cancellation.cancelled() => {},
+            _ = conversation.stopped.cancelled() => {},
+            _ = sender.closed() => {},
+        }
+    };
+    tokio::pin!(cancelled);
+    let mut slot = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
+        slot = conversation.live.lock() => slot,
+    };
+    let mut live = if let Some(previous) = slot.as_mut() {
         if previous.system != system
+            || !system_updates.starts_with(&previous.system_updates)
             || previous.tools != Value::Array(tools.clone())
             || previous.selection != selection.options
             || !history.starts_with(&previous.history)
         {
-            previous.connection.shutdown().await.map_err(|_| failed())?;
-            return Err(failed());
+            return Err(failed("continuation did not match the pending request"));
         }
-        let (call_id, pending) = previous.pending.take().ok_or_else(failed)?;
+        let missing = || failed("missing or invalid pending tool result");
+        let (call_id, pending) = previous.pending.as_ref().ok_or_else(missing)?;
         let results = history[previous.history.len()..]
             .iter()
             .filter(|entry| entry["role"] == "tool")
             .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
-            .filter(|part| part["toolCallId"] == call_id && part["toolName"] == pending.name)
+            .filter(|part| {
+                part["toolCallId"].as_str() == Some(call_id) && part["toolName"] == pending.name
+            })
             .collect::<Vec<_>>();
         let [result] = results.as_slice() else {
-            return Err(failed());
+            return Err(missing());
         };
         let output = result
             .get("output")
             .or_else(|| result.get("result"))
-            .ok_or_else(failed)?;
-        let value = output.get("value").cloned().ok_or_else(failed)?;
+            .ok_or_else(missing)?;
+        let value = output.get("value").cloned().ok_or_else(missing)?;
         let result = match output["type"].as_str() {
             Some("text" | "json" | "content") => Ok(value),
-            Some("error-text") => Err(value.as_str().ok_or_else(failed)?.to_owned()),
+            Some("error-text") => Err(value.as_str().ok_or_else(missing)?.to_owned()),
             Some("error-json") => Err(value.to_string()),
-            _ => return Err(failed()),
+            _ => return Err(missing()),
         };
-        pending.reply.send(result).map_err(|_| failed())?;
         previous
+            .pending
+            .take()
+            .ok_or_else(missing)?
+            .1
+            .reply
+            .send(result)
+            .map_err(|_| failed("pending tool call ended before delivery"))?;
+        slot.take().expect("validated live continuation")
     } else {
         let definitions = tools
             .iter()
             .map(|tool| {
-                let name = tool["name"].as_str().ok_or_else(failed)?;
-                let description = tool["description"].as_str().ok_or_else(failed)?;
+                let name = tool["name"]
+                    .as_str()
+                    .ok_or_else(|| failed("missing tool name"))?;
+                let description = tool["description"]
+                    .as_str()
+                    .ok_or_else(|| failed("missing tool description"))?;
                 let schema = ycoding_schema::parse_json(&tool["inputSchema"].to_string())
-                    .map_err(|_| failed())?;
+                    .map_err(|_| failed("invalid tool input schema"))?;
                 Ok(llm::ToolDefinition {
                     name: name.into(),
                     description: description.into(),
@@ -220,109 +352,200 @@ async fn run(
                 })
             })
             .collect::<Result<Vec<_>, ycoding_ai::Error>>()?;
-        let bridge = Bridge::open(&definitions, &host.runtime).map_err(|_| failed())?;
+        let bridge = Bridge::open(&definitions, &host.runtime)
+            .map_err(|_| failed("could not start the MCP relay"))?;
         let relay = bridge.relay();
-        let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed())?;
-        let (connection, initialized, capacity) =
-            prepared.lock().await.take().ok_or_else(failed)?;
-        let caps = serde_json::to_value(&initialized).map_err(|_| failed())?;
+        let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
+        let (connection, initialized, capacity) = prepared
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| failed("no prepared connection"))?;
+        let caps =
+            serde_json::to_value(&initialized).map_err(|_| failed("invalid agent capabilities"))?;
         if caps
             .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
             .and_then(Value::as_bool)
             != Some(true)
         {
-            return Err(failed());
+            return Err(failed(
+                "provider does not support appending system instructions",
+            ));
         }
         let mut request = schema::NewSessionRequest::new(&host.spawn.cwd).mcp_servers(vec![mcp]);
+        let system_prompt = std::iter::once(system.as_str())
+            .chain(system_updates.iter().map(String::as_str))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         request.meta = Some(
-            json!({"antigravity":{"systemPrompt":{"append":system}}})
+            json!({"antigravity":{"systemPrompt":{"append":system_prompt}}})
                 .as_object()
-                .ok_or_else(failed)?
+                .ok_or_else(|| failed("invalid session metadata"))?
                 .clone(),
         );
-        let opened = connection
-            .client
-            .new_session(request)
-            .await
-            .map_err(|_| failed())?;
-        if let Some(validate) = selection.validate {
-            validate(&initialized, &opened).map_err(|_| failed())?;
-        }
-        connection
-            .client
-            .configure(
-                &opened.session_id,
-                &selection.options,
-                opened.config_options,
-            )
-            .await
-            .map_err(|_| failed())?;
-        let last = history
-            .last()
-            .filter(|value| value["role"] == "user")
-            .ok_or_else(failed)?;
-        let parts = last["content"].as_array().ok_or_else(failed)?;
-        let text = parts
-            .iter()
-            .map(|part| {
-                if part["type"] == "text" {
-                    part["text"].as_str().ok_or_else(failed)
-                } else {
-                    Err(failed())
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .join("\n");
-        let text = if history.len() == 1 {
-            text
-        } else {
-            format!(
-                "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{}\n\nCurrent user request:\n{}",
-                serde_json::to_string(&history[..history.len() - 1]).map_err(|_| failed())?,
-                text
-            )
+        let session = async {
+            let opened = connection
+                .client
+                .new_session(request)
+                .await
+                .map_err(|cause| match Error::session_open(cause) {
+                    Error::AuthenticationRequired => ycoding_ai::Error::new(
+                        ycoding_ai::provider_error::Reason::Authentication,
+                        "ACP provider authentication is required",
+                    ),
+                    _ => failed("provider could not open the Session"),
+                })?;
+            if let Some(validate) = selection.validate {
+                validate(&initialized, &opened)
+                    .map_err(|_| failed("provider authorization check failed"))?;
+            }
+            connection
+                .client
+                .configure(
+                    &opened.session_id,
+                    &selection.options,
+                    opened.config_options,
+                )
+                .await
+                .map_err(|_| failed("provider did not confirm the selected model options"))?;
+            Ok::<_, ycoding_ai::Error>(opened.session_id)
         };
-        let pending = connection
-            .client
-            .connection
-            .send_request(schema::PromptRequest::new(
-                opened.session_id.clone(),
-                vec![schema::ContentBlock::from(text)],
-            ))
-            .block_task();
+        let session = tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                connection.shutdown().await.map_err(|_| failed("could not close the interrupted connection"))?;
+                return Err(ycoding_ai::Error::interrupted());
+            }
+            session = session => session?,
+        };
+        let pending = send_prompt(
+            &connection.client,
+            &session,
+            &history,
+            &input.current_user_inputs,
+        )?;
         Live {
             connection,
             bridge,
-            prompt: Box::pin(pending),
-            session: opened.session_id,
+            prompt: pending,
+            session,
             pending: None,
-            approved: Default::default(),
+            permissions: Default::default(),
             history: history.clone(),
             tools: Value::Array(tools.clone()),
             system: system.clone(),
+            system_updates: system_updates.clone(),
             selection: selection.options.clone(),
             capacity,
         }
     };
-    emit(sender, json!({"type":"stream-start","warnings":[]})).await?;
-    if let Some(proposal) = pump(
-        &mut live.connection,
-        &mut live.bridge,
-        &mut live.prompt,
-        &live.session,
-        &tools,
-        &mut live.approved,
-        sender,
-    )
-    .await?
-    {
-        live.pending = Some(proposal);
-        live.history = history;
-        *slot = Some(live);
-    } else {
-        live.connection.shutdown().await.map_err(|_| failed())?;
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut cancelled => {
+            live.cancel().await;
+            return Err(ycoding_ai::Error::interrupted());
+        }
+        result = async {
+            emit(sender, json!({"type":"stream-start","warnings":[]})).await?;
+            pump(&mut live.connection.client, &mut live.bridge, &mut live.prompt, &live.session, &tools, &mut live.permissions, sender).await
+        } => result,
+    };
+    match outcome {
+        Ok(PromptOutcome::Tool { text, id, proposal }) => {
+            let call = json!({"type":"tool-call","toolCallId":id,"toolName":proposal.name,"input":proposal.arguments.to_string()});
+            live.pending = Some((id, proposal));
+            live.history = history;
+            live.system_updates = system_updates;
+            *slot = Some(live);
+            emit(sender, call).await?;
+            finish(sender, text, "tool-calls").await
+        }
+        Ok(PromptOutcome::Finished { text, reason }) => {
+            live.connection
+                .finish_session(&live.session)
+                .await
+                .map_err(|_| failed("could not close the finished connection"))?;
+            finish_prompt(sender, text, reason?).await
+        }
+        Err(error) => {
+            live.cancel().await;
+            Err(error)
+        }
     }
-    Ok(())
+}
+
+#[cfg(unix)]
+fn send_prompt(
+    client: &Client,
+    session: &schema::SessionId,
+    history: &[Value],
+    current_user_inputs: &[usize],
+) -> Result<Prompt, ycoding_ai::Error> {
+    let invalid =
+        || ycoding_ai::Error::output("ACP provider session failed: invalid user message format");
+    let text = current_user_prompt(history, current_user_inputs, |message| {
+        let parts = message["content"]
+            .as_array()?
+            .iter()
+            .map(|part| {
+                if part["type"] != "text" {
+                    return None;
+                }
+                part["text"].as_str()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(parts.join("\n"))
+    })
+    .ok_or_else(invalid)?;
+    Ok(Box::pin(
+        client
+            .connection
+            .send_request(schema::PromptRequest::new(
+                session.clone(),
+                vec![schema::ContentBlock::from(text)],
+            ))
+            .block_task(),
+    ))
+}
+
+pub(crate) fn current_user_prompt(
+    history: &[Value],
+    current_user_inputs: &[usize],
+    read_text: impl Fn(&Value) -> Option<String>,
+) -> Option<String> {
+    if current_user_inputs.is_empty() || history.last()?["role"] != "user" {
+        return None;
+    }
+    let mut previous = Vec::new();
+    let mut current = Vec::new();
+    let mut user_index = 0;
+    let mut selected = current_user_inputs.iter().copied().peekable();
+    for message in history {
+        if message["role"] == "user" {
+            let index = user_index;
+            user_index += 1;
+            if selected.next_if_eq(&index).is_some() {
+                current.push(read_text(message)?);
+                continue;
+            }
+        }
+        previous.push(message);
+    }
+    if selected.peek().is_some() {
+        return None;
+    }
+    let current = current.join("\n\n");
+    if current.trim().is_empty() {
+        return None;
+    }
+    if previous.is_empty() {
+        return Some(current);
+    }
+    let history = serde_json::to_string(&previous).ok()?;
+    Some(format!(
+        "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{history}\n\nCurrent user request:\n{current}"
+    ))
 }
 
 #[cfg(unix)]
@@ -348,6 +571,26 @@ async fn finish(
         emit(sender, json!({"type":"text-end","id":"text"})).await?;
     }
     emit(sender, json!({"type":"finish","finishReason":{"unified":reason},"usage":{"inputTokens":{},"outputTokens":{}}})).await
+}
+
+#[cfg(unix)]
+async fn finish_prompt(
+    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    text: bool,
+    reason: schema::StopReason,
+) -> Result<(), ycoding_ai::Error> {
+    let reason = match reason {
+        schema::StopReason::EndTurn => "stop",
+        schema::StopReason::MaxTokens | schema::StopReason::MaxTurnRequests => "length",
+        schema::StopReason::Refusal => "content-filter",
+        schema::StopReason::Cancelled => return Err(ycoding_ai::Error::interrupted()),
+        _ => {
+            return Err(ycoding_ai::Error::output(
+                "ACP provider protocol failed: unsupported stop reason",
+            ));
+        }
+    };
+    finish(sender, text, reason).await
 }
 
 #[cfg(unix)]
@@ -377,23 +620,23 @@ fn permission_call(call: &Value, tools: &[Value]) -> Option<(String, String, Val
 
 #[cfg(unix)]
 async fn pump(
-    connection: &mut Connected,
+    client: &mut Client,
     bridge: &mut Bridge,
     prompt: &mut Prompt,
     session: &schema::SessionId,
     tools: &[Value],
-    approved: &mut std::collections::BTreeMap<String, (String, Value)>,
+    permissions: &mut Permissions,
     sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
-) -> Result<Option<(String, Proposal)>, ycoding_ai::Error> {
+) -> Result<PromptOutcome, ycoding_ai::Error> {
     let failed =
-        || ycoding_ai::Error::output("ACP provider returned an invalid or unapproved operation");
+        |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
     let mut text = false;
     loop {
         tokio::select! {
             biased;
-            event = connection.client.incoming.recv() => match event.ok_or_else(failed)? {
+            event = client.incoming.recv() => match event.ok_or_else(|| failed("provider disconnected"))? {
                 Incoming::Notification(message) if message.method == "session/update" => {
-                    let update: schema::SessionNotification = serde_json::from_value(message.params).map_err(|_| failed())?;
+                    let update: schema::SessionNotification = serde_json::from_value(message.params).map_err(|_| failed("invalid session update"))?;
                     if update.session_id != *session { continue; }
                     if let schema::SessionUpdate::AgentMessageChunk(chunk) = update.update {
                         if let schema::ContentBlock::Text(chunk) = chunk.content {
@@ -405,37 +648,43 @@ async fn pump(
                 Incoming::Notification(_) => {}
                 Incoming::Request(message, responder) if message.method == "session/request_permission" => {
                     let request = &message.params;
-                    if request["sessionId"].as_str() != Some(session.0.as_ref()) { return Err(failed()); }
-                    let (id, name, args) = permission_call(&request["toolCall"], tools).ok_or_else(failed)?;
-                    if approved.contains_key(&id) || approved.values().any(|(other_name, other_args)| *other_name == name && *other_args == args) { return Err(failed()); }
-                    let option = request["options"].as_array().and_then(|options| options.iter().find(|option| option["kind"] == "allow_once")).and_then(|option| option["optionId"].as_str()).ok_or_else(failed)?;
-                    approved.insert(id, (name, args));
-                    responder.respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed())?;
+                    if request["sessionId"].as_str() != Some(session.0.as_ref()) { return Err(failed("permission request belongs to another session")); }
+                    let (id, name, args) = permission_call(&request["toolCall"], tools).ok_or_else(|| failed("invalid tool permission request"))?;
+                    if permissions.contains_key(&id) || permissions.values().flatten().any(|(other_name, other_args)| *other_name == name && *other_args == args) { return Err(failed("duplicate tool permission request")); }
+                    let option = request["options"].as_array().and_then(|options| options.iter().find(|option| option["kind"] == "allow_once")).and_then(|option| option["optionId"].as_str()).ok_or_else(|| failed("missing one-time permission option"))?;
+                    permissions.insert(id, Some((name, args)));
+                    responder.respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed("could not send permission response"))?;
                 }
-                Incoming::Request(_, responder) => { responder.respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| failed())?; }
+                Incoming::Request(_, responder) => { responder.respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| failed("could not reject unsupported request"))?; }
             },
             proposal = bridge.next() => {
-                let proposal = proposal.ok_or_else(failed)?;
-                if proposal.cancelled.is_cancelled() { return Err(failed()); }
-                let matches: Vec<_> = approved.iter().filter(|(_, (name, args))| *name == proposal.name && *args == proposal.arguments).map(|(id, _)| id.clone()).collect();
-                let [id] = matches.as_slice() else { return Err(failed()); };
+                let proposal = proposal.ok_or_else(|| failed("tool bridge disconnected"))?;
+                if proposal.cancelled.is_cancelled() { return Err(failed("provider cancelled tool call")); }
+                let matches: Vec<_> = permissions.iter().filter(|(id, target)| {
+                    proposal.native_tool_use_id.as_ref().is_none_or(|native| *id == native)
+                        && target.as_ref().is_some_and(|(name, args)| *name == proposal.name && *args == proposal.arguments)
+                }).map(|(id, _)| id.clone()).collect();
+                let [id] = matches.as_slice() else { return Err(failed("tool call did not match a permission request")); };
                 let id = id.clone();
-                approved.remove(&id);
-                emit(sender, json!({"type":"tool-call","toolCallId":id,"toolName":proposal.name,"input":proposal.arguments.to_string()})).await?;
-                finish(sender, text, "tool-calls").await?;
-                return Ok(Some((id, proposal)));
+                permissions.insert(id.clone(), None);
+                return Ok(PromptOutcome::Tool { text, id, proposal });
             },
             response = &mut *prompt => {
-                let response = response.map_err(|_| failed())?;
-                if !approved.is_empty() { return Err(failed()); }
-                let stop = serde_json::to_value(response.stop_reason).map_err(|_| failed())?;
-                let reason = match stop.as_str() { Some("end_turn") => "stop", Some("max_tokens") => "length", _ => return Err(failed()) };
-                finish(sender, text, reason).await?;
-                return Ok(None);
+                let reason = response.map_err(|_| failed("prompt was rejected")).and_then(|response| {
+                    if response.stop_reason != schema::StopReason::Cancelled && permissions.values().any(Option::is_some) {
+                        return Err(failed("prompt ended before permitted tools ran"));
+                    }
+                    Ok(response.stop_reason)
+                });
+                return Ok(PromptOutcome::Finished { text, reason });
             }
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "conformance.rs"]
+mod conformance;
 
 #[cfg(all(test, unix))]
 mod tests {

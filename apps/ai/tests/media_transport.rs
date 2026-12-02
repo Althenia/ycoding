@@ -117,42 +117,42 @@ async fn recorded_images_round_trip_through_actual_http() {
         (
             Kind::OpenAI,
             include_str!(
-                "../../../../packages/ai/test/fixtures/recordings/openai-images/generates-an-image.json"
+                "fixtures/recordings/openai-images/generates-an-image.json"
             ),
             "f0d8927489a53ef536f918aad96c502952fee35e988d26f544e5883315f46026",
         ),
         (
             Kind::Google,
             include_str!(
-                "../../../../packages/ai/test/fixtures/recordings/google-images/generates-an-image.json"
+                "fixtures/recordings/google-images/generates-an-image.json"
             ),
             "787d3315ea30522c40ba69e4051eb6e29d466d3da6b959786cc028b73f80761f",
         ),
         (
             Kind::Google,
             include_str!(
-                "../../../../packages/ai/test/fixtures/recordings/google-images/edits-an-image.json"
+                "fixtures/recordings/google-images/edits-an-image.json"
             ),
             "4dbcdf141deab916adee58029ef0a61e3a991e56c7000eb786f74d0e41d6d588",
         ),
         (
             Kind::Xai,
             include_str!(
-                "../../../../packages/ai/test/fixtures/recordings/xai-images/generates-an-image.json"
+                "fixtures/recordings/xai-images/generates-an-image.json"
             ),
             "5ad58410d6487992bf1512d5bac647d2058771b81bd66b63588451676046ca06",
         ),
         (
             Kind::Xai,
             include_str!(
-                "../../../../packages/ai/test/fixtures/recordings/xai-images/edits-an-image.json"
+                "fixtures/recordings/xai-images/edits-an-image.json"
             ),
             "0930e73e1d6fc0a3d1170f177e9b182c773e1711c9a1aac84a457b0694dbecb1",
         ),
         (
             Kind::Zai,
             include_str!(
-                "../../../../packages/ai/test/fixtures/recordings/zai-images/generates-an-image.json"
+                "fixtures/recordings/zai-images/generates-an-image.json"
             ),
             "",
         ),
@@ -181,7 +181,7 @@ async fn recorded_images_round_trip_through_actual_http() {
             if parts.len() > 1 {
                 request.images = vec![Input::Bytes {
                     data: include_bytes!(
-                        "../../../../packages/ai/test/fixtures/images/edit-source.jpg"
+                        "fixtures/images/edit-source.jpg"
                     )
                     .to_vec(),
                     media_type: "image/jpeg".into(),
@@ -199,7 +199,7 @@ async fn recorded_images_round_trip_through_actual_http() {
             {
                 request.images = vec![Input::Bytes {
                     data: include_bytes!(
-                        "../../../../packages/ai/test/fixtures/images/edit-source.jpg"
+                        "fixtures/images/edit-source.jpg"
                     )
                     .to_vec(),
                     media_type: "image/jpeg".into(),
@@ -235,7 +235,7 @@ async fn recorded_images_round_trip_through_actual_http() {
 #[tokio::test]
 async fn recorded_openai_multipart_has_matching_fields_and_lossless_upload() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../packages/ai/test/fixtures/recordings/openai-images/edits-an-image.json"
+        "fixtures/recordings/openai-images/edits-an-image.json"
     ))
     .unwrap();
     let interaction = &fixture["interactions"][0];
@@ -247,7 +247,7 @@ async fn recorded_openai_multipart_has_matching_fields_and_lossless_upload() {
     let mut request = image_request(Kind::OpenAI, url);
     request.model.id = "gpt-image-1-mini".into();
     request.prompt = "Keep the simple shape and change it from black to bright green.".into();
-    let bytes = include_bytes!("../../../../packages/ai/test/fixtures/images/edit-source.jpg");
+    let bytes = include_bytes!("fixtures/images/edit-source.jpg");
     request.images = vec![Input::Bytes {
         data: bytes.to_vec(),
         media_type: "image/jpeg".into(),

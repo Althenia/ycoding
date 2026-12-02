@@ -105,6 +105,7 @@ pub struct ProcessInput {
     pub options: Option<JsonValue>,
     pub body: JsonValue,
     pub caller: Option<crate::llm::Caller>,
+    pub current_user_inputs: Vec<usize>,
 }
 pub type AttemptFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<JsonValue>, Error>> + Send + 'a>>;
@@ -214,8 +215,8 @@ impl Route {
             supports_temperature: true,
         }
     }
-    pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
-        let acp = self.id == "antigravity-acp"
+    pub(crate) fn is_antigravity_acp(&self, request: &Request) -> bool {
+        self.id == "antigravity-acp"
             && self.provider.0.as_str() == Some("antigravity")
             && request.model.provider.0.as_str() == Some("antigravity")
             && matches!(self.transport, Transport::Language(_))
@@ -225,8 +226,12 @@ impl Route {
             && self.endpoint.base_url == "https://api.openai.com/v1"
             && self.endpoint.path == "/chat/completions"
             && self.endpoint.dynamic_path.is_none()
-            && self.endpoint.query.is_empty();
-        if !acp && (self.provider.is_retired_route() || request.model.provider.is_retired_route()) {
+            && self.endpoint.query.is_empty()
+    }
+    pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
+        if !self.is_antigravity_acp(request)
+            && (self.provider.is_retired_route() || request.model.provider.is_retired_route())
+        {
             return Err(Error::invalid(provider::RETIRED_DIAGNOSTIC));
         }
         let mut request = request.resolved();
@@ -686,11 +691,31 @@ impl Executor {
                 })
             }
             Transport::Language(attempt) => {
+                let users = prepared
+                    .request
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == crate::llm::Role::User);
+                let current_user_inputs = if prepared.request.caller.is_none() {
+                    users.count().checked_sub(1).into_iter().collect()
+                } else {
+                    users
+                        .enumerate()
+                        .filter_map(|(index, message)| {
+                            message
+                                .id
+                                .as_ref()
+                                .filter(|id| prepared.request.current_input_ids.contains(id))?;
+                            Some(index)
+                        })
+                        .collect()
+                };
                 let input = ProcessInput {
                     model: prepared.request.model.id.clone(),
                     options: prepared.request.model.defaults.provider_options.clone(),
                     body: prepared.body.clone(),
                     caller: prepared.request.caller.clone(),
+                    current_user_inputs,
                 };
                 let parts = attempt.attempt(input).await.map_err(|mut error| {
                     error.message = redact(&error.message, &prepared);
@@ -714,6 +739,7 @@ impl Executor {
                     options: prepared.request.model.defaults.provider_options.clone(),
                     body: prepared.body.clone(),
                     caller: prepared.request.caller.clone(),
+                    current_user_inputs: Vec::new(),
                 };
                 let frames = attempt.attempt(input).await.map_err(|mut error| {
                     error.message = redact(&error.message, &prepared);

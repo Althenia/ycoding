@@ -5,10 +5,8 @@ use std::{
 use ycoding_core::resources::{command::Service, config::Entry};
 use ycoding_schema::{command::Info, parse_json, schema::AbsolutePath};
 
-const INITIALIZE: &str =
-    include_str!("../../../../packages/core/src/plugin/command/initialize.txt");
-const REVIEW: &str = include_str!("../../../../packages/core/src/plugin/command/review.txt");
-const PLUGIN: &str = include_str!("../../../../packages/core/src/plugin/command.ts");
+const INITIALIZE: &str = include_str!("../src/resources/command/initialize.txt");
+const REVIEW: &str = include_str!("../src/resources/command/review.txt");
 
 #[test]
 fn command_documents_replace_template_preserve_optional_fields_and_insertion_order() {
@@ -41,7 +39,6 @@ fn command_documents_replace_template_preserve_optional_fields_and_insertion_ord
 
 #[test]
 fn bundled_commands_use_reference_templates_with_the_project_directory() {
-    assert!(PLUGIN.contains(".replace(\"${path}\", location.project.directory)"));
     let service =
         Service::from_project_entries(&[], Path::new("/fixture/project"), &mut Vec::new()).unwrap();
     assert_eq!(names(&service), ["init", "review"]);
@@ -137,14 +134,9 @@ fn names(service: &Service) -> Vec<String> {
 }
 
 fn reference_description(name: &str) -> &'static str {
-    PLUGIN
-        .split_once(&format!("draft.update(\"{name}\""))
-        .unwrap()
-        .1
-        .split_once("command.description = \"")
-        .unwrap()
-        .1
-        .split_once('"')
-        .unwrap()
-        .0
+    match name {
+        "init" => "guided AGENTS.md setup",
+        "review" => "review changes [commit|branch|pr], defaults to uncommitted",
+        _ => panic!("unknown bundled command"),
+    }
 }

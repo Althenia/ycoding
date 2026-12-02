@@ -9,14 +9,12 @@ use ycoding_schema::{
     skill::{Info, Source},
 };
 
-const YCODING: &str = include_str!("../../../../packages/core/src/plugin/skill/ycoding/SKILL.md");
+const YCODING: &str = include_str!("../src/resources/skill/bundled/ycoding/SKILL.md");
 const CHATGPT_CONNECTORS: &str =
-    include_str!("../../../../packages/core/src/plugin/skill/chatgpt-connectors/SKILL.md");
-const BROWSER_USE: &str =
-    include_str!("../../../../packages/core/src/plugin/skill/browser-use/SKILL.md");
-const COMPUTER_USE: &str =
-    include_str!("../../../../packages/core/src/plugin/skill/computer-use/SKILL.md");
-const REPORT: &str = include_str!("../../../../packages/core/src/plugin/skill/report/SKILL.md");
+    include_str!("../src/resources/skill/bundled/chatgpt-connectors/SKILL.md");
+const BROWSER_USE: &str = include_str!("../src/resources/skill/bundled/browser-use/SKILL.md");
+const COMPUTER_USE: &str = include_str!("../src/resources/skill/bundled/computer-use/SKILL.md");
+const REPORT: &str = include_str!("../src/resources/skill/bundled/report/SKILL.md");
 const BUNDLED_IDS: [&str; 5] = [
     "ycoding",
     "chatgpt-connectors",
@@ -234,9 +232,9 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
     );
     let ycoding = skills[0].content.to_utf8().unwrap();
     for guidance in [
-        "rust/crates/core",
-        "rust/crates/runtime",
-        "rust/crates/protocol",
+        "apps/core",
+        "apps/runtime",
+        "apps/protocol",
         "ycoding api session.get --param sessionID=<id>",
         "cargo build --locked -p ycoding-runtime --bin ycoding-runtime",
         "cargo test --locked -p <crate> --test <target> -- <case> --exact",
@@ -420,21 +418,6 @@ async fn skill_capability_selection_filters_bundled_skills() {
 #[cfg(unix)]
 #[test]
 fn report_diagnostics_follow_the_reference_snapshot() {
-    const PLUGIN: &str = include_str!("../../../../packages/core/src/plugin/skill.ts");
-    for literal in [
-        "\"## Runtime Diagnostics Snapshot\"",
-        "\"These values were captured when the built-in report skill was registered. Verify them before publishing.\"",
-        "`- ycoding version: ${InstallationVersion}`",
-        "`- install/channel: ${InstallationChannel}`",
-        "`- OS: ${os.type()} ${os.release()} (${os.platform()} ${os.arch()})`",
-        "`- Terminal: ${terminal()}`",
-        "`- Shell: ${shell()}`",
-        "`- Active plugins: ${plugins.length === 0 ? \"None found in config\" : plugins.join(\", \")}`",
-        "\"Unavailable: terminal environment variables are not set\"",
-        "\"Unavailable: shell environment variable is not set\"",
-    ] {
-        assert!(PLUGIN.contains(literal), "{literal}");
-    }
     let root =
         std::env::temp_dir().join(format!("ycoding-report-diagnostics-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

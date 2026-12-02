@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-const WORKER_SOURCE: &str = include_str!("../../../../../extensions/meeting/python/worker.py");
+const WORKER_SOURCE: &str = include_str!("../../../../extensions/meeting/python/worker.py");
 const MAX_REQUEST_BYTES: usize = 12 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_CHARACTERS: usize = 8192;

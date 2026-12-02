@@ -28,7 +28,7 @@ impl Fixture {
             file: None,
             bundled: Some(
                 parse_json(include_str!(
-                    "../../../../packages/core/test/plugin/fixtures/models-dev.json"
+                    "fixtures/model-catalog/models-dev.json"
                 ))
                 .unwrap(),
             ),
@@ -115,7 +115,7 @@ async fn refresh_invalidates_memory_but_preserves_explicit_file_priority() {
         let mut bytes = vec![0; 4096];
         let read = socket.read(&mut bytes).await.unwrap();
         assert!(read > 0);
-        let body = include_str!("../../../../packages/core/test/plugin/fixtures/models-dev.json");
+        let body = include_str!("fixtures/model-catalog/models-dev.json");
         socket
             .write_all(
                 format!(

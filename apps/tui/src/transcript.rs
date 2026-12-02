@@ -802,6 +802,74 @@ mod tests {
     }
 
     #[test]
+    fn reload_keeps_events_received_after_its_cursor_without_duplicates() {
+        let mut app = stream_app();
+        let mut screen =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 28)).unwrap();
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                stream_page(10, json!([{"type":"text","text":"Before"}]), false),
+            )
+            .unwrap();
+        let reload = json!({"type":"session.model.selected","sourceEpoch":"epoch_a","created":11,
+            "durable":{"aggregateID":"ses_a","seq":11},"data":{"sessionID":"ses_a"}});
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &reload),
+            Event::Resnapshot
+        );
+        let in_flight = stream_page(11, json!([{"type":"text","text":"Before"}]), false);
+        stream_event(
+            &mut app,
+            "session.text.delta",
+            None,
+            json!({"ordinal":0,"delta":" during reload"}),
+        );
+        let ended = json!({"type":"session.text.ended","sourceEpoch":"epoch_a","created":12,
+            "durable":{"aggregateID":"ses_a","seq":12},
+            "data":{"sessionID":"ses_a","assistantMessageID":"msg_reply","ordinal":0,"text":"Before during reload"}});
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &ended),
+            Event::Applied
+        );
+        assert!(
+            app.transcript
+                .latest("ses_a", "epoch_a", in_flight)
+                .is_err()
+        );
+        assert_eq!(app.transcript.through, Some(12));
+        assert_eq!(
+            stream_screen(&mut app, &mut screen)
+                .matches("Before during reload")
+                .count(),
+            1
+        );
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                stream_page(
+                    12,
+                    json!([{"type":"text","text":"Before during reload"}]),
+                    false,
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            app.transcript.event("ses_a", "epoch_a", &ended),
+            Event::Ignored
+        );
+        assert_eq!(app.transcript.through, Some(12));
+        assert_eq!(
+            stream_screen(&mut app, &mut screen)
+                .matches("Before during reload")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn early_deltas_join_their_started_part_and_discarded_output_stays_removed() {
         let mut app = stream_app();
         let mut screen =

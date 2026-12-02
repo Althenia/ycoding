@@ -79,6 +79,7 @@ async fn admit(client: &mut Client, input: &str) {
                         session_id: text("ses_prompt"),
                     },
                     payload: v5::SessionPromptRequestPayload {
+                        text_upload: None,
                         id: Some(text(input)),
                         text: text("subscription ownership"),
                         files: None,

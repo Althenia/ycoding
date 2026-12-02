@@ -124,7 +124,7 @@ async fn world_with(reply: (u16, String), title_agent: ycoding_schema::agent::In
     let sessions = Service::new(store.client());
     let (endpoint, requests, server) = scripted(vec![reply]).await;
     let source =
-        include_str!("../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json");
+        include_str!("fixtures/model-catalog/models-dev-reasoning.json");
     let mut catalog = Catalog::new(models_dev::normalize(&parse_json(source).unwrap()).unwrap());
     catalog
         .configure(&[parse_json(&format!(

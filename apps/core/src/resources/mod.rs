@@ -1,4 +1,5 @@
 pub mod account_connectors;
+pub(crate) mod acp;
 pub mod agent;
 pub mod attachment_store;
 pub mod auth;
@@ -19,7 +20,6 @@ pub mod mcp;
 pub mod memory;
 pub mod model;
 pub mod provider_mcp;
-pub(crate) mod acp;
 pub mod recall;
 pub mod reference;
 pub mod skill;

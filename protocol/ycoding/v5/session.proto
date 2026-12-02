@@ -4939,6 +4939,7 @@ message session_prompt_Request_payload {
   optional bool resume = 7;
   reserved 8;
   reserved "remoteSource";
+  optional LosslessString textUpload = 9;
 }
 
 message session_prompt_Request_payload_files {

@@ -76,7 +76,7 @@ pub(crate) fn place(
         }
         kept.push(PastedText {
             label,
-            text: trimmed.into(),
+            text: normalized.clone(),
         });
         inserted = &kept.last().expect("paste inserted").label;
     }
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(caret, draft.text().encode_utf16().count());
         assert_eq!(
             Expanded::new("[Pasted ~3 lines]", draft.pastes()).text,
-            "a\nb\nc"
+            "  a\nb\nc  "
         );
         let (saved, _) = stash::toggle(
             &[],
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(restored.text(), draft.text());
         assert_eq!(
             Expanded::new(restored.text(), restored.pastes()).text,
-            "🧪 a\nb\nc"
+            "🧪   a\nb\nc  "
         );
         restored.edit("edited without the marker".into());
         assert!(restored.pastes().is_empty());

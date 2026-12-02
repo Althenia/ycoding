@@ -559,7 +559,7 @@ impl Workspace {
         Ok(id)
     }
 
-    async fn tool_prompt(
+    pub(crate) async fn tool_prompt(
         &self,
         lease: &Lease,
         owner: &str,
@@ -568,6 +568,16 @@ impl Workspace {
     ) -> Result<String, WorkspaceError> {
         let id = new_id("msg_")?;
         let mut payload = json!({"id": id, "text": message});
+        if message.len() > 20 * 1024 * 1024 {
+            return Err(WorkspaceError::NotSent(
+                "Prompt text must be 20 MiB or smaller.",
+            ));
+        }
+        if message.len() > 32_000 {
+            let upload = self.upload_bytes(lease, owner, message.as_bytes()).await?;
+            payload["text"] = json!("");
+            payload["textUpload"] = json!(upload);
+        }
         if let Some(delivery) = delivery {
             payload["delivery"] = json!(delivery);
         }

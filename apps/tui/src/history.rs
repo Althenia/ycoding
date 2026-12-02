@@ -713,6 +713,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                 crate::cycle::select(app, &input, Some(None));
                 return Next::None;
             }
+            if key == Key::Ctrl('t') && !options.is_empty() {
+                crate::cycle::variant(app);
+                return Next::None;
+            }
             let view = View::new(&options, &select.filter.text(), &[]);
             let viewport = dialog::viewport(Layout::Dialog, size, &view);
             match select.bound_key(key, &app.keymap, &view, viewport) {
@@ -1425,6 +1429,27 @@ mod tests {
             app.press(Key::Char(ch), size);
         }
         app.press(Key::Enter, size);
+    }
+
+    #[test]
+    fn variant_dialog_cycles_and_clears_selection() {
+        let size = (100, 30);
+        let mut app = app(
+            json!(["low", "medium", "high", "xhigh"]),
+            json!({"model":{"providerID":"test","id":"test-model","variant":"low"}}),
+        );
+        app.actions.models = Some(crate::cycle::Preference::default());
+        slash(&mut app, "variants", size);
+        let text = render(&app, size);
+        assert!(
+            text.contains("✓") && text.contains("Clear selection") && text.contains("cycle"),
+            "{text}"
+        );
+        app.press(Key::Ctrl('t'), size);
+        assert_eq!(app.preferred_models[&app.id]["variant"], "medium");
+        slash(&mut app, "variants", size);
+        app.press(Key::Ctrl('u'), size);
+        assert!(app.preferred_models[&app.id].get("variant").is_none());
     }
 
     #[test]

@@ -778,7 +778,7 @@ fn runner_local_snapshots(
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )

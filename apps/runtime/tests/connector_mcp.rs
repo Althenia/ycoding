@@ -1265,6 +1265,7 @@ fn prompt_frame(session: &str, reserved: Option<&v5::McpEventsRequestContext>) -
         session_id: support::text(session),
     });
     let mut payload = Message::encode_to_vec(&v5::SessionPromptRequestPayload {
+        text_upload: None,
         id: Some(support::text("msg_remotedirect")),
         text: support::text("hello"),
         files: None,

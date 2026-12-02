@@ -347,7 +347,7 @@ async fn standalone_helpers_preserve_the_selected_profile_and_refuse_mismatch_or
         models_dev::normalize(
             &parse_json(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "/tests/fixtures/model-catalog/models-dev-reasoning.json"
             )))
             .unwrap(),
         )

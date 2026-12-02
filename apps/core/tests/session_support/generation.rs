@@ -677,7 +677,7 @@ fn local(store: &Store, endpoint: &str, unresolvable_model: bool) -> Local {
 
 pub fn local_with_settings(store: &Store, endpoint: &str, helpers: helper::Settings) -> Local {
     let models =
-        include_str!("../../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json");
+        include_str!("../fixtures/model-catalog/models-dev-reasoning.json");
     let mut source = parse_json(models).unwrap();
     let JsonValue::Object(providers) = &mut source else {
         panic!("provider fixture object")

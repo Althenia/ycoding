@@ -1,18 +1,5 @@
-import { fileURLToPath } from "node:url"
-const { Schema } = await import(
-  Bun.resolveSync("effect", fileURLToPath(new URL("../../../../../packages/schema/", import.meta.url)))
-)
-const { create } = await import(
-  Bun.resolveSync("@bufbuild/protobuf", fileURLToPath(new URL("../../../../../packages/protocol/", import.meta.url)))
-)
 import type { DescEnum, DescField, DescMessage } from "@bufbuild/protobuf"
-import { EventManifest } from "../../../../../packages/schema/src/event-manifest.ts"
-import {
-  encodeLossless,
-  encodeStrict,
-  PublicEventSchema,
-  schemas,
-} from "../../../../../packages/protocol/src/v5/index.ts"
+import { create, decodeStrict, encodeLossless, encodeStrict, PublicEventSchema, schemas } from "../../../shared/src/protocol/v5"
 
 const lossless = "\ud800😀\udfff"
 const opaque = { "\ud800": { text: lossless, zero: 0, no: false, empty: [], value: null } }
@@ -325,8 +312,6 @@ function wire(schema: DescMessage, input: unknown): unknown {
 
 const cases: { name: string; type: string; event: unknown; hex: string }[] = []
 function add(type: string, name: string, data: Record<string, unknown>, enriched = false) {
-  const definition = EventManifest.ServerDefinitions.find((definition) => definition.type === type)
-  if (!definition || definition.durability !== "ephemeral") throw new Error(`missing ephemeral TS schema: ${type}`)
   const event = {
     id: `evt_ephemeral_${cases.length}`,
     created: 42,
@@ -335,7 +320,6 @@ function add(type: string, name: string, data: Record<string, unknown>, enriched
     data,
     ...(enriched ? { location: { directory: "/project", workspaceID: "wrk_fixture" }, metadata: opaque } : {}),
   }
-  Schema.decodeUnknownSync(definition)(event)
   const branch = PublicEventSchema.fields.find((field) => field.name === type.replace(/[.-]/g, "_"))!
   if (branch.fieldKind !== "message") throw new Error(`missing public branch: ${type}`)
   const encoded = create(PublicEventSchema, {
@@ -384,13 +368,49 @@ add("guardrail.decided", "cap_exceeded", {
   ruleIDs: [],
   decision: "cap_exceeded",
 })
-const expected = EventManifest.ServerDefinitions.filter((definition) => definition.durability === "ephemeral")
-  .map((definition) => definition.type)
-  .sort()
-if (JSON.stringify(Object.keys(samples).sort()) !== JSON.stringify(expected))
-  throw new Error("TS ephemeral inventory differs")
-await Bun.write(
-  new URL("expectations.json", import.meta.url),
-  JSON.stringify({ variants: expected, cases }, null, 2) + "\n",
-)
-console.log(`Validated and TS-v5 encoded ${cases.length} cases for ${expected.length} ephemeral variants`)
+const additional: Record<string, Record<string, unknown>> = {
+  "session.interaction.changed": { sessionID, generation: "12345678-1234-4234-8234-123456789abc" },
+  "guardrail.cancelled": { rootSessionID: sessionID, sessionID, requestID: "grq_fixture" },
+  "coordination.updated": { groupID: "cgrp_fixture", revision: 3 },
+  "coordination.request.escalated": {
+    sessionID, kind: "review", requestID: "grq_fixture",
+    coordinationEscalation: { reasons: [{ sessionID, reason: "confirm" }] },
+  },
+  "form.assessed": {
+    id: "frm_fixture", sessionID,
+    assessment: { mode: "yolo", sourceSessionID: "ses_judge", fields: [{ key: "ok", status: "not_assessed", reason: "skipped" }] },
+  },
+}
+for (const [type, sample] of Object.entries(additional)) {
+  add(type, "absent", sample)
+  add(type, "present", sample, true)
+}
+add("permission.cancelled", "absent", { sessionID, requestID: "per_fixture" })
+const protocolOnly = cases.splice(-1)
+add("permission.cancelled", "present", { sessionID, requestID: "per_fixture" }, true)
+protocolOnly.push(...cases.splice(-1))
+const variants = [...Object.keys(samples), ...Object.keys(additional), "permission.cancelled"].sort()
+const generated = JSON.stringify({ variants, cases, protocolOnly }, null, 2) + "\n"
+const canonical = await Bun.file(new URL("expectations.json", import.meta.url)).text()
+for (const item of [...cases, ...protocolOnly]) decodeStrict(PublicEventSchema, Buffer.from(item.hex, "hex"))
+const validation = Bun.spawnSync({
+  cmd: ["cargo", "run", "--locked", "--offline", "-q", "-p", "ycoding-schema", "--example", "event_fixture_contract", "--", "--permission"],
+  cwd: new URL("../../../..", import.meta.url).pathname,
+  stdin: Buffer.from(JSON.stringify(protocolOnly.map((item) => item.event))),
+  stdout: "pipe",
+  stderr: "pipe",
+})
+if (validation.exitCode !== 0) throw new Error(new TextDecoder().decode(validation.stderr))
+const inventory = JSON.parse(new TextDecoder().decode(validation.stdout)) as { server: string[]; durable: string[] }
+const durable = new Set(inventory.durable.map((type) => type.slice(0, type.lastIndexOf("."))))
+const expected = inventory.server.filter((type) => !durable.has(type) &&
+  PublicEventSchema.fields.some((field) => field.name === type.replace(/[.-]/g, "_"))).sort()
+if (JSON.stringify(variants) !== JSON.stringify(expected))
+  throw new Error(`Ephemeral inventory differs: ${expected.filter((type) => !variants.includes(type)).join(", ")}`)
+if (process.argv.includes("--update")) {
+  const previous = JSON.parse(canonical) as { cases: typeof cases }
+  if (JSON.stringify(cases.slice(0, previous.cases.length)) !== JSON.stringify(previous.cases))
+    throw new Error("Existing ephemeral cases changed")
+  await Bun.write(new URL("expectations.json", import.meta.url), generated)
+} else if (generated !== canonical) throw new Error("Ephemeral fixture differs from canonical bytes")
+console.log(`Validated and encoded ${cases.length} cases for ${variants.length} ephemeral variants; canonical bytes match`)

@@ -4,13 +4,17 @@
     "catalog.updated",
     "command.updated",
     "config.updated",
+    "coordination.request.escalated",
+    "coordination.updated",
     "filesystem.changed",
+    "form.assessed",
     "form.cancelled",
     "form.created",
     "form.deferred",
     "form.replied",
     "form.timed_out",
     "guardrail.asked",
+    "guardrail.cancelled",
     "guardrail.decided",
     "guardrail.deferred",
     "guardrail.replied",
@@ -22,6 +26,7 @@
     "mcp.status.changed",
     "models-dev.refreshed",
     "permission.asked",
+    "permission.cancelled",
     "permission.deferred",
     "permission.replied",
     "plugin.added",
@@ -41,6 +46,7 @@
     "session.compaction.delta",
     "session.diagnostics.updated",
     "session.idle",
+    "session.interaction.changed",
     "session.prediction.updated",
     "session.reasoning.delta",
     "session.status",
@@ -3281,6 +3287,308 @@
         }
       },
       "hex": "b2045b0a130a116576745f657068656d6572616c5f31333211000000000000454022130a11736f757263652d65706f63682d7465737428013a240a0c0a0a7365735f70726f6d7074120c0a0a7365735f70726f6d70741a020a0022002804"
+    },
+    {
+      "name": "session.interaction.changed/absent",
+      "type": "session.interaction.changed",
+      "event": {
+        "id": "evt_ephemeral_133",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.interaction.changed",
+        "data": {
+          "sessionID": "ses_prompt",
+          "generation": "12345678-1234-4234-8234-123456789abc"
+        }
+      },
+      "hex": "ea086d0a130a116576745f657068656d6572616c5f31333311000000000000454022130a11736f757263652d65706f63682d7465737428013a360a0c0a0a7365735f70726f6d707412260a2431323334353637382d313233342d343233342d383233342d313233343536373839616263"
+    },
+    {
+      "name": "session.interaction.changed/present",
+      "type": "session.interaction.changed",
+      "event": {
+        "id": "evt_ephemeral_134",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.interaction.changed",
+        "data": {
+          "sessionID": "ses_prompt",
+          "generation": "12345678-1234-4234-8234-123456789abc"
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "ea08ef010a130a116576745f657068656d6572616c5f3133341100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a360a0c0a0a7365735f70726f6d707412260a2431323334353637382d313233342d343233342d383233342d313233343536373839616263"
+    },
+    {
+      "name": "guardrail.cancelled/absent",
+      "type": "guardrail.cancelled",
+      "event": {
+        "id": "evt_ephemeral_135",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "guardrail.cancelled",
+        "data": {
+          "rootSessionID": "ses_prompt",
+          "sessionID": "ses_prompt",
+          "requestID": "grq_fixture"
+        }
+      },
+      "hex": "d208620a130a116576745f657068656d6572616c5f31333511000000000000454022130a11736f757263652d65706f63682d7465737428013a2b0a0c0a0a7365735f70726f6d7074120c0a0a7365735f70726f6d70741a0d0a0b6772715f66697874757265"
+    },
+    {
+      "name": "guardrail.cancelled/present",
+      "type": "guardrail.cancelled",
+      "event": {
+        "id": "evt_ephemeral_136",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "guardrail.cancelled",
+        "data": {
+          "rootSessionID": "ses_prompt",
+          "sessionID": "ses_prompt",
+          "requestID": "grq_fixture"
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "d208e4010a130a116576745f657068656d6572616c5f3133361100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a2b0a0c0a0a7365735f70726f6d7074120c0a0a7365735f70726f6d70741a0d0a0b6772715f66697874757265"
+    },
+    {
+      "name": "coordination.updated/absent",
+      "type": "coordination.updated",
+      "event": {
+        "id": "evt_ephemeral_137",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "coordination.updated",
+        "data": {
+          "groupID": "cgrp_fixture",
+          "revision": 3
+        }
+      },
+      "hex": "da07490a130a116576745f657068656d6572616c5f31333711000000000000454022130a11736f757263652d65706f63682d7465737428013a120a0e0a0c636772705f666978747572651003"
+    },
+    {
+      "name": "coordination.updated/present",
+      "type": "coordination.updated",
+      "event": {
+        "id": "evt_ephemeral_138",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "coordination.updated",
+        "data": {
+          "groupID": "cgrp_fixture",
+          "revision": 3
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "da07cb010a130a116576745f657068656d6572616c5f3133381100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a120a0e0a0c636772705f666978747572651003"
+    },
+    {
+      "name": "coordination.request.escalated/absent",
+      "type": "coordination.request.escalated",
+      "event": {
+        "id": "evt_ephemeral_139",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "coordination.request.escalated",
+        "data": {
+          "sessionID": "ses_prompt",
+          "kind": "review",
+          "requestID": "grq_fixture",
+          "coordinationEscalation": {
+            "reasons": [
+              {
+                "sessionID": "ses_prompt",
+                "reason": "confirm"
+              }
+            ]
+          }
+        }
+      },
+      "hex": "8208750a130a116576745f657068656d6572616c5f31333911000000000000454022130a11736f757263652d65706f63682d7465737428013a3e0a0c0a0a7365735f70726f6d70741803220d0a0b6772715f666978747572652a1d0a1b0a190a0c0a0a7365735f70726f6d707412090a07636f6e6669726d"
+    },
+    {
+      "name": "coordination.request.escalated/present",
+      "type": "coordination.request.escalated",
+      "event": {
+        "id": "evt_ephemeral_140",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "coordination.request.escalated",
+        "data": {
+          "sessionID": "ses_prompt",
+          "kind": "review",
+          "requestID": "grq_fixture",
+          "coordinationEscalation": {
+            "reasons": [
+              {
+                "sessionID": "ses_prompt",
+                "reason": "confirm"
+              }
+            ]
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "8208f7010a130a116576745f657068656d6572616c5f3134301100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a3e0a0c0a0a7365735f70726f6d70741803220d0a0b6772715f666978747572652a1d0a1b0a190a0c0a0a7365735f70726f6d707412090a07636f6e6669726d"
+    },
+    {
+      "name": "form.assessed/absent",
+      "type": "form.assessed",
+      "event": {
+        "id": "evt_ephemeral_141",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "form.assessed",
+        "data": {
+          "id": "frm_fixture",
+          "sessionID": "ses_prompt",
+          "assessment": {
+            "mode": "yolo",
+            "sourceSessionID": "ses_judge",
+            "fields": [
+              {
+                "key": "ok",
+                "status": "not_assessed",
+                "reason": "skipped"
+              }
+            ]
+          }
+        }
+      },
+      "hex": "8a087c0a130a116576745f657068656d6572616c5f31343111000000000000454022130a11736f757263652d65706f63682d7465737428013a450a0d0a0b66726d5f66697874757265120c0a0a7365735f70726f6d70741a260803120b0a097365735f6a756467651a150a130a040a026f6b10041a090a07736b6970706564"
+    },
+    {
+      "name": "form.assessed/present",
+      "type": "form.assessed",
+      "event": {
+        "id": "evt_ephemeral_142",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "form.assessed",
+        "data": {
+          "id": "frm_fixture",
+          "sessionID": "ses_prompt",
+          "assessment": {
+            "mode": "yolo",
+            "sourceSessionID": "ses_judge",
+            "fields": [
+              {
+                "key": "ok",
+                "status": "not_assessed",
+                "reason": "skipped"
+              }
+            ]
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "8a08fe010a130a116576745f657068656d6572616c5f3134321100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a450a0d0a0b66726d5f66697874757265120c0a0a7365735f70726f6d70741a260803120b0a097365735f6a756467651a150a130a040a026f6b10041a090a07736b6970706564"
+    }
+  ],
+  "protocolOnly": [
+    {
+      "name": "permission.cancelled/absent",
+      "type": "permission.cancelled",
+      "event": {
+        "id": "evt_ephemeral_143",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "permission.cancelled",
+        "data": {
+          "sessionID": "ses_prompt",
+          "requestID": "per_fixture"
+        }
+      },
+      "hex": "ca08540a130a116576745f657068656d6572616c5f31343311000000000000454022130a11736f757263652d65706f63682d7465737428013a1d0a0c0a0a7365735f70726f6d7074120d0a0b7065725f66697874757265"
+    },
+    {
+      "name": "permission.cancelled/present",
+      "type": "permission.cancelled",
+      "event": {
+        "id": "evt_ephemeral_143",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "permission.cancelled",
+        "data": {
+          "sessionID": "ses_prompt",
+          "requestID": "per_fixture"
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "metadata": {
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "zero": 0,
+            "no": false,
+            "empty": [],
+            "value": null
+          }
+        }
+      },
+      "hex": "ca08d6010a130a116576745f657068656d6572616c5f3134331100000000000045401a630a610a04120200d812593a570a160a060a0474657874120c220a120800d83dd800deffdf0a130a060a047a65726f12091900000000000000000a0a0a040a026e6f120210000a0d0a070a05656d707479120232000a0d0a070a0576616c756512020a0022130a11736f757263652d65706f63682d746573742801321b0a0a0a082f70726f6a656374120d0a0b77726b5f666978747572653a1d0a0c0a0a7365735f70726f6d7074120d0a0b7065725f66697874757265"
     }
   ]
 }

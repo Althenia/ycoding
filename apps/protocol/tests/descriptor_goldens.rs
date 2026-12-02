@@ -26,7 +26,7 @@ fn response_stream_source_ordinal_preserves_existing_wire_numbers() {
 fn digest_bearing_negatives_keep_specific_rejection_reasons() {
     let manifest = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../protocol/ycoding/v5/testdata/manifest.tsv"),
+            .join("../../protocol/ycoding/v5/testdata/manifest.tsv"),
     )
     .unwrap();
     for (name, reason) in [

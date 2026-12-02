@@ -7,7 +7,7 @@ use ycoding_protocol::{
     v5::{PeerRole, ScopeKind, Streaming},
 };
 
-const SURFACE: &str = include_str!("../../../../packages/client/src/v5/generated/cli-surface.json");
+const SURFACE: &str = include_str!("../assets/cli-surface.json");
 pub(crate) const HELP: &str = "Usage: ycoding api [flags] <operation>\n\n  --server <url>     Connect to a server\n  --standalone       Run with a private server\n  --param key=value  Named operation parameter\n  -d, --data <json>  Request body\n  -H, --header <name:value>  Protocol or Location header\n";
 
 struct Surface {

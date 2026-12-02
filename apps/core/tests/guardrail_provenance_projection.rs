@@ -174,7 +174,7 @@ async fn escalation_is_a_canonical_chronological_system_message_in_the_reviewed_
 #[tokio::test]
 async fn escalation_notice_text_matches_the_shared_typescript_corpus() {
     let JsonValue::Array(cases) = parse_json(include_str!(
-        "../../../../packages/schema/test/fixtures/guardrail-escalation-text.json"
+        "fixtures/guardrails/guardrail-escalation-text.json"
     ))
     .unwrap() else {
         panic!("corpus must be an array")

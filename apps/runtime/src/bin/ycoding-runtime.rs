@@ -20,12 +20,18 @@ fn main() -> ExitCode {
             EXIT_FAILURE
         });
     }
-    if args == ["--ycoding-internal-antigravity-models-v1"] {
-        return ExitCode::from(if antigravity_catalog::run().is_ok() {
-            EXIT_OK
-        } else {
-            EXIT_FAILURE
-        });
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--ycoding-internal-antigravity-models-v1")
+        && args.len() <= 2
+    {
+        return ExitCode::from(
+            if antigravity_catalog::run(args.get(1).map(String::as_str)).is_ok() {
+                EXIT_OK
+            } else {
+                EXIT_FAILURE
+            },
+        );
     }
     if args == ["--ycoding-internal-resources-v1"] {
         return ExitCode::from(if resources_stdio::run().is_ok() {
@@ -33,15 +39,6 @@ fn main() -> ExitCode {
         } else {
             EXIT_FAILURE
         });
-    }
-    if let Some(result) = ycoding_runtime::regex_worker::run(&args) {
-        return match result {
-            Ok(code) => ExitCode::from(code),
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(EXIT_FAILURE)
-            }
-        };
     }
     let (args, data, cleanup) = match parent_descriptors(args) {
         Ok(arguments) => arguments,

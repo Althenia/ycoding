@@ -7,7 +7,7 @@ use ycoding_schema::{DomainDecode, parse_json, provider};
 fn info(package: &str, settings: &str) -> ycoding_schema::model::Info {
     let mut model = models_dev::normalize(
         &parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )

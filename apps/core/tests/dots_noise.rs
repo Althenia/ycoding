@@ -25,8 +25,8 @@ impl Peer {
         let path = std::env::var_os(REFERENCE_BINARY_ENV).map(PathBuf::from).unwrap_or_else(|| {
             panic!(
                 "{REFERENCE_BINARY_ENV} must point at the Clatter reference binary; build it with: \
-                 cargo build --locked --offline --release --manifest-path ../packages/cli/test/fixture/cca-noise-reference/Cargo.toml \
-                 (run from rust/)"
+                 cargo build --locked --offline --release --manifest-path apps/core/tests/fixtures/cca-noise-reference/Cargo.toml \
+                 (run from the repository root)"
             )
         });
         assert!(

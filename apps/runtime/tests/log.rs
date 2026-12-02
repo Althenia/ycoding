@@ -29,6 +29,7 @@ fn prompt_request(session: &str, id: &str) -> Vec<u8> {
             session_id: text(session),
         },
         payload: v5::SessionPromptRequestPayload {
+            text_upload: None,
             id: Some(text(id)),
             text: text("log probe"),
             files: None,

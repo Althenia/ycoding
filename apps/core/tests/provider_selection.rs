@@ -587,7 +587,7 @@ async fn test_039_derived_catalog_manifest_covers_entrypoints_variants_and_profi
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/cli/script/models-dev.snapshot.json"
+                "../../runtime/assets/models-dev.snapshot.json"
             ))
             .unwrap(),
         )

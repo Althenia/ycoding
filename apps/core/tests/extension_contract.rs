@@ -20,7 +20,7 @@ const WATCHDOG: Duration = Duration::from_secs(30);
 fn extension_channel_is_core_owned_and_separate_from_application_wire() {
     let source = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../protocol/ycoding/extension/v5/extension.proto"
+        "/../../protocol/ycoding/extension/v5/extension.proto"
     ))
     .expect("Core must own a canonical extension channel descriptor");
     assert!(source.contains("package ycoding.extension.v5;"));
@@ -1054,7 +1054,7 @@ fn tree_failures(scenario: &str, child: u32, descendant: Option<u32>) -> Vec<Str
 fn provider_info(package: &str) -> ycoding_schema::model::Info {
     let mut model = ycoding_core::resources::catalog::models_dev::normalize(
         &parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )

@@ -450,7 +450,7 @@ async fn test_024_every_post_ready_frame_class_requires_its_connection_epoch() {
         let server = start(services(LocalAuth::disabled(), false), dispatcher).await;
         let vectors = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../protocol/ycoding/v5/testdata/manifest.tsv"),
+                .join("../../protocol/ycoding/v5/testdata/manifest.tsv"),
         )
         .unwrap();
         let mut classes = std::collections::BTreeSet::new();
@@ -1213,6 +1213,7 @@ fn prompt_request(session: &str, id: Option<&str>, body: &str, files: bool) -> V
             session_id: text(session),
         },
         payload: v5::SessionPromptRequestPayload {
+            text_upload: None,
             id: id.map(text),
             text: text(body),
             files: files.then(|| v5::SessionPromptRequestPayloadFiles {

@@ -252,9 +252,11 @@ struct Inner {
     providers: Result<Option<model::ProviderContext>, model::Error>,
     standalone: Option<Arc<super::standalone::State>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
+    active_acp: Mutex<BTreeMap<session::Id, ActiveAcpRun>>,
     ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<tokio::sync::Mutex<()>>>>,
 }
 type ActiveHarnessRun = Arc<tokio::sync::Mutex<HarnessRun>>;
+type ActiveAcpRun = Arc<tokio::sync::Mutex<antigravity::Run>>;
 
 struct HarnessRun {
     id: event::Id,
@@ -465,6 +467,7 @@ impl Local {
             providers: providers.map(Some),
             standalone: None,
             active: Mutex::new(BTreeMap::new()),
+            active_acp: Mutex::new(BTreeMap::new()),
             ingress: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -488,6 +491,7 @@ impl Local {
             providers: Ok(None),
             standalone: Some(state),
             active: Mutex::new(BTreeMap::new()),
+            active_acp: Mutex::new(BTreeMap::new()),
             ingress: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -670,9 +674,15 @@ impl Local {
         saved: &[credential::Info],
         saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
     ) -> Result<Resolution, Error> {
-        self.resolve_attempt(selection, saved, saved_binding, None)
-            .await
-            .map_err(|failure| failure.error)
+        self.resolve_attempt(
+            selection,
+            saved,
+            saved_binding,
+            None,
+            &mut antigravity::Run::default(),
+        )
+        .await
+        .map_err(|failure| failure.error)
     }
 
     async fn resolve_attempt(
@@ -681,6 +691,7 @@ impl Local {
         saved: &[credential::Info],
         saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
         context: Option<&Context>,
+        antigravity_run: &mut antigravity::Run,
     ) -> Result<Resolution, Unresolved> {
         if antigravity::selected(selection) {
             let context = context.ok_or_else(|| {
@@ -689,7 +700,9 @@ impl Local {
                     "Antigravity requires an active Session step.",
                 ))
             })?;
-            return self.resolve_antigravity(selection, context).await;
+            return self
+                .resolve_antigravity(selection, context, antigravity_run)
+                .await;
         }
         let launch = context;
         let services = &self.0.services;
@@ -1368,7 +1381,10 @@ impl Local {
         let mut route = Route::default();
         let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)> =
             Vec::new();
+        let mut current_input_ids = Vec::new();
+        let mut promoted_input_ids = Vec::new();
         let mut skill_traces = Vec::new();
+        let mut active_acp = None;
         loop {
             if !force
                 && !self
@@ -1559,6 +1575,27 @@ impl Local {
             }
             let primary = route.primary.clone().unwrap_or_else(|| selection.clone());
             let selection = route.current.clone().unwrap_or(selection);
+            let uses_acp = antigravity::selected(&selection);
+            if uses_acp && active_acp.is_none() {
+                let run = Arc::new(tokio::sync::Mutex::new(antigravity::Run::default()));
+                self.0
+                    .active_acp
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(session.id.clone(), run.clone());
+                active_acp = Some(run);
+            }
+            let mut bound_acp = match &active_acp {
+                Some(run) => Some(run.lock().await),
+                None => None,
+            };
+            if (!continuation || !uses_acp)
+                && let Some(run) = bound_acp.as_mut()
+            {
+                run.cancel().await;
+            }
+            let mut empty_acp = antigravity::Run::default();
+            let antigravity_run = bound_acp.as_deref_mut().unwrap_or(&mut empty_acp);
             let is_claude_cli = [&primary, &selection].into_iter().any(|selected| {
                 if selected.provider_id.0.as_str() != Some("anthropic") {
                     return false;
@@ -1595,14 +1632,13 @@ impl Local {
                     Some(restart) => restart.assistant.clone(),
                     None => session_message::Id::from_event(&projector::random_event_id()?),
                 };
-                let mut context = antigravity::launch_context(
-                    &session.id,
-                    &agent.id,
-                    message_id,
-                );
+                let mut context = antigravity::launch_context(&session.id, &agent.id, message_id);
                 if is_claude_cli {
                     context.call_id = crate::instructions::join(
-                        &["claude-agent-acp".into(), context.message_id.as_lossless().clone()],
+                        &[
+                            "claude-agent-acp".into(),
+                            context.message_id.as_lossless().clone(),
+                        ],
                         ":",
                     );
                 }
@@ -1618,13 +1654,20 @@ impl Local {
                         context.cancellation.cancel();
                         return Err(Error::Interrupted(reason));
                     }
-                    resolved = local.resolve_attempt(&selection, &saved, saved_binding.as_ref(), Some(context)) => resolved,
+                    resolved = local.resolve_attempt(&selection, &saved, saved_binding.as_ref(), Some(context), antigravity_run) => resolved,
                 }
             } else {
                 local
-                    .resolve_attempt(&selection, &saved, saved_binding.as_ref(), None)
+                    .resolve_attempt(
+                        &selection,
+                        &saved,
+                        saved_binding.as_ref(),
+                        None,
+                        antigravity_run,
+                    )
                     .await
             };
+            drop(bound_acp);
             let (resolution, unavailable) = match resolution {
                 Ok(resolution) => (Some(resolution), None),
                 Err(failure) if failure.unavailable && next.is_some() => {
@@ -1735,6 +1778,7 @@ impl Local {
                         super::pending::Promotion::Rejected => continue,
                         super::pending::Promotion::Missing => break,
                     }
+                    promoted_input_ids.push(input.id.clone());
                     promoted_skills.extend(prepared.clone());
                     local
                         .activate_skills(&session, &assembly, prepared, Some(&mut trace))
@@ -2914,6 +2958,15 @@ impl Local {
                 agent: agent.id.clone(),
                 message_id: assistant.as_lossless().clone(),
             });
+            if !promoted_input_ids.is_empty() {
+                current_input_ids = std::mem::take(&mut promoted_input_ids);
+            }
+            if provider_context.is_some() {
+                if current_input_ids.is_empty() {
+                    current_input_ids.extend(inputs.iter().map(|id| id.as_lossless().clone()));
+                }
+                prepared.current_input_ids = current_input_ids.clone();
+            }
             let tracked = Tracked {
                 pending: match resumed.as_ref().and_then(|restart| restart.pending.clone()) {
                     Some(pending) => pending,
@@ -4447,6 +4500,17 @@ impl Local {
         Box::pin(async move {
             let failed = outcome.is_err();
             let lifecycle = local.remove_harness_run(&id);
+            let acp = local
+                .0
+                .active_acp
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+            let cancel_acp = async {
+                if let Some(run) = acp {
+                    run.lock().await.cancel().await;
+                }
+            };
             let cleanup = async {
                 let work = local
                     .0
@@ -4504,8 +4568,8 @@ impl Local {
                     }
                 }
                 Ok(())
-            }
-            .await;
+            };
+            let (cleanup, ()) = tokio::join!(cleanup, cancel_acp);
             let title = local.settle_title(&id, failed).await;
             let cleaned = cleanup.and(title);
             let recorded = match lifecycle {
@@ -4597,7 +4661,6 @@ impl execution::Runner for Local {
         let local = self.clone();
         Box::pin(async move {
             let id = request.session_id.clone();
-            let _antigravity = local.antigravity_run(&id);
             let outcome = local.run(request).await;
             if outcome.is_ok() {
                 local.wait_title(&id).await;
@@ -4727,6 +4790,7 @@ fn ai_error(error_: ycoding_ai::Error) -> Error {
             provider_error::Reason::ProviderInternal => "provider.internal",
             provider_error::Reason::InvalidProviderOutput => "provider.invalid-output",
             provider_error::Reason::ContentPolicy => "provider.content-filter",
+            provider_error::Reason::Interrupted => "provider.interrupted",
             provider_error::Reason::UnknownProvider => "provider.unknown",
             _ => "provider.invalid-request",
         },

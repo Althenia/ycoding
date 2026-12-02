@@ -722,16 +722,16 @@ impl Player {
     fn play(&mut self, name: &str, volume: f64) -> bool {
         let bytes: &'static [u8] = match name {
             "question" => {
-                include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-03.mp3")
+                include_bytes!("../assets/audio/bip-bop-03.mp3")
             }
             "permission" => {
-                include_bytes!("../../../../packages/tui/src/assets/audio/staplebops-06.mp3")
+                include_bytes!("../assets/audio/staplebops-06.mp3")
             }
-            "error" => include_bytes!("../../../../packages/tui/src/assets/audio/nope-03.mp3"),
+            "error" => include_bytes!("../assets/audio/nope-03.mp3"),
             "subagent_done" => {
-                include_bytes!("../../../../packages/tui/src/assets/audio/yup-01.mp3")
+                include_bytes!("../assets/audio/yup-01.mp3")
             }
-            _ => include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-01.mp3"),
+            _ => include_bytes!("../assets/audio/bip-bop-01.mp3"),
         };
         self.linux.play(bytes, volume)
     }
@@ -746,16 +746,16 @@ impl Player {
         self.stop();
         let bytes: &'static [u8] = match name {
             "question" => {
-                include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-03.mp3")
+                include_bytes!("../assets/audio/bip-bop-03.mp3")
             }
             "permission" => {
-                include_bytes!("../../../../packages/tui/src/assets/audio/staplebops-06.mp3")
+                include_bytes!("../assets/audio/staplebops-06.mp3")
             }
-            "error" => include_bytes!("../../../../packages/tui/src/assets/audio/nope-03.mp3"),
+            "error" => include_bytes!("../assets/audio/nope-03.mp3"),
             "subagent_done" => {
-                include_bytes!("../../../../packages/tui/src/assets/audio/yup-01.mp3")
+                include_bytes!("../assets/audio/yup-01.mp3")
             }
-            _ => include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-01.mp3"),
+            _ => include_bytes!("../assets/audio/bip-bop-01.mp3"),
         };
         unsafe {
             let pool = send_id(class(c"NSAutoreleasePool"), c"new");

@@ -152,9 +152,13 @@ impl Adapter {
     pub async fn discover(&self, binding: &Binding) -> Result<Value, Error> {
         let spawn = self.spawn(binding, None)?;
         let request = session_request(&spawn.cwd, None, None, Vec::new());
-        let inspected = acp::discover(&spawn, request, true)
-            .await
-            .map_err(|_| FAILED)?;
+        let inspected =
+            acp::discover(&spawn, request, true)
+                .await
+                .map_err(|error| match error {
+                    acp::Error::AuthenticationRequired => Error::ClaudeCliUnauthenticated,
+                    _ => FAILED,
+                })?;
         verify(inspected.initialization)?;
         if !inspected.auth_before.as_ref().is_some_and(subscription)
             || !inspected.auth_after.as_ref().is_some_and(subscription)
@@ -200,7 +204,7 @@ impl Adapter {
                 .client
                 .new_session(request)
                 .await
-                .map_err(|_| FAILED)?;
+                .map_err(|error| authentication_required(&error).unwrap_or(FAILED))?;
             let mut session = Session {
                 connection,
                 id: response.session_id,
@@ -245,6 +249,11 @@ impl Adapter {
         .await
         .map_err(|_| Error::ClaudeAgent("Claude Agent ACP did not open its session in time"))?
     }
+}
+
+pub(super) fn authentication_required(error: &agent_client_protocol::Error) -> Option<Error> {
+    (error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED)
+        .then_some(Error::ClaudeCliUnauthenticated)
 }
 
 fn verify(initialized: schema::InitializeResponse) -> Result<(), Error> {
@@ -310,7 +319,7 @@ impl Session {
             .send_request(UntypedMessage::new(method, params).map_err(|_| FAILED)?)
             .block_task()
             .await
-            .map_err(|_| FAILED)
+            .map_err(|error| authentication_required(&error).unwrap_or(FAILED))
     }
 
     pub fn prompt(

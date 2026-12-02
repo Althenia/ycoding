@@ -15,7 +15,14 @@ pub(crate) enum State {
 }
 
 pub(crate) enum Result {
-    Ready { models: Vec<Model> },
+    Ready {
+        models: Vec<Model>,
+    },
+    Observed {
+        models: Vec<Model>,
+        selection: Value,
+        capacity: u64,
+    },
     Empty,
     Missing,
     Unavailable(Failure),
@@ -72,7 +79,9 @@ impl State {
             Self::Settled(Result::RuntimeUnavailable) => {
                 "The bundled runtime could not start or answer. Check the local YCoding installation."
             }
-            Self::Settled(Result::Ready { .. }) => "Connected · agy. Models are in Select model.",
+            Self::Settled(Result::Ready { .. } | Result::Observed { .. }) => {
+                "Connected · agy. Models are in Select model."
+            }
         };
         vec![item("Back").details(vec![message.into()])]
     }
@@ -88,14 +97,18 @@ impl State {
 }
 
 pub(crate) async fn read() -> Result {
-    tokio::time::timeout(Duration::from_secs(25), read_bundled())
+    read_selected(None).await
+}
+
+pub(crate) async fn read_selected(selection: Option<&Value>) -> Result {
+    tokio::time::timeout(Duration::from_secs(25), read_bundled(selection))
         .await
         .ok()
         .flatten()
         .unwrap_or(Result::RuntimeUnavailable)
 }
 
-async fn read_bundled() -> Option<Result> {
+async fn read_bundled(selection: Option<&Value>) -> Option<Result> {
     let frontend = std::env::current_exe().ok()?.canonicalize().ok()?;
     let runtime = frontend.with_file_name(if cfg!(windows) {
         "ycoding-runtime.exe"
@@ -109,8 +122,12 @@ async fn read_bundled() -> Option<Result> {
     {
         return None;
     }
-    let mut child = Command::new(runtime)
-        .arg("--ycoding-internal-antigravity-models-v1")
+    let mut command = Command::new(runtime);
+    command.arg("--ycoding-internal-antigravity-models-v1");
+    if let Some(selection) = selection {
+        command.arg(selection.to_string());
+    }
+    let mut child = command
         .env_remove("YCODING_PASSWORD")
         .env_remove("YCODING_SERVER_PASSWORD")
         .stdin(Stdio::null())
@@ -147,6 +164,18 @@ pub(crate) fn decode(value: Value) -> Option<Result> {
                     })
                 })
                 .collect::<Option<_>>()?;
+            if let (Some(selection), Some(capacity)) = (
+                value["observation"]["selection"].as_object(),
+                value["observation"]["capacity"]
+                    .as_u64()
+                    .filter(|capacity| *capacity > 0),
+            ) {
+                return Some(Result::Observed {
+                    models,
+                    selection: Value::Object(selection.clone()),
+                    capacity,
+                });
+            }
             Some(Result::Ready { models })
         }
         "missing" => Some(Result::Missing),

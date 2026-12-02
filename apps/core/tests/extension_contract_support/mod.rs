@@ -93,7 +93,7 @@ pub fn child_pid(root: &Path, name: &str) -> u32 {
 }
 
 pub fn lane_logs() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.lane-logs")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane-logs")
 }
 
 // A child that fails within milliseconds of spawn leaves the negotiate error, elapsed time, the

@@ -282,7 +282,7 @@ fn title_codepoints_lossless_whitespace_controls_and_bidi() {
 }
 
 fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../protocol/ycoding/v5/testdata")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../protocol/ycoding/v5/testdata")
 }
 fn vector(name: &str) -> Vec<u8> {
     let manifest = fs::read_to_string(fixtures().join("manifest.tsv")).unwrap();

@@ -65,7 +65,7 @@ impl Drop for Profiles {
 fn info(package: &str, base: &str) -> ycoding_schema::model::Info {
     let mut model = models_dev::normalize(
         &parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )
@@ -273,7 +273,8 @@ esac
 [ -z "$(/bin/ls -A "$PWD")" ] || exit 4
 case "$(/bin/ls -ld "$PWD")" in drwx------*) ;; *) exit 5 ;; esac
 while IFS= read -r request; do
-  id=$(printf '%s' "$request" | /usr/bin/sed -E 's/.*"id":([0-9]+).*/\1/')
+  id=$(printf '%s' "$request" | /usr/bin/sed -En 's/.*"id":("[^"]*"|[0-9]+)[,}].*/\1/p')
+  [ -n "$id" ] || exit 6
   case "$request" in
     *'"method":"initialize"'*) result='{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.114.0"},"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]}' ;;
     *'"method":"auth/status"'*)
@@ -283,10 +284,9 @@ while IFS= read -r request; do
       esac
       result=$(printf '{"state":"authenticated","accounts":[{"active":true,"label":"Fixture","_meta":{"claudeCode":{"kind":"%s","plan":"max"}}}]}' "$identity") ;;
     *'"method":"session/new"'*)
-      case "$request" in
-        *'"cwd":"'"$PWD"'"'*'"mcpServers":[]'*'"strictMcpConfig":true'*'"tools":[]'*) ;;
-        *) exit 2 ;;
-      esac
+      for field in '"cwd":"'"$PWD"'"' '"mcpServers":[]' '"strictMcpConfig":true' '"tools":[]'; do
+        case "$request" in *"$field"*) ;; *) exit 2 ;; esac
+      done
       result='{"sessionId":"11111111-1111-4111-8111-111111111111","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-budget","options":[{"value":"claude-budget","name":"Fixture Claude"},{"value":"legacy-toggle","name":"Toggle"},{"value":"legacy-opus-a","name":"Opus 4.5"},{"value":"legacy-opus-b","name":"Claude Opus 4.5"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"low","name":"Low"}]}]}' ;;
     *) exit 3 ;;
   esac
@@ -317,7 +317,7 @@ done
     let wrong = selected(&credentials, B, "Wrong").await;
     let saved = vec![good, wrong];
     let raw = parse_json(include_str!(
-        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+        "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());
@@ -1346,7 +1346,7 @@ fn runner_fixture(
         tools::registry::Registry,
     };
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+        "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let mut record = source["openai"].clone();
@@ -1590,7 +1590,7 @@ async fn anthropic_configured_catalog_and_api_key_failures_still_block_publicati
         file: None,
         bundled: Some(
             parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         ),
@@ -1705,7 +1705,7 @@ async fn account_catalog_fences_managed_claude_inventory_and_keeps_api_key_model
     let managed = selected(&credentials, A, "Personal").await;
     let saved = vec![managed.clone(), api_key.clone()];
     let raw = parse_json(include_str!(
-        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+        "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());

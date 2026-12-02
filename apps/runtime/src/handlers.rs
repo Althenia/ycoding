@@ -295,6 +295,31 @@ async fn session_prompt(
             .message(&id)
             .map_err(|error| store_failure(error, &session_id))?
             .is_some();
+    let inline_text = convert::domain(&payload.text)?;
+    let text = if let Some(upload) = &payload.text_upload {
+        if !admitted_before && inline_text.code_units().next().is_some() {
+            return Err(Failure::Invalid(
+                "Text and textUpload cannot both be supplied".into(),
+            ));
+        }
+        if admitted_before {
+            inline_text
+        } else {
+            let uri = convert::domain(upload)?
+                .to_utf8()
+                .map_err(|_| Failure::Invalid("Invalid text upload".into()))?;
+            let bytes = invocation.environment.uploads.resolve(
+                &invocation.connection_id,
+                &convert::readable(session_id.as_lossless()),
+                &uri,
+            )?;
+            String::from_utf8(bytes)
+                .map_err(|_| Failure::Invalid("Text upload must be UTF-8".into()))?
+                .into()
+        }
+    } else {
+        inline_text
+    };
     let (files, paths) = match payload.files {
         Some(files) if !admitted_before && !files.items.is_empty() => {
             let materialized =
@@ -305,7 +330,7 @@ async fn session_prompt(
         files => (files.map(|_| Vec::new()), Vec::new()),
     };
     let data = session_pending::UserData {
-        text: convert::domain(&payload.text)?,
+        text,
         files,
         agents: payload
             .agents

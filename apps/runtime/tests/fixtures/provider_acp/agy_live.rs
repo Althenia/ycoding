@@ -1,7 +1,7 @@
 use super::{
     MODEL, PASSWORD, call, field, kind, launcher, log, next, prompt, quoted, string, subscribe,
 };
-use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 use ycoding_client::{Client, Endpoint, Location, Scope};
 use ycoding_core::ycoding_schema::parse_json;
 
@@ -27,11 +27,36 @@ async fn exercise() {
     for path in [&project, &bin, &fixture.0.join("tmp")] {
         std::fs::create_dir(path).unwrap();
     }
+    let git = Command::new("git")
+        .current_dir(&project)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    assert!(
+        git.status.code() == Some(128)
+            && String::from_utf8_lossy(&git.stderr).contains("not a git repository"),
+        "the synthetic Location must be outside a Git checkout"
+    );
     let wrapper = bin.join("agy");
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nHOME={} exec {} \"$@\"\n",
+            r#"#!/bin/sh
+[ "$1" = --settings ] || exit 1
+case "$3" in
+models) ;;
+acp)
+  [ "$4" = --sandbox ] && [ "$5" = --disable-telemetry ] &&
+    [ "$6" = --include-default-customizations=false ] || exit 1
+  case "$PWD" in "$TMPDIR"/ycoding-antigravity-*) ;; *) exit 1 ;; esac
+  ;;
+*) exit 1 ;;
+esac
+HOME={} exec {} "$@"
+"#,
             shell_quote(&agy_home),
             shell_quote(executable),
         ),
@@ -91,7 +116,7 @@ async fn exercise() {
         "Use the YCoding read tool once with path synthetic.txt. Reply with the line in that file and nothing else. Do not access other files or run other tools.",
     )
     .await;
-    next(&mut events, "session.execution.succeeded", None, true).await;
+    next(&mut events, "session.execution.succeeded", None, false).await;
     let replay = log(&client, &session, None).await;
     let calls = replay
         .iter()

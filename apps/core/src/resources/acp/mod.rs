@@ -1,6 +1,9 @@
 pub(crate) mod client;
 mod language;
+pub(crate) use language::current_user_prompt;
 pub(crate) mod process;
+
+pub(crate) use language::Conversation;
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -33,6 +36,8 @@ pub(crate) enum Error {
     Permission,
     #[error("ACP provider protocol initialization failed or selected an unsupported version")]
     Protocol,
+    #[error("ACP provider authentication is required")]
+    AuthenticationRequired,
     #[error("ACP provider did not confirm the requested session options")]
     Options,
     #[error("ACP provider did not report a valid context capacity")]
@@ -43,13 +48,20 @@ pub(crate) enum Error {
     Cleanup,
 }
 
+impl Error {
+    fn session_open(error: agent_client_protocol::Error) -> Self {
+        if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+            return Self::AuthenticationRequired;
+        }
+        Self::Protocol
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Host {
     spawn: Spawn,
     runtime: PathBuf,
     policy: crate::tools::context::policy::LeafPolicy,
-    sessions:
-        Arc<tokio::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Option<language::Live>>>>>>,
 }
 
 pub(crate) struct Connected {
@@ -64,6 +76,7 @@ pub(crate) struct Inspection {
     pub session: agent_client_protocol::v1::schema::NewSessionResponse,
     pub auth_before: Option<serde_json::Value>,
     pub auth_after: Option<serde_json::Value>,
+    pub capacity: Option<i64>,
 }
 
 async fn start(spawn: &Spawn) -> Result<(process::Process, client::Client), Error> {
@@ -102,10 +115,19 @@ pub(crate) async fn discover(
     request: agent_client_protocol::v1::schema::NewSessionRequest,
     inspect_auth: bool,
 ) -> Result<Inspection, Error> {
+    discover_with_selection(spawn, request, inspect_auth, None).await
+}
+
+pub(crate) async fn discover_with_selection(
+    spawn: &Spawn,
+    request: agent_client_protocol::v1::schema::NewSessionRequest,
+    inspect_auth: bool,
+    selection: Option<Selection>,
+) -> Result<Inspection, Error> {
     if request.cwd != spawn.cwd || !request.mcp_servers.is_empty() {
         return Err(Error::Options);
     }
-    let (process, client) = start(spawn).await?;
+    let (process, mut client) = start(spawn).await?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
         let initialization = client
@@ -133,7 +155,7 @@ pub(crate) async fn discover(
         let session = client
             .new_session(request)
             .await
-            .map_err(|_| Error::Protocol)?;
+            .map_err(Error::session_open)?;
         let auth_after = if inspect_auth {
             Some(
                 client
@@ -152,11 +174,39 @@ pub(crate) async fn discover(
         } else {
             None
         };
+        let capacity = if let Some(selection) = selection {
+            if let Some(validate) = selection.validate {
+                validate(&initialization, &session)?;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                client.configure(&session.session_id, &selection.options, session.config_options.clone()).await.ok()?;
+                let mut confirmed = false;
+                while let Some(event) = client.incoming.recv().await {
+                    match event {
+                        client::Incoming::Notification(message) if message.method == "session/update" => {
+                            let update: schema::SessionNotification = serde_json::from_value(message.params).ok()?;
+                            if update.session_id != session.session_id { continue; }
+                            match update.update {
+                                schema::SessionUpdate::ConfigOptionUpdate(update) => {
+                                    confirmed = selection.options.iter().all(|(id, value)| update.config_options.iter().any(|option| option.id.0.as_ref() == id && matches!(&option.kind, schema::SessionConfigKind::Select(selected) if selected.current_value.0.as_ref() == value)));
+                                }
+                                schema::SessionUpdate::UsageUpdate(update) if confirmed && update.size > 0 => return i64::try_from(update.size).ok(),
+                                _ => {}
+                            }
+                        }
+                        client::Incoming::Request(_, responder) => { responder.respond_with_error(agent_client_protocol::Error::method_not_found()).ok()?; }
+                        _ => {}
+                    }
+                }
+                None
+            }).await.ok().flatten()
+        } else { None };
         Ok(Inspection {
             initialization,
             session,
             auth_before,
             auth_after,
+            capacity,
         })
     })
     .await
@@ -171,6 +221,27 @@ pub(crate) async fn discover(
 }
 
 impl Connected {
+    async fn close_session(
+        &self,
+        session: &agent_client_protocol::v1::schema::SessionId,
+    ) -> Result<(), Error> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.client.close_session(session),
+        )
+        .await
+        .map_err(|_| Error::Cleanup)?
+        .map_err(|_| Error::Protocol)
+    }
+
+    async fn finish_session(
+        self,
+        session: &agent_client_protocol::v1::schema::SessionId,
+    ) -> Result<(), Error> {
+        let result = self.close_session(session).await;
+        self.shutdown().await.and(result)
+    }
+
     pub(crate) async fn shutdown(self) -> Result<(), Error> {
         let protocol =
             tokio::time::timeout(std::time::Duration::from_secs(5), self.client.close()).await;
@@ -192,7 +263,6 @@ impl Host {
             spawn,
             runtime,
             policy,
-            sessions: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -261,7 +331,7 @@ impl Host {
             let result = async {
                 use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
                 let initialized = client.initialize(schema::InitializeRequest::new(ProtocolVersion::V1)).await.map_err(|_| Error::Protocol)?;
-                let session = client.new_session(schema::NewSessionRequest::new(&self.spawn.cwd)).await.map_err(|_| Error::Protocol)?;
+                let session = client.new_session(schema::NewSessionRequest::new(&self.spawn.cwd)).await.map_err(Error::session_open)?;
                 if let Some(validate) = selection.validate { validate(&initialized, &session)?; }
                 client.configure(&session.session_id, &selection.options, session.config_options).await.map_err(|_| Error::Options)?;
                 let mut confirmed = selection.options.is_empty();
@@ -277,7 +347,7 @@ impl Host {
                                 schema::SessionUpdate::UsageUpdate(update) if confirmed && update.size > 0 => {
                                     let size = i64::try_from(update.size).map_err(|_| Error::Capacity)?;
                                     if initialized.agent_capabilities.session_capabilities.close.is_none() { return Err(Error::Protocol); }
-                                    client.connection.send_request(schema::CloseSessionRequest::new(session.session_id)).block_task().await.map_err(|_| Error::Protocol)?;
+                                    client.close_session(&session.session_id).await.map_err(|_| Error::Protocol)?;
                                     return Ok((size, initialized));
                                 },
                                 _ => {}

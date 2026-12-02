@@ -164,7 +164,7 @@ async fn world(first: First, decision_reply: bool) -> World {
         "Fix build"
     })).await;
     let source =
-        include_str!("../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json");
+        include_str!("fixtures/model-catalog/models-dev-reasoning.json");
     let mut catalog = Catalog::new(models_dev::normalize(&parse_json(source).unwrap()).unwrap());
     catalog
         .configure(&[parse_json(&format!(

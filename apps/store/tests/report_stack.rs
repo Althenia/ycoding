@@ -138,7 +138,7 @@ fn engine_boundaries() {
 
 fn start(name: &str, identity: u8) -> (Store, Engine, std::path::PathBuf) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../.lane-logs")
+        .join("../../.lane-logs")
         .join(format!("report-stack-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Store::initialize(

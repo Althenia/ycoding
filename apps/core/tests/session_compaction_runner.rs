@@ -606,7 +606,7 @@ fn services(
     skill_resolver: Option<Arc<dyn Resolver>>,
 ) -> Services {
     let models =
-        include_str!("../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json")
+        include_str!("fixtures/model-catalog/models-dev-reasoning.json")
             .replacen(
                 "\"limit\": { \"context\": 128000, \"output\": 8192 }",
                 "\"limit\": { \"context\": 6000, \"output\": 100 }",

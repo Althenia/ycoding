@@ -1557,6 +1557,7 @@ mod reserved_context_tests {
             session_id: convert::text("ses_gate"),
         });
         let mut payload = Message::encode_to_vec(&v5::SessionPromptRequestPayload {
+            text_upload: None,
             id: Some(convert::text("msg_gate")),
             text: convert::text("hello"),
             files: None,

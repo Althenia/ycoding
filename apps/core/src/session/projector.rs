@@ -1,7 +1,7 @@
 use super::{key, store::Service};
 use ycoding_schema::{
-    DomainDecode, DomainEncode, JsonObject, JsonPath, JsonValue, LosslessString, ObjectDecoder,
-    ObjectEncoder, event, session_event, session_message, session_pending,
+    DecodeError, DomainDecode, DomainEncode, JsonObject, JsonPath, JsonValue, LosslessString,
+    ObjectDecoder, ObjectEncoder, event, session_event, session_message, session_pending,
 };
 use ycoding_store::{
     Error, Write,
@@ -11,13 +11,30 @@ use ycoding_store::{
     },
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("{boundary}: no durable definition for {kind} (schema version {version})")]
+struct EventLookupError {
+    boundary: &'static str,
+    kind: Box<str>,
+    version: i64,
+    #[source]
+    source: DecodeError,
+}
+
 pub fn decode(event: &Event) -> Result<session_event::DurableEvent, Error> {
-    let (name, version) = event
+    decode_record(event, "stored Session event")
+}
+
+fn decode_record(
+    event: &Event,
+    boundary: &'static str,
+) -> Result<session_event::DurableEvent, Error> {
+    let (name, version_text) = event
         .type_
         .as_str()
         .and_then(|value| value.rsplit_once('.'))
         .ok_or(Error::Rejected("invalid versioned Session event"))?;
-    let version: i64 = version
+    let version: i64 = version_text
         .parse()
         .map_err(|_| Error::Rejected("invalid Session event version"))?;
     session_event::DurableEvent::decode(
@@ -36,7 +53,29 @@ pub fn decode(event: &Event) -> Result<session_event::DurableEvent, Error> {
             .field("data", &event.data)
             .finish(),
     )
-    .map_err(|error| Error::Record(Box::new(error)))
+    .map_err(|error| {
+        if error.kind == session_event::UNKNOWN_TYPE_OR_VERSION
+            && name.len() <= 64
+            && name.strip_prefix("session.").is_some_and(|suffix| {
+                suffix.split('.').all(|segment| {
+                    segment.len() <= 24
+                        && segment.split('-').all(|part| {
+                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase())
+                        })
+                })
+            })
+            && event::Version::new(version).is_ok()
+            && version_text == version.to_string()
+        {
+            return Error::Record(Box::new(EventLookupError {
+                boundary,
+                kind: name.into(),
+                version,
+                source: error,
+            }));
+        }
+        record_error(error)
+    })
 }
 
 impl Service {
@@ -96,7 +135,8 @@ pub(crate) fn append(tx: &mut Write<'_>, event: &NewEvent) -> Result<Event, Erro
     let tables::Append::Appended(event) = appended else {
         return Err(tx.reject(Error::Rejected("new publication did not append")));
     };
-    fold(tx, &event).map_err(|error| tx.reject(error))?;
+    let decoded = decode_record(&event, "new Session event").map_err(|error| tx.reject(error))?;
+    fold_decoded(tx, &event, decoded).map_err(|error| tx.reject(error))?;
     Ok(event)
 }
 
@@ -161,7 +201,8 @@ pub(crate) fn append_with_metadata(
     let tables::Append::Appended(event) = appended else {
         return Err(tx.reject(Error::Rejected("new publication did not append")));
     };
-    let mut decoded = decode(&event).map_err(|error| tx.reject(error))?;
+    let mut decoded =
+        decode_record(&event, "new Session event").map_err(|error| tx.reject(error))?;
     decoded.0.metadata = Some(metadata);
     fold_decoded(tx, &event, decoded).map_err(|error| tx.reject(error))?;
     Ok(event)

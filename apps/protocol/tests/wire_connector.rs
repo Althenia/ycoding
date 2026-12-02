@@ -261,15 +261,6 @@ fn local_family_reads_preserve_ids_shapes_errors_and_remote_authority() {
             (3, 1, 1, paging, 2)
         );
     }
-    let typescript = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../packages/protocol/src/generated/v5/contract.ts"),
-    )
-    .unwrap();
-    assert!(typescript.starts_with(&format!(
-        "export const CONTRACT_DIGEST = {:?}",
-        ycoding_protocol::CONTRACT_DIGEST
-    )));
     assert_ne!(
         ycoding_protocol::CONTRACT_DIGEST,
         "03ed82fc9cc1926cab3a2a448f0d45c96fb514cf0fd00880e846f2fea19b6054"

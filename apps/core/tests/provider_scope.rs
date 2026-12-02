@@ -316,7 +316,7 @@ fn catalog_keeps_native_and_npm_providers_and_normalization_adds_the_deepseek_fa
 #[test]
 fn bundled_catalog_keeps_every_provider_and_its_source_pricing() {
     let source = parse_json(include_str!(
-        "../../../../packages/cli/script/models-dev.snapshot.json"
+        "../../runtime/assets/models-dev.snapshot.json"
     ))
     .unwrap();
     let snapshots = models_dev::normalize(&source).unwrap();

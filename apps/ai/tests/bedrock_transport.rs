@@ -15,13 +15,13 @@ use ycoding_ai::{
 use ycoding_schema::parse_json;
 
 const TEXT: &str = include_str!(
-    "../../../../packages/ai/test/fixtures/recordings/bedrock-converse/streams-text.json"
+    "fixtures/recordings/bedrock-converse/streams-text.json"
 );
 const TOOL: &str = include_str!(
-    "../../../../packages/ai/test/fixtures/recordings/bedrock-converse/streams-a-tool-call.json"
+    "fixtures/recordings/bedrock-converse/streams-a-tool-call.json"
 );
 const LOOP: &str = include_str!(
-    "../../../../packages/ai/test/fixtures/recordings/bedrock-converse/drives-a-tool-loop.json"
+    "fixtures/recordings/bedrock-converse/drives-a-tool-loop.json"
 );
 
 fn weather_tool() -> ToolDefinition {

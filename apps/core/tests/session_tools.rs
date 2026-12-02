@@ -300,7 +300,7 @@ impl Harness {
         let fixture = ToolFixture::new().with_guardrail_limits(limits);
         let server = Server::new().await;
         let mut source = parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap();
         let JsonValue::Object(providers) = &mut source else {

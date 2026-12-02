@@ -220,12 +220,12 @@ async fn the_engine_matches_the_installed_sdk_server_and_serves_its_client() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(3)
+        .nth(2)
         .unwrap()
         .to_path_buf();
     let output = tokio::process::Command::new("bun")
         .args(["-e", SCRIPT])
-        .current_dir(root.join("packages/core"))
+        .current_dir(root)
         .env(
             "MCP_RUST_URL",
             format!("http://{address}/api/mcp/devices/device-a"),

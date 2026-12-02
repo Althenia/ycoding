@@ -156,7 +156,7 @@ fn google_api_key_integration_routes_catalog_models_without_antigravity() {
     use ycoding_core::ycoding_schema::{credential, integration, provider};
 
     let source = parse_json(include_str!(
-        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+        "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let mut catalog = catalog::Catalog::new(catalog::models_dev::normalize(&source).unwrap());

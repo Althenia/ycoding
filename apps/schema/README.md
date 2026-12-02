@@ -18,14 +18,14 @@ This codec does not define Protobuf presence, finite-number field constraints, o
 Regenerate the deterministic input corpus and independently Bun-produced expected serializations from the repository root:
 
 ```sh
-bun rust/crates/schema/tests/generate-domain-json.ts
+bun apps/schema/tests/generate-domain-json.ts
 ```
 
 The generator includes binary64 bit-pattern samples rendered to 21 significant decimal digits, independently generated decimal tokens, exponent boundaries, key ordering and duplicate cases, and randomized UTF-16 strings/keys. Fixtures are UTF-8 JSON arrays of JSON document strings, so the fixture envelope remains scalar-valid even when its contained documents represent lone surrogates. Generation prints its Bun version and vector count.
 
 ```sh
-cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-schema
-cargo clippy --locked --manifest-path rust/Cargo.toml -p ycoding-schema --all-targets -- -D warnings
+cargo test --locked --manifest-path Cargo.toml -p ycoding-schema
+cargo clippy --locked --manifest-path Cargo.toml -p ycoding-schema --all-targets -- -D warnings
 ```
 
 ## Typed domain contract and lane conventions
@@ -140,7 +140,7 @@ All paths below are relative to `packages/schema/src`.
 
 ### Effect conformance corpus
 
-Run `bun rust/crates/schema/tests/generate-domain-types.ts`. Add actual Effect schemas and valid/invalid JSON document strings to exported `corpus` (`Corpus`/`goldens` are reusable), then register typed Rust round trips in `tests/domain_types.rs`. Decode rejection produces null output; encoding exceptions fail generation. Fixture envelopes contain JSON document strings to preserve lone units. Assert exact encoded bytes, presence/order, numeric boundaries, and encoded negative-zero paths, not unordered object equality alone.
+Run `bun apps/schema/tests/generate-domain-types.ts`. Add actual Effect schemas and valid/invalid JSON document strings to exported `corpus` (`Corpus`/`goldens` are reusable), then register typed Rust round trips in `tests/domain_types.rs`. Decode rejection produces null output; encoding exceptions fail generation. Fixture envelopes contain JSON document strings to preserve lone units. Assert exact encoded bytes, presence/order, numeric boundaries, and encoded negative-zero paths, not unordered object equality alone.
 
 `domain-support.json` covers real identifier generation and event inventory/version helpers. Only external crypto entropy is replaced and restored; the generator also checks explicit-undefined omission. Regenerate twice and compare fixture bytes; never hand-edit fixtures.
 

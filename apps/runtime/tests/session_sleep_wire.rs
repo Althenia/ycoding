@@ -197,6 +197,7 @@ async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
                             session_id: text(CHILD),
                         },
                         payload: v5::SessionPromptRequestPayload {
+                            text_upload: None,
                             text: text("I am back"),
                             resume: Some(false),
                             ..Default::default()

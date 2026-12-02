@@ -493,6 +493,79 @@ async fn recorded_profile_bindings_replay_without_current_credentials_but_new_se
 }
 
 #[tokio::test]
+async fn rejected_native_session_event_reports_its_kind_version_and_storage_boundary() {
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    let session_id = id("ses_one");
+    let mut event = NewEvent {
+        id: "evt_private_fixture".into(),
+        aggregate_id: session_id.as_lossless().clone(),
+        created: 10,
+        type_: "session.step.started.42".into(),
+        data: ObjectEncoder::new()
+            .field("sessionID", &session_id)
+            .field("private", "fixture-payload-secret")
+            .finish(),
+    };
+    let write = sessions.publish(event.clone()).await.unwrap_err();
+    assert!(matches!(write, Error::Record(_)));
+    assert_eq!(
+        write.to_string(),
+        "record codec: new Session event: no durable definition for session.step.started (schema version 42)"
+    );
+    assert!(
+        sessions
+            .log(&session_id, None, 10)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    event.type_ = "session.step.finished.3".into();
+    store
+        .submit(move |tx| ycoding_store::session::append(tx, &event, None))
+        .unwrap()
+        .await
+        .unwrap();
+    let read = sessions.log(&session_id, None, 10).unwrap_err();
+    assert!(matches!(read, Error::Record(_)));
+    assert_eq!(
+        read.to_string(),
+        "record codec: stored Session event: no durable definition for session.step.finished (schema version 3)"
+    );
+}
+
+#[tokio::test]
+async fn rejected_native_session_event_does_not_echo_malformed_identifiers() {
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    for kind in [
+        "session.step\nBearer fixture-token.1".to_string(),
+        format!("session.step.{}.1", "s".repeat(64)),
+        "session.step..started.1".into(),
+        "other.session.step.started.1".into(),
+        "session.step.started.9007199254740992".into(),
+    ] {
+        let error = sessions
+            .publish(NewEvent {
+                id: "evt_private_fixture".into(),
+                aggregate_id: "ses_one".into(),
+                created: 10,
+                type_: kind.into(),
+                data: ObjectEncoder::new()
+                    .field("private", "fixture-payload-secret")
+                    .finish(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"record codec: $["type"]: Expected("known Session event type and version")"#
+        );
+    }
+}
+
+#[tokio::test]
 async fn file_change_event_rejects_non_string_paths_and_negative_or_unsafe_counts() {
     let store = support::store();
     let sessions = Service::new(store.client());

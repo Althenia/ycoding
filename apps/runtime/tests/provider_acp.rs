@@ -7,7 +7,10 @@ mod fixture;
 #[path = "support/launcher.rs"]
 mod launcher;
 
-use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use futures_util::FutureExt;
+use std::{
+    cell::Cell, os::unix::fs::PermissionsExt, panic::AssertUnwindSafe, path::Path, time::Duration,
+};
 use tokio::{io::AsyncWriteExt, net::UnixListener, time::timeout};
 use ycoding_client::{Client, Endpoint, Location, Scope, Subscription, from_json, to_json};
 use ycoding_core::ycoding_schema::{JsonValue, parse_json, stringify_json};
@@ -19,7 +22,26 @@ const CLAUDE: &str =
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_acp_turn_gates_tools_and_replays_after_client_reattach() {
-    timeout(Duration::from_secs(90), exercise()).await.unwrap();
+    let phase = Cell::new("starting the fixture");
+    let directory = launcher::Directory::new();
+    match AssertUnwindSafe(timeout(
+        Duration::from_secs(90),
+        exercise(&directory, &phase),
+    ))
+    .catch_unwind()
+    .await
+    {
+        Ok(Ok(())) => (),
+        result => {
+            if let Ok(line) = std::fs::read_to_string(directory.0.join("tmp/fixture.failure")) {
+                eprintln!("synthetic ACP agent assertion failed at line {line}");
+            }
+            match result {
+                Err(panic) => std::panic::resume_unwind(panic),
+                _ => panic!("offline ACP timed out while {}", phase.get()),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -149,8 +171,7 @@ fn assert_compiled_runtime(pid: u32) {
     );
 }
 
-async fn exercise() {
-    let directory = launcher::Directory::new();
+async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     let project = directory.0.join("project");
     let bin = directory.0.join("bin");
     std::fs::create_dir(&project).unwrap();
@@ -200,8 +221,9 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         std::fs::write(path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let scope_file = directory.0.join("scope.md");
-    std::fs::write(&scope_file, "ACP_SCOPE_FIXTURE\n").unwrap();
+    let config_dir = directory.0.join("config/ycoding");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("AGENTS.md"), "ACP_SCOPE_FIXTURE\n").unwrap();
     let catalog = directory.0.join("models.json");
     std::fs::write(&catalog, r#"{"anthropic":{"id":"anthropic","name":"Anthropic","env":["ANTHROPIC_API_KEY"],"npm":"@ai-sdk/anthropic","models":{"claude-haiku-5-5":{"id":"claude-haiku-5-5","name":"Claude Haiku 5.5","release_date":"2026-01-01","attachment":false,"reasoning":true,"tool_call":true,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":200000,"output":8192}}}}}"#).unwrap();
     for (name, marker) in [
@@ -215,7 +237,6 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
     }
     let configuration = r#"{
       "efficiency":{"title":"local","goal_synthesis":"local"},
-      "instructions":[SCOPE_FILE],
       "permissions":[
         {"action":"shell","resource":"*","effect":"allow"},
         {"action":"skill","resource":"acp-sample","effect":"allow"},
@@ -223,8 +244,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         {"action":"skill","resource":"acp-denied","effect":"deny"},
         {"action":"edit","resource":"*","effect":"deny"}
       ]
-    }"#
-    .replace("SCOPE_FILE", &quoted(scope_file.to_str().unwrap()));
+    }"#;
     let mut command = directory.command("0.1.0", "dev");
     command
         .current_dir(&project)
@@ -262,14 +282,9 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
     .await;
     let session = launcher::string(field(&created, "data"), "id");
     let scope = || Scope::Session(session.clone());
-    call(
-        &client,
-        "session.switchModel",
-        scope(),
-        &format!(r#"{{"params":{{"sessionID":"{session}"}},"payload":{{"model":{MODEL}}}}}"#),
-    )
-    .await;
+    switch_fixture_model(&client, &session, MODEL, "Antigravity").await;
     let mut events = subscribe(&client, &session).await;
+    phase.set("waiting for the first Antigravity text fragment");
     prompt(&client, &session, "msg_acp_fixture", "run fixture tools").await;
     next(
         &mut events,
@@ -278,6 +293,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         true,
     )
     .await;
+    phase.set("opening the Antigravity reattachment gate");
     let (mut held, _) = gate.accept().await.unwrap();
     let before = log(&client, &session, None).await;
     assert!(
@@ -291,10 +307,19 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
     held.write_all(b"1").await.unwrap();
+    phase.set("waiting for the Antigravity tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
-    let (mut held, _) = finish.accept().await.unwrap();
+    phase.set("waiting for the Antigravity tool results gate");
+    let mut held = wait_for_results_gate(&finish, &mut events).await;
     held.write_all(b"1").await.unwrap();
+    phase.set("waiting for Antigravity settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
+    let prompts = std::fs::read_to_string(directory.0.join("tmp/antigravity-prompts")).unwrap();
+    let prompts = prompts
+        .lines()
+        .map(|line| parse_json(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts, [parse_json(r#"{"sessionId":"fixture-session","prompt":[{"type":"text","text":"run fixture tools"}]}"#).unwrap()]);
     let replay = log(&client, &session, Some(cursor)).await;
     assert!(replay.iter().filter_map(sequence).all(|seq| seq > cursor));
     for kind_expected in [
@@ -312,6 +337,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         );
     }
     assert_tools(&replay, "acp-sample", None);
+    phase.set("waiting for Antigravity interruption");
     let cursor = replay.iter().filter_map(sequence).max().unwrap();
     prompt(
         &client,
@@ -342,11 +368,50 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
             .iter()
             .any(|event| kind(event) == Some("session.execution.succeeded"))
     );
-    let cursor = interrupted.iter().filter_map(sequence).max().unwrap();
+    phase.set("checking the current Antigravity steers after interruption");
+    call(
+        &client,
+        "session.prompt",
+        scope(),
+        &format!(r#"{{"params":{{"sessionID":"{session}"}},"payload":{{"id":"msg_acp_fresh","text":"fresh fixture prompt","delivery":"steer","resume":false}}}}"#),
+    )
+    .await;
+    prompt(&client, &session, "msg_acp_steer", "fresh fixture steer").await;
+    let fresh = next(&mut events, "session.execution.succeeded", None, true).await;
+    let prompts = std::fs::read_to_string(directory.0.join("tmp/antigravity-prompts")).unwrap();
+    let prompts = prompts
+        .lines()
+        .map(|line| parse_json(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 3);
+    let submitted = string(field(&array(field(&prompts[2], "prompt"))[0], "text")).unwrap();
+    let (history, current) = submitted.split_once("\n\nCurrent user request:\n").unwrap();
+    assert_eq!(current, "fresh fixture prompt\n\nfresh fixture steer");
+    let history = parse_json(history.split_once('\n').unwrap().1).unwrap();
+    let history = array(&history);
+    assert!(history.iter().any(|entry| {
+        string(field(entry, "role")) == Some("user")
+            && array(field(entry, "content"))
+                .iter()
+                .any(|part| string(field(part, "text")) == Some("interrupt fixture turn"))
+    }));
+    assert!(
+        !history
+            .iter()
+            .filter(|entry| string(field(entry, "role")) == Some("user"))
+            .any(
+                |entry| array(field(entry, "content")).iter().any(|part| matches!(
+                    string(field(part, "text")),
+                    Some("fresh fixture prompt" | "fresh fixture steer")
+                ))
+            )
+    );
+    let cursor = sequence(&fresh).unwrap();
+    phase.set("switching from Antigravity to Claude");
     let enrollment = call(
         &client,
         "integration.oauth.status",
-        location_scope,
+        location_scope.clone(),
         &format!(
             r#"{{"params":{{"integrationID":"anthropic","attemptID":{}}},"query":{{}}}}"#,
             quoted(&attempt)
@@ -357,13 +422,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         string(field(field(&enrollment, "data"), "status")),
         Some("complete")
     );
-    call(
-        &client,
-        "session.switchModel",
-        scope(),
-        &format!(r#"{{"params":{{"sessionID":"{session}"}},"payload":{{"model":{CLAUDE}}}}}"#),
-    )
-    .await;
+    switch_fixture_model(&client, &session, CLAUDE, "Claude").await;
     prompt(
         &client,
         &session,
@@ -371,16 +430,21 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         "run Claude fixture tools",
     )
     .await;
+    phase.set("waiting for the first Claude text fragment");
     next(&mut events, "session.text.delta", Some("routing "), true).await;
+    phase.set("opening the Claude reattachment gate");
     let (mut held, _) = claude_gate.accept().await.unwrap();
     drop(events);
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
     held.write_all(b"1").await.unwrap();
+    phase.set("waiting for the Claude tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
-    let (mut held, _) = claude_finish.accept().await.unwrap();
+    phase.set("waiting for the Claude tool results gate");
+    let mut held = wait_for_results_gate(&claude_finish, &mut events).await;
     held.write_all(b"1").await.unwrap();
+    phase.set("waiting for Claude settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let replay = log(&client, &session, Some(cursor)).await;
     assert_tools(
@@ -395,6 +459,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
                 && string(field(field(event, "data"), "text")) == Some("complete"))
     );
     let cursor = replay.iter().filter_map(sequence).max().unwrap();
+    phase.set("checking the Antigravity subscription gate");
     for tier in ["free", "missing"] {
         std::fs::write(directory.0.join("tmp/tier"), tier).unwrap();
         let denied = client
@@ -424,6 +489,44 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
                 .any(|event| kind(event) == Some("session.model.selected"))
         );
     }
+    phase.set("checking a rejected Haiku request on the selected subscription");
+    let created = call(
+        &client,
+        "session.create",
+        location_scope,
+        &format!(r#"{{"payload":{{"title":"Haiku rejection fixture","location":{{"directory":{location}}}}}}}"#),
+    )
+    .await;
+    let rejected = launcher::string(field(&created, "data"), "id");
+    switch_fixture_model(&client, &rejected, CLAUDE, "Claude").await;
+    let mut rejected_events = subscribe(&client, &rejected).await;
+    prompt(&client, &rejected, "msg_haiku_rejected", ".").await;
+    let failed = next(&mut rejected_events, "session.execution.failed", None, true).await;
+    let error = field(field(&failed, "data"), "error");
+    assert_eq!(
+        string(field(error, "type")),
+        Some("provider.invalid-output")
+    );
+    assert_eq!(
+        string(field(error, "message")),
+        Some(
+            "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)"
+        )
+    );
+    let rejected_log = log(&client, &rejected, None).await;
+    assert_eq!(
+        rejected_log
+            .iter()
+            .filter(|event| kind(event) == Some("session.step.started"))
+            .count(),
+        1
+    );
+    assert!(!rejected_log.iter().any(|event| matches!(
+        kind(event),
+        Some("session.step.rerouted" | "session.tool.input.ended" | "session.execution.succeeded")
+    )));
+    drop(rejected_events);
+    phase.set("stopping the fixture");
     drop(events);
     client.shutdown().await.unwrap();
     drop(runtime.child.stdin.take());
@@ -490,7 +593,47 @@ async fn call(client: &Client, operation: &str, scope: Scope, request: &str) -> 
     to_json(result).unwrap()
 }
 
-async fn next(events: &mut Subscription, expected: &str, delta: Option<&str>, synthetic: bool) {
+async fn switch_fixture_model(client: &Client, session: &str, model: &str, provider: &str) {
+    use ycoding_core::tools::builtin::antigravity::Error;
+    let result = client
+        .call(
+            "session.switchModel",
+            Scope::Session(session.into()),
+            payload(&format!(
+                r#"{{"params":{{"sessionID":"{session}"}},"payload":{{"model":{model}}}}}"#
+            )),
+        )
+        .await;
+    let Err(error) = result else { return };
+    if let ycoding_client::Error::Server { payload, .. } = error {
+        let payload = to_json(payload).unwrap();
+        let message = optional(&payload, "message").and_then(string);
+        let category = [
+            (Error::AcpStartup, "startup"),
+            (Error::AcpPermission, "launch permission"),
+            (Error::AcpProtocol, "ACP protocol"),
+            (Error::AcpSelection, "model options"),
+            (Error::AcpCapacity, "context capacity"),
+            (Error::AcpCleanup, "ACP cleanup"),
+            (Error::SubscriptionRequired, "subscription"),
+            (Error::ModelUnavailable, "catalog model"),
+        ]
+        .into_iter()
+        .find_map(|(reason, category)| {
+            (message == Some(reason.to_string().as_str())).then_some(category)
+        })
+        .unwrap_or("unclassified server rejection");
+        panic!("offline {provider} model selection failed: {category}");
+    }
+    panic!("offline {provider} model selection did not settle");
+}
+
+async fn next(
+    events: &mut Subscription,
+    expected: &str,
+    delta: Option<&str>,
+    synthetic: bool,
+) -> JsonValue {
     loop {
         let event = events
             .next()
@@ -498,7 +641,9 @@ async fn next(events: &mut Subscription, expected: &str, delta: Option<&str>, sy
             .unwrap_or_else(|_| panic!("native session feed failed"))
             .expect("session feed closed");
         let event = to_json(event).unwrap();
-        if kind(&event) == Some("session.execution.failed") {
+        if kind(&event) == Some("session.execution.failed")
+            && expected != "session.execution.failed"
+        {
             let error = field(field(&event, "data"), "error");
             let kind = launcher::string(error, "type");
             if synthetic {
@@ -514,7 +659,20 @@ async fn next(events: &mut Subscription, expected: &str, delta: Option<&str>, sy
                 optional(field(&event, "data"), "delta").and_then(string) == Some(delta)
             })
         {
-            return;
+            return event;
+        }
+    }
+}
+
+async fn wait_for_results_gate(
+    listener: &UnixListener,
+    events: &mut Subscription,
+) -> tokio::net::UnixStream {
+    tokio::select! {
+        biased;
+        accepted = listener.accept() => accepted.unwrap().0,
+        _ = next(events, "session.execution.succeeded", None, true) => {
+            panic!("offline ACP settled before the provider received both tool results");
         }
     }
 }

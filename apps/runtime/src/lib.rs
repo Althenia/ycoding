@@ -50,7 +50,6 @@ mod provider_usage;
 mod pty;
 mod pty_stream;
 mod question;
-pub mod regex_worker;
 mod remote_derived;
 mod server;
 mod services;

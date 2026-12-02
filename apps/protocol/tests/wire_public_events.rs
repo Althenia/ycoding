@@ -6,7 +6,7 @@ use ycoding_protocol::{
 fn vector(name: &str) -> Vec<u8> {
     let manifest = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../protocol/ycoding/v5/testdata/manifest.tsv"),
+            .join("../../protocol/ycoding/v5/testdata/manifest.tsv"),
     )
     .unwrap();
     let hex = manifest

@@ -9,11 +9,11 @@ use ycoding_schema::{
 };
 
 const DOCUMENTS: [&str; 5] = [
-    include_str!("../../../../../../packages/core/src/plugin/skill/ycoding/SKILL.md"),
-    include_str!("../../../../../../packages/core/src/plugin/skill/chatgpt-connectors/SKILL.md"),
-    include_str!("../../../../../../packages/core/src/plugin/skill/browser-use/SKILL.md"),
-    include_str!("../../../../../../packages/core/src/plugin/skill/computer-use/SKILL.md"),
-    include_str!("../../../../../../packages/core/src/plugin/skill/report/SKILL.md"),
+    include_str!("bundled/ycoding/SKILL.md"),
+    include_str!("bundled/chatgpt-connectors/SKILL.md"),
+    include_str!("bundled/browser-use/SKILL.md"),
+    include_str!("bundled/computer-use/SKILL.md"),
+    include_str!("bundled/report/SKILL.md"),
 ];
 
 pub fn metadata() -> Result<BTreeMap<LosslessString, JsonObject>, Error> {

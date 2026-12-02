@@ -541,11 +541,11 @@ These enforced budgets are resource selections, not throughput/availability prom
 Run from the worktree root:
 
 ```sh
-cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-store
-cargo clippy --locked --manifest-path rust/Cargo.toml -p ycoding-store --all-targets -- -D warnings
+cargo test --locked --manifest-path Cargo.toml -p ycoding-store
+cargo clippy --locked --manifest-path Cargo.toml -p ycoding-store --all-targets -- -D warnings
 ```
 
-Run `cargo fmt -p ycoding-store -- --check` from `rust/`. Cap Cargo checks at 4096 MiB and serialize heavy checks; use `CARGO_BUILD_JOBS=1` when bundled native dependency compilation exceeds that budget.
+Run `cargo fmt -p ycoding-store -- --check` from the repository root. Cap Cargo checks at 4096 MiB and serialize heavy checks; use `CARGO_BUILD_JOBS=1` when bundled native dependency compilation exceeds that budget.
 
 `tests/durable_store.rs` uses real redb file/memory stores, deterministic barriers, duplicate-write races, cancellation, bounded queues/snapshots, catalog/version negatives, ordered-codec properties and abrupt subprocess exit. Its ignored `process_exit_worker` is a subprocess fixture invoked explicitly by the parent crash test, not omitted coverage. The engine's unit fault probe delegates actual file reads/writes/fsync to redb's `FileBackend`, then injects a post-fsync acknowledgement error; it verifies durable data can coexist with a failed commit receipt, no returned snapshot and a fenced writer. The probe does not substitute a mock database or simulate physical disk power failure. These canonical engine tests do not certify later domain catalogs.
 

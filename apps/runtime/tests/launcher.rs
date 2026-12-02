@@ -1012,6 +1012,7 @@ async fn managed_service_shutdown_suspends_sessions_still_running() {
                         session_id: support::text("ses_suspend"),
                     },
                     payload: v5::SessionPromptRequestPayload {
+                        text_upload: None,
                         id: Some(support::text("msg_suspend")),
                         text: support::text("Keep working"),
                         files: None,

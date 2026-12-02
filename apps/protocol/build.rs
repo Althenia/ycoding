@@ -4,7 +4,7 @@ mod contract_hash;
 mod operation_generation;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let source = PathBuf::from("../../../protocol");
+    let source = PathBuf::from("../../protocol");
     println!(
         "cargo:rerun-if-changed={}",
         source.join("ycoding/v5").display()

@@ -70,16 +70,40 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     let first_catalog = choices.iter().position(|choice| choice.catalog);
     let options = choices
         .into_iter()
-        .map(|choice| {
+        .map(|mut choice| {
             let (title, description) = match choice.category.as_str() {
                 "Recent" | "Favorites" if !choice.catalog => (choice.title, choice.description),
+                _ if choice.catalog && !query.trim().is_empty() => {
+                    (choice.title, choice.description)
+                }
                 _ if choice.catalog && (grouped || compact) => (
                     choice.heading_title.unwrap_or(choice.title),
                     compact.then(|| choice.category.clone()),
                 ),
                 _ => (choice.title, None),
             };
-            let footer = row_metadata(&choice.pick, stage, width, &title);
+            if let (Pick::Model(model), Some((session, epoch, selection, capacity))) =
+                (&mut choice.pick, &app.services.antigravity_observation)
+            {
+                let current = app
+                    .preferred_models
+                    .get(&app.id)
+                    .unwrap_or(&app.transcript.info["model"]);
+                if *session == app.id
+                    && epoch == app.backend_epoch()
+                    && selection == current
+                    && model["agy"] == true
+                    && model["providerID"] == selection["providerID"]
+                    && model["id"] == selection["id"]
+                {
+                    model["limit"]["context"] = json!(capacity);
+                }
+            }
+            let footer = if matches!(stage, Stage::Variant(..)) {
+                String::new()
+            } else {
+                row_metadata(&choice.pick, stage, width, &title)
+            };
             let current = match &choice.pick {
                 Pick::Selection(value) if matches!(stage, Stage::Variant(..)) => {
                     let selected = app
@@ -88,6 +112,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                         .unwrap_or(&app.transcript.info["model"]);
                     value["providerID"] == selected["providerID"]
                         && value["id"] == selected["id"]
+                        && value["profile"] == selected["profile"]
                         && value["variant"].is_string()
                         && value["variant"] == selected["variant"]
                 }
@@ -158,18 +183,35 @@ fn render_picker(
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
     };
-    if let Stage::Variant(model, _) = stage
-        && model["agy"] == true
-    {
+    if let Stage::Variant(model, profile) = stage {
         let connected = options
             .iter()
             .enumerate()
             .filter_map(|(index, option)| option.current.then_some(index))
             .collect::<Vec<_>>();
-        let hints: &[(&str, &str)] = if model["slug"].is_string() && !connected.is_empty() {
-            &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")]
-        } else {
-            &[("⌃t", "cycle")]
+        let current = app
+            .preferred_models
+            .get(&app.id)
+            .unwrap_or(&app.transcript.info["model"]);
+        let clear = current["providerID"] == model["providerID"]
+            && current["id"] == model["id"]
+            && current["profile"].as_str() == profile.as_deref()
+            && current["variant"].is_string()
+            && (model["agy"] != true || model["slug"].is_string());
+        let has_variants = !options_with_cli(
+            &app.models,
+            stage,
+            "",
+            app.actions.models.as_ref(),
+            &app.providers,
+            &app.services.antigravity_models,
+        )
+        .is_empty();
+        let hints: &[(&str, &str)] = match (clear, has_variants) {
+            (true, true) => &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")],
+            (true, false) => &[("ctrl+u", "Clear selection")],
+            (false, true) => &[("⌃t", "cycle")],
+            (false, false) => &[],
         };
         return Some(crate::history::panel(
             "Select variant",
@@ -327,9 +369,11 @@ pub(crate) fn advance(
             }
         }
     }
-    if choices.len() == 1
-        && let Some(Pick::Selection(value)) = choices.into_iter().next().map(|choice| choice.pick)
-    {
+    if choices.is_empty() {
+        let mut value = json!({"providerID": model["providerID"], "id": model["id"]});
+        if let Some(profile) = profile {
+            value["profile"] = json!(profile);
+        }
         return Ok(value);
     }
     Err(next)
@@ -688,7 +732,17 @@ fn catalog_rows(
         }
         let name = provider_name(providers, provider);
         let title = model_title(provider, id, model);
-        let mut row = OptionRow::new(format!("{name}/{title}"), Pick::Model(model.clone()));
+        let mut row = OptionRow::new(
+            if searching {
+                title.clone()
+            } else {
+                format!("{name}/{title}")
+            },
+            Pick::Model(model.clone()),
+        );
+        if searching {
+            row.description = Some(name.clone());
+        }
         row.category = if matches!(name.as_str(), "Recent" | "Favorites")
             || providers.iter().any(|entry| {
                 field(entry, "id") != Some(provider) && field(entry, "name") == Some(name.as_str())
@@ -798,7 +852,6 @@ pub(crate) fn options_with_cli(
                 if let Some(profile) = profile {
                     choice["profile"] = json!(profile);
                 }
-                rows.push(OptionRow::new("Default", Pick::Selection(choice.clone())));
                 let variants = match profile {
                     Some(name) => profiles(model)
                         .find(|profile| profile["name"] == *name)
@@ -830,10 +883,74 @@ pub(crate) fn options_with_cli(
         .collect::<Vec<_>>();
     let order = crate::fuzzy::rank(filter, &fields, |_, _, score| score);
     let mut rows = rows.into_iter().map(Some).collect::<Vec<_>>();
-    order
+    let mut matches = order
         .into_iter()
         .filter_map(|index| rows[index].take())
-        .collect()
+        .collect::<Vec<_>>();
+    if matches!(stage, Stage::List | Stage::Provider { .. }) {
+        matches.sort_by(|a, b| {
+            let key = |row: &OptionRow| match &row.pick {
+                Pick::Model(model) => search_model_key(model),
+                _ => (
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
+            let a = key(a);
+            let b = key(b);
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+        });
+    }
+    matches
+}
+
+fn search_model_key(model: &Value) -> (String, Vec<u64>, String, String, String) {
+    let id = field(model, "id").unwrap_or_default();
+    let name = field(model, "name").unwrap_or(id);
+    let start = name
+        .char_indices()
+        .find(|(_, ch)| ch.is_ascii_digit())
+        .map(|(index, _)| index);
+    let (prefix, version, suffix) = match start {
+        Some(start) => {
+            let end = name[start..]
+                .char_indices()
+                .find(|(_, ch)| !ch.is_ascii_digit() && *ch != '.')
+                .map_or(name.len(), |(offset, _)| start + offset);
+            let version = name[start..end]
+                .split('.')
+                .filter_map(|part| part.parse().ok())
+                .collect();
+            (
+                &name[..start],
+                version,
+                name[end..]
+                    .trim_matches(|ch: char| !ch.is_alphanumeric())
+                    .to_lowercase(),
+            )
+        }
+        None => (name, Vec::new(), String::new()),
+    };
+    let family = field(model, "family")
+        .unwrap_or(prefix)
+        .trim_matches(|ch: char| !ch.is_alphanumeric())
+        .to_lowercase();
+    (
+        family,
+        version,
+        suffix,
+        name.to_lowercase(),
+        field(model, "providerID")
+            .unwrap_or_default()
+            .to_lowercase(),
+    )
 }
 
 #[cfg(test)]
@@ -1082,6 +1199,38 @@ mod tests {
     }
 
     #[test]
+    fn observed_antigravity_capacity_renders_only_for_matching_selection() {
+        let mut app = routed_picker();
+        let selected = json!({"providerID":"antigravity","id":"fixture","variant":"low"});
+        app.models.clear();
+        app.services.antigravity_models = vec![
+            json!({"providerID":"antigravity","id":"fixture","name":"Fixture","enabled":true,"agy":true}),
+            json!({"providerID":"antigravity","id":"other","name":"Other fixture","enabled":true,"agy":true}),
+        ];
+        app.preferred_models
+            .insert(app.id.clone(), selected.clone());
+        app.actions.models = Some(crate::cycle::decode(
+            &json!({"recent":[{"providerID":"antigravity","modelID":"fixture"}]}),
+            None,
+        ));
+        assert!(!rendered_picker(&app, (110, 28)).join("\n").contains("321K"));
+        app.services.antigravity_observation = Some((
+            app.id.clone(),
+            app.backend_epoch().to_owned(),
+            selected.clone(),
+            321000,
+        ));
+        let text = rendered_picker(&app, (110, 28)).join("\n");
+        assert!(text.contains("Fixture") && text.contains("321K"), "{text}");
+        assert_eq!(text.matches("321K").count(), 1, "{text}");
+        app.preferred_models.insert(
+            app.id.clone(),
+            json!({"providerID":"antigravity","id":"fixture","variant":"high"}),
+        );
+        assert!(!rendered_picker(&app, (110, 28)).join("\n").contains("321K"));
+    }
+
+    #[test]
     fn catalog_orders_releases_within_providers_without_changing_recent_or_search() {
         let models = vec![
             json!({"providerID":"p","id":"old","name":"Alpha old","enabled":true,"time":{"released":100}}),
@@ -1314,6 +1463,126 @@ mod tests {
     }
 
     #[test]
+    fn searched_models_group_family_and_sort_numeric_versions() {
+        let models = vec![
+            json!({"providerID":"b","id":"sol-6.2-pro","name":"Sol 6.2 Pro","family":"Sol","enabled":true}),
+            json!({"providerID":"a","id":"sol-6.10","name":"Sol 6.10","family":"Sol","enabled":true}),
+            json!({"providerID":"a","id":"sol-6.10-fast","name":"Sol 6.10 Fast","family":"Sol","enabled":true}),
+            json!({"providerID":"a","id":"sol-6.2","name":"Sol 6.2","family":"Sol","enabled":true}),
+        ];
+        let rows = options(&models, &Stage::List, "sol", None, &[]);
+        let names = rows
+            .iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["Sol 6.10", "Sol 6.10 Fast", "Sol 6.2", "Sol 6.2 Pro"]
+        );
+        assert!(rows.iter().all(|row| row.description.is_some()));
+        let mut more = models.clone();
+        more.push(json!({"providerID":"a","id":"nova-6.3","name":"Nova 6.3","family":"Nova","enabled":true}));
+        more.push(json!({"providerID":"b","id":"sol-6.10","name":"Sol 6.10","family":"Sol","enabled":true}));
+        let rows = options(&more, &Stage::List, "6", None, &[]);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Nova 6.3",
+                "Sol 6.10",
+                "Sol 6.10",
+                "Sol 6.10 Fast",
+                "Sol 6.2",
+                "Sol 6.2 Pro"
+            ]
+        );
+        assert_ne!(rows[1].description, rows[2].description);
+        let mut app = routed_picker();
+        app.models = more;
+        app.providers = vec![
+            json!({"id":"a","name":"Alpha"}),
+            json!({"id":"b","name":"Beta"}),
+        ];
+        app.press(Key::Paste("sol".into()), (120, 40));
+        let frame = crate::view::frame(&app, (120, 40));
+        let (row, line) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.text.contains("Sol 6.10 Fast"))
+            .unwrap();
+        let title_col = line.text.find("Sol 6.10 Fast").unwrap();
+        let provider_col = line.text.find("Alpha").unwrap();
+        let buffer = picker_buffer(&app, (120, 40));
+        assert_ne!(
+            buffer.cell((title_col as u16, row as u16)).unwrap().fg,
+            buffer.cell((provider_col as u16, row as u16)).unwrap().fg
+        );
+    }
+
+    #[test]
+    fn variant_picker_shows_only_offered_efforts_and_actions() {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let model = json!({"providerID":"p","id":"m","enabled":true,"variants":["low","medium","high","xhigh"]});
+        app.models = vec![model.clone()];
+        app.transcript.info["model"] =
+            json!({"providerID":"p","id":"m","variant":"low","name":"extra"});
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: crate::terminal::Editor::default(),
+            stage: Stage::Variant(model, None),
+        };
+        let panel = panel(&app, (100, 30)).unwrap();
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Search")
+                && text.contains("✓")
+                && text.contains("low")
+                && text.contains("xhigh"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Clear selection") && text.contains("cycle"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Unavailable")
+                && !text.contains("provider default")
+                && !text.contains("Default"),
+            "{text}"
+        );
+        app.actions.models = Some(crate::cycle::Preference::default());
+        app.press(crate::terminal::Key::Ctrl('t'), (100, 30));
+        assert_eq!(app.preferred_models[&app.id]["variant"], "medium");
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: crate::terminal::Editor::default(),
+            stage: Stage::Variant(app.models[0].clone(), None),
+        };
+        app.press(crate::terminal::Key::Ctrl('u'), (100, 30));
+        assert!(app.preferred_models[&app.id].get("variant").is_none());
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: crate::terminal::Editor::default(),
+            stage: Stage::Variant(json!({"providerID":"p","id":"m","variants":[]}), None),
+        };
+        app.press(crate::terminal::Key::Ctrl('t'), (100, 30));
+        assert!(matches!(app.modal, crate::session::Modal::Models { .. }));
+    }
+
+    #[test]
     fn picker_search_and_profile_variant_steps_stay_visible() {
         use crate::terminal::{Editor, Key};
         let mut app = crate::session::App::new(
@@ -1336,7 +1605,7 @@ mod tests {
             crate::view::frame(&app, (100, 30))
                 .lines
                 .iter()
-                .any(|line| line.text.contains("p/model"))
+                .any(|line| line.text.contains("model p"))
         );
         let _ = app.press(Key::Enter, (100, 30));
         assert!(
@@ -1376,8 +1645,7 @@ mod tests {
             json!({"providerID":"p","id":"m","variants":["fast"],"profiles":[{"name":"team"}]});
         let stage = Stage::Variant(model, Some("team".into()));
         let rows = options(&[], &stage, "", None, &[]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title, "Default");
+        assert!(rows.is_empty());
     }
 
     #[test]

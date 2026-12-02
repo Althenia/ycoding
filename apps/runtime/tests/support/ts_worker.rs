@@ -61,12 +61,12 @@ impl Worker {
     pub fn spawn(script: &str, args: &[&str]) -> Self {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
-            .nth(3)
+            .nth(2)
             .unwrap()
             .to_path_buf();
         let mut child = Command::new("bun")
             .arg("run")
-            .arg(root.join("rust/crates/runtime/tests/support").join(script))
+            .arg(root.join("apps/runtime/tests/support").join(script))
             .args(args)
             .current_dir(&root)
             .stdin(Stdio::null())
@@ -135,6 +135,7 @@ pub fn prompt_request(id: &str) -> Vec<u8> {
             session_id: text(SESSION),
         },
         payload: v5::SessionPromptRequestPayload {
+            text_upload: None,
             id: Some(text(id)),
             text: text("event probe"),
             files: None,

@@ -1,147 +1,219 @@
 import { writeSync } from "node:fs"
-import { make } from "../../../../../packages/client/src/v5/index.js"
+import {
+  LedgerClass,
+  PeerRole,
+  operations,
+  ScopeSchema,
+  event_subscribe_RequestSchema,
+  event_subscribe_ResultSchema,
+  session_log_ResultSchema,
+  create,
+  encodeStrict,
+  decodeCompatible,
+  decodeLossless,
+  PublicEventSchema,
+  SessionLogItemSchema,
+} from "../../../shared/src/protocol/v5/index"
+import { Connection } from "../../../shared/src/protocol/v5/connection/index"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../shared/src/protocol/v5/moq"
+import { handoffBinary, receiveBinary } from "../../../shared/src/remote/binary"
+import { decodeRemoteEvent } from "../../../shared/src/remote/client"
+import { prepareRemoteRequest, readWireMessage } from "../../../shared/src/remote/wire"
 
 const SESSION = "ses_interrupt"
-const STALL_MS = 8_000
 const url = process.argv[2]
-if (!url) throw new Error("usage: events-ts-client.ts <http://host:port>")
-
-const failures: string[] = []
-const check = (condition: boolean, message: string) => {
-  if (!condition) failures.push(message)
-}
+if (!url) throw new Error("Missing runtime URL")
 const emit = (value: Record<string, unknown>) => writeSync(1, JSON.stringify(value) + "\n")
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-const until = async (label: string, done: () => boolean, ms = 15_000) => {
-  const deadline = Date.now() + ms
-  while (!done()) {
-    if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
-    await sleep(10)
-  }
+const now = () => performance.now()
+const connection = new Connection({
+  role: PeerRole.LOCAL_CLIENT,
+  peer: PeerRole.SERVER,
+  operations,
+  eventTypes: [PublicEventSchema.typeName, SessionLogItemSchema.typeName],
+  now: now(),
+  budgets: { eventWindowBytes: 64 * 1024 },
+})
+const carrier = MoqCarrier.create({ side: "initiator", maxIncomingFrameBytes: 16 * 1024 * 1024 })
+const socket = new WebSocket(url.replace(/^http/, "ws") + "/moq/v5/local", [MOQ_SUBPROTOCOL])
+socket.binaryType = "arraybuffer"
+const global = create(ScopeSchema, { target: { case: "global", value: {} } })
+const scope = create(ScopeSchema, { target: { case: "session", value: SESSION } })
+const pending = new Map<
+  string,
+  { operation: string; scope: typeof scope; resolve: (value: string) => void; reject: (error: Error) => void }
+>()
+const events = new Map<string, Array<{ id: string; type: string; seq?: number; inputID?: string }>>()
+const ended = new Set<string>()
+const listeners = new Set<() => void>()
+let sourceEpoch = ""
+let ready = false
+let failure: Error | undefined
+const wake = () => {
+  for (const listener of listeners) listener()
 }
-
-type Seen = { id: string; type: string; seq?: number; inputID?: string }
-type Stream = {
-  seen: Seen[]
-  ended: boolean
-  error?: { name: string; status?: string; message: string }
-  close: () => Promise<unknown>
+const wait = (condition: () => boolean, label: string) =>
+  new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      listeners.delete(check)
+      reject(new Error(`Timed out: ${label}`))
+    }, 30_000)
+    const check = () => {
+      if (!failure && !condition()) return
+      clearTimeout(timer)
+      listeners.delete(check)
+      if (failure) reject(failure)
+      else resolve()
+    }
+    listeners.add(check)
+    check()
+  })
+const write = (records: readonly Uint8Array<ArrayBuffer>[]) => {
+  for (const record of records) socket.send(record)
 }
-
-const consume = (source: AsyncIterable<any>): Stream => {
-  const iterator = source[Symbol.asyncIterator]()
-  const stream: Stream = { seen: [], ended: false, close: async () => iterator.return?.() }
-  void (async () => {
-    try {
-      for (;;) {
-        const next = await iterator.next()
-        if (next.done) break
-        const event = next.value
-        stream.seen.push({
-          id: event.id,
-          type: event.type,
-          seq: event.durable?.seq,
-          inputID: event.type === "session.input.admitted" ? event.data?.inputID : undefined,
+const pump = () => handle(handoffBinary(connection, (bytes) => write(carrier.send(bytes)), now()))
+const handle = (decisions: ReturnType<typeof receiveBinary>["decisions"]) => {
+  for (const decision of decisions) {
+    if (decision.type === "ready") {
+      sourceEpoch = decision.sourceEpoch
+      ready = true
+    } else if (decision.type === "closed")
+      failure = new Error(`Connection closed: ${decision.category} ${decision.reason ?? ""}`)
+    else if (decision.type === "streamEnded") ended.add(decision.subscriptionID)
+    else if (decision.type === "events") {
+      const list = events.get(decision.subscriptionID)
+      if (!list) throw new Error("Unknown subscription")
+      for (const record of decision.batch.events) {
+        const payload = record.event!
+        const decoded = decodeRemoteEvent(payload)
+        const value = readWireMessage(
+          payload.typeName === PublicEventSchema.typeName ? PublicEventSchema : SessionLogItemSchema,
+          decoded,
+        ) as { type?: string; data?: { inputID?: string } }
+        list.push({
+          id: record.eventId,
+          type: value.type ?? "",
+          seq: record.durable ? Number(record.durable.sequence) : undefined,
+          inputID: value.data?.inputID,
         })
       }
-    } catch (error: any) {
-      stream.error = { name: error?.name ?? "", status: error?.status, message: String(error?.message ?? error) }
+      if (decision.ordinal !== undefined) handle(connection.consume(LedgerClass.EVENT, decision.ordinal, now()))
+    } else if (decision.type === "settled") {
+      const entry = pending.get(decision.requestID)
+      if (!entry) continue
+      pending.delete(decision.requestID)
+      if (decision.status !== "success" || !decision.payload) {
+        entry.reject(new Error(`Request ${entry.operation}: ${decision.status}`))
+        continue
+      }
+      if (entry.operation === "event.subscribe" || entry.operation === "session.log") {
+        const schema = entry.operation === "event.subscribe" ? event_subscribe_ResultSchema : session_log_ResultSchema
+        const result = decodeCompatible(schema, decision.payload.payload)
+        const id = decodeLossless(result.subscriptionId!)
+        events.set(id, [])
+        handle(connection.acceptSubscription(decision.requestID, id, entry.scope, now()))
+        connection.beginHydration(id)
+        handle(connection.completeHydration(id, sourceEpoch, now()))
+        entry.resolve(id)
+      } else entry.resolve("")
     }
-    stream.ended = true
-  })()
-  return stream
-}
-
-const admitted = (stream: Stream, inputID: string) =>
-  stream.seen.filter((event) => event.inputID === inputID && event.seq !== undefined)
-const ephemerals = (stream: Stream) => stream.seen.filter((event) => event.type === "session.interaction.changed")
-const index = (event: Seen) => Number(event.id.slice(`evt_overflow_${SESSION}_`.length))
-
-const client = make({ endpoint: { url }, budgets: { eventWindowBytes: 64 * 1024 } })
-const prompt = (id: string) =>
-  client.session.prompt({ sessionID: SESSION, id, text: "event probe", delivery: "queue", resume: false } as any)
-
-try {
-  const a = consume(client.event.subscribe())
-  const b = consume(client.event.subscribe())
-  await until("both subscriptions connected", () =>
-    [a, b].every((stream) => stream.seen.some((event) => event.type === "server.connected")),
-  )
-  const epoch = client.transport.connectionEpoch
-  emit({ phase: "subscribed", epoch, state: client.transport.state })
-
-  await prompt("msg_tsgap_1")
-  await until("first durable event on both subscriptions", () =>
-    [a, b].every((stream) => admitted(stream, "msg_tsgap_1").length === 1),
-  )
-  const cursor = admitted(a, "msg_tsgap_1")[0].seq!
-  emit({ phase: "cursor", cursor })
-
-  emit({ phase: "stalling", stallMs: STALL_MS })
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, STALL_MS)
-
-  await until("both subscriptions rejected", () => a.ended && b.ended, 20_000)
-  const afterEpoch = client.transport.connectionEpoch
-  const stateAfterEnd = client.transport.state
-  check(stateAfterEnd === "established", `transport state after overflow was ${stateAfterEnd}`)
-  check(afterEpoch === epoch, `connection epoch changed from ${epoch} to ${afterEpoch}`)
-  const flooded: Record<string, unknown> = {}
-  for (const [name, stream] of [["A", a], ["B", b]] as const) {
-    const indexes = ephemerals(stream).map(index)
-    check(stream.error?.name === "V5ClientError" && stream.error?.status === "resync", `${name} ended with ${JSON.stringify(stream.error)}`)
-    check(indexes.every((value, position) => position === 0 || value === indexes[position - 1] + 1), `${name} ephemeral events out of order`)
-    check(indexes.length > 0 && indexes.length < 14_000, `${name} delivered ${indexes.length} ephemeral events`)
-    check(new Set(stream.seen.map((event) => event.id)).size === stream.seen.length, `${name} delivered a duplicate event`)
-    flooded[name] = { delivered: indexes.length, first: indexes[0], last: indexes.at(-1), error: stream.error }
   }
-  const health = await client.health.get()
-  check(health.healthy === true, "health.get after overflow was not healthy")
-  check(client.transport.connectionEpoch === epoch, "connection epoch changed after health.get")
-  emit({ phase: "ended", state: stateAfterEnd, epoch: afterEpoch, flooded })
-
-  const c = consume(client.event.subscribe())
-  const d = consume(client.session.log({ sessionID: SESSION, after: cursor, follow: true }))
-  await until("resubscribed", () => c.seen.some((event) => event.type === "server.connected"))
-  await until("replay delivers the durable event admitted during the stall", () => admitted(d, "msg_tsgap_2").length >= 1)
-  check(client.transport.connectionEpoch === epoch, "connection epoch changed after resubscribing")
-
-  await prompt("msg_tsgap_3")
-  await until("live durable event on replay and subscription", () => admitted(d, "msg_tsgap_3").length >= 1 && admitted(c, "msg_tsgap_3").length >= 1)
-  await sleep(300)
-  const durable = d.seen.filter((event) => event.seq !== undefined).map((event) => event.seq!)
-  check(durable.every((value) => value > cursor), `replay delivered a sequence at or below the cursor ${cursor}: ${durable}`)
-  check(durable.every((value, position) => position === 0 || value > durable[position - 1]), `replay not strictly increasing: ${durable}`)
-  check(admitted(d, "msg_tsgap_1").length === 0, "replay repeated the event at the cursor")
-  check(admitted(d, "msg_tsgap_2").length === 1, `replay delivered msg_tsgap_2 ${admitted(d, "msg_tsgap_2").length} times`)
-  check(admitted(d, "msg_tsgap_3").length === 1, `replay delivered msg_tsgap_3 ${admitted(d, "msg_tsgap_3").length} times`)
-  check(admitted(c, "msg_tsgap_3").length === 1, `subscription delivered msg_tsgap_3 ${admitted(c, "msg_tsgap_3").length} times`)
-  check(admitted(c, "msg_tsgap_1").length === 0 && admitted(c, "msg_tsgap_2").length === 0, "new subscription replayed history")
-  check(
-    admitted(d, "msg_tsgap_2")[0].seq! > cursor && admitted(d, "msg_tsgap_3")[0].seq! > admitted(d, "msg_tsgap_2")[0].seq!,
-    "durable sequences do not increase across prompts",
+  wake()
+}
+socket.addEventListener("open", () => write(carrier.start()))
+socket.addEventListener("message", (event) => {
+  try {
+    const result = carrier.receive(new Uint8Array(event.data as ArrayBuffer))
+    write(result.send)
+    if (result.failure || result.close) throw new Error(`Carrier failed: ${result.failure ?? result.close?.reason}`)
+    if (result.ready && connection.state === "ready") handle(connection.start(now()))
+    for (const frame of result.frames) handle(receiveBinary(connection, frame, now()).decisions)
+    pump()
+  } catch (error) {
+    failure = error instanceof Error ? error : new Error(String(error))
+    wake()
+  }
+})
+socket.addEventListener("close", () => {
+  failure ??= new Error("Socket closed")
+  wake()
+})
+function call(operation: string, requestScope: typeof scope, payload: Uint8Array, subscriptionScope = requestScope) {
+  const descriptor = operations.find((item) => item.diagnosticName === operation)!
+  const admitted = connection.request(descriptor.operationId, requestScope, payload, payload.byteLength + 512, now())
+  handle(admitted.decisions)
+  if (!admitted.requestID) throw new Error(`Request rejected: ${operation}`)
+  const result = new Promise<string>((resolve, reject) =>
+    pending.set(admitted.requestID!, { operation, scope: subscriptionScope, resolve, reject }),
   )
-  emit({
-    phase: "resumed",
-    replay: d.seen.filter((event) => event.inputID).map((event) => ({ input: event.inputID, seq: event.seq })),
-    subscription: c.seen.filter((event) => event.inputID).map((event) => ({ input: event.inputID, seq: event.seq })),
-  })
-
-  await c.close()
-  await d.close()
-  await until("returned iterators finished", () => c.ended && d.ended)
-  await sleep(300)
-  const ownCancel = (error: any) =>
-    error === undefined || (error.status === "unavailable" && error.message === "Subscription cancelled")
-  check(ownCancel(c.error), `returned subscription errored: ${JSON.stringify(c.error)}`)
-  check(ownCancel(d.error), `returned replay errored: ${JSON.stringify(d.error)}`)
-  check(client.transport.state === "established", `transport state after close was ${client.transport.state}`)
-  check((await client.health.get()).healthy === true, "health.get after close was not healthy")
-  check(client.transport.connectionEpoch === epoch, "connection epoch changed after close")
-  emit({ phase: "done", ok: failures.length === 0, failures, epoch: client.transport.connectionEpoch, state: client.transport.state })
-} catch (error: any) {
-  failures.push(String(error?.stack ?? error))
-  emit({ phase: "done", ok: false, failures })
+  pump()
+  return result
+}
+function subscribe() {
+  const payload = encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope }))
+  return call("event.subscribe", global, payload, scope)
+}
+function request(operation: string, input: Record<string, unknown>) {
+  const prepared = prepareRemoteRequest(operation, { sessionID: SESSION, input })
+  return call(operation, prepared.scope, prepared.payload)
+}
+const seen = (id: string, input: string) =>
+  (events.get(id) ?? []).filter((event) => event.inputID === input && event.seq !== undefined)
+try {
+  await wait(() => ready, "connection")
+  const a = await subscribe()
+  const b = await subscribe()
+  const epoch = connection.connectionEpoch
+  emit({ phase: "subscribed", epoch, state: connection.state })
+  await request("session.prompt", { id: "msg_tsgap_1", text: "event probe", delivery: "queue", resume: false })
+  await wait(() => seen(a, "msg_tsgap_1").length === 1 && seen(b, "msg_tsgap_1").length === 1, "first durable event")
+  const cursor = seen(a, "msg_tsgap_1")[0]!.seq!
+  emit({ phase: "cursor", cursor })
+  emit({ phase: "stalling" })
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8_000)
+  await wait(() => ended.has(a) && ended.has(b), "overflow")
+  if (connection.state !== "established" || connection.connectionEpoch !== epoch)
+    throw new Error("Overflow closed the connection")
+  for (const id of [a, b]) {
+    const received = events.get(id)!
+    const indexes = received
+      .filter((event) => event.type === "session.interaction.changed")
+      .map((event) => Number(event.id.slice(`evt_overflow_${SESSION}_`.length)))
+    if (
+      indexes.length === 0 ||
+      indexes.length >= 14_000 ||
+      indexes.some(
+        (value, position) => !Number.isInteger(value) || (position > 0 && value !== indexes[position - 1]! + 1),
+      ) ||
+      new Set(received.map((event) => event.id)).size !== received.length
+    )
+      throw new Error(`Invalid overflow delivery for ${id}`)
+  }
+  emit({ phase: "ended", state: connection.state })
+  const c = await subscribe()
+  const d = await request("session.log", { after: cursor, follow: true })
+  await wait(() => seen(d, "msg_tsgap_2").length === 1, "durable replay")
+  await request("session.prompt", { id: "msg_tsgap_3", text: "event probe", delivery: "queue", resume: false })
+  await wait(() => seen(c, "msg_tsgap_3").length === 1 && seen(d, "msg_tsgap_3").length === 1, "live continuation")
+  const durable = events
+    .get(d)!
+    .filter((event) => event.seq !== undefined && event.type !== "log.synced")
+    .map((event) => event.seq!)
+  if (
+    durable.some((seq, i) => seq <= cursor || (i > 0 && seq <= durable[i - 1]!)) ||
+    seen(d, "msg_tsgap_1").length !== 0 ||
+    seen(d, "msg_tsgap_2").length !== 1 ||
+    seen(d, "msg_tsgap_3").length !== 1 ||
+    seen(c, "msg_tsgap_1").length ||
+    seen(c, "msg_tsgap_2").length ||
+    connection.connectionEpoch !== epoch
+  )
+    throw new Error(
+      `Invalid replay sequence: ${JSON.stringify({ cursor, durable, replay: events.get(d), live: events.get(c) })}`,
+    )
+  emit({ phase: "resumed" })
+  emit({ phase: "done", ok: true, state: connection.state })
+} catch (error) {
+  emit({ phase: "done", ok: false, error: String(error instanceof Error ? error.stack : error) })
 } finally {
-  client.transport.close()
-  process.exit(0)
+  socket.close()
 }

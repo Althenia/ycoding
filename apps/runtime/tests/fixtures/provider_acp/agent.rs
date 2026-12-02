@@ -2,18 +2,27 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 use ycoding_core::ycoding_schema::{JsonValue, parse_json, stringify_json};
 
 #[test]
 #[ignore = "spawned by the provider ACP acceptance test"]
 fn provider_acp_fixture() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(location) = info.location() {
+            let _ = std::fs::write(
+                std::env::temp_dir().join("fixture.failure"),
+                location.line().to_string(),
+            );
+        }
+    }));
     let claude = std::env::var("CLAUDE_AGENT_ACP_PROTOCOL").as_deref() == Ok("v1");
     let mut out = File::options().write(true).open("/dev/fd/3").unwrap();
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     let mut server = None;
+    let mut relay: Option<Child> = None;
     let mut model = if claude {
         "claude-haiku-5-5"
     } else {
@@ -37,12 +46,25 @@ fn provider_acp_fixture() {
             }
             "session/new" => {
                 explicit_mode = false;
-                assert!(std::path::Path::new(string(field(params, "cwd"))).is_dir());
+                assert!(
+                    std::path::Path::new(string(field(params, "cwd"))).is_dir(),
+                    "ACP session/new: invalid working directory"
+                );
                 let servers = list(field(params, "mcpServers"));
-                assert!(servers.len() <= 1);
+                assert!(servers.len() <= 1, "ACP session/new: unexpected MCP relays");
                 server = servers.first().cloned();
                 if server.is_some() {
-                    assert!(stringify_json(params).contains("ACP_SCOPE_FIXTURE"));
+                    let instructions = if claude {
+                        stringify_json(field(params, "systemPrompt"))
+                    } else {
+                        let meta = field(params, "_meta");
+                        let provider = field(meta, "antigravity");
+                        string(field(field(provider, "systemPrompt"), "append")).to_owned()
+                    };
+                    assert!(
+                        instructions.contains("ACP_SCOPE_FIXTURE"),
+                        "ACP session/new: missing synthetic instructions"
+                    );
                 }
                 if claude {
                     format!(r#"{{"sessionId":"fixture-session","configOptions":{}}}"#, config(&model, effort, &thought, true))
@@ -90,31 +112,57 @@ fn provider_acp_fixture() {
             }
             "session/prompt" => {
                 assert_eq!(string(field(params, "sessionId")), "fixture-session");
+                if !claude {
+                    let mut prompts = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(std::env::temp_dir().join("antigravity-prompts"))
+                        .unwrap();
+                    writeln!(prompts, "{}", stringify_json(params)).unwrap();
+                }
+                let prompt = list(field(params, "prompt"));
                 let has = |text: &str| {
-                    list(field(params, "prompt")).iter().any(|part| {
+                    prompt.iter().any(|part| {
                         optional(part, "text").is_some_and(|value| string(value).contains(text))
                     })
                 };
-                if has("interrupt fixture turn") {
+                let [part] = prompt else { panic!("expected one ACP text block") };
+                let submitted = string(field(part, "text"));
+                let current = submitted.split_once("\n\nCurrent user request:\n").map_or(submitted, |(_, current)| current);
+                if !claude && current == "interrupt fixture turn" {
                     chunk(&mut out, "waiting");
                     continue;
                 }
                 let server = server.as_ref().expect("no negotiated MCP relay");
-                if claude {
-                    assert!(has("run Claude fixture tools") && has("dispatching"));
-                    exercise_mcp(server, &mut out, &mut lines, true);
+                if claude && matches!(prompt, [part] if string(field(part, "text")) == ".") {
+                    assert_eq!(model, "claude-haiku-5-5");
+                    assert_eq!(thought, "low");
+                    assert!(explicit_mode);
+                    sdk_init(&mut out);
+                    sdk(&mut out, r#"{"type":"assistant","error":"invalid_request","is_api_error_message":true,"api_error_status":400,"api_error_type":"invalid_request_error","message":{"content":[{"type":"text","text":"API Error: 400 unrecognized_field: synthetic-upstream-marker"}]}}"#);
+                } else if claude {
+                    assert!(has("Current user request:") && has("run Claude fixture tools"));
+                    assert!(has("dispatching"));
+                    relay = Some(exercise_mcp(server, &mut out, &mut lines, true));
+                } else if current.ends_with("fresh fixture steer") {
+                    chunk(&mut out, "fresh answer");
                 } else {
                     assert!(has("run fixture tools"));
                     chunk(&mut out, "dispatching ");
                     gate("turn-gate");
-                    exercise_mcp(server, &mut out, &mut lines, false);
+                    relay = Some(exercise_mcp(server, &mut out, &mut lines, false));
                     gate("finish-gate");
                     chunk(&mut out, "complete");
                 }
                 r#"{"stopReason":"end_turn"}"#.into()
             }
             "session/cancel" => continue,
-            "session/close" => "{}".into(),
+            "session/close" => {
+                if let Some(mut relay) = relay.take() {
+                    assert!(relay.wait().unwrap().success());
+                }
+                "{}".into()
+            }
             _ => panic!("unsupported ACP fixture request"),
         };
         let id = stringify_json(field(&input, "id"));
@@ -122,6 +170,9 @@ fn provider_acp_fixture() {
             &mut out,
             &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{reply}}}"#),
         );
+    }
+    if let Some(mut relay) = relay {
+        assert!(relay.wait().unwrap().success());
     }
 }
 
@@ -225,6 +276,13 @@ fn sdk(out: &mut impl Write, message: &str) {
     );
 }
 
+fn sdk_init(out: &mut impl Write) {
+    sdk(
+        out,
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-5-5","claude_code_version":"2.1.334","apiKeySource":"none","permissionMode":"default","tools":[]}"#,
+    );
+}
+
 fn sdk_event(out: &mut impl Write, event: &str) {
     sdk(
         out,
@@ -303,7 +361,7 @@ fn exercise_mcp(
     out: &mut impl Write,
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
     claude: bool,
-) {
+) -> Child {
     assert_eq!(string(field(server, "name")), "ycoding");
     let mut relay = Command::new(string(field(server, "command")))
         .args(list(field(server, "args")).iter().map(string))
@@ -370,10 +428,7 @@ fn exercise_mcp(
     let listed = names.keys().copied().collect::<Vec<_>>().join("\n");
     if claude {
         assert_eq!(std::fs::read_to_string(inventory).unwrap(), listed);
-        sdk(
-            out,
-            r#"{"type":"system","subtype":"init","model":"claude-haiku-5-5","claude_code_version":"2.1.334","apiKeySource":"none","permissionMode":"default","tools":[]}"#,
-        );
+        sdk_init(out);
         start_message(out, "msg_before");
         sdk_text(out, "routing ");
         gate("claude-gate");
@@ -418,8 +473,7 @@ fn exercise_mcp(
             assert_eq!(request(&mut input, 5, "tools/call", &parameters), result);
         }
     }
-    drop(input);
-    assert!(relay.wait().unwrap().success());
+    relay.stdin = Some(input);
     if claude {
         gate("claude-finish");
         start_message(out, "msg_final");
@@ -430,6 +484,7 @@ fn exercise_mcp(
             r#"{"type":"result","subtype":"success","is_error":false}"#,
         );
     }
+    relay
 }
 
 fn chunk(output: &mut impl Write, text: &str) {

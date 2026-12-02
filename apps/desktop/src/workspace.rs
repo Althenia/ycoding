@@ -266,6 +266,7 @@ pub struct DraftProgress {
     revert_attempted: bool,
     revert_committed: bool,
     image_uploads: Vec<(std::time::Instant, Value)>,
+    text_upload: Option<(std::time::Instant, String)>,
     image_admitted: Option<Value>,
     slash_action: Option<crate::slash::SlashAction>,
 }
@@ -1062,12 +1063,12 @@ impl Workspace {
         .map(drop)
     }
 
-    async fn upload_image(
+    pub(crate) async fn upload_bytes(
         &self,
         lease: &Lease,
         session: &str,
-        image: &crate::ui::DraftImage,
-    ) -> Result<Value, WorkspaceError> {
+        data: &[u8],
+    ) -> Result<String, WorkspaceError> {
         const CHUNK_BYTES: usize = 21_000;
         let id = crate::application::new_id("")?;
         let expected_uri = format!("ycoding-upload://{id}");
@@ -1079,10 +1080,10 @@ impl Workspace {
                     .collect(),
             )
         };
-        for (index, bytes) in image.png.chunks(CHUNK_BYTES).enumerate() {
+        for (index, bytes) in data.chunks(CHUNK_BYTES).enumerate() {
             let offset = index * CHUNK_BYTES;
             let end = offset + bytes.len();
-            let last = end == image.png.len();
+            let last = end == data.len();
             let payload = object(vec![
                 ("uploadID", Domain::Text(id.encode_utf16().collect())),
                 ("index", Domain::Number(index as f64)),
@@ -1101,9 +1102,9 @@ impl Workspace {
                 ),
             )
             .await
-            .map_err(|_| WorkspaceError::NotSent("Image upload timed out."))?
+            .map_err(|_| WorkspaceError::NotSent("Upload timed out."))?
             .map_err(|_| {
-                WorkspaceError::NotSent("Image upload failed. Retry send to upload it again.")
+                WorkspaceError::NotSent("Upload failed. Retry send to upload it again.")
             })?;
             if if last {
                 result["uri"].as_str() != Some(expected_uri.as_str())
@@ -1111,11 +1112,11 @@ impl Workspace {
                 result["received"].as_u64() != Some(end as u64)
             } {
                 return Err(WorkspaceError::NotSent(
-                    "Image upload acknowledgement did not match.",
+                    "Upload acknowledgement did not match.",
                 ));
             }
         }
-        Ok(json!({"uri":expected_uri,"name":image_marker_name(&image.marker)}))
+        Ok(expected_uri)
     }
 
     async fn wake_image_draft(
@@ -1125,6 +1126,12 @@ impl Workspace {
         admitted: &Value,
     ) -> Result<AtRevision<String>, WorkspaceError> {
         let mut payload = admitted["data"].clone();
+        if payload["text"]
+            .as_str()
+            .is_some_and(|text| text.len() > 32_000)
+        {
+            payload["text"] = json!("");
+        }
         let files = admitted["data"]["files"]
             .as_array()
             .ok_or(not_confirmed(INVALID_DATA))?;
@@ -1200,6 +1207,11 @@ impl Workspace {
                 .as_ref()
                 .map_or(&[][..], |desktop| &desktop.pastes[..]),
         );
+        if expanded.text.len() > 20 * 1024 * 1024 {
+            return Err(WorkspaceError::NotSent(
+                "Prompt text must be 20 MiB or smaller.",
+            ));
+        }
         for entry in files.iter_mut().chain(&mut agents) {
             expanded.shift_mention(&mut entry["mention"]);
         }
@@ -1360,6 +1372,23 @@ impl Workspace {
             payload["delivery"] = json!("steer");
         }
         let mut reused_upload = false;
+        if operation == "session.prompt" && expanded.text.len() > 32_000 {
+            let uri = match &progress.text_upload {
+                Some((started, uri)) if started.elapsed() < std::time::Duration::from_secs(600) => {
+                    reused_upload = true;
+                    uri.clone()
+                }
+                _ => {
+                    let uri = self
+                        .upload_bytes(&lease, &draft.session_id, expanded.text.as_bytes())
+                        .await?;
+                    progress.text_upload = Some((std::time::Instant::now(), uri.clone()));
+                    uri
+                }
+            };
+            payload["text"] = json!("");
+            payload["textUpload"] = json!(uri);
+        }
         for (index, image) in images.iter().enumerate() {
             let mut file = match progress.image_uploads.get(index) {
                 Some((started, value))
@@ -1369,7 +1398,10 @@ impl Workspace {
                     value.clone()
                 }
                 _ => {
-                    let value = self.upload_image(&lease, &draft.session_id, image).await?;
+                    let uri = self
+                        .upload_bytes(&lease, &draft.session_id, &image.png)
+                        .await?;
+                    let value = json!({"uri":uri,"name":image_marker_name(&image.marker)});
                     let entry = (std::time::Instant::now(), value.clone());
                     if index == progress.image_uploads.len() {
                         progress.image_uploads.push(entry);
@@ -1482,6 +1514,7 @@ impl Workspace {
         if reused_upload && result.is_err() {
             // A lost connection can invalidate staging before its time limit.
             progress.image_uploads.clear();
+            progress.text_upload = None;
         }
         let result = result?;
         let data = field(&result, "data").map_err(not_confirmed)?;
@@ -2640,6 +2673,7 @@ mod image_tests {
     struct ImageClient {
         uploaded: Mutex<Vec<Vec<u8>>>,
         prompts: AtomicUsize,
+        large: bool,
     }
 
     impl Client for ImageClient {
@@ -2696,6 +2730,22 @@ mod image_tests {
                             })
                             .unwrap();
                         let payload = &value["payload"];
+                        if self.large {
+                            self.uploaded.lock().unwrap().push(bytes.clone());
+                            return Ok(v5::Result {
+                                request_id: request.request_id,
+                                operation_id: operation.operation_id,
+                                settlement: operation.settlement,
+                                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: operation.result_type.clone(),
+                                    payload: domain_json::encode(&operation.result_type, &to_domain(if payload["last"] == true {
+                                        json!({"uri":format!("ycoding-upload://{}", payload["uploadID"].as_str().unwrap())})
+                                    } else {
+                                        json!({"received":payload["offset"].as_u64().unwrap() + bytes.len() as u64})
+                                    }), 1024 * 1024).unwrap(),
+                                })),
+                            });
+                        }
                         assert_eq!(payload["index"], 0);
                         assert_eq!(payload["offset"], 0);
                         assert_eq!(payload["last"], true);
@@ -2709,6 +2759,20 @@ mod image_tests {
                     }}),
                     "session.prompt" => {
                         let payload = &value["payload"];
+                        if self.large {
+                            assert_eq!(payload["text"], "");
+                            assert!(
+                                payload["textUpload"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("ycoding-upload://")
+                            );
+                            assert_eq!(self.uploaded.lock().unwrap().concat(), vec![b'x'; 70_000]);
+                            self.prompts.fetch_add(1, Ordering::Relaxed);
+                            return Ok(v5::Result { request_id: request.request_id, operation_id: operation.operation_id, settlement: operation.settlement,
+                                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload { type_name: operation.result_type.clone(), payload: domain_json::encode(&operation.result_type,
+                                    &to_domain(json!({"data":{"id":payload["id"],"sessionID":SESSION,"admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer","data":{"text":"x".repeat(70_000)}}})), 1024 * 1024).unwrap() })) });
+                        }
                         let file = &payload["files"][0];
                         assert_eq!(payload["id"], MESSAGE);
                         assert_eq!(payload["text"], TEXT);
@@ -2764,6 +2828,58 @@ mod image_tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn large_prompt_text_is_staged_before_admission() {
+        let client = Arc::new(ImageClient {
+            large: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: "x".repeat(70_000),
+            picks: vec![],
+        };
+        workspace.send(&draft).await.unwrap();
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn large_side_chat_text_is_staged_before_admission() {
+        let client = Arc::new(ImageClient {
+            large: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let lease = workspace.lease(Some(1), true).unwrap();
+        workspace
+            .tool_prompt(&lease, SESSION, &"x".repeat(70_000), None)
+            .await
+            .unwrap();
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_side_chat_text_is_rejected_without_upload() {
+        let client = Arc::new(ImageClient::default());
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let lease = workspace.lease(Some(1), true).unwrap();
+        assert!(
+            workspace
+                .tool_prompt(&lease, SESSION, &"x".repeat(20 * 1024 * 1024 + 1), None)
+                .await
+                .is_err()
+        );
+        assert!(client.uploaded.lock().unwrap().is_empty());
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

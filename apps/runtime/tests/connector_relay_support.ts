@@ -29,27 +29,28 @@ import {
   FrameSchema,
   toBinary,
   clearField,
-} from "../../../../packages/protocol/src/v5"
-import type { Frame } from "../../../../packages/protocol/src/v5"
-import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../packages/protocol/src/v5/moq"
-import { TestPeer } from "../../../../packages/remote/test/peer"
+} from "../../../apps/shared/src/protocol/v5"
+import type { Frame } from "../../../apps/shared/src/protocol/v5"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../apps/shared/src/protocol/v5/moq"
+import { MoqPeer } from "../../../infra/cloudflare/test/integration/moq-peer"
 import {
   deviceSignaturePayload,
   httpBulkQuery,
   readHttpBulk,
   RelayLimits,
   WireLimit,
-} from "../../../../packages/remote/src/index"
-import { sha256Hex, randomToken, base64UrlEncode } from "../../../../infra/cloudflare/src/auth/crypto"
-import { generateVapidKeys } from "../../../../infra/cloudflare/script/vapid-keys"
-import { deriveWebPushKeys } from "../../../../infra/cloudflare/src/push/crypto"
+  remotePayloadCodecs,
+} from "../../../apps/shared/src/remote/index"
+import { sha256Hex, randomToken, base64UrlEncode } from "../../../infra/cloudflare/src/auth/crypto"
+import { generateVapidKeys } from "../../../infra/cloudflare/script/vapid-keys"
+import { deriveWebPushKeys } from "../../../infra/cloudflare/src/push/crypto"
 
-const root = path.resolve(import.meta.dir, "../../../..")
+const root = path.resolve(import.meta.dir, "../../..")
 const scratch = process.argv[2]!
 const configPath = path.join(scratch, "wrangler.json")
 const persist = path.join(scratch, "worker-state")
 const wranglerBin = path.join(root, "node_modules/.bin/wrangler")
-const peers: TestPeer[] = []
+const peers: MoqPeer[] = []
 const NativeSocket = WebSocket as typeof WebSocket & { new (url: string, options: WebSocketOptions): WebSocket }
 let worker: Bun.Subprocess<"ignore", "pipe", "inherit"> | undefined
 let workerOutput: Promise<string> | undefined
@@ -137,13 +138,29 @@ async function run(args: string[]) {
   if (code !== 0) throw new Error(`Wrangler failed (${code})\n${stdout}\n${stderr}`)
 }
 const session = create(ScopeSchema, { target: { case: "session", value: "ses_real_connector" } })
-async function subscribe(client: TestPeer, sourceEpoch: string, scope = session) {
-  const id = client.request(
+function peerRequest(peer: MoqPeer, operation: string, scope: typeof session, payload: Uint8Array) {
+  const codec = remotePayloadCodecs.get(operation)
+  if (!codec) throw new Error(`Unknown operation ${operation}`)
+  const admitted = peer.connection.request(codec.operation.operationId, scope, payload, payload.byteLength + 512, performance.now())
+  if (!admitted.requestID) throw new Error(`Request rejected: ${operation}`)
+  peer.queue.push(...admitted.decisions.map((decision) => ({ decision })))
+  peer.flush()
+  return admitted.requestID
+}
+async function peerSettled(peer: MoqPeer, requestID: string) {
+  await peer.wait(() => peer.queue.some(({ decision }) => decision.type === "settled" && decision.requestID === requestID))
+  const index = peer.queue.findIndex(({ decision }) => decision.type === "settled" && decision.requestID === requestID)
+  const decision = peer.queue.splice(index, 1)[0]!.decision
+  if (decision.type !== "settled") throw new Error("Expected settlement")
+  return decision
+}
+async function subscribe(client: MoqPeer, sourceEpoch: string, scope = session) {
+  const id = peerRequest(client,
     "event.subscribe",
     scope,
     encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope })),
   )
-  const settled = await client.next("settled", id)
+  const settled = await peerSettled(client, id)
   if (settled.status === "unknown") console.error("Subscriber closed", await client.closed)
   expect(
     settled.status === "success",
@@ -157,7 +174,7 @@ async function subscribe(client: TestPeer, sourceEpoch: string, scope = session)
   )
   return accepted
 }
-async function events(client: TestPeer, count: number, sourceEpoch: string, subscriptionID: string) {
+async function events(client: MoqPeer, count: number, sourceEpoch: string, subscriptionID: string) {
   const values = []
   while (values.length < count) {
     const entry = await client.next("events")
@@ -172,8 +189,8 @@ async function events(client: TestPeer, count: number, sourceEpoch: string, subs
   expect(values.length === count, "Unexpected extra events")
   return values
 }
-async function release(client: TestPeer, subscriptionID: string) {
-  const id = client.request(
+async function release(client: MoqPeer, subscriptionID: string) {
+  const id = peerRequest(client,
     "event.unsubscribe",
     session,
     encodeStrict(
@@ -181,7 +198,7 @@ async function release(client: TestPeer, subscriptionID: string) {
       create(event_unsubscribe_RequestSchema, { subscriptionId: subscriptionID }),
     ),
   )
-  expect((await client.next("settled", id)).status === "success", "Relay release failed")
+  expect((await peerSettled(client, id)).status === "success", "Relay release failed")
   client.connection.releaseSubscription(subscriptionID, performance.now())
 }
 async function relayBoundaryMatrix() {
@@ -269,7 +286,7 @@ async function relayBoundaryMatrix() {
       },
     ]
     for (const item of invalidHello) {
-      const peer = new TestPeer(url, headers, role, undefined, item.change)
+      const peer = new MoqPeer(url, headers, role, undefined, item.change)
       try {
         const closed = await peer.closed
         expect(closed.code === 1008, `${role} ${item.name}: ${JSON.stringify(closed)}`)
@@ -283,7 +300,7 @@ async function relayBoundaryMatrix() {
         peer.stop()
       }
     }
-    const skew = new TestPeer(url, headers, role, undefined, (frame) => {
+    const skew = new MoqPeer(url, headers, role, undefined, (frame) => {
       if (frame.body.case !== "hello") throw new Error("Expected Hello")
       frame.body.value.contractDigest[0]! ^= 1
       return frame
@@ -297,14 +314,14 @@ async function relayBoundaryMatrix() {
     for (const fixture of fixtures.filter((entry) => !["hello", "ready"].includes(entry.name))) {
       classes.add(fixture.frame.body.case!)
       for (const epoch of [undefined, "stale-epoch"]) {
-        const peer = new TestPeer(url, headers, role)
+        const peer = new MoqPeer(url, headers, role)
         try {
           await peer.ready
           const before = peer.raw.length
           const invalid = create(FrameSchema, fixture.frame)
           if (epoch === undefined) clearField(invalid, FrameSchema.field.connectionEpoch)
           if (epoch !== undefined) invalid.connectionEpoch = epoch
-          peer.transmit(peer.carrier!.send(toBinary(FrameSchema, invalid)))
+          for (const data of peer.carrier.send(toBinary(FrameSchema, invalid))) peer.socket.send(data)
           const closed = await peer.closed
           expect(closed.code === 1002, `${role} ${fixture.name} ${epoch}: ${JSON.stringify(closed)}`)
           expect(
@@ -323,12 +340,12 @@ async function relayBoundaryMatrix() {
       }
     }
     expect(classes.size === 8, `Missing established envelope class for role ${role}: ${[...classes].join(",")}`)
-    const peer = new TestPeer(url, headers, role)
+    const peer = new MoqPeer(url, headers, role)
     try {
       await peer.ready
       const size = (role === PeerRole.AGENT ? WireLimit.SERVER_FRAME_BYTES : WireLimit.CLIENT_FRAME_BYTES) + 1
       expect(size < RelayLimits.nativeReceiveBytes, "Application-overlimit case must remain below native receipt cap")
-      peer.transmit(peer.carrier!.send(new Uint8Array(size)))
+      for (const data of peer.carrier.send(new Uint8Array(size))) peer.socket.send(data)
       const closed = await peer.closed
       expect(
         closed.code === 1002 && closed.reason === "LIMIT",
@@ -395,7 +412,7 @@ async function relayBoundaryMatrix() {
   const clientURL = `${origin.replace("http", "ws")}/moq/v5/client?device=${device.deviceID}`
   const agentHeaders = { authorization: `Bearer ${credential.accessToken}` }
   const clientHeaders = { cookie: `yc_session=${cookie}`, origin }
-  const predecessor = new TestPeer(agentURL, agentHeaders, PeerRole.AGENT)
+  const predecessor = new MoqPeer(agentURL, agentHeaders, PeerRole.AGENT)
   const replacementPeers = [predecessor]
   const request = encodeStrict(
     session_todo_list_RequestSchema,
@@ -404,12 +421,12 @@ async function relayBoundaryMatrix() {
   const scope = create(ScopeSchema, { target: { case: "session", value: "ses_boundary" } })
   try {
     await predecessor.ready
-    const oldClient = new TestPeer(clientURL, clientHeaders, PeerRole.REMOTE_CLIENT)
+    const oldClient = new MoqPeer(clientURL, clientHeaders, PeerRole.REMOTE_CLIENT)
     replacementPeers.push(oldClient)
     await oldClient.ready
-    const pending = oldClient.request("session.todo.list", scope, request)
+    const pending = peerRequest(oldClient, "session.todo.list", scope, request)
     const oldDispatch = await predecessor.next("dispatch")
-    const conflicting = new TestPeer(agentURL, agentHeaders, PeerRole.AGENT)
+    const conflicting = new MoqPeer(agentURL, agentHeaders, PeerRole.AGENT)
     replacementPeers.push(conflicting)
     expect((await conflicting.closed).code === 4409, "Concurrent live agent was not rejected")
     expect(
@@ -420,19 +437,19 @@ async function relayBoundaryMatrix() {
     await predecessor.closed
     expect((await oldClient.closed).code === 1012, "Agent disconnection did not fence old browser work")
     expect(
-      (await oldClient.next("settled", pending)).status === "unknown",
+      (await peerSettled(oldClient, pending)).status === "unknown",
       "Sent predecessor read was not classified unknown",
     )
-    const successor = new TestPeer(agentURL, agentHeaders, PeerRole.AGENT)
+    const successor = new MoqPeer(agentURL, agentHeaders, PeerRole.AGENT)
     replacementPeers.push(successor)
     await successor.ready
     const clients = [
-      new TestPeer(clientURL, clientHeaders, PeerRole.REMOTE_CLIENT),
-      new TestPeer(clientURL, clientHeaders, PeerRole.REMOTE_CLIENT),
+      new MoqPeer(clientURL, clientHeaders, PeerRole.REMOTE_CLIENT),
+      new MoqPeer(clientURL, clientHeaders, PeerRole.REMOTE_CLIENT),
     ]
     replacementPeers.push(...clients)
     await Promise.all(clients.map((peer) => peer.ready))
-    const ids = clients.map((peer) => peer.request("session.todo.list", scope, request))
+    const ids = clients.map((peer) => peerRequest(peer, "session.todo.list", scope, request))
     expect(
       ids[0] === pending && ids[1] === pending,
       "Fixture did not collide request identities across epochs and peers",
@@ -447,7 +464,7 @@ async function relayBoundaryMatrix() {
         dispatch,
         encodeStrict(session_todo_list_ResultSchema, create(session_todo_list_ResultSchema, { data: { items: [] } })),
       )
-    const results = await Promise.all(clients.map((peer, index) => peer.next("settled", ids[index]!)))
+    const results = await Promise.all(clients.map((peer, index) => peerSettled(peer, ids[index]!)))
     expect(
       results.every((result) => result.status === "success"),
       "Successor result correlation failed after reconnect",
@@ -564,7 +581,7 @@ try {
   }
   for (let index = 0; index < 2; index++)
     peers.push(
-      new TestPeer(
+      new MoqPeer(
         `${origin.replace("http", "ws")}/moq/v5/client?device=${owner.deviceID}`,
         { cookie: `yc_session=${cookie}`, origin },
         PeerRole.REMOTE_CLIENT,
@@ -582,7 +599,7 @@ try {
     (await subscribe(peers[1]!, owner.sourceEpoch)) === accepted,
     "Subscriptions do not share the backend observer identity",
   )
-  const logID = peers[0]!.request(
+  const logID = peerRequest(peers[0]!,
     "session.log",
     session,
     encodeStrict(
@@ -593,7 +610,7 @@ try {
       }),
     ),
   )
-  const logResult = await peers[0]!.next("settled", logID)
+  const logResult = await peerSettled(peers[0]!, logID)
   expect(logResult.status === "success", "Native watermark log was rejected by the real relay")
   const logSubscription = decodeLossless(
     decodeStrict(session_log_ResultSchema, logResult.payload!.payload).subscriptionId!,
@@ -620,7 +637,7 @@ try {
     if (synchronized) break
   }
   for (let read = 0; read < 2; read++) {
-    const id = peers[0]!.request(
+    const id = peerRequest(peers[0]!,
       "session.capturedChanges.list",
       session,
       encodeStrict(
@@ -628,7 +645,7 @@ try {
         create(session_capturedChanges_list_RequestSchema, { payload: {} }),
       ),
     )
-    const result = await peers[0]!.next("settled", id)
+    const result = await peerSettled(peers[0]!, id)
     expect(result.status === "success", "Native captured read failed through the real relay")
     const captured = decodeStrict(session_capturedChanges_list_ResultSchema, result.payload!.payload)
     expect(
@@ -671,7 +688,7 @@ try {
   )
   expect(!peers[0]!.queue.some((item) => item.decision.type === "events"), "Released subscriber received new events")
   await release(peers[1]!, accepted)
-  const fence = peers[1]!.request(
+  const fence = peerRequest(peers[1]!,
     "session.todo.list",
     session,
     encodeStrict(
@@ -679,7 +696,7 @@ try {
       create(session_todo_list_RequestSchema, { params: { sessionID: encodeLossless("ses_real_connector") } }),
     ),
   )
-  expect((await peers[1]!.next("settled", fence)).status === "success", "Release fence failed")
+  expect((await peerSettled(peers[1]!, fence)).status === "success", "Release fence failed")
   console.log(JSON.stringify({ phase: "released-all" }))
   await command()
   const pushKeys = {
@@ -696,12 +713,12 @@ try {
     }),
   })
   expect(registration.status === 200, "Push subscription was not registered")
-  const noticeID = peers[1]!.request(
+  const noticeID = peerRequest(peers[1]!,
     "notice.subscribe",
     create(ScopeSchema, { target: { case: "machine", value: {} } }),
     encodeStrict(EmptySchema, create(EmptySchema)),
   )
-  expect((await peers[1]!.next("settled", noticeID)).status === "success", "Notice subscription failed")
+  expect((await peerSettled(peers[1]!, noticeID)).status === "success", "Notice subscription failed")
   const noticed = (category: number) =>
     peers[1]!.raw.some(
       (frame) =>
@@ -756,7 +773,7 @@ try {
     "Oversize blocked an unrelated Session",
   )
   peers[0]!.connection.beginHydration(affected)
-  const snapshotID = peers[0]!.request(
+  const snapshotID = peerRequest(peers[0]!,
     "session.snapshot",
     session,
     encodeStrict(
@@ -767,7 +784,7 @@ try {
       }),
     ),
   )
-  const settled = await peers[0]!.next("settled", snapshotID)
+  const settled = await peerSettled(peers[0]!, snapshotID)
   expect(settled.status === "success", `Oversize canonical snapshot failed: ${settled.status}`)
   const snapshot = decodeStrict(session_snapshot_ResultSchema, settled.payload!.payload).data!
   const message = snapshot.messages!.items.find(
@@ -789,7 +806,7 @@ try {
     "Canonical recovery did not use typed bulk",
   )
   expect(decodeLossless(snapshot.sourceEpoch!) === owner.sourceEpoch, "Canonical snapshot changed backend epoch")
-  const httpRequest = peers[0]!.request(
+  const httpRequest = peerRequest(peers[0]!,
     "session.message",
     session,
     encodeStrict(
@@ -814,7 +831,7 @@ try {
     },
   })
   expect(consumed.bytes === declaration.start.byteCount, "Typed HTTP message body was truncated")
-  expect((await peers[0]!.next("settled", httpRequest)).status === "success", "Typed HTTP message did not settle")
+  expect((await peerSettled(peers[0]!, httpRequest)).status === "success", "Typed HTTP message did not settle")
   await peers[0]!.wait(() =>
     peers[0]!.queue.some(
       (item) => item.decision.type === "bulkComplete" && item.decision.transferID === declaration.start.transferId,

@@ -67,6 +67,7 @@ struct Native {
     bridge: Option<provider_mcp::Bridge>,
     tools: BTreeMap<String, String>,
     version: String,
+    initialized: bool,
     turn: Option<Turn>,
 }
 
@@ -381,7 +382,6 @@ impl AgentAttempt {
         let mut cancelled = slot.cancelled.subscribe();
         let interrupted = || AiError::output("Claude Code session was interrupted");
         let credential_error = || AiError::invalid("Selected Claude Code profile changed");
-        let cli_error = |error: Error| AiError::output(error.to_string());
         let incompatible = || {
             AiError::invalid(
                 "Claude Code transcript or session capability changed; start a fresh session",
@@ -455,7 +455,12 @@ impl AgentAttempt {
         let mut native = if let Some(native) = current {
             native
         } else {
-            let prompt = initial_prompt(&history).ok_or_else(incompatible)?;
+            let prompt = crate::resources::acp::current_user_prompt(
+                &history,
+                &input.current_user_inputs,
+                |message| message["text"].as_str().map(str::to_owned),
+            )
+            .ok_or_else(incompatible)?;
             let mut native = tokio::select! {
                 _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
                 result = self.open(&binding, &envelope) => result?,
@@ -593,12 +598,13 @@ impl AgentAttempt {
                 launch,
             )
             .await
-            .map_err(|error| AiError::output(error.to_string()))?;
+            .map_err(cli_error)?;
         Ok(Native {
             session,
             bridge,
             tools,
             version: binding.version.clone(),
+            initialized: false,
             turn: None,
         })
     }
@@ -606,10 +612,18 @@ impl AgentAttempt {
 
 impl Native {
     fn begin(&mut self, prompt: String) {
+        let prompt = if prompt
+            .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+            .starts_with('/')
+        {
+            format!("Current user request:\n{prompt}")
+        } else {
+            prompt
+        };
         let request = self.session.prompt(prompt);
         self.turn = Some(Turn {
             request: tokio::spawn(request),
-            stream: Stream::default(),
+            stream: Stream::new(self.initialized),
             proposals: VecDeque::new(),
             awaiting: None,
         });
@@ -665,20 +679,26 @@ impl Native {
             tokio::select! {
                 biased;
                 next = self.session.next() => {
-                    if let Some(frame) = next.map_err(|error| AiError::output(error.to_string()))? {
+                    if let Some(frame) = next.map_err(cli_error)? {
                         let frames = turn.stream.raw(&frame, model, &self.version, &self.tools)?;
                         if !frames.is_empty() { return Ok(frames); }
                     }
                 }
                 response = &mut turn.request => {
-                    let response = response.map_err(|_| invalid())?.map_err(|_| AiError::output("Claude Agent ACP did not settle the submitted prompt"))?;
+                    let response = response.map_err(|_| invalid())?.map_err(|error| {
+                        super::adapter::authentication_required(&error).map_or_else(
+                            || AiError::output("Claude Agent ACP did not settle the submitted prompt"), cli_error,
+                        )
+                    })?;
                     let response = serde_json::to_value(response).map_err(|_| invalid())?;
                     let reason = response["stopReason"].as_str().ok_or_else(invalid)?;
                     let mut turn = self.turn.take().ok_or_else(invalid)?;
                     for proposal in turn.proposals.drain(..) {
                         let _ = proposal.reply.send(Err("Unbound Claude Code tool call".into()));
                     }
-                    return Ok(vec![turn.stream.finish(reason)?]);
+                    let finished = turn.stream.finish(reason)?;
+                    self.initialized = true;
+                    return Ok(vec![finished]);
                 }
                 proposal = async {
                     if let Some(bridge) = &mut self.bridge { bridge.next().await } else { std::future::pending().await }
@@ -767,21 +787,14 @@ fn user_prompt(history: &[serde_json::Value]) -> Option<String> {
     (!prompt.trim().is_empty()).then_some(prompt)
 }
 
-fn initial_prompt(history: &[serde_json::Value]) -> Option<String> {
-    let submitted = history
-        .iter()
-        .rposition(|entry| entry["role"] != "user")
-        .map_or(0, |index| index + 1);
-    let prompt = user_prompt(&history[submitted..])?;
-    if submitted == 0 {
-        return Some(prompt);
+fn cli_error(error: Error) -> AiError {
+    match error {
+        Error::ClaudeCliUnauthenticated => AiError::new(
+            ycoding_ai::provider_error::Reason::Authentication,
+            error.to_string(),
+        ),
+        _ => AiError::output(error.to_string()),
     }
-    // A fresh CLI process cannot import another provider's role stream. Keep the
-    // committed prefix as labeled data and mark only the suffix as the current request.
-    let previous = serde_json::to_string(&history[..submitted]).ok()?;
-    Some(format!(
-        "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{previous}\n\nCurrent user request:\n{prompt}"
-    ))
 }
 
 #[cfg(test)]

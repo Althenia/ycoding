@@ -81,6 +81,116 @@ fn stream_frame(stream: &mut Stream, event: Value) -> Vec<Value> {
 }
 
 #[test]
+fn claude_invalid_requests_keep_only_safe_diagnostics() {
+    let frame = |status, upstream_type: &str, field: &str| {
+        json!({
+            "type":"assistant", "error":"invalid_request", "is_api_error_message":true,
+            "api_error_status":status, "api_error_type":upstream_type,
+            "headers":{"x-upstream-detail":"fixture-private-header"},
+            "message":{"content":[{"type":"text","text":format!("API Error: {status} {field}: fixture-private-body")}]}
+        })
+    };
+    let recognized = frame(
+        400,
+        "invalid_request_error",
+        "thinking.enabled.budget_tokens",
+    );
+    let schema = frame(
+        400,
+        "invalid_request_error",
+        "tools.7.custom.input_schema.properties.fixture_private_key",
+    );
+    let unlisted = frame(400, "invalid_request_error", "fixture_private_field");
+    let oversized = frame(413, "request_too_large", "max_tokens");
+    let mut result = recognized.clone();
+    result["type"] = json!("result");
+    let mut unflagged = recognized.clone();
+    unflagged["is_api_error_message"] = json!(false);
+    let mut mismatched = recognized.clone();
+    mismatched["api_error_status"] = json!(422);
+    let mut nontext = recognized.clone();
+    nontext["message"]["content"][0]["type"] = json!("thinking");
+    let mut missing_type = recognized.clone();
+    missing_type
+        .as_object_mut()
+        .unwrap()
+        .remove("api_error_type");
+    let invalid_metadata = frame(999, "fixture_private_type", "system");
+    for (name, frame, expected) in [
+        (
+            "recognized field",
+            recognized,
+            "The Claude service rejected the thinking token budget (HTTP status: 400; upstream type: invalid_request_error; rejected field: thinking.enabled.budget_tokens)",
+        ),
+        (
+            "tool schema family",
+            schema,
+            "The Claude service rejected a tool input schema (HTTP status: 400; upstream type: invalid_request_error; rejected field: tools[].custom.input_schema)",
+        ),
+        (
+            "unlisted field",
+            unlisted,
+            "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+        ),
+        (
+            "another HTTP status",
+            oversized,
+            "The Claude service rejected the output token budget (HTTP status: 413; upstream type: request_too_large; rejected field: max_tokens)",
+        ),
+        (
+            "result frame",
+            result,
+            "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+        ),
+        (
+            "unflagged assistant",
+            unflagged,
+            "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+        ),
+        (
+            "mismatched text status",
+            mismatched,
+            "The Claude service rejected the request as invalid (HTTP status: 422; upstream type: invalid_request_error; rejected field: unknown)",
+        ),
+        (
+            "non-text content",
+            nontext,
+            "The Claude service rejected the request as invalid (HTTP status: 400; upstream type: invalid_request_error; rejected field: unknown)",
+        ),
+        (
+            "missing upstream type",
+            missing_type,
+            "The Claude service rejected the thinking token budget (HTTP status: 400; upstream type: unknown; rejected field: thinking.enabled.budget_tokens)",
+        ),
+        (
+            "invalid metadata",
+            invalid_metadata,
+            "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: unknown; rejected field: unknown)",
+        ),
+        (
+            "missing metadata",
+            json!({"type":"result","is_error":true,"error":"invalid_request"}),
+            "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: unknown; rejected field: unknown)",
+        ),
+        (
+            "unrelated provider error",
+            json!({"type":"result","is_error":true,"error":"rate_limit","api_error_status":429}),
+            "The selected Claude subscription reached a usage limit",
+        ),
+    ] {
+        let mut stream = Stream::default();
+        stream_frame(
+            &mut stream,
+            json!({"type":"system","subtype":"init","model":"claude-test","claude_code_version":"2.1.334","apiKeySource":"none","permissionMode":"default","tools":[]}),
+        );
+        let error = stream
+            .raw(&frame, "claude-test", "2.1.334", &BTreeMap::new())
+            .unwrap_err();
+        assert_eq!(error, AiError::output(expected), "{name}");
+    }
+}
+
+#[test]
 fn claude_stream_keeps_literal_fragments_and_only_admits_the_matching_tool() {
     let mut stream = Stream::default();
     let tools = BTreeMap::from([("mcp__ycoding__tool_0".into(), "read".into())]);

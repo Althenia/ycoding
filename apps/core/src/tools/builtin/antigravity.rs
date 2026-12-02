@@ -366,6 +366,27 @@ pub async fn ambient_connection(
     Ok(catalog)
 }
 
+pub async fn ambient_connection_with_selection(
+    executable: &Path,
+    directory: &Path,
+    selection: Option<&model::Ref>,
+) -> Result<(AmbientModelCatalog, Option<i64>), Error> {
+    let catalog = ambient_models(executable, directory).await?;
+    if catalog.models.is_empty() {
+        return Ok((catalog, None));
+    }
+    let choice = selection
+        .filter(|selection| selected(selection) && selection.profile.is_none())
+        .and_then(|selection| {
+            catalog
+                .resolve(selection)
+                .ok()
+                .map(|choice| (selection, choice.slug))
+        });
+    let capacity = acp::verify_selection(executable, choice).await?;
+    Ok((catalog, capacity))
+}
+
 fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
     let text = std::str::from_utf8(stdout).map_err(|_| Error::InvalidCatalog)?;
     let mut models = Vec::new();

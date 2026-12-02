@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    let design_path = "../../../packages/desktop/DESIGN.md";
+    let design_path = "DESIGN.md";
     println!("cargo:rerun-if-changed={design_path}");
     let design = fs::read_to_string(design_path).expect("Desktop DESIGN.md is required");
     let front_matter = design

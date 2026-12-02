@@ -15,6 +15,7 @@ fn hex(value: &str) -> Vec<u8> {
 fn typescript_prompt_presence_preserves_false_empty_collections_and_lone_keys() {
     let bytes = hex("12020a001a0022002a0c0a0a0a04120200d8120210003800");
     let value = v5::SessionPromptRequestPayload {
+        text_upload: None,
         text: encode_lossless(&[]),
         files: Some(v5::SessionPromptRequestPayloadFiles { items: vec![] }),
         agents: Some(v5::SessionPromptRequestPayloadAgents { items: vec![] }),

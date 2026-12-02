@@ -4,6 +4,9 @@ use crate::{
 };
 use crate::{harness, lifecycle, recall};
 
+pub const UNKNOWN_TYPE_OR_VERSION: DecodeErrorKind =
+    DecodeErrorKind::Expected("known Session event type and version");
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data(pub crate::JsonObject);
 impl DomainDecode for Data {
@@ -267,11 +270,7 @@ fn decode_event(
                 _ => false,
             }
         })
-        .ok_or_else(|| {
-            path.key("type").error(DecodeErrorKind::Expected(
-                "known Session event type and version",
-            ))
-        })?;
+        .ok_or_else(|| path.key("type").error(UNKNOWN_TYPE_OR_VERSION))?;
     let durable = match definition.durability {
         crate::event::Durability::Durable { version, .. } => {
             let value = durable_value

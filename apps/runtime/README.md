@@ -41,15 +41,7 @@ Session movement resolves the destination's filesystem Project identity and reco
 
 `YCODING_CHANNEL=beta ycoding-runtime --paths` is the shared namespace/path authority for the Rust runtime and beta TypeScript CLI. It prints resolved JSON without creating files. Beta uses `ycoding-beta` roots. Every channel opens its native redb store or creates it empty at startup; each Meeting Location opens its native `meetings.redb` the same way when Meeting is enabled. Startup reads no SQLite file, import marker, or import journal, and creates none. SQLite files in the data roots stay unchanged. An unreadable or unsupported native store fails startup without reset or replacement.
 
-`tests/support/launcher.rs` provides disposable temporary-XDG roots, real-binary spawning, bounded readiness, and child cleanup for Rust tests. `tests/support/launcher_service.rs` adds service registration reads and shutdown signals. `tests/support/launcher-client.ts` provides a registration-driven fixture to TypeScript tests and exposes its `configDir`. It creates that directory initially empty, starts the runtime with it as `YCODING_CONFIG_DIR`, and removes it with the owned fixture root on teardown. Managed startup persists its private service configuration there; test commands can write `ycoding.json` or `ycoding.jsonc` into the same runtime configuration directory.
-
-`tests/support/ready-runtime.ts` runs a supplied test command against a disposable ready production runtime. It exports `YCODING_V5_TEST_URL`, optional `YCODING_V5_TEST_PASSWORD`, and `YCODING_V5_TEST_CONFIG_DIR` for the client Rust integration and TUI native browser/custom-endpoint suites; those commands need no persistent server:
-
-```sh
-CARGO_BUILD_JOBS=3 ~/.cache/ycoding/cargo-gate.sh cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --test launcher
-YCODING_TEST_RUST_RUNTIME="$PWD/rust/target/debug/ycoding-runtime" bun test --cwd packages/client ./test-integration/launcher-rust.integration.test.ts
-bun run rust/crates/runtime/tests/support/ready-runtime.ts "$PWD/rust/target/debug/ycoding-runtime" bun run --cwd packages/client test:integration:rust
-```
+`tests/support/launcher.rs` provides disposable temporary-XDG roots, real-binary spawning, bounded readiness, and child cleanup for Rust tests. `tests/support/launcher_service.rs` adds service registration reads and shutdown signals.
 
 ## Location catalog services
 
@@ -157,7 +149,7 @@ Each new union interest advertises the backend process source epoch with `Resync
 `tests/connector_relay.rs` starts disposable workerd/D1 through the connector-specific Bun harness, enrolls the real Rust device through `/api/devices`, and verifies the Rust AGENT connection, shared subscriptions, canonical epochs, ordered live/durable delivery and release with REMOTE_CLIENT peers. Install tooling in this checkout with `bun install --frozen-lockfile`; the harness stops its Worker on exit and retains diagnostics in its worktree-owned scratch directory. It waits for the relay's `/api/devices` online state, which proves receipt confirmation beyond the initiator's local `State::On`.
 
 ```sh
-~/.cache/ycoding/cargo-gate.sh cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --test connector --test connector_events --test connector_relay --test remote_derived --test remote_enroll
+~/.cache/ycoding/cargo-gate.sh cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --test connector --test connector_events --test connector_relay --test remote_derived --test remote_enroll
 ```
 
 ### Connector notifications
@@ -176,7 +168,7 @@ The real-workerd test also publishes a projected 2,320,000-character assistant t
 
 Each native `event.subscribe` stream reads a strict feed subscriber with a bounded queue (4,096 items). A subscriber whose queue overflows is dropped from the feed and its subscription ends with a plain `StreamEnd` after the batches already queued for it; that is the only frame the overflow produces. The connection stays open and every other subscription, including another on the same scope and socket, keeps delivering in order. No `ResyncRequired` is sent, because it would invalidate every subscription on the scope.
 
-The native TypeScript client delivers the events it already buffered and then rejects that `event.subscribe` iterator with a `V5ClientError` of status `resync`, unless the consumer had already returned it. The consumer resumes once from its last durable `sequence` through `session.log` with `after`, which replays the missed durable events without gaps or duplicates. `tests/events.rs` drives the overflow with a late same-scope sibling through the real wire, and `tests/events_ts_client.rs` drives it through the real TypeScript client against this runtime.
+The native client resumes from its last durable `sequence` through `session.log` with `after`, which replays missed durable events without gaps or duplicates. `tests/events.rs` drives overflow with a late same-scope sibling through the wire.
 
 A connector connection also sends `InventoryInvalidated` once it is established. When the derived views still lag at that moment, the connector keeps one invalidation pending and sends it on the first view-progress commit; when the views are current it sends nothing more. `tests/connector_view_push.rs` covers both cases.
 

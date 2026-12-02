@@ -302,9 +302,82 @@ enum Block {
     Paragraph(String),
     List(Vec<(String, String)>),
     Code(String, Vec<String>),
-    Quote(Vec<String>),
+    Quote(String),
     Rule,
-    Table(Vec<pulldown_cmark::Alignment>, Vec<Vec<Vec<Glyph>>>),
+    Table(String),
+}
+
+#[derive(Clone)]
+struct TableStyles;
+
+impl tui_markdown::StyleSheet for TableStyles {
+    fn heading(&self, _: u8) -> ratatui::style::Style {
+        ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD)
+    }
+    fn heading_marker(&self, _: u8) -> &str {
+        ""
+    }
+    fn code_block_fence(&self) -> &str {
+        ""
+    }
+    fn code(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new().fg(ratatui::style::Color::Indexed(1))
+    }
+    fn link(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new().fg(ratatui::style::Color::Indexed(2))
+    }
+    fn blockquote(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new()
+    }
+    fn table_header(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::BOLD)
+    }
+    fn table_border(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new().fg(ratatui::style::Color::Indexed(3))
+    }
+    fn list_marker(&self) -> ratatui::style::Style {
+        ratatui::style::Style::new()
+    }
+}
+
+fn render_markdown_block(text: &str, width: usize) -> Vec<Vec<Glyph>> {
+    let options = tui_markdown::Options::new(TableStyles)
+        .table_width(width.min(u16::MAX as usize) as u16)
+        .table_row_dividers(true);
+    tui_markdown::from_str_with_options(text, &options)
+        .lines
+        .into_iter()
+        .flat_map(|line| {
+            let mut output = Vec::new();
+            let mut prefix = true;
+            for span in line.spans {
+                let fg = match span.style.fg {
+                    Some(ratatui::style::Color::Indexed(1)) => CODE,
+                    Some(ratatui::style::Color::Indexed(2)) => LINK,
+                    Some(ratatui::style::Color::Indexed(3)) => RULE,
+                    _ => TEXT,
+                };
+                let bold = span
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::BOLD);
+                if prefix && span.content == ">" {
+                    if !output.is_empty() {
+                        output.extend(glyphs(" ", fg, bold));
+                    }
+                    output.extend(glyphs("│", fg, bold));
+                } else {
+                    prefix = false;
+                    output.extend(glyphs(&span.content, fg, bold));
+                }
+            }
+            if glyph_width(&output) > width {
+                wrap(&output, width)
+            } else {
+                vec![output]
+            }
+        })
+        .collect()
 }
 
 fn blocks(text: &str) -> Vec<Block> {
@@ -315,30 +388,13 @@ fn blocks(text: &str) -> Vec<Block> {
     let mut items = Vec::new();
     while let Some((event, range)) = events.next() {
         match event {
-            Event::Start(Tag::Table(alignments)) if lists.is_empty() => {
-                let mut lines = Vec::new();
-                let mut row = Vec::new();
-                let mut cell = Vec::new();
+            Event::Start(Tag::Table(_)) if lists.is_empty() => {
+                blocks.push(Block::Table(text[range].to_owned()));
                 for (event, _) in events.by_ref() {
-                    match event {
-                        Event::Start(Tag::TableCell) => cell.clear(),
-                        Event::End(TagEnd::TableCell) => {
-                            row.push(
-                                inline_events(std::mem::take(&mut cell), TEXT)
-                                    .into_iter()
-                                    .flatten()
-                                    .collect(),
-                            );
-                        }
-                        Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                            lines.push(std::mem::take(&mut row))
-                        }
-                        Event::End(TagEnd::Table) => break,
-                        Event::Start(Tag::TableHead | Tag::TableRow) => {}
-                        event => cell.push(event),
+                    if matches!(event, Event::End(TagEnd::Table)) {
+                        break;
                     }
                 }
-                blocks.push(Block::Table(alignments, lines));
             }
             Event::Start(Tag::Heading { .. }) if lists.is_empty() => {
                 let source = &text[range];
@@ -350,17 +406,7 @@ fn blocks(text: &str) -> Vec<Block> {
                 blocks.push(Block::Paragraph(text[range].trim().to_owned()));
             }
             Event::Start(Tag::BlockQuote(_)) if lists.is_empty() => {
-                let lines = text[range]
-                    .lines()
-                    .map(|line| {
-                        line.trim()
-                            .strip_prefix('>')
-                            .unwrap_or(line)
-                            .trim()
-                            .to_owned()
-                    })
-                    .collect();
-                blocks.push(Block::Quote(lines));
+                blocks.push(Block::Quote(text[range].to_owned()));
                 let mut depth = 1;
                 for (event, _) in events.by_ref() {
                     match event {
@@ -464,116 +510,9 @@ fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
                     rows.extend(wrap(&line, width));
                 }
             }
-            Block::Quote(lines) => {
-                for line in lines {
-                    let mut quoted = glyphs("│ ", TEXT, false);
-                    quoted.extend(inline(&line, TEXT));
-                    rows.extend(wrap(&quoted, width));
-                }
-            }
+            Block::Quote(quote) => rows.extend(render_markdown_block(&quote, width)),
             Block::Rule => rows.push(glyphs(&"─".repeat(width), RULE, false)),
-            Block::Table(alignments, table) => {
-                let columns = alignments.len();
-                if columns == 0 {
-                    continue;
-                }
-                let cells = table
-                    .into_iter()
-                    .map(|mut row| {
-                        row.resize_with(columns, Vec::new);
-                        row.truncate(columns);
-                        row
-                    })
-                    .collect::<Vec<_>>();
-                let separators = columns.saturating_sub(1) * 3;
-                if width < separators + columns * 2 {
-                    for row in cells {
-                        for cell in row {
-                            rows.extend(wrap(&cell, width));
-                        }
-                    }
-                    continue;
-                }
-                let demands = (0..columns)
-                    .map(|column| {
-                        cells
-                            .iter()
-                            .map(|row| {
-                                row[column]
-                                    .iter()
-                                    .scan(0usize, |used, glyph| {
-                                        if *used >= width {
-                                            None
-                                        } else {
-                                            *used += glyph.0.width();
-                                            Some(*used)
-                                        }
-                                    })
-                                    .last()
-                                    .unwrap_or(0)
-                                    .min(width)
-                            })
-                            .max()
-                            .unwrap_or(0)
-                            .max(2)
-                    })
-                    .collect::<Vec<_>>();
-                let budget = width - separators;
-                let (mut low, mut high) = (2, width);
-                while low < high {
-                    let mid = low + (high - low).div_ceil(2);
-                    if demands
-                        .iter()
-                        .map(|demand| (*demand).min(mid))
-                        .sum::<usize>()
-                        <= budget
-                    {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
-                }
-                let mut widths = demands
-                    .iter()
-                    .map(|demand| (*demand).min(low))
-                    .collect::<Vec<_>>();
-                let mut spare = budget - widths.iter().sum::<usize>();
-                for (width, demand) in widths.iter_mut().zip(&demands) {
-                    if spare > 0 && *width < *demand {
-                        *width += 1;
-                        spare -= 1;
-                    }
-                }
-                for row in cells {
-                    let wrapped = row
-                        .iter()
-                        .zip(&widths)
-                        .map(|(cell, width)| wrap(cell, *width))
-                        .collect::<Vec<_>>();
-                    let height = wrapped.iter().map(Vec::len).max().unwrap_or(0);
-                    for line in 0..height {
-                        let mut output = Vec::new();
-                        for column in 0..columns {
-                            if column > 0 {
-                                output.extend(glyphs(" │ ", RULE, false));
-                            }
-                            let content = wrapped[column].get(line).map_or(&[][..], Vec::as_slice);
-                            let padding = widths[column].saturating_sub(glyph_width(content));
-                            let left = match alignments[column] {
-                                pulldown_cmark::Alignment::Right => padding,
-                                pulldown_cmark::Alignment::Center => padding / 2,
-                                _ => 0,
-                            };
-                            output.extend(glyphs(&" ".repeat(left), TEXT, false));
-                            output.extend_from_slice(content);
-                            if column + 1 < columns {
-                                output.extend(glyphs(&" ".repeat(padding - left), TEXT, false));
-                            }
-                        }
-                        rows.push(output);
-                    }
-                }
-            }
+            Block::Table(table) => rows.extend(render_markdown_block(&table, width)),
             Block::List(items) => {
                 for (marker, text) in items {
                     let mut item = glyphs(&marker, LIST, false);
@@ -4184,6 +4123,127 @@ mod tests {
     }
 
     #[test]
+    fn assistant_markdown_table_separates_and_wraps_rows() {
+        let source = "| Scope | Agent and route | Check and stopping point |\n| --- | --- | --- |\n| App | `build` | Confirm the result and stop after checking the complete output. |\n| Data | `review` | Report the findings. |";
+        let app =
+            app(json!([{"id":"a","type":"assistant","content":[{"type":"text","text":source}]}]));
+        let mut cache = super::MarkdownCache::default();
+        let mut context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let lines = super::assistant(&mut context, &app.transcript.messages[0], 80);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Scope")
+                && text.contains("Agent and route")
+                && text.contains("Check and stopping point"),
+            "{text}"
+        );
+        assert!(
+            text.contains("├") && text.contains("─") && text.contains("┼"),
+            "{text}"
+        );
+        assert!(
+            text.contains("App")
+                && text.contains("build")
+                && text.contains("Data")
+                && text.contains("review"),
+            "{text}"
+        );
+        assert!(
+            text.contains("complete output") && text.contains("Report the findings"),
+            "{text}"
+        );
+        let header = lines
+            .iter()
+            .position(|line| line.text.contains("Scope"))
+            .unwrap();
+        let divider = lines
+            .iter()
+            .position(|line| line.text.contains('├'))
+            .unwrap();
+        let body = lines
+            .iter()
+            .position(|line| line.text.contains("App"))
+            .unwrap();
+        assert!(header < divider && divider < body);
+        assert!(lines.iter().filter(|line| line.text.contains('├')).count() >= 2);
+        let columns = lines[body]
+            .text
+            .match_indices('│')
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let next = lines
+            .iter()
+            .find(|line| line.text.contains("Data"))
+            .unwrap();
+        assert_eq!(
+            columns,
+            next.text
+                .match_indices('│')
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|(style, text)| text.contains("build")
+                    && style.foreground_color
+                        == crate::theme::semantic_style(super::style(
+                            super::CODE,
+                            super::BACKGROUND,
+                            false
+                        ))
+                        .foreground_color)
+        );
+        let narrow = super::markdown(source, 20, "ycoding");
+        assert!(narrow.iter().all(|line| super::glyph_width(line) <= 20));
+    }
+
+    #[test]
+    fn assistant_markdown_renders_nested_quotes_and_task_lists() {
+        let source = "> outer\n>\n> > inner\n> >\n> > ```rust\n> > let value = 1;\n> > ```\n\n- [x] finished\n- [ ] pending";
+        let app =
+            app(json!([{"id":"a","type":"assistant","content":[{"type":"text","text":source}]}]));
+        let mut cache = super::MarkdownCache::default();
+        let mut context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let lines = super::assistant(&mut context, &app.transcript.messages[0], 80);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("│ │ inner"), "{text}");
+        assert!(text.contains("let value = 1;"), "{text}");
+        assert!(!text.contains("```"), "{text}");
+        assert!(
+            text.contains("finished") && text.contains("pending"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn markdown_tables_render_in_assistant_messages() {
         let source = "Before prose.\n\n| Acceptance target | Result |\n| :--- | ---: |\n| **Done** | [pass](https://example.com) |\n| a\\|b | `x\\|y` |\n\nAfter prose.\n\n```text\n| literal | pipe |\n|---|---|\n```";
         let app =
@@ -4242,9 +4302,19 @@ mod tests {
         assert!(narrow.iter().all(|row| super::glyph_width(row) <= 20));
         let joined = narrow
             .iter()
-            .flat_map(|row| row.iter().take_while(|glyph| glyph.0 != "│"))
+            .flat_map(|row| {
+                row.iter()
+                    .skip_while(|glyph| glyph.0 != "│")
+                    .skip(1)
+                    .take_while(|glyph| glyph.0 != "│")
+            })
             .map(|glyph| glyph.0.as_str())
-            .filter(|text| *text != " ")
+            .filter(|text| {
+                !matches!(
+                    *text,
+                    " " | "│" | "─" | "┌" | "┬" | "┐" | "├" | "┼" | "┤" | "└" | "┴" | "┘"
+                )
+            })
             .collect::<String>();
         assert!(joined.contains("longunbrokenword"));
     }

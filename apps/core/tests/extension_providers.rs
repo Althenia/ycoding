@@ -15,7 +15,7 @@ use ycoding_schema::{DomainDecode, parse_json, provider as provider_schema, stri
 fn info(package: &str) -> ycoding_schema::model::Info {
     let mut model = models_dev::normalize(
         &parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )
@@ -216,6 +216,7 @@ async fn dropped_attempts_cancel_and_the_generation_stays_usable() {
                 options: None,
                 body: parse_json("{}").unwrap(),
                 caller: Some(caller("ses_tool")),
+                current_user_inputs: Vec::new(),
             })
             .await;
     });

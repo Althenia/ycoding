@@ -6,7 +6,7 @@ use std::{
 use ycoding_protocol::{OPERATION_IDS_BY_ROLE, OPERATIONS, PUBLIC_EVENTS, v5};
 
 fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
 fn expand(cell: &str) -> Vec<String> {

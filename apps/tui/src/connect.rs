@@ -74,6 +74,7 @@ impl Default for Stage {
 pub(crate) enum Request {
     Load,
     Antigravity(Arc<()>),
+    AntigravitySelected(Arc<()>, Value),
     Key {
         integration: String,
         name: String,
@@ -527,6 +528,20 @@ fn advance(
                 Outcome::Close => (Some(Stage::List(services)), Next::None),
                 Outcome::Submit(0) => {
                     let request = Arc::new(());
+                    app.services.antigravity_observation = None;
+                    let selected = app
+                        .preferred_models
+                        .get(&app.id)
+                        .unwrap_or(&app.transcript.info["model"]);
+                    let operation = if selected["providerID"] == "antigravity"
+                        && selected["id"].is_string()
+                        && selected["variant"].is_string()
+                        && selected["profile"].is_null()
+                    {
+                        Request::AntigravitySelected(request.clone(), selected.clone())
+                    } else {
+                        Request::Antigravity(request.clone())
+                    };
                     (
                         Some(Stage::AntigravitySubscription {
                             services,
@@ -534,9 +549,7 @@ fn advance(
                             status: Box::default(),
                             catalog: catalog::State::Loading(request.clone()),
                         }),
-                        Next::Requests(vec![crate::services::Request::Connect(
-                            Request::Antigravity(request),
-                        )]),
+                        Next::Requests(vec![crate::services::Request::Connect(operation)]),
                     )
                 }
                 Outcome::Submit(1) => {
@@ -877,6 +890,9 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
     let scope = || Scope::Location(location.clone());
     match request {
         Request::Antigravity(request) => Response::Antigravity(request, catalog::read().await),
+        Request::AntigravitySelected(request, selection) => {
+            Response::Antigravity(request, catalog::read_selected(Some(&selection)).await)
+        }
         Request::Load => {
             let (list, ids) = tokio::join!(
                 call(
@@ -964,6 +980,30 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             if !accepted {
                 return;
             }
+            if let catalog::Result::Observed {
+                models,
+                selection,
+                capacity,
+            } = &result
+            {
+                app.services.antigravity_models = crate::model::antigravity_models(models);
+                let current = app
+                    .preferred_models
+                    .get(&app.id)
+                    .unwrap_or(&app.transcript.info["model"]);
+                if current == selection {
+                    app.services.antigravity_observation = Some((
+                        app.id.clone(),
+                        app.backend_epoch().to_owned(),
+                        selection.clone(),
+                        *capacity,
+                    ));
+                }
+                if !app.services.antigravity_models.is_empty() {
+                    connected(app, "antigravity");
+                    return;
+                }
+            }
             if let catalog::Result::Ready { models } = &result {
                 app.services.antigravity_models = crate::model::antigravity_models(models);
                 if !app.services.antigravity_models.is_empty() {
@@ -972,6 +1012,7 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                 }
             }
             app.services.antigravity_models.clear();
+            app.services.antigravity_observation = None;
             if let Some(connect) = current(app) {
                 connect.cli_connected = false;
                 if let Stage::AntigravitySubscription { catalog, .. } = &mut connect.stage {

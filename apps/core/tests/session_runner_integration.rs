@@ -628,7 +628,7 @@ fn local_sources(
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -1109,7 +1109,7 @@ fn recovery_services(
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -1309,7 +1309,7 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
             &service,
             current.as_lossless().as_str().unwrap(),
             input,
-            "Run the fixture prompt.",
+            ".",
             4,
         )
         .await;
@@ -1356,7 +1356,7 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
     assert!(fixture.0.join("variant").is_file());
     assert!(fixture.0.join("instructions").is_file());
     let messages = service.context(&id).unwrap();
-    assert!(messages.iter().any(|message| matches!(message, session_message::Info::User(user) if user.id.as_lossless().as_str() == Some("msg_agy_approved") && user.time.consumed.is_some())));
+    assert!(messages.iter().any(|message| matches!(message, session_message::Info::User(user) if user.id.as_lossless().as_str() == Some("msg_agy_approved") && user.text.as_str() == Some(".") && user.time.consumed.is_some())));
     let assistant = messages
         .iter()
         .find_map(|message| match message {
@@ -1370,6 +1370,24 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
     assert!(
         matches!(assistant.content.as_slice(), [AssistantContent::Text(text)] if text.text.as_str() == Some("Antigravity fixture reply."))
     );
+    let events = service.log(&id, None, 100).unwrap().events;
+    for (kind, version) in [
+        ("session.input.promoted", 1),
+        ("session.instructions.updated", 2),
+        ("session.step.started", 1),
+        ("session.text.ended", 1),
+        ("session.step.ended", 1),
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| entry.event.0.event_type.as_str() == Some(kind))
+                .map(|entry| entry.version)
+                .collect::<Vec<_>>(),
+            [version],
+            "{kind}"
+        );
+    }
 }
 
 async fn recovery_boundary(restart: bool) {
@@ -2242,7 +2260,7 @@ async fn concurrent_sessions_record_their_own_selection_once() {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -2330,7 +2348,7 @@ async fn keyword_relevance_activates_only_strong_eligible_skills() {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -2450,7 +2468,7 @@ async fn materialized_workspace_path_activates_only_matching_skill() {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -2564,7 +2582,7 @@ async fn promoted_input_activates_matching_skill_in_first_request() {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -2765,7 +2783,7 @@ fn skill_local(store: &ycoding_store::Store, endpoint: &str, skills: Vec<skill::
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -2843,7 +2861,7 @@ async fn skill_mentions_and_selected_ids_activate_after_promotion_before_request
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -3176,7 +3194,7 @@ async fn denied_selected_skills_remain_pending_without_activation_or_provider_re
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -3257,7 +3275,7 @@ async fn unavailable_selected_skills_remain_pending_without_activation_or_provid
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -5001,7 +5019,7 @@ async fn promoting_new_user_input_resets_the_step_allowance() {
         let mut catalog = Catalog::new(
             models_dev::normalize(
                 &parse_json(include_str!(
-                    "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                    "fixtures/model-catalog/models-dev-reasoning.json"
                 ))
                 .unwrap(),
             )
@@ -5103,7 +5121,7 @@ async fn step_limit_notice_and_its_reset_are_durable_system_observations() {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -5957,7 +5975,7 @@ fn snapshot_services(
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -6665,7 +6683,7 @@ fn analysis_local(
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -6865,7 +6883,7 @@ fn cursor_catalog(endpoint: &str) -> Catalog {
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )
@@ -6923,9 +6941,9 @@ async fn cursor_model_resolves_through_the_host_route_and_carries_the_non_cursor
 }
 
 const BASE_PROMPT: &str =
-    include_str!("../../../../packages/core/src/session/runner/prompt/base.txt");
+    include_str!("../src/session/system_prompt/base.md");
 const GEMINI_PROMPT: &str =
-    include_str!("../../../../packages/core/src/plugin/system-prompt/gemini.txt");
+    include_str!("../src/session/system_prompt/gemini.md");
 
 fn prompt_catalog(endpoint: &str, id: &str, model_id: &str) -> Catalog {
     let mut catalog = Catalog::new(models_dev::normalize(&parse_json(&format!(r#"{{"openai":{{"id":"openai","name":"Fixture","env":[],"npm":"@ycoding-ai/ai/providers/openai-compatible","api":"https://example.test/v1","models":{{"{id}":{{"id":"{model_id}","name":"Fixture","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"modalities":{{"input":["text"],"output":["text"]}},"limit":{{"context":128000,"output":8192}}}}}}}}}}"#)).unwrap()).unwrap());
@@ -7386,7 +7404,7 @@ async fn a_backgrounded_mcp_completion_is_admitted_as_a_steer_input_and_wakes_th
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+                "fixtures/model-catalog/models-dev-reasoning.json"
             ))
             .unwrap(),
         )

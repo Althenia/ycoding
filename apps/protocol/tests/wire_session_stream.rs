@@ -11,7 +11,7 @@ fn bytes() -> Vec<u8> {
 fn vector(name: &str) -> Vec<u8> {
     let manifest = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../protocol/ycoding/v5/testdata/manifest.tsv"),
+            .join("../../protocol/ycoding/v5/testdata/manifest.tsv"),
     )
     .unwrap();
     let hex = manifest

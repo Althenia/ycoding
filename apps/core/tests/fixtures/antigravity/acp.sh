@@ -35,7 +35,7 @@ while IFS= read -r line; do
     printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;
   *'"method":"session/close"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
   *'"method":"session/prompt"'*)
-    case "$line" in *'Run the fixture prompt.'*) ;; *) exit 9 ;; esac
+    case "$line" in *'"text":"."'*|*'Current user request:\n."'*|*'\"text\":\".\"'*) ;; *) exit 9 ;; esac
     [ -f "$marker_dir/instructions" ] || exit 9
     printf '%s\n' \
       '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}' \

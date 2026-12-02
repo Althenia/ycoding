@@ -4,7 +4,7 @@ use ycoding_schema::{DomainEncode, JsonValue, parse_json, provider};
 fn source() -> Vec<models_dev::Snapshot> {
     models_dev::normalize(
         &parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )
@@ -71,7 +71,7 @@ fn rejects_invalid_source_without_partial_catalog() {
     assert!(
         models_dev::normalize(
             &parse_json(include_str!(
-                "../../../../packages/core/test/plugin/fixtures/models-dev-invalid.json"
+                "fixtures/model-catalog/models-dev-invalid.json"
             ))
             .unwrap()
         )

@@ -675,7 +675,7 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
             tokio::time::sleep(Duration::from_millis(1200)).await;
             socket.write_all(rest.as_bytes()).await.unwrap();
         });
-        let mut catalog = Catalog::new(models_dev::normalize(&parse_json(include_str!("../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json")).unwrap()).unwrap());
+        let mut catalog = Catalog::new(models_dev::normalize(&parse_json(include_str!("../../core/tests/fixtures/model-catalog/models-dev-reasoning.json")).unwrap()).unwrap());
         catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
         let root = std::env::temp_dir().join(format!("ycoding-wire-runner-{}", std::process::id()));
         let registry = Arc::new(Registry::new(
@@ -709,7 +709,7 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
         assert_eq!(synced.seq, None);
         let _: v5::SessionPromptResult = success(client.call("session.prompt", session_scope(id), v5::SessionPromptRequest {
             params: v5::SessionPromptRequestParams { session_id: text(id) }, payload: v5::SessionPromptRequestPayload {
-                id: Some(text("msg_wire_runner_input")), text: text("Answer the prompt"), files: None, agents: None, metadata: None, delivery: Some(1), resume: Some(false),
+                id: Some(text("msg_wire_runner_input")), text: text("Answer the prompt"), files: None, agents: None, metadata: None, delivery: Some(1), resume: Some(false), text_upload: None,
 },
         }.encode_to_vec()).await);
         coordinator.run(&session_id).await.unwrap();

@@ -525,7 +525,7 @@ fn route_signs_with_shared_file_credentials_when_no_key_is_configured() {
     unsafe { std::env::set_var("HOME", &home) };
     let mut model = ycoding_core::resources::catalog::models_dev::normalize(
         &ycoding_schema::parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )

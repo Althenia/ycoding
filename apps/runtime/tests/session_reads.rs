@@ -646,6 +646,7 @@ async fn pending_list_returns_user_and_synthetic_inputs_in_admission_order() {
                     session_id: text("ses_pending"),
                 },
                 payload: v5::SessionPromptRequestPayload {
+                    text_upload: None,
                     id: Some(text(id)),
                     text: text(body),
                     files: None,

@@ -128,7 +128,7 @@ fn documents(config: &Configuration) -> Vec<JsonValue> {
 async fn current_models_dev_refresh_changes_real_models_and_failed_refresh_keeps_prior_snapshot() {
     let fixture = Fixture::new();
     let mut source: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+        "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let server = Server::new(&source.to_string()).await;

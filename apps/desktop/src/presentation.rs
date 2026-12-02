@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn shell_palette_matches_all_desktop_design_roles() {
-        let design = include_str!("../../../../packages/desktop/DESIGN.md");
+        let design = include_str!("../DESIGN.md");
         let themes = [
             ("light", Some("light")),
             ("dark", None),

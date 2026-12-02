@@ -33,6 +33,7 @@ const REMOTE_HINT: &str =
 
 pub(crate) struct State {
     pub antigravity_models: Vec<Value>,
+    pub antigravity_observation: Option<(Option<String>, String, Value, u64)>,
     isolated_browser_serial: u64,
     browser_start_cancel: Option<(BrowserOrigin, Instant)>,
     pub keep_awake: Option<Value>,
@@ -52,6 +53,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             antigravity_models: Vec::new(),
+            antigravity_observation: None,
             isolated_browser_serial: 0,
             browser_start_cancel: None,
             keep_awake: None,

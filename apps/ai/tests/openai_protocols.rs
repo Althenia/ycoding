@@ -68,7 +68,7 @@ fn provider_recovery_responses_in_band_failure_keeps_the_provider_classification
 #[test]
 fn direct_api_key_cache_recording_preserves_cold_and_warm_token_counts() {
     let recording: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../packages/ai/test/fixtures/recordings/openai-responses-cache/reports-cached-tokens-on-identical-second-call.json"
+        "fixtures/recordings/openai-responses-cache/reports-cached-tokens-on-identical-second-call.json"
     )).unwrap();
     let interactions = recording["interactions"].as_array().unwrap();
     assert_eq!(interactions.len(), 2);

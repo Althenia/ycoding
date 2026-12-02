@@ -86,14 +86,14 @@ async fn real_workerd_enrollment_snapshot_events_and_release_are_driven_by_the_r
         .unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
-        .nth(3)
+        .nth(2)
         .unwrap()
         .to_path_buf();
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!(".connector-v5-relay-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let mut child = Command::new("bun")
-        .arg(root.join("rust/crates/runtime/tests/connector_relay_support.ts"))
+        .arg(root.join("apps/runtime/tests/connector_relay_support.ts"))
         .arg(&scratch)
         .current_dir(&root)
         .stdin(Stdio::piped())

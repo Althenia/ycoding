@@ -373,6 +373,14 @@ pub(crate) fn select(app: &mut App, input: &Value, variant: Option<Option<String
     if app.id.is_none() {
         commit(app, &value);
     }
+    if app
+        .services
+        .antigravity_observation
+        .as_ref()
+        .is_some_and(|(_, _, observed, _)| observed != &value)
+    {
+        app.services.antigravity_observation = None;
+    }
     app.preferred_models.insert(app.id.clone(), value);
 }
 

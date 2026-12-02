@@ -59,7 +59,7 @@ service Fixture {{ {methods} }}"#
         .unwrap();
         let result = Command::new(std::env::var("PROTOC").unwrap_or_else(|_| "protoc".into()))
             .arg(format!(
-                "--proto_path={}/../../../protocol",
+                "--proto_path={}/../../../../protocol",
                 env!("CARGO_MANIFEST_DIR")
             ))
             .arg(format!("--proto_path={}", dir.display()))
@@ -104,7 +104,7 @@ fn canonical_descriptor_and_metadata_are_extracted() {
     let dir =
         std::env::temp_dir().join(format!("ycoding-operation-positive-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     fs::write(dir.join("fixture.proto"), r#"syntax = "proto2"; package ycoding.v5;
 import "ycoding/v5/foundation.proto"; import "ycoding/v5/operations.proto";
 option (ycoding.v5.operation_range) = { first: 3000 last: 3999 };
@@ -171,7 +171,7 @@ operation_id: 3000 diagnostic_name: "test.read" roles: LOCAL_CLIENT roles: LOCAL
 fn native_domain_owners_reject_unscoped_paths() {
     let dir = std::env::temp_dir().join(format!("ycoding-native-owner-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for source in [
         "rust/crates/runtime/src/../connector/credentials.rs#Credentials",
         "rust/crates/unknown/src/handler.rs#Handler",
@@ -347,7 +347,7 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
 
 #[test]
 fn test_030_rust_generation_twice_in_scratch_is_byte_identical() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let protoc = std::env::var("PROTOC").unwrap_or_else(|_| "protoc".into());
     let types: HashSet<String> = ycoding_protocol::OPERATIONS
         .iter()

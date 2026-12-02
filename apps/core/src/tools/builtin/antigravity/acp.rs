@@ -7,12 +7,11 @@ use agent_client_protocol::v1::schema::{
     InitializeResponse, NewSessionRequest, NewSessionResponse,
 };
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
 };
 use ycoding_ai::llm;
-use ycoding_schema::{model, session};
+use ycoding_schema::model;
 
 const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)"],"ask":["mcp(*)"]}}"#;
 
@@ -21,29 +20,25 @@ pub(crate) struct Host {
     executable: PathBuf,
     runtime: PathBuf,
     policy: LeafPolicy,
-    active: Arc<Mutex<HashMap<session::Id, Bound>>>,
 }
 
 struct Bound {
+    executable: PathBuf,
     agent: ycoding_schema::agent::Id,
     selection: model::Ref,
     slug: String,
-    host: acp::Host,
+    spawn: acp::Spawn,
+    conversation: acp::Conversation,
 }
 
-pub(crate) struct Run {
-    active: Arc<Mutex<HashMap<session::Id, Bound>>>,
-    session: session::Id,
-}
+#[derive(Default)]
+pub(crate) struct Run(Option<Bound>);
 
-impl Drop for Run {
-    fn drop(&mut self) {
-        let bound = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.session);
-        drop(bound);
+impl Run {
+    pub(crate) async fn cancel(&mut self) {
+        if let Some(bound) = self.0.take() {
+            bound.conversation.cancel().await;
+        }
     }
 }
 
@@ -53,14 +48,6 @@ impl Host {
             executable,
             runtime,
             policy,
-            active: Default::default(),
-        }
-    }
-
-    pub(crate) fn run(&self, session: &session::Id) -> Run {
-        Run {
-            active: self.active.clone(),
-            session: session.clone(),
         }
     }
 
@@ -80,32 +67,33 @@ impl Host {
         selection: &model::Ref,
         slug: &str,
         context: &Context,
+        run: &mut Run,
     ) -> Result<(llm::Model, i64), Error> {
         let options = selected_options(selection, slug)?;
-        let (host, replaced) = {
-            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(bound) = active.get(&context.session_id)
+        if !run.0.as_ref().is_some_and(|bound| {
+            bound.executable == self.executable
                 && bound.agent == context.agent
                 && &bound.selection == selection
                 && bound.slug == slug
-            {
-                (bound.host.clone(), None)
-            } else {
-                let host = self.host()?;
-                let replaced = active.insert(
-                    context.session_id.clone(),
-                    Bound {
-                        agent: context.agent.clone(),
-                        selection: selection.clone(),
-                        slug: slug.to_owned(),
-                        host: host.clone(),
-                    },
-                );
-                (host, replaced)
-            }
-        };
-        drop(replaced);
-        host.model(options, context).await.map_err(acp_error)
+        }) {
+            run.0 = Some(Bound {
+                executable: self.executable.clone(),
+                agent: context.agent.clone(),
+                selection: selection.clone(),
+                slug: slug.to_owned(),
+                spawn: spawn(&self.executable)?,
+                conversation: acp::Conversation::default(),
+            });
+        }
+        let bound = run.0.as_ref().expect("bound Antigravity run");
+        acp::Host::new(
+            bound.spawn.clone(),
+            self.runtime.clone(),
+            self.policy.clone(),
+        )
+        .model(options, context, &bound.conversation)
+        .await
+        .map_err(acp_error)
     }
 
     fn host(&self) -> Result<acp::Host, Error> {
@@ -118,12 +106,23 @@ impl Host {
 }
 
 pub(super) async fn verify_subscription(executable: &Path) -> Result<(), Error> {
+    verify_selection(executable, None).await.map(|_| ())
+}
+
+pub(super) async fn verify_selection(
+    executable: &Path,
+    selection: Option<(&model::Ref, &str)>,
+) -> Result<Option<i64>, Error> {
     let spawn = spawn(executable)?;
     let request = NewSessionRequest::new(&spawn.cwd);
-    let inspection = acp::discover(&spawn, request, false)
+    let selection = selection
+        .map(|(selection, slug)| selected_options(selection, slug))
+        .transpose()?;
+    let inspection = acp::discover_with_selection(&spawn, request, false, selection)
         .await
         .map_err(acp_error)?;
-    validate_subscription(&inspection.initialization, &inspection.session).map_err(acp_error)
+    validate_subscription(&inspection.initialization, &inspection.session).map_err(acp_error)?;
+    Ok(inspection.capacity)
 }
 
 fn spawn(executable: &Path) -> Result<acp::Spawn, Error> {
@@ -199,6 +198,7 @@ fn validate_subscription(
 fn acp_error(cause: acp::Error) -> Error {
     match cause {
         acp::Error::Startup => Error::AcpStartup,
+        acp::Error::AuthenticationRequired => Error::AuthenticationRequired,
         acp::Error::Permission => Error::AcpPermission,
         acp::Error::Protocol => Error::AcpProtocol,
         acp::Error::Options => Error::AcpSelection,
@@ -240,5 +240,89 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod real_metadata_test {
+    use super::*;
+    use agent_client_protocol::{schema::ProtocolVersion, v1::schema};
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    #[tokio::test]
+    #[ignore = "requires the signed-in official Antigravity CLI"]
+    async fn real_neon_low_metadata_capacity() {
+        let executable = super::super::executable(&std::env::var_os("PATH").unwrap())
+            .expect("official CLI unavailable");
+        let spawn = spawn(&executable).expect("sandbox unavailable");
+        let mut command = tokio::process::Command::new(&spawn.executable);
+        command
+            .args(&spawn.args)
+            .current_dir(&spawn.cwd)
+            .env_clear()
+            .envs(&spawn.environment);
+        let (process, input, output) = acp::process::Process::spawn(&mut command)
+            .await
+            .expect("CLI launch failed");
+        let transport = agent_client_protocol::ByteStreams::new(
+            input.compat_write(),
+            acp::client::LimitedRead::new(output).compat(),
+        );
+        let mut client = acp::client::Client::open(transport)
+            .await
+            .expect("ACP connection failed");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let initialization = client
+                .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
+                .await
+                .map_err(|_| "initialize")?;
+            let session = client
+                .new_session(schema::NewSessionRequest::new(&spawn.cwd))
+                .await
+                .map_err(|_| "new_session")?;
+            validate_subscription(&initialization, &session).map_err(|_| "subscription")?;
+            let options = vec![
+                ("model".to_owned(), "gemini-4-neon".to_owned()),
+                ("thought_level".to_owned(), "low".to_owned()),
+            ];
+            client
+                .configure(&session.session_id, &options, session.config_options)
+                .await
+                .map_err(|_| "configure")?;
+            let mut confirmed = false;
+            while let Some(event) = client.incoming.recv().await {
+                match event {
+                    acp::client::Incoming::Notification(message) if message.method == "session/update" => {
+                        let update: schema::SessionNotification = serde_json::from_value(message.params)
+                            .map_err(|_| "notification")?;
+                        if update.session_id != session.session_id { continue; }
+                        match update.update {
+                            schema::SessionUpdate::ConfigOptionUpdate(update) => {
+                                confirmed = options.iter().all(|(id, value)| update.config_options.iter().any(|option| option.id.0.as_ref() == id && matches!(&option.kind, schema::SessionConfigKind::Select(selected) if selected.current_value.0.as_ref() == value)));
+                            }
+                            schema::SessionUpdate::UsageUpdate(update) if confirmed && update.size > 0 => {
+                                if initialization.agent_capabilities.session_capabilities.close.is_none() { return Err("close_unsupported"); }
+                                client.connection.send_request(schema::CloseSessionRequest::new(session.session_id)).block_task().await.map_err(|_| "close_session")?;
+                                return Ok(update.size);
+                            }
+                            _ => {}
+                        }
+                    }
+                    acp::client::Incoming::Request(_, responder) => {
+                        responder.respond_with_error(agent_client_protocol::Error::method_not_found()).map_err(|_| "unexpected_request")?;
+                    }
+                    _ => {}
+                }
+            }
+            Err("capacity")
+        }).await.unwrap_or(Err("timeout"));
+        let closed = client.close().await;
+        let shutdown = process.shutdown().await;
+        closed.expect("ACP close failed");
+        shutdown.expect("CLI shutdown failed");
+        match result {
+            Ok(size) => println!("phase=capacity model=gemini-4-neon variant=low capacity={size}"),
+            Err(phase) => panic!("phase={phase} model=gemini-4-neon variant=low"),
+        }
     }
 }

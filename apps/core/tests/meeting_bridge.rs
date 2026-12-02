@@ -276,7 +276,7 @@ async fn default_bridge_serves_the_embedded_live_page_without_host_asset_configu
         assert_eq!(response.status(), 200);
         assert_eq!(
             response.text().await.unwrap(),
-            include_str!("../../../../extensions/meeting/view/index.html")
+            include_str!("../../../extensions/meeting/view/index.html")
         );
         f.bridge.close().await;
     })

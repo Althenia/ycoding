@@ -634,6 +634,60 @@ fn lowers_every_tool_result_output_shape() {
 }
 
 #[test]
+fn antigravity_acp_preserves_tool_error_types() {
+    struct Acp;
+    impl LanguageAttempt for Acp {
+        fn attempt(&self, _: ProcessInput) -> LanguageFuture<'_> {
+            Box::pin(async { Err(ycoding_ai::Error::invalid("not invoked")) })
+        }
+    }
+    let mut route = route("antigravity-acp");
+    route.provider = ycoding_schema::provider::Id("antigravity".into());
+    route.transport = Transport::Language(Arc::new(Acp));
+    let mut request = Request::new(route.model("model"));
+    request.messages.push(Message::new(
+        Role::Tool,
+        vec![
+            Part::ToolResult(tool_result(
+                "a",
+                "t",
+                ToolResultValue::Error(value(r#""denied""#)),
+            )),
+            Part::ToolResult(tool_result(
+                "b",
+                "t",
+                ToolResultValue::Error(value(r#"{"code":7}"#)),
+            )),
+            Part::ToolResult(tool_result(
+                "c",
+                "t",
+                ToolResultValue::Text(value(r#""ok""#)),
+            )),
+            Part::ToolResult(tool_result(
+                "d",
+                "t",
+                ToolResultValue::Json(value(r#"{"ok":true}"#)),
+            )),
+        ],
+    ));
+    let content = prompt(&request)[0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["output"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        content,
+        vec![
+            json!({"type":"error-text","value":"denied"}),
+            json!({"type":"error-json","value":{"code":7}}),
+            json!({"type":"text","value":"ok"}),
+            json!({"type":"json","value":{"ok":true}}),
+        ]
+    );
+}
+
+#[test]
 fn omits_tool_messages_without_results() {
     let mut request = request(OPENAI, "gpt-5.6");
     request.messages.push(Message::user("hi"));

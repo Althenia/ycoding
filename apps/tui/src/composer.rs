@@ -1951,7 +1951,7 @@ mod tests {
         // Session unsynchronized when pending decisions asked for 100 tasks.
         let proto = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../protocol/ycoding/v5/session.proto"
+            "/../../protocol/ycoding/v5/session.proto"
         ))
         .unwrap();
         let limit = proto

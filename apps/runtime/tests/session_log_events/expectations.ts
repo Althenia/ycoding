@@ -1,18 +1,6 @@
-import { fileURLToPath } from "node:url"
-const { Schema } = await import(
-  Bun.resolveSync("effect", fileURLToPath(new URL("../../../../../packages/schema/", import.meta.url)))
-)
 import type { DescEnum, DescField, DescMessage } from "@bufbuild/protobuf"
-const { create } = await import(
-  Bun.resolveSync("@bufbuild/protobuf", fileURLToPath(new URL("../../../../../packages/protocol/", import.meta.url)))
-)
-import { SessionEvent } from "../../../../../packages/schema/src/session-event.ts"
-import {
-  encodeLossless,
-  encodeStrict,
-  schemas,
-  SessionLogItemSchema,
-} from "../../../../../packages/protocol/src/v5/index.ts"
+import { create, decodeStrict, encodeLossless, encodeStrict, schemas, SessionLogItemSchema } from "../../../shared/src/protocol/v5"
+import versions from "../../../shared/src/protocol/public-durable-versions.json"
 
 const sessionID = "ses_wire_events"
 const messageID = "msg_wire_events"
@@ -36,7 +24,7 @@ const assistant = { ...base, assistantMessageID: messageID }
 const tool = { ...assistant, callID: lossless }
 const text = { ...assistant, ordinal: 0 }
 const job = { ...base, jobID: "cmp_fixture" }
-const definitions = SessionEvent.PublicDurableDefinitions
+const definitions: Record<string, number> = versions
 const variants = [
   "created",
   "agent.selected",
@@ -519,18 +507,17 @@ function wire(schema: DescMessage, input: unknown): unknown {
 const cases: { name: string; variant: number; event: Record<string, unknown>; hex: string; streamHex?: string }[] = []
 function add(variant: number, suffix: string, data: Record<string, unknown>, enriched = false) {
   const type = `session.${variants[variant - 1]}`
-  const definition = definitions.find((definition) => definition.type === type)
-  if (!definition) throw new Error(`missing TS definition ${type}`)
+  const version = definitions[type]
+  if (version === undefined) throw new Error(`missing public durable definition ${type}`)
   const event = {
     id: "evt_wire_fixture",
     created: 42,
     sourceEpoch: "source-epoch-test",
     type,
-    durable: { aggregateID: sessionID, seq: enriched ? 9007199254740991 : 0, version: definition.durable.version },
+    durable: { aggregateID: sessionID, seq: enriched ? 9007199254740991 : 0, version },
     ...(enriched ? { metadata: opaque, location: { directory: "/project", workspaceID: "wrk_fixture" } } : {}),
     data,
   }
-  Schema.decodeUnknownSync(SessionEvent.PublicDurable)(event)
   const schema = schemas.find((schema) => schema.typeName === `ycoding.v5.SessionLogItemValue${variant}`)!
   const encoded = create(SessionLogItemSchema, {
     kind: { case: `value${variant}`, value: create(schema, wire(schema, event)) },
@@ -1003,8 +990,19 @@ const synced = [undefined, 0, 9007199254740991].map((seq) => {
   })
   return { seq: seq ?? null, hex: Buffer.from(encodeStrict(SessionLogItemSchema, encoded)).toString("hex") }
 })
-await Bun.write(
-  new URL("expectations.json", import.meta.url),
-  JSON.stringify({ mapping, cases, synced }, null, 2) + "\n",
-)
-console.log(`TS schema validated and v5 encoded ${cases.length} durable cases and ${synced.length} synced cases`)
+const generated = JSON.stringify({ mapping, cases, synced }, null, 2) + "\n"
+const expected = await Bun.file(new URL("expectations.json", import.meta.url)).text()
+if (generated !== expected) throw new Error("Durable fixture differs from canonical bytes")
+const inventory = mapping.map((item) => item.type).sort()
+if (JSON.stringify(inventory) !== JSON.stringify(Object.keys(definitions).sort()))
+  throw new Error("Public durable event inventory differs")
+const validation = Bun.spawnSync({
+  cmd: ["cargo", "run", "--locked", "--offline", "-q", "-p", "ycoding-schema", "--example", "event_fixture_contract"],
+  cwd: new URL("../../../..", import.meta.url).pathname,
+  stdin: Buffer.from(JSON.stringify(cases.map((item) => item.event))),
+  stdout: "pipe",
+  stderr: "pipe",
+})
+if (validation.exitCode !== 0) throw new Error(new TextDecoder().decode(validation.stderr))
+for (const item of cases) decodeStrict(SessionLogItemSchema, Buffer.from(item.hex, "hex"))
+console.log(`Validated and encoded ${cases.length} durable cases and ${synced.length} synced cases; canonical bytes match`)

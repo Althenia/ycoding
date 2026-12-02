@@ -371,7 +371,7 @@ unsupported package fails without installing or importing it.
 ### Native capability enumeration
 
 The order follows `packages/core/src/plugin/internal.ts`: pre, configured
-extensions, post. Paths in this table are relative to `rust/crates/core/src`.
+extensions, post. Paths in this table are relative to `apps/core/src`.
 
 | Included IDs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Native implementation evidence                                                                                                                                                                                                                                                                                                                                                                                                |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -440,7 +440,7 @@ bounds, configuration, failure categories, and lifecycle rules.
 From the repository root, run real-child and wire checks with:
 
 ```sh
-CARGO_BUILD_JOBS=3 ~/.cache/ycoding/cargo-gate.sh cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-core --test extension_auth --test extension_activation --test extension_contract --test extension_families --test extension_mcp --test extension_process --test extension_providers --test extension_session --test extension_wire
+CARGO_BUILD_JOBS=3 ~/.cache/ycoding/cargo-gate.sh cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test extension_auth --test extension_activation --test extension_contract --test extension_families --test extension_mcp --test extension_process --test extension_providers --test extension_session --test extension_wire
 ```
 
 ## MCP
@@ -551,7 +551,7 @@ The optional elicitation callback is caller-owned; the service does not create
 Forms or manage URL-completion acknowledgements. Service catalog ordering is
 lexical.
 
-Run the focused checks from `rust` with
+Run the focused checks from the repository root with
 `cargo test --locked -p ycoding-core --test 'mcp_*'`.
 `mcp_table` drives a table-configured Python stdio server (`tests/mcp_table.py`)
 for resource, Skills extension, list-changed, and Service lifecycle behavior; it
@@ -806,11 +806,11 @@ worker owns focus emulation at debugger attachment and always dispatches CDP
 click/scroll input; the Rust backend does not inject visibility-dependent scripts.
 
 Regenerate the browser tool definition with
-`bun rust/crates/core/tests/generate-browser-tool.ts [reference-checkout]` from
+`bun apps/core/tests/generate-browser-tool.ts [reference-checkout]` from
 the repository root. The optional reference supplies the TypeScript source and
 installed Effect version; the generated JSON stays in the invoking worktree.
 
-Run focused client checks from `rust` with exact Cargo test targets:
+Run focused client checks from the repository root with exact Cargo test targets:
 
 ```sh
 cargo test --locked -p ycoding-core --test browser_protocol --test browser_capture --test browser_cdp --test browser_fences --test browser_lifecycle --test browser_owned --test browser_auth --test browser_boundary --test browser_isolated --test browser_relinquish --test browser_chrome --test computer_client --test computer_service --test computer_ownership --test computer_electron --test computer_boundary
@@ -1018,7 +1018,7 @@ existing idempotent Session-store operation before creating an analysis Session.
 This supports a fresh Location booted through a read such as `agent.list`, without
 requiring a pre-existing foreground Session or marking the directory opened.
 
-Run the focused checks from `rust` with
+Run the focused checks from the repository root with
 `cargo test --locked -p ycoding-core --test 'meeting_*'`. They use real loopback
 bridges, real files and child processes, and a Python stand-in worker (`python3`
 on `PATH`); they do not load a model or touch the Hugging Face cache.
@@ -1486,7 +1486,7 @@ named `session_runner_integration` suite runs the actual Local runner, AI HTTP/S
 route, registry and Session projection against isolated loopback provider servers;
 only provider responses and its retry clock are stand-ins.
 
-From `rust`, run the focused checks through the shared Cargo gate:
+From the repository root, run the focused checks through the shared Cargo gate:
 
 ```sh
 CARGO_BUILD_JOBS=4 ~/.cache/ycoding/cargo-gate.sh cargo test --locked -p ycoding-core --test 'session_*'
@@ -2051,7 +2051,7 @@ retain their resource and limit details. Memory never automatically persists or
 injects transcripts; its instruction producer prohibits secrets and transient
 task state. These resources do not analyze images or execute a Session runner.
 
-Run the resource checks from `rust` with
+Run the resource checks from the repository root with
 `cargo test --locked -p ycoding-core --test 'memory_*' --test 'attachment_*' --test 'image_*'`.
 The checked-in memory generators read committed TypeScript through `git show main`;
 the format generator requires `YCODING_MARKED_MODULE` pointing at installed Marked
@@ -2139,7 +2139,7 @@ cancellation hook to bound matching work. This example is outside the baseline
 
 ### Oracle and checks
 
-Run `bun rust/crates/core/src/regexp/generate.ts` from the repository root with
+Run `bun apps/core/src/regexp/generate.ts` from the repository root with
 the existing Code Mode dependencies available. It executes the original
 assertions for 104 selected groups, records 434 native intermediate operations,
 and regenerates `src/regexp/corpus.json`, `tests/regexp_corpus.rs`,
@@ -2290,7 +2290,7 @@ to 64 MiB compressed, 256 MiB expanded and 65,536 files; npm commands have a
 120-second deadline and bounded output. Errors expose only closed codes, not npm
 output or credentials.
 
-Focused configuration and package checks run from `rust`:
+Focused configuration and package checks run from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-core --test config_ops
@@ -2322,7 +2322,7 @@ or mutate a registration.
 
 ### Boundary checks
 
-Run `cargo test --locked -p ycoding-core --test 'config_*'` from `rust`.
+Run `cargo test --locked -p ycoding-core --test 'config_*'` from the repository root.
 `config_loading` covers real-file discovery, ordered merge inputs, snapshots,
 substitution failures, and normal/development-root isolation. `config_validation`
 covers supported sections, rejected units, model/numeric boundaries, fail-closed
@@ -2475,7 +2475,7 @@ does not execute authentication commands or register plugins.
 
 ### Resource checks
 
-Run the focused resource checks from `rust`:
+Run the focused resource checks from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'discovery_*' --test 'skill_*' --test 'agent_*' --test 'command_*' --test 'reference_*' --test 'instruction_*'
@@ -2484,7 +2484,7 @@ cargo test --locked -p ycoding-core --test 'discovery_*' --test 'skill_*' --test
 `discovery_frontmatter` reads literal first/repeat gray-matter results. Regenerate
 the corpus with `YCODING_ORACLE_REPO` pointing at an installed TypeScript runtime
 checkout and `bun crates/core/src/resources/discovery/generate-frontmatter.mjs`
-from `rust`; the generator reads committed `main` test sources rather than a
+from the repository root; the generator reads committed `main` test sources rather than a
 checkout's working files. Tests use temporary homes/projects, real filesystem
 reads, and isolated loopback HTTP/Store fixtures.
 
@@ -2689,7 +2689,7 @@ best effort. Local titles strip terminal controls and Markdown prefixes,
 collapse whitespace, select the first nonempty line, and truncate to 50 Unicode
 characters without a provider call.
 
-Run authority checks from `rust` with
+Run authority checks from the repository root with
 `cargo test --locked -p ycoding-core --test 'policy_*' --test 'guardrail_*' --test 'form_*'`.
 The real-checkout policy test in `guardrail_service` needs a writable fixture root
 outside the standard temporary-directory exemptions. It defaults to Cargo's
@@ -2810,7 +2810,7 @@ catalog discovery/reconciliation, or provider-quota refresh orchestration.
 The supplied Cursor transport receives a Location-owned encoded request context.
 
 Run `cargo test --locked -p ycoding-core --test session_prediction --test session_prompt_generator`
-from `rust`; the runtime wire behavior runs with
+from the repository root; the runtime wire behavior runs with
 `cargo test --locked -p ycoding-runtime --test helpers`. The production flow runs
 with `cargo test --locked -p ycoding-runtime --test production`; it builds Core
 from temporary on-disk configuration, serves helper and usage operations, and
@@ -2965,7 +2965,7 @@ nothing; explicitly selected but malformed credentials fail resolution.
 otherwise keeps no auth. SSO token refresh is not implemented: an expired or
 missing token cache fails resolution instead of starting an interactive grant.
 
-Run the focused credential and loopback authentication checks from `rust`:
+Run the focused credential and loopback authentication checks from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'credential_*' --test 'auth_*' --test 'integration_*' --test bedrock_credentials
@@ -3056,7 +3056,7 @@ range are unavailable. The subprocess owner uses Tokio's forced termination rath
 than Node's SIGTERM/500ms close behavior. Runtime composition owns integration/policy
 changes and forwarding watch revisions into the event runtime.
 
-Run focused catalog/model/quota checks from `rust`:
+Run focused catalog/model/quota checks from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'catalog_*' --test 'model_*' --test 'quota_*'
@@ -3391,7 +3391,7 @@ failed writes do not return a fabricated saved-output path.
 Run the component checks from the repository root:
 
 ````sh
-cargo test --locked --manifest-path rust/Cargo.toml -p ycoding-core \
+cargo test --locked --manifest-path Cargo.toml -p ycoding-core \
   --test shell_process --test shell_lifetime --test shell_output \
   --test shell_ledger --test shell_select --test process_spawner \
   --test pty_platform --test pty_transport --test tool_output_store
@@ -3512,7 +3512,7 @@ or host-locale behavior. `tests/generate-platform-parity.ts` reads committed
 `main` listing/search sources and generates literal Bun default-collation,
 ECMAScript-trim and fuzzysort 3.1.0 fixtures. Supply the installed fuzzysort 3.1.0
 package directory as its argument; generation is byte-reproducible on the same
-Bun/ICU oracle. Run the platform boundary checks from `rust` with:
+Bun/ICU oracle. Run the platform boundary checks from the repository root with:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'filesystem_*' --test 'file_mutation_*' --test 'git_*' --test 'worktree_*'
@@ -3631,7 +3631,7 @@ and execute-call source, and assert policy before side effects. Catalog visibili
 does not authorize execution. The interpreter supplies no replacement permission
 rules or Session authority.
 
-Run the Code Mode checks from `rust`:
+Run the Code Mode checks from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'code_mode_*'
@@ -3666,7 +3666,7 @@ another checkout.
 The assertion generator accepts `--source-ref=<committed-ref>` when `main` is
 unavailable; verify the selected source files match the intended parity baseline.
 
-Run `bun rust/crates/core/tests/generate-string-core.ts` from the repository root
+Run `bun apps/core/tests/generate-string-core.ts` from the repository root
 to regenerate `tests/string-core-corpus.json` from the original String Core
 Test262-adapted specification vectors. Generation expands the specification's
 dynamic inputs and expected assertions, without taking expected values from an
@@ -3813,7 +3813,7 @@ owns starting the watcher, supplying the shared `Jobs` and `Notifier`, calling
 delivering the notification as a Session synthetic message. `tests/mcp_tools.rs` drives a
 table-configured Python stdio server (`python3` only).
 
-Run these boundary checks from `rust`:
+Run these boundary checks from the repository root:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'tool_*' --test job --test mcp_tools

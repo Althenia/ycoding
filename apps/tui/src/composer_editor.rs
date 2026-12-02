@@ -417,7 +417,7 @@ impl Editor {
 
     pub fn replace(&mut self, text: &str) {
         self.clear();
-        self.insert_text(text);
+        self.buffer.replace(0, 0, text);
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -442,11 +442,6 @@ impl Editor {
         let normalized = terminal::safe_multiline(&normalized);
         let trimmed = normalized.trim();
         let lines = trimmed.matches('\n').count() + 1;
-        if !self.fits(normalized.len()) {
-            self.pasted = true;
-            self.pasted_command = None;
-            return;
-        }
         let before = self.before_edit();
         let visible = self.buffer.visible();
         let prefix = visible.trim_start();
@@ -475,7 +470,8 @@ impl Editor {
             self.buffer
                 .insert_token(at, &format!("[Pasted ~{lines} lines]"), &normalized);
         } else {
-            self.insert_text(&normalized);
+            let at = self.buffer.visible_cursor();
+            self.buffer.replace(at, at, &normalized);
         }
         self.after_edit(before);
     }
@@ -511,9 +507,6 @@ impl Editor {
                 .count()
                 + 1;
             let label = format!("[{kind} {count}]");
-            if self.text().len().saturating_add(label.len()) > 65_536 {
-                continue;
-            }
             let at = self.buffer.visible_cursor();
             self.buffer.insert_token(at, &label, &label);
             self.buffer
@@ -523,7 +516,8 @@ impl Editor {
                 .unwrap()
                 .file = Some(Arc::new(file));
             self.pasted = true;
-            self.insert_text(" ");
+            let at = self.buffer.visible_cursor();
+            self.buffer.replace(at, at, " ");
         }
         self.after_edit(before);
     }
@@ -1057,6 +1051,32 @@ fn finish_visual_row(rows: &mut Vec<VisualRow>, row: &mut VisualRow, next: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_paste_and_multiple_attachments_remain_in_draft() {
+        let mut editor = Editor::default();
+        let text = "x".repeat(70_000);
+        editor.paste(text.clone(), true);
+        assert!(editor.text() == text);
+        let files = vec![
+            clipboard::File {
+                name: "a.pdf".into(),
+                mime: "application/pdf",
+                bytes: vec![1; 50_000],
+            },
+            clipboard::File {
+                name: "b.pdf".into(),
+                mime: "application/pdf",
+                bytes: vec![2; 50_000],
+            },
+        ];
+        editor.attach(files.clone());
+        assert_eq!(editor.attachments(), files);
+        assert!(editor.text().starts_with(&text));
+        let mut restored = Editor::default();
+        restored.replace(&text);
+        assert!(restored.text() == text);
+    }
 
     #[test]
     fn word_wrapped_rows_match_bun_and_share_selection_hit_testing() {

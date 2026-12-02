@@ -209,7 +209,7 @@ async fn starts_python_with_the_exact_embedded_worker_source_and_an_isolated_mod
         let (provider, config) = ready(&scratch, "ok", 10_000).await;
         let embedded = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../extensions/meeting/python/worker.py"
+            "/../../extensions/meeting/python/worker.py"
         ))
         .unwrap();
         let start = scratch.events().remove(0);

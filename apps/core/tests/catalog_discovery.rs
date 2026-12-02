@@ -43,7 +43,7 @@ async fn configured_openai_model_discovery_inherits_catalog_capabilities_and_kee
     let documents = vec![parse_json(&r#"{"providers":{"local":{"catalog":{"source":"openai-models"},"settings":{"baseURL":"ENDPOINT","apiKey":"fixture-key"},"models":{"gpt-reasoning":{"limit":{"output":10000}}}}}}"#.replace("ENDPOINT",&endpoint)).unwrap()];
     let snapshots = models_dev::normalize(
         &parse_json(include_str!(
-            "../../../../packages/core/test/plugin/fixtures/models-dev-reasoning.json"
+            "fixtures/model-catalog/models-dev-reasoning.json"
         ))
         .unwrap(),
     )

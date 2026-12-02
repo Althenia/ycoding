@@ -17,7 +17,7 @@ pub struct AntigravityHost {
     sandbox: sandbox::Mode,
 }
 
-pub(super) use antigravity::selected;
+pub(super) use antigravity::{acp::Run, selected};
 
 impl Local {
     pub fn with_antigravity(mut self, host: Option<Arc<AntigravityHost>>) -> Self {
@@ -29,16 +29,6 @@ impl Local {
 
     pub fn antigravity_host(&self) -> Option<Arc<AntigravityHost>> {
         self.0.antigravity.clone()
-    }
-
-    pub(super) fn antigravity_run(
-        &self,
-        session: &ycoding_schema::session::Id,
-    ) -> Option<antigravity::acp::Run> {
-        self.0
-            .antigravity
-            .as_ref()
-            .map(|host| host.agent.run(session))
     }
 
     pub(super) async fn validate_antigravity(&self, selection: &schema::Ref) -> Result<(), Error> {
@@ -113,6 +103,7 @@ impl Local {
         &self,
         selection: &schema::Ref,
         context: &Context,
+        run: &mut Run,
     ) -> Result<Resolution, Unresolved> {
         let resolve_error = |cause| Unresolved::other(model_error(cause));
         if selection.provider_id.0.as_str() == Some("agy") {
@@ -143,7 +134,7 @@ impl Local {
         let choice = catalog.resolve(selection).map_err(resolve_error)?;
         let (model, context_window) = host
             .agent
-            .model(selection, choice.slug, context)
+            .model(selection, choice.slug, context, run)
             .await
             .map_err(resolve_error)?;
         let mut info = catalog::empty_model(selection.provider_id.clone(), selection.id.clone())

@@ -174,6 +174,54 @@ impl Client {
         }
         Ok(current)
     }
+
+    pub async fn close_session(
+        &self,
+        session: &v1::schema::SessionId,
+    ) -> agent_client_protocol::Result<()> {
+        match self
+            .connection
+            .send_request(v1::schema::CloseSessionRequest::new(session.clone()))
+            .block_task()
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND => {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
+    pub async fn cancel_prompt(
+        &mut self,
+        session: &v1::schema::SessionId,
+        mut prompt: impl Future<Output = agent_client_protocol::Result<v1::schema::PromptResponse>>
+        + Unpin,
+    ) -> agent_client_protocol::Result<()> {
+        self.connection
+            .send_notification(v1::schema::CancelNotification::new(session.clone()))?;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = self.incoming.recv() => match event {
+                        Some(Incoming::Request(message, responder)) if message.method == "session/request_permission" && message.params["sessionId"].as_str() == Some(session.0.as_ref()) => {
+                            responder.respond(serde_json::json!({"outcome":{"outcome":"cancelled"}}))?;
+                        }
+                        Some(Incoming::Request(_, responder)) => responder.respond_with_error(agent_client_protocol::Error::method_not_found())?,
+                        Some(Incoming::Notification(_)) => {},
+                        None => return Err(agent_client_protocol::Error::internal_error()),
+                    },
+                    reply = &mut prompt => {
+                        if reply?.stop_reason == v1::schema::StopReason::Cancelled { return Ok(()); }
+                        return Err(agent_client_protocol::Error::invalid_params());
+                    }
+                }
+            }
+        }).await.map_err(|_| agent_client_protocol::Error::request_cancelled())?
+    }
 }
 
 impl Drop for Client {

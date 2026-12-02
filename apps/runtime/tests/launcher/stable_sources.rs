@@ -9,10 +9,9 @@ use std::{
 pub fn source_fixture(file: &Path, mode: &str, project: &str, extra_sql: &str) -> Child {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let script = r#"
-import sqlite3,sys,re
+import sqlite3,sys
 db=sqlite3.connect(sys.argv[1])
-schema=open(sys.argv[2]).read()
-for sql in re.findall(r'`((?:\\.|[^`])*)`',schema): db.executescript(sql.replace('\\`','`'))
+db.executescript(open(sys.argv[2]).read())
 db.executescript("CREATE TABLE migration(id TEXT PRIMARY KEY,time_completed INTEGER NOT NULL);CREATE TABLE database_format(id TEXT PRIMARY KEY,time_created INTEGER NOT NULL);INSERT INTO database_format VALUES('current-2026-08-04',0);INSERT INTO migration VALUES('20261010015127_telemetry-consent',1);")
 db.commit()
 if sys.argv[3]!='rollback': db.execute('PRAGMA journal_mode=WAL')
@@ -30,7 +29,7 @@ db.close()
         .arg(file)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../packages/core/src/database/schema.gen.ts"
+            "/tests/launcher/stable-schema.sql"
         ))
         .arg(mode)
         .arg(project)
@@ -49,7 +48,7 @@ db.close()
 
 pub fn meeting_source(stable: &Path, wal: bool) {
     let baseline = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../extensions/meeting/test/fixture/stable-meeting")
+        .join("../../extensions/meeting/test/fixture/stable-meeting")
         .join(if wal { "wal" } else { "checkpointed" });
     std::fs::create_dir_all(stable).unwrap();
     for name in [

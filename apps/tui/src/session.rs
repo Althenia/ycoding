@@ -276,10 +276,47 @@ struct Prompt {
     agents: Vec<Value>,
     skills: Vec<Value>,
     stage_files: bool,
+    stage_text: bool,
+    text_upload: Option<String>,
     editor_done: bool,
 }
 
 impl Prompt {
+    fn fits_admission(&self, session: &str) -> bool {
+        if self.stage_text && self.text.len() > 20 * 1024 * 1024 {
+            return false;
+        }
+        let mut prompt = self.clone();
+        if prompt.stage_text {
+            prompt.text_upload =
+                Some("ycoding-upload://00000000-0000-4000-8000-000000000000".into());
+        }
+        if prompt.stage_files {
+            prompt.uploaded.extend(prompt.files.iter().zip(&prompt.mentions).map(|(file, mention)| {
+                json!({"uri":"ycoding-upload://00000000-0000-4000-8000-000000000000","name":file.name,"mention":mention})
+            }));
+        }
+        let call = Submission {
+            id: "msg_00000000-0000-4000-8000-000000000000".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: String::new(),
+            admitted: None,
+        }
+        .admission(session);
+        ycoding_protocol::OPERATIONS
+            .iter()
+            .find(|op| op.diagnostic_name == call.operation)
+            .is_some_and(|op| {
+                ycoding_protocol::domain_json::encode(
+                    &op.request_type,
+                    &wire::encode(call.request),
+                    ycoding_protocol::limits::INLINE_BODY_BYTES as usize,
+                )
+                .is_ok()
+            })
+    }
+
     fn from_draft(
         draft: &Editor,
         delivery: Delivery,
@@ -330,7 +367,7 @@ impl Prompt {
                 }
                 None => true,
             };
-        Some(Self {
+        let mut prompt = Self {
             text: draft_text,
             editor: draft.clone(),
             delivery,
@@ -342,8 +379,17 @@ impl Prompt {
             agents,
             skills,
             stage_files,
+            stage_text: false,
+            text_upload: None,
             editor_done: false,
-        })
+        };
+        if prompt.command.is_none()
+            && prompt.skill.is_none()
+            && !prompt.fits_admission("ses_00000000000000000000000000")
+        {
+            prompt.stage_text = true;
+        }
+        Some(prompt)
     }
 }
 
@@ -444,7 +490,14 @@ impl Submission {
             payload["arguments"] = json!(args);
             "session.command"
         } else {
-            payload["text"] = json!(self.prompt.text);
+            payload["text"] = json!(if self.prompt.stage_text {
+                ""
+            } else {
+                &self.prompt.text
+            });
+            if let Some(upload) = &self.prompt.text_upload {
+                payload["textUpload"] = json!(upload);
+            }
             if !self.prompt.uploaded.is_empty() {
                 payload["files"] = json!(self.prompt.uploaded);
             }
@@ -591,7 +644,7 @@ enum Reply {
     RailSwarm(u64, String, String, String, Result<Value, String>),
     Recall(String, io::Result<crate::recall::Recall>),
     Editor(String, Result<Option<Value>, String>),
-    EditorSent(String, String, Value, Prompt, io::Result<Value>),
+    EditorSent(String, String, Value, Box<Prompt>, io::Result<Value>),
     EditorSocketClosed,
     Attention(
         String,
@@ -1115,7 +1168,7 @@ impl App {
             self.history_draft = None;
         }
         self.upload = None;
-        if submission.prompt.stage_files
+        if (submission.prompt.stage_files || submission.prompt.stage_text)
             && let Some(session) = self.id.clone()
         {
             submission.state = SendState::Uploading;
@@ -1225,9 +1278,23 @@ impl App {
         let submission = self.receipt.as_mut()?;
         match result {
             Ok(mut files) => {
-                if files.len() != submission.prompt.files.len() {
+                let expected = if submission.prompt.stage_files {
+                    submission.prompt.files.len()
+                } else {
+                    0
+                } + usize::from(submission.prompt.stage_text);
+                if files.len() != expected {
                     self.upload_failed("Attachment upload was not confirmed");
                     return None;
+                }
+                if submission.prompt.stage_text {
+                    submission.prompt.text_upload = files
+                        .pop()
+                        .and_then(|file| file["uri"].as_str().map(str::to_owned));
+                    if submission.prompt.text_upload.is_none() {
+                        self.upload_failed("Text upload was not confirmed");
+                        return None;
+                    }
                 }
                 for (file, mention) in files.iter_mut().zip(&submission.prompt.mentions) {
                     file["mention"] = mention.clone();
@@ -3267,25 +3334,43 @@ impl App {
                 );
                 match key {
                     Key::Escape => self.modal = Modal::None,
-                    Key::Ctrl('t')
-                        if matches!(stage, Stage::Variant(model, _) if model["agy"] == true)
-                            && !choices.is_empty() =>
-                    {
+                    Key::Ctrl('t') if matches!(stage, Stage::Variant(..)) => {
+                        let choices = options_with_cli(
+                            &self.models,
+                            stage,
+                            "",
+                            self.actions.models.as_ref(),
+                            &self.providers,
+                            &self.services.antigravity_models,
+                        );
                         let current = self
                             .preferred_models
                             .get(&self.id)
                             .unwrap_or(&self.transcript.info["model"]);
-                        let index = choices.iter().position(|choice| matches!(&choice.pick, Pick::Selection(value) if value == current)).map_or(0, |index| (index + 1) % choices.len());
-                        if let Pick::Selection(value) = &choices[index].pick {
-                            let input = json!({"providerID":value["providerID"],"modelID":value["id"],"profile":null});
+                        let index = choices.iter().position(|choice| matches!(&choice.pick, Pick::Selection(value) if value["providerID"] == current["providerID"] && value["id"] == current["id"] && value["profile"] == current["profile"] && value["variant"] == current["variant"])).map_or(0, |index| (index + 1) % choices.len());
+                        if let Some(Pick::Selection(value)) =
+                            choices.get(index).map(|choice| &choice.pick)
+                        {
+                            let input = json!({"providerID":value["providerID"],"modelID":value["id"],"profile":value["profile"]});
                             let variant = value["variant"].as_str().map(str::to_owned);
                             crate::cycle::select(self, &input, Some(variant));
                             self.modal = Modal::None;
                         }
                     }
-                    Key::Ctrl('u') if matches!(stage, Stage::Variant(model, _) if model["agy"] == true && model["slug"].is_string()) => {
-                        if let Stage::Variant(model, _) = stage {
-                            let input = json!({"providerID":"antigravity","modelID":model["id"],"profile":null});
+                    Key::Ctrl('u') if matches!(stage, Stage::Variant(model, _) if model["agy"] != true || model["slug"].is_string()) => {
+                        if let Stage::Variant(model, profile) = stage {
+                            let current = self
+                                .preferred_models
+                                .get(&self.id)
+                                .unwrap_or(&self.transcript.info["model"]);
+                            if current["providerID"] != model["providerID"]
+                                || current["id"] != model["id"]
+                                || current["profile"].as_str() != profile.as_deref()
+                                || !current["variant"].is_string()
+                            {
+                                return Action::None;
+                            }
+                            let input = json!({"providerID":model["providerID"],"modelID":model["id"],"profile":profile});
                             crate::cycle::select(self, &input, Some(None));
                             self.modal = Modal::None;
                         }
@@ -3407,6 +3492,14 @@ impl App {
                                     let variant = value["variant"].as_str().map(str::to_owned);
                                     crate::cycle::select(self, &input, Some(variant));
                                 } else {
+                                    if self
+                                        .services
+                                        .antigravity_observation
+                                        .as_ref()
+                                        .is_some_and(|(_, _, observed, _)| observed != &value)
+                                    {
+                                        self.services.antigravity_observation = None;
+                                    }
                                     self.preferred_models.insert(self.id.clone(), value);
                                 }
                                 self.modal = Modal::None;
@@ -4983,6 +5076,18 @@ impl App {
         else {
             return Action::None;
         };
+        if !prompt.fits_admission(
+            self.id
+                .as_deref()
+                .unwrap_or("ses_00000000-0000-4000-8000-000000000000"),
+        ) {
+            self.clipboard_notice = Some((
+                "Message is too large or invalid to send; edit the retained draft".into(),
+                true,
+            ));
+            return Action::None;
+        }
+        self.clipboard_notice = None;
         if !crate::target::ready(self) {
             if self.id.is_none() && self.catalog.ready && crate::target::agent(self).is_none() {
                 return Action::Integrations;
@@ -5777,7 +5882,7 @@ fn admit(
             app.busy = Some(Mutation::EditorContext(selection.clone()));
             jobs.spawn(async move {
                 let result = wire::read(&client, call.operation, call.scope, call.request).await;
-                Reply::EditorSent(target, epoch, selection, prompt, result)
+                Reply::EditorSent(target, epoch, selection, Box::new(prompt), result)
             });
             return Ok(());
         }
@@ -5802,7 +5907,7 @@ fn launch_submission(
     submission: Submission,
     release_draft: bool,
 ) {
-    let stage = submission.prompt.stage_files;
+    let stage = submission.prompt.stage_files || submission.prompt.stage_text;
     app.begin_submission(submission, release_draft);
     let receipt = app
         .receipt
@@ -5826,7 +5931,18 @@ fn spawn_upload(app: &mut App, jobs: &mut JoinSet<Reply>, client: &Client) {
     };
     let attempt = app.upload_attempt;
     let session = upload.session.clone();
-    let files = receipt.prompt.files.clone();
+    let mut files = if receipt.prompt.stage_files {
+        receipt.prompt.files.to_vec()
+    } else {
+        Vec::new()
+    };
+    if receipt.prompt.stage_text {
+        files.push(crate::clipboard::File {
+            name: "prompt.txt".into(),
+            mime: "text/plain",
+            bytes: receipt.prompt.text.as_bytes().to_vec(),
+        });
+    }
     let client = client.clone();
     upload.job = Some(jobs.spawn(async move {
         let result = crate::clipboard::upload(&client, &session, &files).await;
@@ -6632,7 +6748,7 @@ async fn connected(
                         }
                     },
                     Reply::EditorSent(id,epoch,selection,prompt,result)=>{
-                        if let Some(prompt)=editor_settled(app,&id,&epoch,&selection,prompt,result) {
+                        if let Some(prompt)=editor_settled(app,&id,&epoch,&selection,*prompt,result) {
                             admit(app,&mut jobs,client,prompt)?;
                         }
                     },
@@ -7223,6 +7339,9 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
     };
     let kind = wire::field(event, "type").unwrap_or_default();
     let result = app.transcript.event(id, &app.epoch, event);
+    if kind == "session.model.selected" && result != Event::Ignored {
+        app.services.antigravity_observation = None;
+    }
     match result {
         Event::WrongEpoch => return false,
         Event::RecheckDecisions | Event::Resnapshot => {
@@ -12214,6 +12333,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_paste_stays_editable_and_is_not_submitted() {
+        let mut app = image_app("Review ");
+        let original_files = app.draft.attachments();
+        let text = "x".repeat(20 * 1024 * 1024 + 1);
+        app.paste_content(crate::clipboard::Content::Text(text.clone()));
+        let original = app.draft.text();
+        assert!(original.ends_with(&text));
+        assert!(matches!(app.send(Delivery::Steer), Action::None));
+        assert!(app.draft.text() == original);
+        assert_eq!(app.draft.attachments(), original_files);
+        assert!(app.receipt.is_none());
+        assert!(image_frame(&app).contains("Message is too large or invalid to send"));
+    }
+
+    #[test]
+    fn large_paste_uses_staged_text_without_changing_the_prompt() {
+        let mut app = image_app("Review ");
+        let text = "x".repeat(70_000);
+        app.paste_content(crate::clipboard::Content::Text(text));
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        assert!(prompt.stage_text);
+        assert!(prompt.fits_admission("ses_test"));
+        assert_eq!(prompt.text, app.draft.text());
+    }
+
+    #[test]
     fn context_breakdown_displays_session_diagnostics() {
         let mut app = App::new(
             Location {
@@ -12451,6 +12596,8 @@ mod tests {
                 agents: Vec::new(),
                 skills: Vec::new(),
                 stage_files: false,
+                stage_text: false,
+                text_upload: None,
                 editor_done: false,
             },
             state: SendState::Admitting,

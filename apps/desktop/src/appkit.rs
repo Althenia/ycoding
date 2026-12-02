@@ -367,16 +367,16 @@ impl AttentionOutput {
                 }
                 let bytes: &[u8] = match sound {
                     attention::Sound::Permission => include_bytes!(
-                        "../../../../packages/tui/src/assets/audio/staplebops-06.mp3"
+                        "../../tui/assets/audio/staplebops-06.mp3"
                     ),
                     attention::Sound::Question => {
-                        include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-03.mp3")
+                        include_bytes!("../../tui/assets/audio/bip-bop-03.mp3")
                     }
                     attention::Sound::Complete => {
-                        include_bytes!("../../../../packages/tui/src/assets/audio/bip-bop-01.mp3")
+                        include_bytes!("../../tui/assets/audio/bip-bop-01.mp3")
                     }
                     attention::Sound::Failure => {
-                        include_bytes!("../../../../packages/tui/src/assets/audio/nope-03.mp3")
+                        include_bytes!("../../tui/assets/audio/nope-03.mp3")
                     }
                 };
                 let data = msg!(class(c"NSData"), c"dataWithBytes:length:", bytes.as_ptr() => *const u8, bytes.len() => usize; Id);

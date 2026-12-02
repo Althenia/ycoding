@@ -29,9 +29,9 @@ struct Peer {
 
 impl Peer {
     fn spawn(arguments: &[&str]) -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut child = Command::new("bun")
-            .arg("rust/crates/moq/tests/fixture/typescript-peer.ts")
+            .arg("apps/moq/tests/fixture/typescript-peer.ts")
             .args(arguments)
             .current_dir(root)
             .stdout(Stdio::piped())
