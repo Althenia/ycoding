@@ -75,6 +75,24 @@ impl fmt::Debug for Account {
     }
 }
 
+pub const CLI_REQUIRED: &str = "Claude Code account requires a verified CLI model capability. Select an Anthropic API-key profile for direct requests.";
+
+pub(crate) fn ensure_inference_profile(
+    stored: &super::super::credential::Info,
+) -> Result<(), super::super::credential::Error> {
+    use super::super::credential::Error;
+    use ycoding_schema::credential::Value;
+    if stored.integration_id().as_str() == Some("anthropic")
+        && matches!(
+            stored.secret().domain().map_err(|_| Error::InvalidCredential)?,
+            Value::OAuth(value) if value.method_id.as_lossless().as_str() == Some("claude-code")
+        )
+    {
+        return Err(Error::ClaudeCliUnavailable);
+    }
+    Ok(())
+}
+
 pub fn profile_directory(root: &Path, source: &str) -> Result<PathBuf, Error> {
     if !root.is_absolute() || !valid_source(source) {
         return Err(Error::Rejected);

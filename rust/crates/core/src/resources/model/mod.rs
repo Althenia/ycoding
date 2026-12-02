@@ -41,6 +41,7 @@ pub enum Error {
     ModelUnavailable,
     VariantUnavailable,
     ProfileUnavailable,
+    ClaudeCliUnavailable,
     UnsupportedPackage,
     InvalidSettings,
 }
@@ -51,6 +52,7 @@ impl fmt::Display for Error {
             Self::ModelUnavailable => "Model unavailable",
             Self::VariantUnavailable => "Variant unavailable",
             Self::ProfileUnavailable => "Selected profile is unavailable; select the profile again",
+            Self::ClaudeCliUnavailable => super::auth::claude::CLI_REQUIRED,
             Self::UnsupportedPackage => "Unsupported provider package",
             Self::InvalidSettings => "Invalid provider settings",
         })

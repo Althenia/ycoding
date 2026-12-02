@@ -677,6 +677,25 @@ impl Registry {
         time: i64,
         rejected_access_token: Option<&LosslessString>,
     ) -> Result<Snapshot, Error> {
+        self.snapshot_inner(connection, time, rejected_access_token, false)
+            .await
+    }
+
+    pub(crate) async fn snapshot_for_inference(
+        &self,
+        connection: connection::Info,
+        time: i64,
+    ) -> Result<Snapshot, Error> {
+        self.snapshot_inner(connection, time, None, true).await
+    }
+
+    async fn snapshot_inner(
+        &self,
+        connection: connection::Info,
+        time: i64,
+        rejected_access_token: Option<&LosslessString>,
+        inference: bool,
+    ) -> Result<Snapshot, Error> {
         if let connection::Info::Env(env) = &connection {
             let value = env
                 .name
@@ -715,6 +734,9 @@ impl Registry {
             });
         };
         ensure_supported(stored.integration_id().as_str().unwrap_or_default())?;
+        if inference {
+            super::claude::ensure_inference_profile(&stored)?;
+        }
         if let ycoding_schema::credential::Value::OAuth(value) = stored
             .secret()
             .domain()

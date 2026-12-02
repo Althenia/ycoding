@@ -19,205 +19,13 @@ pub struct ClaudeHost {
     pub settings: ycoding_ai::claude_code::Settings,
 }
 
-struct ClaudeAccount {
-    host: ClaudeHost,
-    expected: super::super::credential::Info,
-    source: String,
-}
-impl ycoding_ai::claude_code::Account for ClaudeAccount {
-    fn resolve(&self, force_refresh: bool) -> ycoding_ai::claude_code::Resolution<'_> {
-        Box::pin(async move {
-            self.host
-                .credentials
-                .current_account(&self.expected)
-                .map_err(|_| ycoding_ai::claude_code::reconnect())?;
-            let credentials = self
-                .host
-                .accounts
-                .resolve(
-                    &self.source,
-                    chrono::Utc::now().timestamp_millis(),
-                    force_refresh,
-                )
-                .await
-                .map_err(|_| ycoding_ai::claude_code::reconnect())?
-                .ok_or_else(ycoding_ai::claude_code::reconnect)?;
-            self.host
-                .credentials
-                .current_account(&self.expected)
-                .map_err(|_| ycoding_ai::claude_code::reconnect())?;
-            Ok(ycoding_ai::claude_code::Credentials {
-                access_token: ycoding_ai::auth::Secret::new(credentials.access_token),
-                subscription_type: credentials.subscription_type,
-            })
-        })
-    }
-    fn billing_sample(&self, session: &str) -> Option<ycoding_schema::LosslessString> {
-        let id = ycoding_schema::session::Id::new(session).ok()?;
-        let snapshot = self.host.sessions.client.snapshot().ok()?;
-        let first = crate::session::history::type_rows(
-            &snapshot,
-            &id,
-            "user",
-            std::ops::Bound::Unbounded,
-            std::ops::Bound::Unbounded,
-            ycoding_store::IndexOrder::Ascending,
-            None,
-            1,
-        )
-        .ok()?
-        .into_iter()
-        .next()?;
-        let ycoding_schema::session_message::Info::User(user) = first.record.info().ok()? else {
-            return None;
-        };
-        Some(ycoding_ai::claude_code::billing_sample(&user.text))
-    }
-    fn observe(
-        &self,
-        observation: ycoding_schema::provider_usage::Observation,
-    ) -> Result<(), ycoding_ai::claude_code::ObservationError> {
-        self.host
-            .credentials
-            .current_account(&self.expected)
-            .map_err(|_| ycoding_ai::claude_code::ObservationError)?;
-        self.host
-            .quota
-            .observe(observation, Some(super::account_identity(&self.expected)))
-            .map_err(|_| ycoding_ai::claude_code::ObservationError)
-    }
-    fn profile_source(&self) -> Option<String> {
-        Some(self.source.clone())
-    }
-    fn binding_recovery(
-        &self,
-        session: &str,
-        provider: &ycoding_schema::LosslessString,
-        model: &ycoding_schema::LosslessString,
-    ) -> Result<bool, ycoding_ai::Error> {
-        let session = ycoding_schema::session::Id::new(session)
-            .map_err(|_| ycoding_ai::Error::invalid("Invalid session ID"))?;
-        self.host
-            .sessions
-            .claude_binding(
-                &session,
-                provider,
-                model,
-                &super::account_identity(&self.expected),
-            )
-            .map_err(|_| ycoding_ai::Error::invalid("Unable to read Claude binding state"))
-    }
-    fn remember_binding<'a>(
-        &'a self,
-        session: &'a str,
-        provider: &'a ycoding_schema::LosslessString,
-        model: &'a ycoding_schema::LosslessString,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), ycoding_ai::Error>> + Send + 'a>,
-    > {
-        Box::pin(async move {
-            let session = ycoding_schema::session::Id::new(session)
-                .map_err(|_| ycoding_ai::Error::invalid("Invalid session ID"))?;
-            self.host
-                .sessions
-                .remember_claude_binding(
-                    &session,
-                    provider,
-                    model,
-                    &super::account_identity(&self.expected),
-                )
-                .await
-                .map_err(|_| ycoding_ai::Error::invalid("Unable to save Claude binding state"))
-        })
-    }
-}
-
 pub fn from_catalog_model_with_claude(
     info: &model::Info,
     value: Option<&credential::Value>,
-    selected: Option<&super::super::credential::Info>,
-    host: Option<&ClaudeHost>,
+    _selected: Option<&super::super::credential::Info>,
+    _host: Option<&ClaudeHost>,
 ) -> Result<Model, Error> {
-    if info.provider_id.is_retired() {
-        return Err(Error::ProviderRetired);
-    }
-    let managed = family(info.package.as_ref().ok_or(Error::UnsupportedPackage)?)?
-        == ProviderFamily::Anthropic
-        && (matches!(value, Some(credential::Value::OAuth(value)) if value.method_id.as_lossless().as_str() == Some("claude-code"))
-            || info
-                .settings
-                .as_ref()
-                .and_then(|settings| settings.0.get(&"apiKey".into()))
-                .and_then(text)
-                == Some("claude-code")
-                && !matches!(value, Some(credential::Value::Key(_))));
-    if !managed {
-        return from_catalog_model(info, value);
-    }
-    let host = host.ok_or(Error::ProfileUnavailable)?;
-    let selected = selected.ok_or(Error::ProfileUnavailable)?;
-    host.credentials
-        .current_account(selected)
-        .map_err(|_| Error::ProfileUnavailable)?;
-    let stored = selected
-        .secret()
-        .domain()
-        .map_err(|_| Error::ProfileUnavailable)?;
-    let source =
-        super::super::auth::claude::credential_source(&stored).ok_or(Error::ProfileUnavailable)?;
-    let Some(credential::Value::OAuth(value)) = value else {
-        return Err(Error::ProfileUnavailable);
-    };
-    if value.method_id.as_lossless().as_str() != Some("claude-code")
-        || value
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(&"authKind".into()))
-            != Some(&JsonValue::String("claude-code".into()))
-        || value
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(&"managed".into()))
-            != Some(&JsonValue::Bool(true))
-        || value
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(&"source".into()))
-            .and_then(text)
-            != Some(source)
-        || value
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(&"requiresLogin".into()))
-            == Some(&JsonValue::Bool(true))
-    {
-        return Err(Error::ProfileUnavailable);
-    }
-    let mut configured = info.clone();
-    if let Some(settings) = &mut configured.settings {
-        let mut fields = JsonObject::new();
-        for (name, value) in settings
-            .0
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), Some("apiKey" | "claudeCodeSource")))
-        {
-            fields.insert(name.clone(), value.clone());
-        }
-        settings.0 = fields;
-    }
-    let mut model = from_catalog_model(&configured, None)?;
-    let mut route = ycoding_ai::claude_code::route(
-        Arc::new(ClaudeAccount {
-            host: host.clone(),
-            expected: selected.clone(),
-            source: source.into(),
-        }),
-        host.settings.clone(),
-    );
-    route.endpoint.base_url = model.route.endpoint.base_url.clone();
-    route.provider = info.provider_id.clone();
-    model.route = Arc::new(route);
-    Ok(model)
+    from_catalog_model(info, value)
 }
 
 pub fn from_catalog_model(
@@ -241,6 +49,10 @@ pub(super) fn from_catalog_model_environment(
     if info.provider_id.is_retired() {
         return Err(Error::ProviderRetired);
     }
+    if matches!(credential, Some(credential::Value::OAuth(value)) if value.method_id.as_lossless().as_str() == Some("claude-code"))
+    {
+        return Err(Error::ClaudeCliUnavailable);
+    }
     let package = info.package.as_ref().ok_or(Error::UnsupportedPackage)?;
     let family = family(package)?;
     let family =
@@ -261,11 +73,10 @@ pub(super) fn from_catalog_model_environment(
         .map(|s| s.encode())
         .unwrap_or_else(|| object(&[]));
     if family == ProviderFamily::Anthropic
-        && (matches!(credential, Some(credential::Value::OAuth(value)) if value.method_id.as_lossless().as_str() == Some("claude-code"))
-            || field(&settings, "apiKey").and_then(text) == Some("claude-code")
-                && !matches!(credential, Some(credential::Value::Key(_))))
+        && field(&settings, "apiKey").and_then(text) == Some("claude-code")
+        && !matches!(credential, Some(credential::Value::Key(_)))
     {
-        return Err(Error::ProfileUnavailable);
+        return Err(Error::ClaudeCliUnavailable);
     }
     if native
         && family == ProviderFamily::OpenAI

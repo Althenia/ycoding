@@ -2255,7 +2255,7 @@ fn retired(id: &provider::Id) -> bool {
 
 fn label(provider: &provider::Id) -> String {
     if provider.0 == "anthropic".into() {
-        return "Claude".into();
+        return "Anthropic".into();
     }
     provider
         .0
