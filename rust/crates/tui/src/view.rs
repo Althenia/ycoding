@@ -1400,7 +1400,8 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
             width,
             lines,
             cursor,
-        },
+        }
+        .centered(size),
         options: Vec::new(),
         close_row: pad,
     }
@@ -1410,6 +1411,7 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
     let (title, rows, selected, empty, footer): (&str, Vec<String>, usize, &str, &str) =
         match app.modal {
             Modal::Approval(selected) => return Some(approval_dialog(app, selected, size)),
+            Modal::Board(ref board) => return Some(board.panel(size)),
             Modal::Decision => return Some(decision_dialog(app, size)),
             Modal::Help => return Some(help_dialog(app, size, app.legacy_help_scroll).0),
             Modal::Attachments(selected) => (
@@ -1774,7 +1776,6 @@ fn frontend_route_preserves_the_close_hint_when_the_body_is_clipped() {
 fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     let now = app.presentation_time();
     match modal {
-        Modal::Board(board) => return board.render(size),
         Modal::Projects(state) => {
             let home = std::env::var("HOME").unwrap_or_default();
             return state.render(size, now, &home, (now / 80) as usize);
@@ -3116,7 +3117,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn autonomous_panel_matches_pinned_geometry_cells_and_keeps_home() {
+    fn autonomous_panel_centers_reference_cells_and_keeps_home() {
         let mut app = App::new(
             ycoding_client::Location {
                 directory: "/synthetic".into(),
@@ -3130,9 +3131,9 @@ mod tests {
         app.autonomy_defaults =
             json!({"permissions":"manual","guardrails":"manual","answers":"manual"});
         for (size, expected) in [
-            ((120, 36), (11, 9, 98, 12)),
-            ((80, 20), (0, 5, 80, 12)),
-            ((60, 12), (0, 3, 60, 9)),
+            ((120, 36), (11, 12, 98, 12)),
+            ((80, 20), (1, 4, 78, 12)),
+            ((60, 12), (1, 1, 58, 10)),
         ] {
             app.modal = Modal::None;
             let home = frame(&app, size);

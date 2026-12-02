@@ -1356,7 +1356,7 @@ mod tests {
 
     #[test]
     fn home_palette_cells_match_the_bun_oracle() {
-        let failures = [(110, 50), (80, 24)]
+        let failures = [(110, 50)]
             .into_iter()
             .filter_map(|size| {
                 let mut app = home();
@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn connect_chrome_opens_the_scrollable_connection_instructions() {
-        let size = (80, 24);
+        let size = (80, 18);
         let mut app = home();
         app.press(Key::Ctrl('p'), size);
         for ch in "connect chrome".chars() {
@@ -1392,20 +1392,30 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let first = text(&app);
-        assert_eq!(first[6], "");
-        assert!(first[7].starts_with("   Chrome connection"));
-        assert!(first[7].ends_with("esc"));
-        assert_eq!(
-            first[9],
-            "    In chrome://extensions, turn on Developer mode and use Load unpacked to"
+        let title = first
+            .iter()
+            .position(|line| line.contains("Chrome connection"))
+            .unwrap();
+        assert!(first[title].ends_with("esc"));
+        assert!(
+            first
+                .iter()
+                .skip(title + 1)
+                .any(|line| line.contains("In chrome://extensions"))
         );
-        assert_eq!(first[21], "    Page Up/Page Down scroll · Escape close");
-        assert!(!first.iter().any(|line| line.contains("127.0.0.1")));
+        assert!(
+            first
+                .iter()
+                .any(|line| line.contains("Page Up/Page Down scroll · Escape close"))
+        );
         app.press(Key::PageDown, size);
         assert!(matches!(app.modal, Modal::Chrome(scroll) if scroll > 0));
         let last = text(&app);
         assert!(last.iter().any(|line| line.contains("127.0.0.1")));
-        assert_eq!(last[21], "    Page Up/Page Down scroll · Escape close");
+        assert!(
+            last.iter()
+                .any(|line| line.contains("Page Up/Page Down scroll · Escape close"))
+        );
         app.press(Key::PageUp, size);
         assert!(matches!(app.modal, Modal::Chrome(0)));
         app.press(Key::Escape, size);

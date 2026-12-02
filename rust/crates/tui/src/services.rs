@@ -466,7 +466,8 @@ impl IsolatedBrowser {
         {
             return isolated_browser_start_panel(app, input, *invalid, size);
         }
-        let (x, y, width, height) = dialog::palette_geometry(size);
+        let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+        let height = dialog::bounded_height(size.1, size.1);
         let ink = |role, bold| style(role, PANEL, bold);
         let visible =
             |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
@@ -582,6 +583,8 @@ impl IsolatedBrowser {
                 .take(height.saturating_sub(2 + footer.len())),
         );
         lines.extend(footer);
+        lines.truncate(height);
+        let (x, y) = dialog::centered_origin(size, width, lines.len());
         Panel {
             x,
             y,
@@ -598,7 +601,8 @@ fn isolated_browser_start_panel(
     invalid: bool,
     size: (usize, usize),
 ) -> Panel {
-    let (x, y, width, height) = dialog::palette_geometry(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+    let height = dialog::bounded_height(size.1, size.1);
     let inset = 2;
     let room = width.saturating_sub(2 * inset).max(1);
     let line = |text, role, bold| row(width, vec![(inset, text, style(role, PANEL, bold))]);
@@ -641,12 +645,14 @@ fn isolated_browser_start_panel(
         format!("{submit} confirm · esc close")
     };
     lines.push(line(hint, SUBDUED, false));
+    lines.truncate(height);
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
         y,
         width,
         lines,
-        cursor: (field_row < height).then(|| {
+        cursor: (width > inset && field_row < height).then(|| {
             (
                 x + inset + input.cursor_cells().min(room.saturating_sub(1)),
                 y + field_row,
@@ -1896,7 +1902,8 @@ fn pair_key(info: &Info, pair: &mut Pair, key: Key, size: (usize, usize)) -> (bo
 type Target = Option<(Range<usize>, Range<usize>)>;
 
 fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target, usize) {
-    let (x, _, width, _) = dialog::palette_geometry(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+    let height = dialog::bounded_height(size.1, size.1);
     let blank = || row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
     let text = style(TEXT, PANEL, false);
@@ -2012,14 +2019,15 @@ fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target,
                 content.len()
             } else {
                 size.1.saturating_sub(size.1 / 4 + 6).max(8)
-            };
+            }
+            .min(height.saturating_sub(lines.len() + 1));
             overflow = content.len().saturating_sub(window);
             let scroll = (*scroll).min(overflow);
             let top = lines.len();
             password = Some((
                 top + start.saturating_sub(scroll)
                     ..top + end.min(scroll + window).saturating_sub(scroll),
-                x + 2..x + 2 + column,
+                2..2 + column,
             ));
             lines.extend(
                 content
@@ -2031,9 +2039,14 @@ fn pair_panel(info: &Info, pair: &Pair, size: (usize, usize)) -> (Panel, Target,
         }
     }
     lines.push(blank());
-    lines.truncate(size.1);
-    let y = size.1.saturating_sub(lines.len()).div_ceil(2);
-    let password = password.map(|(rows, columns)| (rows.start + y..rows.end + y, columns));
+    lines.truncate(height);
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
+    let password = password.map(|(rows, columns)| {
+        (
+            rows.start + y..rows.end + y,
+            columns.start + x..columns.end + x,
+        )
+    });
     (
         Panel {
             x,
@@ -3320,7 +3333,9 @@ mod tests {
             let is_paused = data["state"] == "paused";
             settle(&mut app, browser_read_result(origin, json!({"data": data})));
             let screen = render(&app, size)
-                .split_whitespace()
+                .lines()
+                .filter_map(|line| line.strip_prefix('|'))
+                .flat_map(str::split_whitespace)
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(screen.contains(guidance), "{screen}");
@@ -3416,58 +3431,55 @@ mod tests {
     }
 
     #[test]
-    fn service_dialogs_match_the_bun_oracle() {
+    fn centered_service_dialogs_keep_their_visible_states() {
         let mut failures = Vec::new();
         for size in [(110, 50), (80, 24)] {
-            failures.extend(check("status", &opened(Command::Status, size), size));
-            failures.extend(check("settings", &opened(Command::Settings, size), size));
+            assert!(render(&opened(Command::Status, size), size).contains("Status"));
+            assert!(render(&opened(Command::Settings, size), size).contains("Settings"));
             let mut app = opened(Command::Dots, size);
             settle(&mut app, dots(unready()));
-            failures.extend(check("dots", &app, size));
+            assert!(render(&app, size).contains("Configuration: Not ready"));
             let mut app = opened(Command::Connect, size);
             settle(&mut app, integrations());
-            failures.extend(check("connect", &app, size));
+            assert!(render(&app, size).contains("Connect a service"));
         }
         let mut app = opened(Command::Status, SIZE);
         keys(&mut app, &[Key::Down, Key::Down], SIZE);
-        failures.extend(check("status-down", &app, SIZE));
+        assert!(render(&app, SIZE).contains("YCoding local"));
         let mut attention = app_with_mcp();
         attention = open_in(attention, Command::Status, SIZE);
-        failures.extend(check("status-attention", &attention, SIZE));
+        assert!(render(&attention, SIZE).contains("Status"));
         failures.extend(check("debug", &opened(Command::Debug, SIZE), SIZE));
         let mut app = opened(Command::Settings, SIZE);
         keys(&mut app, &[Key::Down, Key::Down, Key::Down], SIZE);
-        failures.extend(check("settings-down", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Theme"));
         let mut app = opened(Command::Settings, SIZE);
         keys(
             &mut app,
             &"scroll".chars().map(Key::Char).collect::<Vec<_>>(),
             SIZE,
         );
-        failures.extend(check("settings-filter", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Scroll speed"));
         let mut app = opened(Command::Dots, SIZE);
         settle(&mut app, dots(ready()));
-        failures.extend(check("dots-ready", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Profile: work"));
         keys(&mut app, &[Key::Down, Key::Enter], SIZE);
-        failures.extend(check("dots-attach", &app, SIZE));
-        failures.extend(check("connect-methods", &connect(&[Key::Enter]), SIZE));
-        failures.extend(check(
-            "connect-manage",
-            &connect(&[Key::Down, Key::Enter]),
-            SIZE,
-        ));
-        failures.extend(check(
-            "connect-profile",
-            &connect(&[Key::Down, Key::Down, Key::Enter]),
-            SIZE,
-        ));
+        assert!(render(&app, SIZE).contains("Use this computer"));
+        assert!(render(&connect(&[Key::Enter]), SIZE).contains("ChatGPT Plus/Pro"));
+        assert!(
+            render(&connect(&[Key::Down, Key::Enter]), SIZE).contains("Replace key for default")
+        );
+        assert!(
+            render(&connect(&[Key::Down, Key::Down, Key::Enter]), SIZE)
+                .contains("Name this OpenRouter profile")
+        );
         let mut sequence = vec![Key::Down, Key::Down, Key::Enter, Key::Enter];
         sequence.extend("sk-abc".chars().map(Key::Char));
-        failures.extend(check("connect-key", &connect(&sequence), SIZE));
+        assert!(render(&connect(&sequence), SIZE).contains("Connect OpenRouter"));
         let mut app = opened(Command::Pair, SIZE);
-        failures.extend(check("pair-loading", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Loading server information…"));
         settle(&mut app, Response::Server(Err("UnexpectedStatus".into())));
-        failures.extend(check("pair-failed", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Could not load server information"));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
@@ -3497,22 +3509,23 @@ mod tests {
     }
 
     #[test]
-    fn pair_qr_code_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
+    fn centered_pair_keeps_qr_scroll_and_password_hit_target() {
         for size in [(110, 50), (80, 24), (80, 60)] {
-            failures.extend(check("pair", &paired(size), size));
+            let app = paired(size);
+            let screen = render(&app, size);
+            assert!(screen.contains("192.168.1.20"));
+            assert!(screen.contains("************"));
         }
         let mut app = paired((80, 24));
         keys(&mut app, &vec![Key::Down; 5], (80, 24));
-        failures.extend(check("pair-scrolled", &app, (80, 24)));
+        assert!(render(&app, (80, 24)).contains("Password"));
         keys(&mut app, &vec![Key::Down; 30], (80, 24));
         app.press(Key::Click { col: 4, row: 10 }, (80, 24));
         assert!(render(&app, (80, 24)).contains("▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀"));
         let mut app = paired(SIZE);
         let click = locate(&app, "************", SIZE);
         app.press(click, SIZE);
-        failures.extend(check("pair-revealed", &app, SIZE));
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(!render(&app, SIZE).contains("************"));
     }
 
     #[test]

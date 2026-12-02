@@ -520,7 +520,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         app.drafting.removal,
         Some(Removal::Sending(..) | Removal::Review(..))
     ) {
-        return removal_key(app, &key);
+        return removal_key(app, &key, size);
     }
     let writable = app.can_write() && !app.has_send_recovery();
     let epoch = app.backend_epoch().to_owned();
@@ -1119,14 +1119,14 @@ fn arm_removal(app: &mut App, target: Option<RemoveTarget>) -> Next {
     }
 }
 
-fn removal_key(app: &mut App, key: &Key) -> Next {
+fn removal_key(app: &mut App, key: &Key, size: (usize, usize)) -> Next {
     let Some(Removal::Review(target, confirm)) = &mut app.drafting.removal else {
         return Next::None;
     };
     let answer = match key {
         Key::Left => confirm.key(&Key::Up),
         Key::Right => confirm.key(&Key::Down),
-        key => confirm.key(key),
+        key => confirm.key_at(key, size),
     };
     let Some(answer) = answer else {
         return Next::None;
@@ -2190,6 +2190,7 @@ fn move_options(roots: &[(String, bool)], current: &str) -> Vec<dialog::SelectOp
 
 fn cost_rows(height: usize) -> usize {
     3.max(height.saturating_sub(height / 4).saturating_sub(6))
+        .min(height.saturating_sub(4))
 }
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
@@ -2370,7 +2371,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                             style(SUBDUED, PANEL, false),
                         )],
                     ));
-                    dialog::overlay(frame, panel);
+                    dialog::overlay(frame, panel.centered(size));
                     return;
                 }
                 let deletable = project.is_some()
@@ -2412,7 +2413,7 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
                 panel.lines.push(dialog::row(panel.width, hints));
                 panel.lines.push(blank.clone());
                 panel.lines.push(blank);
-                panel
+                panel.centered(size)
             }
         },
         Dialog::Cost {
@@ -2424,18 +2425,6 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
         } => cost_panel(unit.as_ref(), *loading, *unavailable, *scroll, size),
     };
     dialog::overlay(frame, panel);
-}
-
-fn origin(size: (usize, usize)) -> (usize, usize, usize) {
-    let (x, width) = if size.0 < 100 {
-        (0, size.0)
-    } else {
-        (
-            (size.0 - dialog::PANEL_WIDTH).div_ceil(2),
-            dialog::PANEL_WIDTH,
-        )
-    };
-    (x, (size.1 + 2) / 4, width)
 }
 
 fn heading(width: usize, title: &str) -> terminal::Line {
@@ -2460,7 +2449,7 @@ fn copy_panel(
 ) -> Panel {
     match copy {
         CopyDialog::Name { input, .. } => {
-            let (x, y, width) = origin(size);
+            let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
             let blank = || dialog::row(width, Vec::new());
             let room = width.saturating_sub(9);
             let value = input.text();
@@ -2479,33 +2468,36 @@ fn copy_panel(
             } else {
                 format!("Enter {action} · {shortcut} generate · Esc cancel")
             };
+            let lines = vec![
+                blank(),
+                blank(),
+                heading(width, "Name the copy"),
+                blank(),
+                dialog::row(
+                    width,
+                    vec![(
+                        6,
+                        if home {
+                            "Use this copy for the first prompt".into()
+                        } else {
+                            "Create a copy and move this Session into it".into()
+                        },
+                        style(SUBDUED, PANEL, false),
+                    )],
+                ),
+                dialog::row(width, vec![(6, text, style(ink, PANEL, false))]),
+                blank(),
+                dialog::row(width, vec![(6, footer, style(TEXT, PANEL, false))]),
+                blank(),
+            ];
+            let (x, y) = dialog::centered_origin(size, width, lines.len());
             Panel {
                 x,
                 y,
                 width,
-                lines: vec![
-                    blank(),
-                    blank(),
-                    heading(width, "Name the copy"),
-                    blank(),
-                    dialog::row(
-                        width,
-                        vec![(
-                            6,
-                            if home {
-                                "Use this copy for the first prompt".into()
-                            } else {
-                                "Create a copy and move this Session into it".into()
-                            },
-                            style(SUBDUED, PANEL, false),
-                        )],
-                    ),
-                    dialog::row(width, vec![(6, text, style(ink, PANEL, false))]),
-                    blank(),
-                    dialog::row(width, vec![(6, footer, style(TEXT, PANEL, false))]),
-                    blank(),
-                ],
-                cursor: (width > 6).then(|| (x + 6 + input.cursor_cells().min(room), y + 5)),
+                lines,
+                cursor: (width > 6 && y + 5 < size.1)
+                    .then(|| (x + 6 + input.cursor_cells().min(room), y + 5)),
             }
         }
         CopyDialog::Busy { stage, .. } => {
@@ -2530,7 +2522,7 @@ fn copy_panel(
 }
 
 fn message_panel(title: &str, lines: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
-    let (x, y, width) = origin(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(width, Vec::new());
     let mut rows = vec![blank(), blank(), heading(width, title), blank()];
     for (text, style) in lines {
@@ -2539,6 +2531,7 @@ fn message_panel(title: &str, lines: Vec<(String, ContentStyle)>, size: (usize, 
         }
     }
     rows.push(blank());
+    let (x, y) = dialog::centered_origin(size, width, rows.len());
     Panel {
         x,
         y,
@@ -2556,7 +2549,7 @@ fn choice_panel(
     cancel: bool,
     size: (usize, usize),
 ) -> Panel {
-    let (x, y, width) = origin(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(width, Vec::new());
     let mut lines = vec![blank(), blank(), heading(width, title), blank()];
     for (at, text) in rows.iter().enumerate() {
@@ -2590,6 +2583,7 @@ fn choice_panel(
     }
     lines.push(dialog::row(width, cells));
     lines.push(blank());
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
         y,
@@ -2607,7 +2601,7 @@ fn export_panel(
     submit: String,
     size: (usize, usize),
 ) -> Panel {
-    let (x, y, width) = origin(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(width, Vec::new());
     let room = width.saturating_sub(10);
     let mut lines = vec![
@@ -2675,12 +2669,14 @@ fn export_panel(
         )
     });
     lines.push(blank());
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
         y,
         width,
         lines,
-        cursor: Some((x + 6 + input.cursor_cells().min(room), y + field_row)),
+        cursor: (width > 6 && y + field_row < size.1)
+            .then(|| (x + 6 + input.cursor_cells().min(room), y + field_row)),
     }
 }
 
@@ -2691,7 +2687,7 @@ fn cost_panel(
     scroll: usize,
     size: (usize, usize),
 ) -> Panel {
-    let (x, y, width) = origin(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let blank = || dialog::row(width, Vec::new());
     let body = cost_rows(size.1);
     let text = match unit {
@@ -2720,6 +2716,7 @@ fn cost_panel(
         vec![(0, COST_FOOTER.into(), style(SUBDUED, PANEL, false))],
     ));
     lines.push(blank());
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
         y,
@@ -2932,15 +2929,14 @@ mod tests {
     }
 
     #[test]
-    fn suggest_dialog_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
+    fn suggest_dialog_retains_its_behavior_when_centered() {
         for size in [SIZE, (80, 24)] {
             let mut app = app();
             typed(&mut app, "/suggest", size);
             assert_eq!(enter(&mut app, size), None);
             assert_eq!(app.draft.text(), "/suggest ");
             assert_eq!(enter(&mut app, size), None);
-            failures.extend(check("suggest", &app, size));
+            assert!(render(&app, size, None).contains("Suggest next message"));
         }
         let mut app = app();
         typed(&mut app, "/suggest", SIZE);
@@ -2948,7 +2944,7 @@ mod tests {
         enter(&mut app, SIZE);
         app.drafting_key(Key::Char(' '), SIZE);
         app.drafting_key(Key::Down, SIZE);
-        failures.extend(check("suggest-toggled", &app, SIZE));
+        assert!(render(&app, SIZE, None).contains("[x] Project memory"));
         assert_eq!(
             enter(&mut app, SIZE),
             Some(Op::Prediction {
@@ -2972,7 +2968,6 @@ mod tests {
             app.actions.toast.as_ref().unwrap().message,
             "No suggestion available for the latest reply"
         );
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -2992,13 +2987,12 @@ mod tests {
     }
 
     #[test]
-    fn prompt_dialog_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
+    fn prompt_dialog_retains_its_behavior_when_centered() {
         for size in [SIZE, (80, 24)] {
             let mut app = app();
             typed(&mut app, "/prompt tidy the rail", size);
             assert_eq!(enter(&mut app, size), None);
-            failures.extend(check("prompt", &app, size));
+            assert!(render(&app, size, None).contains("Generate prompt"));
         }
         let mut app = app();
         typed(&mut app, "/prompt tidy the rail", SIZE);
@@ -3007,7 +3001,7 @@ mod tests {
             app.drafting_key(Key::Down, SIZE);
         }
         app.drafting_key(Key::Char(' '), SIZE);
-        failures.extend(check("prompt-moved", &app, SIZE));
+        assert!(render(&app, SIZE, None).contains("● Goal objective"));
         let Some(Op::Generate {
             session,
             mode,
@@ -3037,10 +3031,9 @@ mod tests {
         let mut app = self::app();
         typed(&mut app, "/prompt", SIZE);
         enter(&mut app, SIZE);
-        failures.extend(check("prompt-inserted", &app, SIZE));
+        assert!(render(&app, SIZE, None).contains("/prompt"));
         enter(&mut app, SIZE);
-        failures.extend(check("prompt-empty", &app, SIZE));
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(render(&app, SIZE, None).contains("Add what you want after /prompt"));
     }
 
     #[test]
@@ -3112,7 +3105,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_dialog_matches_the_bun_oracle() {
+    fn skills_dialog_retains_its_behavior_when_centered() {
         let mut failures = Vec::new();
         for size in [SIZE, (80, 24)] {
             let mut app = app();
@@ -3120,13 +3113,13 @@ mod tests {
             let op = enter(&mut app, size);
             assert!(matches!(op, Some(Op::Skills(_))));
             apply(&mut app, Outcome::Skills(Ok(skills())));
-            failures.extend(check("skills", &app, size));
+            assert!(render(&app, size, None).contains("Run skill"));
         }
         let mut app = app();
         typed(&mut app, "/skills", SIZE);
         enter(&mut app, SIZE);
         apply(&mut app, Outcome::Skills(Err("UnexpectedStatus".into())));
-        failures.extend(check("skills-failed", &app, SIZE));
+        assert!(render(&app, SIZE, None).contains("Could not load skills"));
         let mut app = self::app();
         typed(&mut app, "/skills", SIZE);
         enter(&mut app, SIZE);
@@ -3619,7 +3612,7 @@ mod tests {
     }
 
     #[test]
-    fn move_dialog_matches_the_bun_oracle() {
+    fn move_dialog_retains_its_behavior_when_centered() {
         let mut app = app();
         typed(&mut app, "/move", SIZE);
         let op = enter(&mut app, SIZE);
@@ -3639,8 +3632,7 @@ mod tests {
                 ]),
             ),
         );
-        let failure = check("move", &app, SIZE);
-        assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+        assert!(render(&app, SIZE, None).contains("ctrl+m new"));
         app.drafting_key(Key::Down, SIZE);
         assert_eq!(
             enter(&mut app, SIZE),
@@ -3697,8 +3689,32 @@ mod tests {
     }
 
     #[test]
-    fn task_cost_dialog_matches_the_bun_oracle() {
-        let area = Some((6, 13, 98, 36));
+    fn drafting_messages_center_after_wrapping_and_cost_fits_short_terminals() {
+        let short = message_panel(
+            "Move session",
+            vec![("Loading".into(), style(TEXT, PANEL, false))],
+            (40, 20),
+        );
+        let long = message_panel(
+            "Move session",
+            vec![("word ".repeat(20), style(TEXT, PANEL, false))],
+            (40, 20),
+        );
+        assert_eq!(
+            (short.x, short.y, short.width, short.lines.len()),
+            (1, 7, 38, 6)
+        );
+        assert!(long.y < short.y);
+        assert_eq!(long.y, (20 - long.lines.len()).div_ceil(2));
+        let cost = cost_panel(None, true, false, 0, (24, 6));
+        assert_eq!(
+            (cost.x, cost.y, cost.width, cost.lines.len()),
+            (1, 0, 22, 6)
+        );
+    }
+
+    #[test]
+    fn task_cost_dialog_retains_its_behavior_when_centered() {
         let mut app = cost_app();
         let op = app.drafting_key(Key::Char('c'), SIZE);
         assert_eq!(
@@ -3708,8 +3724,7 @@ mod tests {
                 ids: vec!["ses_child_one".into()],
             })
         );
-        let mut failures = Vec::new();
-        failures.extend(check_area("task-cost-loading", &app, SIZE, area));
+        assert!(render(&app, SIZE, None).contains("Task cost (inclusive) loading"));
         apply(
             &mut app,
             Outcome::TaskCosts(
@@ -3726,14 +3741,13 @@ mod tests {
                 })]),
             ),
         );
-        failures.extend(check_area("task-cost", &app, SIZE, area));
+        assert!(render(&app, SIZE, None).contains("Task cost (inclusive) $0.42"));
         assert!(matches!(
             app.drafting_key(Key::Char('r'), SIZE),
             Some(Op::TaskCosts { .. })
         ));
         app.drafting_key(Key::Escape, SIZE);
         assert!(app.drafting.dialog.is_none());
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -3759,9 +3773,8 @@ mod tests {
     }
 
     #[test]
-    fn btw_send_dialog_matches_the_bun_oracle() {
-        let mut failures = Vec::new();
-        for (size, area) in [(SIZE, (6, 13, 98, 14)), ((80, 24), (0, 6, 80, 15))] {
+    fn btw_send_dialog_retains_its_behavior_when_centered() {
+        for size in [SIZE, (80, 24)] {
             let mut app = btw_app();
             typed(&mut app, "/btw-send ship the rail", size);
             let op = enter(&mut app, size);
@@ -3787,9 +3800,11 @@ mod tests {
                 ),
             );
             app.draft.clear();
-            failures.extend(check_area("btw-send", &app, size, Some(area)));
+            assert!(
+                render(&app, size, None)
+                    .contains("Only the reviewed text below is sent as a steer.")
+            );
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

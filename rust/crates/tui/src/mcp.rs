@@ -197,7 +197,7 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
         .order
         .get(state.select.selected)
         .map(|&index| servers[index]);
-    let limit = size.1.saturating_sub(panel.y);
+    let limit = dialog::bounded_height(size.1, size.1);
     panel
         .lines
         .resize_with(LIST_TOP + viewport, || row(width, Vec::new()));
@@ -206,7 +206,7 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
         .lines
         .resize_with(LIST_TOP + viewport + 4, || row(width, Vec::new()));
     panel.lines.truncate(limit);
-    panel
+    panel.centered(size)
 }
 
 fn option_row(width: usize, server: &Value, active: bool, loading: bool) -> Line {
@@ -267,7 +267,10 @@ fn failure(server: &Value) -> &str {
 }
 
 fn scroll_height(size: (usize, usize)) -> usize {
-    (size.1 / 2).saturating_sub(5).max(3)
+    (size.1 / 2)
+        .saturating_sub(5)
+        .max(3)
+        .min(dialog::bounded_height(size.1, size.1).saturating_sub(10))
 }
 
 fn detail_text(server: &Value, total: usize) -> Vec<String> {
@@ -277,7 +280,7 @@ fn detail_text(server: &Value, total: usize) -> Vec<String> {
 
 fn detail(server: &Value, state: &Dialog, size: (usize, usize)) -> Panel {
     let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
+    let y = 0;
     let height = scroll_height(size);
     let right = width.saturating_sub(4);
     let inner = width.saturating_sub(8);
@@ -347,7 +350,7 @@ fn detail(server: &Value, state: &Dialog, size: (usize, usize)) -> Panel {
         ],
     ));
     lines.push(blank());
-    lines.truncate(size.1.saturating_sub(y));
+    lines.truncate(dialog::bounded_height(size.1, size.1));
     Panel {
         x,
         y,
@@ -355,6 +358,7 @@ fn detail(server: &Value, state: &Dialog, size: (usize, usize)) -> Panel {
         lines,
         cursor: None,
     }
+    .centered(size)
 }
 
 pub(crate) async fn list(client: &Client, location: &Location) -> Result<Vec<Value>, String> {
@@ -399,7 +403,7 @@ mod tests {
     use crate::{
         launch::Selection,
         session::{App, Modal},
-        testing::{compare, encode, fixture},
+        testing::{compare_relocated_dialog, encode, fixture},
         view,
     };
 
@@ -522,7 +526,11 @@ mod tests {
             };
             dialog::overlay(&mut frame, panel(&app.mcp, state, size));
             let actual = encode(&frame, (0, 0, size.0, size.1));
-            failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
+            failures.extend(compare_relocated_dialog(
+                name,
+                &fixture(&format!("{name}.panel")),
+                &actual,
+            ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }

@@ -1064,10 +1064,11 @@ impl Usage {
             return Vec::new();
         }
         let at = row - panel.y;
-        let header = if matches!(self.dialog, Some(Dialog::Details { .. })) {
-            1
-        } else {
-            2
+        let size = self.size.get();
+        let header = match self.dialog {
+            Some(Dialog::Details { .. }) => 1,
+            Some(Dialog::Group(_)) => 2,
+            _ => 2.min(crate::dialog::bounded_height(size.1, size.1).saturating_sub(3)),
         };
         let esc = panel.x + panel.width.saturating_sub(7);
         if at == header && (esc..esc + 3).contains(&col) {
@@ -1075,7 +1076,6 @@ impl Usage {
             return Vec::new();
         }
         let options = self.group_options();
-        let size = self.size.get();
         match &mut self.dialog {
             Some(Dialog::Group(select)) => {
                 let list = crate::dialog::View::new(&options, &select.filter.text(), &[]);
@@ -1089,9 +1089,13 @@ impl Usage {
                 self.dialog = None;
                 self.select_group(group)
             }
-            Some(Dialog::Range(_)) if (3..3 + RANGES.len()).contains(&at) => {
+            Some(Dialog::Range(selected)) => {
+                let (header, first, rows) = Self::range_panel_window(size, *selected);
+                let Some(index) = at.checked_sub(header + 1).filter(|index| *index < rows) else {
+                    return Vec::new();
+                };
                 self.dialog = None;
-                self.select_range(at - 3)
+                self.select_range(first + index)
             }
             _ => Vec::new(),
         }
@@ -1638,13 +1642,25 @@ impl Usage {
         }]
     }
 
+    fn range_panel_window(size: (usize, usize), selected: usize) -> (usize, usize, usize) {
+        let capacity = crate::dialog::bounded_height(size.1, size.1);
+        let header = 2.min(capacity.saturating_sub(3));
+        let rows = capacity.saturating_sub(header + 2).min(RANGES.len());
+        let first = selected
+            .saturating_sub(rows.saturating_sub(1))
+            .min(RANGES.len().saturating_sub(rows));
+        (header, first, rows)
+    }
+
     fn dialog_panel(&self, size: (usize, usize), keymap: &Keymap) -> Option<Panel> {
         let dialog = self.dialog.as_ref()?;
         let (width, height) = size;
-        let panel = width.min(98);
-        let x = (width - panel).div_ceil(2);
-        let y = (height as f64 / 4.0).round() as usize;
-        let mut rows: Vec<Vec<(usize, Span, Option<Color>)>> = vec![Vec::new(), Vec::new()];
+        let panel = crate::dialog::bounded_width(width, crate::dialog::PANEL_WIDTH);
+        let capacity = crate::dialog::bounded_height(height, height);
+        let x = 0;
+        let y = 0;
+        let header = 2.min(capacity.saturating_sub(3));
+        let mut rows: Vec<Vec<(usize, Span, Option<Color>)>> = vec![Vec::new(); header];
         let title = match dialog {
             Dialog::Group(select) => {
                 let options = self.group_options();
@@ -1703,7 +1719,8 @@ impl Usage {
         };
         match dialog {
             Dialog::Range(selected) => {
-                for (index, label) in RANGES.iter().enumerate() {
+                let (_, first, visible) = Self::range_panel_window(size, *selected);
+                for (index, label) in RANGES.iter().enumerate().skip(first).take(visible) {
                     option(
                         &mut rows,
                         label,
@@ -1713,10 +1730,14 @@ impl Usage {
                 }
             }
             Dialog::Filter(_, value) | Dialog::Custom(value) => {
-                rows.extend([Vec::new(), Vec::new()]);
-                rows.push(search());
-                rows.push(Vec::new());
-                if let Dialog::Custom(_) = dialog {
+                if capacity >= 12 {
+                    rows.extend([Vec::new(), Vec::new()]);
+                    rows.push(search());
+                    rows.push(Vec::new());
+                }
+                if capacity >= 5
+                    && let Dialog::Custom(_) = dialog
+                {
                     rows.push(vec![(
                         6,
                         span("From is inclusive; To is exclusive.", PLAIN),
@@ -1733,10 +1754,17 @@ impl Usage {
                 } else {
                     rows.push(vec![(6, span(&value.text(), TEXT), None)]);
                 }
-                cursor = Some((x + 6 + value.cursor_cells(), y + rows.len() - 1));
-                rows.push(Vec::new());
-                if let Dialog::Filter(..) = dialog {
+                cursor = (panel > 6 && rows.len() <= capacity).then(|| {
+                    (
+                        6 + value.cursor_cells().min(panel.saturating_sub(10)),
+                        rows.len() - 1,
+                    )
+                });
+                if capacity >= 12 {
                     rows.push(Vec::new());
+                    if let Dialog::Filter(..) = dialog {
+                        rows.push(Vec::new());
+                    }
                 }
                 let submit = keymap.dialog_prompt_hint();
                 if submit.is_empty() {
@@ -1751,6 +1779,7 @@ impl Usage {
             Dialog::Group(_) | Dialog::Details { .. } => {}
         }
         rows.push(Vec::new());
+        rows.truncate(capacity);
         let mut canvas = Canvas::new(panel, rows.len());
         for (index, row) in rows.iter().enumerate() {
             canvas.fill(index, PANEL);
@@ -1765,13 +1794,16 @@ impl Usage {
                 canvas.draw(*column, index, panel, &[styled(text, *fg, *strong)]);
             }
         }
-        Some(Panel {
-            x,
-            y,
-            width: panel,
-            lines: canvas.frame().lines,
-            cursor,
-        })
+        Some(
+            Panel {
+                x,
+                y,
+                width: panel,
+                lines: canvas.frame().lines,
+                cursor,
+            }
+            .centered(size),
+        )
     }
 
     fn report_rows(&self) -> Vec<Value> {
@@ -3504,7 +3536,10 @@ impl Usage {
 
     fn details_viewport(&self) -> usize {
         let height = self.size.get().1;
-        height.saturating_sub(height / 4 + 6).max(3)
+        height
+            .saturating_sub(height / 4 + 6)
+            .max(3)
+            .min(crate::dialog::bounded_height(height, height).saturating_sub(4))
     }
 
     fn details_content(&self, row: &Value, group: &str) -> Vec<Vec<Glyph>> {
@@ -3527,11 +3562,12 @@ impl Usage {
         size: (usize, usize),
     ) -> Panel {
         let (x, _, panel, _) = crate::dialog::palette_geometry(size);
-        let y = (size.1 as f64 / 4.0).round() as usize;
-        let viewport = self.details_viewport();
+        let y = 0;
         let content = self.details_content(row, group);
-        let mut canvas = Canvas::new(panel, viewport + 4);
-        for index in 0..viewport + 4 {
+        let viewport = self.details_viewport().min(content.len());
+        let height = crate::dialog::bounded_height(size.1, viewport + 4);
+        let mut canvas = Canvas::new(panel, height);
+        for index in 0..height {
             canvas.fill(index, PANEL);
         }
         canvas.draw(3, 1, panel, &[bold("Usage details", TEXT)]);
@@ -3554,6 +3590,7 @@ impl Usage {
             lines: canvas.frame().lines,
             cursor: None,
         }
+        .centered(size)
     }
 }
 
@@ -4958,7 +4995,7 @@ fn recorded_lines(rate: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{compare, encode, fixture, fixture_names};
+    use crate::testing::{compare, compare_relocated_dialog, encode, fixture, fixture_names};
 
     fn key(name: &str) -> Key {
         match name {
@@ -5064,14 +5101,31 @@ mod tests {
         serve(name, exchanges, &mut used, &mut usage, requests);
         for key_name in script["keys"].as_array().unwrap() {
             usage.frame((width, height), now, &keymap);
-            let requests = usage.key(key(key_name.as_str().unwrap()), &keymap).unwrap();
+            let mut input = key(key_name.as_str().unwrap());
+            if let Key::Click { col, row } = input
+                && (name.starts_with("usage-click-group-")
+                    || name.starts_with("usage-click-range-"))
+                && let Some(panel) = usage.dialog_panel((width, height), &keymap)
+            {
+                let recorded_top = (height as f64 / 4.0).round() as usize;
+                input = Key::Click {
+                    col,
+                    row: panel.y + row.saturating_sub(recorded_top),
+                };
+            }
+            let requests = usage.key(input, &keymap).unwrap();
             serve(name, exchanges, &mut used, &mut usage, requests);
         }
         let actual = encode(
             &usage.frame((width, height), now, &keymap),
             (0, 0, width, height),
         );
-        compare(name, &fixture(&format!("{name}.panel")), &actual)
+        let expected = fixture(&format!("{name}.panel"));
+        if usage.dialog.is_some() {
+            compare_relocated_dialog(name, &expected, &actual)
+        } else {
+            compare(name, &expected, &actual)
+        }
     }
 
     #[test]
@@ -5125,6 +5179,19 @@ mod tests {
         );
     }
 
+    fn dialog_option(usage: &Usage, label: &str, keymap: &Keymap) -> Key {
+        let panel = usage.dialog_panel(usage.size.get(), keymap).unwrap();
+        let row = panel
+            .lines
+            .iter()
+            .position(|line| line.text.contains(label))
+            .unwrap();
+        Key::Click {
+            col: panel.x + 6,
+            row: panel.y + row,
+        }
+    }
+
     #[test]
     fn mouse_leaves_the_route_and_drives_dialogs() {
         let keymap = Keymap::default();
@@ -5144,9 +5211,16 @@ mod tests {
         usage.key(Key::Right, &keymap);
         usage.frame((110, 40), 0.0, &keymap);
         usage.key(Key::Char('f'), &keymap);
+        let top = usage.dialog_panel((110, 40), &keymap).unwrap().y;
         assert!(
             usage
-                .key(Key::Click { col: 20, row: 11 }, &keymap)
+                .key(
+                    Key::Click {
+                        col: 20,
+                        row: top + 1
+                    },
+                    &keymap
+                )
                 .unwrap()
                 .is_empty()
         );
@@ -5158,7 +5232,8 @@ mod tests {
         );
         assert!(usage.dialog.is_none());
         usage.key(Key::Char('f'), &keymap);
-        let requests = usage.key(Key::Click { col: 20, row: 14 }, &keymap).unwrap();
+        let click = dialog_option(&usage, "Last 7 days", &keymap);
+        let requests = usage.key(click, &keymap).unwrap();
         assert!(usage.dialog.is_none());
         assert_eq!(usage.range.label(), "Last 7 days");
         assert!(
@@ -5166,7 +5241,8 @@ mod tests {
         );
         usage.key(Key::Char('b'), &keymap);
         usage.frame((110, 40), 0.0, &keymap);
-        let requests = usage.key(Key::Click { col: 20, row: 19 }, &keymap).unwrap();
+        let click = dialog_option(&usage, "Provider / profile / model", &keymap);
+        let requests = usage.key(click, &keymap).unwrap();
         assert!(usage.dialog.is_none());
         assert!(
             matches!(requests.as_slice(), [Request::Report { query, .. }] if query["group"] == "provider-profile-model")
@@ -5174,7 +5250,7 @@ mod tests {
         usage.key(Key::Char('b'), &keymap);
         assert!(
             usage
-                .key(Key::Click { col: 98, row: 12 }, &keymap)
+                .key(Key::Click { col: 0, row: 0 }, &keymap)
                 .unwrap()
                 .is_empty()
         );
@@ -5336,7 +5412,11 @@ mod tests {
 
     #[test]
     fn usage_group_dialog_honors_shared_selection_bindings_and_mouse() {
-        use crate::{launch::Selection, session::App, settings::Settings};
+        use crate::{
+            launch::Selection,
+            session::{App, Modal},
+            settings::Settings,
+        };
         let size = (110, 40);
         let mut app = App::new(
             Location {
@@ -5366,16 +5446,21 @@ mod tests {
 
         assert!(app.usage(Key::Char('b'), size).unwrap().is_empty());
         crate::view::frame(&app, size);
-        let row = size.1 / 4 + crate::dialog::LIST_TOP;
-        assert!(
-            matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
-            [Request::Report { query, .. }] if query["group"] == "model")
-        );
+        let Modal::Usage(usage) = &app.modal else {
+            panic!("expected Usage")
+        };
+        let click = dialog_option(usage, "Model (recorded selection)", &app.keymap);
+        assert!(matches!(app.usage(click, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["group"] == "model"));
     }
 
     #[test]
     fn usage_range_picker_honors_shared_selection_bindings_and_keeps_pointer_submit() {
-        use crate::{launch::Selection, session::App, settings::Settings};
+        use crate::{
+            launch::Selection,
+            session::{App, Modal},
+            settings::Settings,
+        };
         let size = (110, 40);
         let mut app = App::new(
             Location {
@@ -5420,11 +5505,12 @@ mod tests {
         app.usage(Key::Escape, size);
 
         app.usage(Key::Char('f'), size);
-        let row = size.1 / 4 + 3;
-        assert!(
-            matches!(app.usage(Key::Click { col: 38, row }, size).unwrap().as_slice(),
-            [Request::Report { query, .. }] if query["from"].is_null())
-        );
+        let Modal::Usage(usage) = &app.modal else {
+            panic!("expected Usage")
+        };
+        let click = dialog_option(usage, "All retained history", &app.keymap);
+        assert!(matches!(app.usage(click, size).unwrap().as_slice(),
+            [Request::Report { query, .. }] if query["from"].is_null()));
     }
 
     #[test]

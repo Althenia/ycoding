@@ -220,13 +220,20 @@ impl Diff {
         }
     }
 
-    fn picker_geometry(size: (usize, usize)) -> (usize, usize, usize) {
-        let width = size.0.min(64);
-        ((size.0 - width) / 2, size.1.saturating_sub(8) / 2, width)
+    fn picker_geometry(size: (usize, usize)) -> (usize, usize, usize, usize, usize) {
+        let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+        let capacity = dialog::bounded_height(size.1, 8);
+        let (header, stride, height) = if capacity >= 8 {
+            (3, 2, 8)
+        } else {
+            (1, 1, capacity.min(3))
+        };
+        let (x, y) = dialog::centered_origin(size, width, height);
+        (x, y, width, header, stride)
     }
 
     fn source_key(&mut self, key: &Key, size: (usize, usize), current: usize) -> Outcome {
-        let (x, y, width) = Self::picker_geometry(size);
+        let (x, y, width, header, stride) = Self::picker_geometry(size);
         let choice = match key {
             Key::Escape | Key::Char('q') => {
                 self.source_choice = None;
@@ -243,9 +250,10 @@ impl Diff {
             Key::Enter => current,
             Key::Click { row, col } if *col >= x && *col < x + width => {
                 let Some(choice) = row
-                    .checked_sub(y + 3)
-                    .map(|position| position / 2)
-                    .filter(|_| *row < y + 7)
+                    .checked_sub(y + header)
+                    .filter(|position| header + position < dialog::bounded_height(size.1, 8))
+                    .map(|position| position / stride)
+                    .filter(|index| *index < SOURCES.len())
                 else {
                     return Outcome::None;
                 };
@@ -264,7 +272,7 @@ impl Diff {
     }
 
     fn source_panel(&self, size: (usize, usize), selected: usize) -> Panel {
-        let (x, y, width) = Self::picker_geometry(size);
+        let (x, y, width, header, stride) = Self::picker_geometry(size);
         let row = |text: String, active: bool, heading: bool| {
             let background = if active { FOCUSED } else { PANEL };
             let foreground = if active {
@@ -284,11 +292,12 @@ impl Diff {
             )
         };
         let blank = || row(String::new(), false, false);
-        let mut lines = vec![
-            blank(),
-            row("   Switch source".to_owned(), false, true),
-            blank(),
-        ];
+        let title = row("   Switch source".to_owned(), false, true);
+        let mut lines = if header == 3 {
+            vec![blank(), title, blank()]
+        } else {
+            vec![title]
+        };
         for (index, (mode, label, description)) in SOURCES.iter().enumerate() {
             let current = if *mode == self.mode { "●" } else { " " };
             let selected_marker = if index == selected { "›" } else { " " };
@@ -297,13 +306,18 @@ impl Diff {
                 index == selected,
                 true,
             ));
-            lines.push(row(
-                format!("       {description}"),
-                index == selected,
-                false,
-            ));
+            if stride == 2 {
+                lines.push(row(
+                    format!("       {description}"),
+                    index == selected,
+                    false,
+                ));
+            }
         }
-        lines.push(blank());
+        if stride == 2 {
+            lines.push(blank());
+        }
+        lines.truncate(dialog::bounded_height(size.1, 8));
         Panel {
             x,
             y,
@@ -313,14 +327,10 @@ impl Diff {
         }
     }
 
-    fn help_geometry((width, height): (usize, usize)) -> (usize, usize, usize) {
-        let panel = if width < 100 {
-            width
-        } else {
-            dialog::PANEL_WIDTH
-        };
-        let top = (height / 4).min(height.saturating_sub(6));
-        ((width - panel) / 2, top, panel)
+    fn help_viewport(size: (usize, usize)) -> usize {
+        dialog::bounded_height(size.1, size.1)
+            .min(size.1.saturating_sub(size.1 / 4))
+            .saturating_sub(6)
     }
 
     fn help_columns(width: usize) -> (usize, usize, usize) {
@@ -373,7 +383,7 @@ impl Diff {
     }
 
     fn help_panel(size: (usize, usize), offset: usize, keymap: &crate::keymap::Keymap) -> Panel {
-        let (x, y, width) = Self::help_geometry(size);
+        let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
         let (key, action, description) = Self::help_columns(width);
         let blank = || dialog::row(width, Vec::new());
         let subdued = style(dialog::SUBDUED, PANEL, false);
@@ -406,19 +416,20 @@ impl Diff {
             ),
             blank(),
         ];
-        let available = size.1.saturating_sub(y + 6);
+        let available = Self::help_viewport(size);
         let rows = Self::help_rows(width, keymap);
         let offset = offset.min(rows.len().saturating_sub(available));
         lines.extend(rows.into_iter().skip(offset).take(available));
         lines.push(blank());
-        lines.truncate(size.1.saturating_sub(y));
+        lines.truncate(dialog::bounded_height(size.1, size.1));
         Panel {
-            x,
-            y,
+            x: 0,
+            y: 0,
             width,
             lines,
             cursor: None,
         }
+        .centered(size)
     }
 
     pub(crate) fn bound_key(
@@ -431,8 +442,8 @@ impl Diff {
             return self.key(key, size);
         }
         if let Some(offset) = self.help_offset {
-            let (_, top, width) = Self::help_geometry(size);
-            let page = size.1.saturating_sub(top + 6).max(1);
+            let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+            let page = Self::help_viewport(size).max(1);
             let maximum = Self::help_rows(width, keymap).len().saturating_sub(page);
             self.help_offset = match key {
                 Key::Escape => None,

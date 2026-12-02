@@ -255,19 +255,22 @@ impl Memory {
             )],
         ));
         lines.push(row(width, Vec::new()));
-        let y = (size.1 / 4).min(size.1.saturating_sub(lines.len()));
+        lines.truncate(dialog::bounded_height(size.1, size.1));
         Panel {
             x,
-            y,
+            y: 0,
             width,
             lines,
             cursor: None,
         }
+        .centered(size)
     }
 }
 
 fn viewport(size: (usize, usize)) -> usize {
-    size.1.saturating_sub(5).min(20)
+    dialog::bounded_height(size.1, size.1)
+        .saturating_sub(5)
+        .min(20)
 }
 
 fn format_bytes(bytes: usize) -> String {

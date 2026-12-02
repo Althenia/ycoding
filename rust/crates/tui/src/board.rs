@@ -1,5 +1,6 @@
 use crate::{
-    terminal::{self, Frame, Ink, Key, Line},
+    dialog::{self, CompactPanel, PANEL, Panel, SUBDUED, TEXT},
+    terminal::{self, Ink, Key, Line},
     wire::{self, field},
 };
 use serde_json::{Value, json};
@@ -152,7 +153,11 @@ impl Board {
         .collect()
     }
 
-    pub(crate) fn render(&self, size: (usize, usize)) -> Frame {
+    pub(crate) fn panel(&self, viewport: (usize, usize)) -> CompactPanel {
+        let size = (
+            dialog::bounded_width(viewport.0, dialog::PANEL_WIDTH),
+            dialog::bounded_height(viewport.1, viewport.1),
+        );
         let heading = |part, label: &str| {
             if part == self.part {
                 Line::new(format!("▸ {label}"), Ink::Primary)
@@ -247,6 +252,7 @@ impl Board {
             lines.push(Line::new("Loading swarm…", Ink::Subdued));
         }
         lines.truncate(size.1.saturating_sub(1));
+        let inset = if size.0 >= 20 { 3 } else { 0 };
         if size.1 > 0 {
             let hint = [
                 "tab part · ↑↓ move · f follow · enter open session · esc close",
@@ -255,17 +261,54 @@ impl Board {
                 "esc close",
             ]
             .into_iter()
-            .find(|hint| terminal::cell_width(hint) <= size.0)
+            .find(|hint| terminal::cell_width(hint) <= size.0.saturating_sub(inset))
             .unwrap_or("esc");
             lines.push(Line::new(hint, Ink::Subdued));
         }
-        for line in &mut lines {
-            line.text = terminal::trim_cells(&terminal::safe(&line.text), size.0);
-        }
-        Frame {
-            width: size.0,
-            lines,
-            cursor: None,
+        let width = size.0;
+        let lines = lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, line)| {
+                let primary = line.ink == Ink::Primary;
+                let color = match line.ink {
+                    Ink::Subdued => SUBDUED,
+                    Ink::Warning => crossterm::style::Color::Yellow,
+                    _ => TEXT,
+                };
+                let close = index == 0 && width >= 20 && size.1 > 1;
+                let room = if close {
+                    width.saturating_sub(8 + inset)
+                } else {
+                    width.saturating_sub(inset)
+                };
+                let text = terminal::trim_cells(&terminal::safe(&line.text), room);
+                let mut cells = vec![(inset, text, dialog::style(color, PANEL, primary))];
+                if close {
+                    cells.push((
+                        width - 7,
+                        "esc".into(),
+                        dialog::style(SUBDUED, PANEL, false),
+                    ));
+                }
+                dialog::row(width, cells)
+            })
+            .collect();
+        CompactPanel {
+            panel: Panel {
+                x: 0,
+                y: 0,
+                width,
+                lines,
+                cursor: None,
+            }
+            .centered(viewport),
+            options: Vec::new(),
+            close_row: if width >= 20 && size.1 > 1 {
+                0
+            } else {
+                usize::MAX
+            },
         }
     }
 }
@@ -780,7 +823,12 @@ mod tests {
         let mut display =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
         let mut render = |board: &Board| {
-            let frame = board.render(size);
+            let mut frame = terminal::Frame {
+                width: size.0,
+                lines: vec![Line::new("", Ink::Normal); size.1],
+                cursor: None,
+            };
+            dialog::overlay(&mut frame, board.panel(size).panel);
             display
                 .draw(|target| terminal::render_screen(target, &frame, true))
                 .unwrap();
@@ -829,7 +877,7 @@ mod tests {
             ..Board::default()
         };
         state.event(&json!({"id":"evt_test","type":"session.execution.started","created":2000,"data":{"sessionID":"ses_child"}}));
-        let frame = state.render((100, 24));
+        let frame = state.panel((100, 24)).panel;
         assert!(
             frame
                 .lines
@@ -857,7 +905,8 @@ mod tests {
         }
         assert!(
             board
-                .render((100, 18))
+                .panel((100, 18))
+                .panel
                 .lines
                 .iter()
                 .any(|line| line.text.contains("worker15"))
@@ -871,7 +920,8 @@ mod tests {
         }
         assert!(
             board
-                .render((100, 18))
+                .panel((100, 18))
+                .panel
                 .lines
                 .iter()
                 .any(|line| line.text.contains("e7"))
@@ -885,7 +935,7 @@ mod tests {
             ..Board::default()
         };
         board.event(&json!({"id":"evt_blocked","type":"coordination.subagent.request.blocked","data":{"sessionID":"root","agent":"worker","reason":"limit"}}));
-        let frame = board.render((100, 20));
+        let frame = board.panel((100, 20)).panel;
         assert!(frame.lines.iter().any(|line| line.text.contains("worker")
             && line.text.contains("blocked")
             && line.text.contains("limit")));

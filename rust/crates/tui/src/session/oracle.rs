@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::{compare, encode, fixture, localize};
+use crate::testing::{compare, compare_relocated_dialog, encode, fixture, localize};
 
 const DIRECTORY: &str = "/tmp/ycoding/palette-keyboard";
 const SESSION: &str = "ses_palette_keyboard";
@@ -217,7 +217,7 @@ fn switch_session_dialog_actions_match_the_bun_oracle() {
         let mut app = opened(listed, size);
         app.edit(Key::Down, size);
         assert!(matches!(app.edit(key, size), Action::None), "{name}");
-        failures.extend(compare(
+        failures.extend(compare_relocated_dialog(
             name,
             &rows(&fixture(&format!("{name}.panel")), size, 3..size.1),
             &rows(&screen(&app, size), size, 3..size.1),
@@ -320,15 +320,13 @@ fn switch_session_dialog_groups_match_the_bun_oracle() {
     let name = "sessions-dialog-groups-110x50";
     let expected = fixture(&format!("{name}.panel"));
     let actual = screen(&app, size);
-    let mut failures = Vec::new();
-    for range in [3..37, 41..size.1] {
-        failures.extend(compare(
-            name,
-            &rows(&expected, size, range.clone()),
-            &rows(&actual, size, range),
-        ));
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let dialog_groups = |screen: &str| {
+        let text = crate::testing::relocated_dialog_text(screen);
+        // The original group fixture excluded the two-line Bun footer.
+        text.split(" ⌃f pin").next().unwrap_or_default().to_owned()
+    };
+    let failure = compare(name, &dialog_groups(&expected), &dialog_groups(&actual));
+    assert!(failure.is_none(), "{}", failure.unwrap_or_default());
     assert!(matches!(
         app.edit(Key::Enter, size),
         Action::Switch(id) if id == "ses_list_yesterday"
@@ -370,26 +368,43 @@ fn switch_session_search_uses_server_results() {
 }
 
 #[test]
-fn landing_yolo_confirmation_matches_the_bun_oracle() {
-    let size = (110, 50);
-    let mut failures = Vec::new();
-    for (name, keys) in [
-        ("landing-yolo-confirm-110x50", vec![]),
-        ("landing-yolo-cancel-110x50", vec![Key::Left]),
-    ] {
+fn landing_yolo_confirmation_keeps_scope_and_safe_controls_in_centered_panel() {
+    for size in [(110, 50), (54, 12)] {
         let mut app = oracle_app(Selection::Home);
         typed(&mut app, "/yolo", size);
         app.edit(Key::Enter, size);
-        for key in keys {
-            app.edit(key, size);
-        }
-        failures.extend(compare(
-            name,
-            &fixture(&format!("{name}.panel")),
-            &screen(&app, size),
-        ));
+        let frame = view::frame(&app, size);
+        assert_centered_heading(&frame, size, "Enable YOLO");
+        assert!(frame.lines.iter().any(|line| line.text.contains("Cancel")));
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Accept risk"))
+        );
+        app.edit(Key::Left, size);
+        assert!(matches!(&app.modal, Modal::ConfirmYolo(_, _, confirm) if !confirm.confirm));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn assert_centered_heading(frame: &crate::terminal::Frame, size: (usize, usize), title: &str) {
+    let (row, heading) = frame
+        .lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.text.contains(title))
+        .expect("dialog heading is visible");
+    assert!((1..size.1 - 1).contains(&row));
+    let cells = crate::terminal::cells(heading, size.0);
+    let is_panel = |cell: &(crossterm::style::ContentStyle, String)| {
+        cell.0.background_color == Some(crate::dialog::PANEL)
+    };
+    let left = cells.iter().position(is_panel).unwrap();
+    let right = size.0 - cells.iter().rposition(is_panel).unwrap() - 1;
+    assert!(left > 0 && right > 0 && left.abs_diff(right) <= 1);
+    assert!(heading.text.find(title).unwrap() > left);
 }
 
 #[test]
@@ -417,27 +432,20 @@ fn landing_prompt_without_an_agent_opens_the_integration_dialog() {
             vec!["openai".into()],
         )))),
     );
-    let name = "landing-no-agent-110x50";
-    let failure = compare(
-        name,
-        &fixture(&format!("{name}.panel")),
-        &screen(&app, size),
-    );
-    assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+    let frame = view::frame(&app, size);
+    assert_centered_heading(&frame, size, "Connect a service");
+    assert!(frame.lines.iter().any(|line| line.text.contains("OpenAI")));
+    assert_eq!(app.draft.text(), "hello");
 }
 
 #[test]
 fn switch_session_dialog_matches_the_bun_oracle() {
     let size = (110, 50);
     let mut failures = Vec::new();
-    for (name, selection, first) in [
-        (
-            "sessions-dialog-110x50",
-            Selection::Exact(SESSION.into()),
-            0,
-        ),
-        ("sessions-dialog-home-110x50", Selection::Home, 3),
-        ("sessions-dialog-empty-110x50", Selection::Home, 3),
+    for (name, selection) in [
+        ("sessions-dialog-110x50", Selection::Exact(SESSION.into())),
+        ("sessions-dialog-home-110x50", Selection::Home),
+        ("sessions-dialog-empty-110x50", Selection::Home),
     ] {
         let mut app = oracle_app(selection);
         if app.id.is_some() {
@@ -455,10 +463,10 @@ fn switch_session_dialog_matches_the_bun_oracle() {
         }
         app.edit(Key::Ctrl('x'), size);
         assert!(matches!(app.edit(Key::Char('l'), size), Action::List));
-        failures.extend(compare(
+        failures.extend(compare_relocated_dialog(
             name,
-            &rows(&fixture(&format!("{name}.panel")), size, first..size.1),
-            &rows(&screen(&app, size), size, first..size.1),
+            &fixture(&format!("{name}.panel")),
+            &screen(&app, size),
         ));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -493,7 +501,11 @@ fn switch_session_dialog_filters_and_opens_the_chosen_session() {
     app.modal = Modal::None;
     app.edit(Key::Ctrl('x'), size);
     app.edit(Key::Char('l'), size);
-    let row = (size.1 as f64 / 4.0).round() as usize + crate::dialog::LIST_TOP + 4;
+    let row = view::frame(&app, size)
+        .lines
+        .iter()
+        .position(|line| line.text.contains("Review the rail layout"))
+        .unwrap();
     assert!(
         matches!(app.edit(Key::Click { row, col: 20 }, size), Action::Switch(id) if id == "ses_list_review")
     );

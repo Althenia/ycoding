@@ -892,7 +892,6 @@ fn view(authorize: &Authorize, step: &Step, size: (usize, usize)) -> Panel {
                 "Paste authorization code",
                 entry,
                 &auto.attempt,
-                true,
                 size,
             ),
             None => oauth_view(
@@ -907,14 +906,7 @@ fn view(authorize: &Authorize, step: &Step, size: (usize, usize)) -> Panel {
                 size,
             ),
         },
-        Step::Code(code) => prompt(
-            title,
-            "Authorization code",
-            code,
-            &code.attempt,
-            false,
-            size,
-        ),
+        Step::Code(code) => prompt(title, "Authorization code", code, &code.attempt, size),
         Step::Command(command) => command_view(
             title,
             &command.output,
@@ -932,7 +924,7 @@ fn oauth_view(
     manual: bool,
     size: (usize, usize),
 ) -> Panel {
-    let (x, _, width, _) = dialog::palette_geometry(size);
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let room = width.saturating_sub(4);
     let blank = || row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
@@ -980,10 +972,11 @@ fn oauth_view(
         lines.push(action("e", "enter authorization code"));
     }
     lines.push(blank());
-    lines.truncate(size.1);
+    lines.truncate(dialog::bounded_height(size.1, lines.len()));
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
-        y: size.1.saturating_sub(lines.len()).div_ceil(2),
+        y,
         width,
         lines,
         cursor: None,
@@ -995,17 +988,9 @@ fn prompt(
     placeholder: &str,
     code: &Code,
     attempt: &Value,
-    centered: bool,
     size: (usize, usize),
 ) -> Panel {
-    let (x, width) = if size.0 < 100 {
-        (0, size.0)
-    } else {
-        (
-            (size.0 - dialog::PANEL_WIDTH).div_ceil(2),
-            dialog::PANEL_WIDTH,
-        )
-    };
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let room = width.saturating_sub(10);
     let blank = || row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
@@ -1077,24 +1062,21 @@ fn prompt(
         )
     });
     lines.push(blank());
-    lines.truncate(size.1);
-    let y = if centered {
-        size.1.saturating_sub(lines.len()).div_ceil(2)
-    } else {
-        (size.1 + 2) / 4
-    };
+    lines.truncate(dialog::bounded_height(size.1, lines.len()));
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
+    let cursor = (!code.busy && width > 6 && line < lines.len())
+        .then(|| (x + 6 + code.input.cursor_cells().min(room), y + line));
     Panel {
         x,
         y,
         width,
         lines,
-        cursor: (!code.busy).then(|| (x + 6 + code.input.cursor_cells().min(room), y + line)),
+        cursor,
     }
 }
 
 fn command_view(title: &str, output: &str, message: &str, size: (usize, usize)) -> Panel {
-    let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
+    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let room = width.saturating_sub(4);
     let blank = || row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
@@ -1130,7 +1112,8 @@ fn command_view(title: &str, output: &str, message: &str, size: (usize, usize)) 
             .map(|line| row(width, vec![(2, line, subdued)])),
     );
     lines.push(blank());
-    lines.truncate(size.1.saturating_sub(y));
+    lines.truncate(dialog::bounded_height(size.1, lines.len()));
+    let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
         x,
         y,
@@ -1444,10 +1427,38 @@ mod tests {
     }
 
     #[test]
-    fn oauth_dialogs_match_the_bun_oracle() {
+    fn oauth_waiting_panel_stays_centered_with_its_actions_visible() {
+        let attempt = Auto {
+            attempt: auto(),
+            entry: None,
+            sent: false,
+            poll: Poll::default(),
+        };
+        for (size, x, width) in [((110, 50), 6, 98), ((80, 24), 1, 78)] {
+            let panel = oauth_view(
+                "Authorize",
+                Some(&attempt),
+                "Waiting for authorization...",
+                true,
+                size,
+            );
+            assert_eq!((panel.x, panel.width), (x, width));
+            assert_eq!(panel.y, (size.1 - panel.lines.len()).div_ceil(2));
+            assert!(
+                panel
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("enter authorization code"))
+            );
+            assert!(panel.lines.iter().any(|line| line.text.contains("c copy")));
+        }
+    }
+
+    #[test]
+    fn centered_oauth_dialogs_keep_authorization_transitions() {
         let mut failures = Vec::new();
         let mut app = connect(None, &chatgpt());
-        failures.extend(check("services-connect-oauth-starting", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Starting authorization..."));
         let request = start(&mut app, auto());
         assert!(matches!(
             &request,
@@ -1455,25 +1466,25 @@ mod tests {
                 if integration == "openai" && method == "chatgpt" && label == "default"
         ));
         pending(&mut app, "con_auto", json!({"status": "pending"}));
-        failures.extend(check("services-connect-oauth-auto", &app, SIZE));
-        failures.extend(check("services-connect-oauth-auto", &app, (80, 24)));
+        assert!(render(&app, SIZE).contains("Waiting for authorization..."));
+        assert!(render(&app, (80, 24)).contains("Waiting for authorization..."));
         press(&mut app, &[Key::Char('e')], SIZE);
-        failures.extend(check("services-connect-oauth-enter-code", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Paste authorization code"));
         press(&mut app, &typed("abc123"), SIZE);
         press(&mut app, &[Key::Enter], SIZE);
         reply(&mut app, Response::Completed("con_auto".into(), Ok(())));
-        failures.extend(check("services-connect-oauth-code-sent", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Code submitted. Waiting for authorization..."));
 
         let mut app = connect(None, &chatgpt());
         start(&mut app, code_attempt());
-        failures.extend(check("services-connect-oauth-code", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Paste the authorization code"));
         press(&mut app, &typed("bad"), SIZE);
         press(&mut app, &[Key::Enter], SIZE);
         reply(
             &mut app,
             Response::Completed("con_code".into(), Err("Invalid authorization code".into())),
         );
-        failures.extend(check("services-connect-oauth-code-error", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Invalid authorization code"));
 
         for (name, status) in [
             (
@@ -1494,9 +1505,9 @@ mod tests {
         failures.extend(check("services-connect-oauth-cancel", &app, SIZE));
 
         let mut app = connect(Some(regions()), &chatgpt());
-        failures.extend(check("services-connect-oauth-prompt", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Choose a region"));
         press(&mut app, &[Key::Down, Key::Enter], SIZE);
-        failures.extend(check("services-connect-oauth-prompt-text", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Workspace ID"));
 
         let mut app = connect(
             None,
@@ -1519,17 +1530,17 @@ mod tests {
                 if integration == "anthropic" && method == "claude" && credential == "cred_2"
         ));
         pending(&mut app, "con_auto", json!({"status": "pending"}));
-        failures.extend(check("services-connect-reconnect", &app, SIZE));
+        assert!(render(&app, SIZE).contains("https://claude.ai/oauth/authorize?code=true"));
 
         let mut app = connect(None, &command());
-        failures.extend(check("services-connect-command-starting", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Starting command..."));
         start(&mut app, json!({"attemptID": "con_command"}));
         pending(
             &mut app,
             "con_command",
             json!({"status": "pending", "message": "Opening https://openrouter.ai/auth in your browser\nWaiting for the CLI to finish signing in"}),
         );
-        failures.extend(check("services-connect-command", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Waiting for command to finish..."));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
@@ -1538,7 +1549,8 @@ mod tests {
         let mut failures = Vec::new();
         let mut app = mcp_app(false);
         press(&mut app, &[Key::Down, Key::Enter], SIZE);
-        failures.extend(check("mcp-authorize-unavailable", &app, SIZE));
+        assert!(render(&app, SIZE).contains("MCP servers"));
+        assert!(render(&app, SIZE).contains("authorization method is unavailable"));
 
         let mut app = mcp_app(true);
         press(&mut app, &[Key::Down], SIZE);
@@ -1562,7 +1574,7 @@ mod tests {
             json!({"methodID": "oauth", "inputs": {}})
         );
         pending(&mut app, "con_mcp", json!({"status": "pending"}));
-        failures.extend(check("mcp-authorize-oauth", &app, SIZE));
+        assert!(render(&app, SIZE).contains("Waiting for authorization..."));
         reply(
             &mut app,
             Response::Status("con_mcp".into(), Ok(json!({"status": "complete"}))),

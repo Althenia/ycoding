@@ -201,6 +201,10 @@ fn viewport(spec: &Spec, layout: &Layout, size: (usize, usize)) -> usize {
         .len()
         .min(budget.max(tallest.min(height.saturating_sub(14))))
         .max(1)
+        .min(
+            dialog::bounded_height(height, height)
+                .saturating_sub(top(spec) + 1 + 3 * usize::from(!spec.footer.is_empty())),
+        )
 }
 
 fn top(spec: &Spec) -> usize {
@@ -278,7 +282,7 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
     let layout = layout(spec, &list.filter.text(), size);
     let view = viewport(spec, &layout, size);
     let (x, _, width, _) = dialog::palette_geometry(size);
-    let y = (size.1 as f64 / 4.0).round() as usize;
+    let y = 0;
     let blank = || row(width, Vec::new());
     let content = width.saturating_sub(1);
     let mut lines = vec![
@@ -372,7 +376,7 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
         lines.push(blank());
     }
     lines.push(blank());
-    lines.truncate(size.1.saturating_sub(y));
+    lines.truncate(dialog::bounded_height(size.1, size.1));
     Panel {
         x,
         y,
@@ -380,6 +384,7 @@ pub(crate) fn panel(spec: &Spec, list: &List, size: (usize, usize)) -> Panel {
         lines,
         cursor,
     }
+    .centered(size)
 }
 
 fn option_row(width: usize, content: usize, item: &Item, active: bool) -> Line {
@@ -454,15 +459,11 @@ pub(crate) fn prompt(
     error: Option<&str>,
     (width, height): (usize, usize),
 ) -> Panel {
-    let (x, panel) = if width < 100 {
-        (0, width)
-    } else {
-        (
-            (width - dialog::PANEL_WIDTH).div_ceil(2),
-            dialog::PANEL_WIDTH,
-        )
-    };
-    let y = (height + 2) / 4;
+    let size = (width, height);
+    let panel = dialog::bounded_width(width, dialog::PANEL_WIDTH);
+    let capacity = dialog::bounded_height(height, height);
+    let x = 0;
+    let y = 0;
     let blank = || row(panel, Vec::new());
     let content = panel.saturating_sub(1);
     let room = panel.saturating_sub(10);
@@ -509,27 +510,40 @@ pub(crate) fn prompt(
             vec![(6, error.to_owned(), style(ERROR, PANEL, false))],
         ));
     }
+    let confirm = row(
+        panel,
+        vec![
+            (6, "Enter".into(), style(TEXT, PANEL, false)),
+            (11, " confirm".into(), style(SUBDUED, PANEL, false)),
+        ],
+    );
+    if capacity < 12 {
+        let mut compact = vec![lines[2].clone()];
+        if let Some(error) = error.filter(|_| capacity >= 4) {
+            compact.push(row(
+                panel,
+                vec![(6, error.to_owned(), style(ERROR, PANEL, false))],
+            ));
+        }
+        lines = compact;
+    }
     let line = lines.len();
     lines.push(row(panel, vec![value]));
-    if error.is_none() {
+    if capacity >= 12 {
+        lines.resize_with(capacity.min(11).saturating_sub(2).max(lines.len()), blank);
+    }
+    lines.push(confirm);
+    if capacity >= 12 {
         lines.push(blank());
     }
-    lines.extend([
-        blank(),
-        row(
-            panel,
-            vec![
-                (6, "Enter".into(), style(TEXT, PANEL, false)),
-                (11, " confirm".into(), style(SUBDUED, PANEL, false)),
-            ],
-        ),
-        blank(),
-    ]);
+    lines.truncate(capacity);
     Panel {
         x,
         y,
         width: panel,
         lines,
-        cursor: (!mask).then(|| (x + 6 + input.cursor_cells().min(room), y + line)),
+        cursor: (!mask && line < capacity && panel > 6)
+            .then(|| (x + 6 + input.cursor_cells().min(room), y + line)),
     }
+    .centered(size)
 }
