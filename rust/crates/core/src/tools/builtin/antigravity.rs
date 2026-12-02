@@ -19,6 +19,10 @@ use ycoding_schema::{model, session_event::ProfileBinding};
 
 use crate::resources::credential;
 
+mod primary;
+pub use primary::{AGENT_ID, executable};
+pub(crate) use primary::{Invocation, slug};
+
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
 const DEADLINE: Duration = Duration::from_secs(65);
@@ -38,7 +42,7 @@ pub enum Error {
     AuthenticationRequired,
     #[error("The official Antigravity CLI execution boundary could not be verified.")]
     ConfinementUnavailable,
-    #[error("Enter a bounded advisory prompt for Antigravity.")]
+    #[error("Enter a nonempty Antigravity prompt of at most 16 KiB.")]
     InvalidPrompt,
     #[error("The official Antigravity CLI could not complete this run.")]
     ExecutionFailed,
@@ -58,6 +62,12 @@ pub enum Error {
     CatalogUnavailable,
     #[error("The Antigravity CLI returned an unrecognized model listing.")]
     InvalidCatalog,
+    #[error("Select an exact Antigravity CLI model slug without a saved credential profile.")]
+    InvalidSelection,
+    #[error("The Antigravity CLI catalog does not publish a separate effort for this model.")]
+    EffortUnavailable,
+    #[error("The official Antigravity CLI executable is unavailable.")]
+    MissingExecutable,
 }
 
 /// The exact model choices reported by the CLI's ambient configuration.
@@ -165,10 +175,7 @@ fn parse_catalog(stdout: &[u8]) -> Result<AmbientModelCatalog, Error> {
             .or_else(|| line.split_once("  "))
             .ok_or(Error::InvalidCatalog)?;
         let label = label.trim_start_matches(' ');
-        if !slug.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-            || !slug
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        if !primary::valid_slug(slug)
             || label.is_empty()
             || label.chars().any(char::is_control)
             || !slugs.insert(slug)
@@ -317,6 +324,7 @@ async fn read_bounded(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, Error> 
 #[derive(Deserialize)]
 struct Envelope {
     status: String,
+    conversation_id: Option<String>,
     response: Option<String>,
     error: Option<serde_json::Value>,
 }
@@ -355,6 +363,76 @@ mod tests {
             profile: model::ProfileName(profile.into()),
             credential_id: credential::Id("credential_fixture".into()),
             account_generation: schema::NonNegativeInt::new(generation).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_cli_preserves_the_slug_and_prompt_and_returns_only_the_agent_reply() {
+        let fixture = Fixture::new();
+        let executable = fixture.executable(
+            r#"
+[ "$#" -eq 9 ] && [ "$1" = --settings ] && [ "$2" = '{"modelProvider":""}' ] &&
+[ "$3" = --model ] && [ "$4" = fixture-1.2-high ] &&
+[ "$5" = --output-format ] && [ "$6" = json ] &&
+[ "$7" = --print-timeout ] && [ "$8" = 10m ] &&
+[ "$9" = "--print=- say 'Blue'; then stop." ] && [ -f marker ] || exit 9
+printf '%s\n' 'Fixture tool notification' >&2
+printf '%s\n' '{"status":"SUCCESS","conversation_id":"fixture-thread","response":"Blue.","steps":[{"type":"tool"}]}'
+"#,
+        );
+        fs::write(fixture.0.join("marker"), "").unwrap();
+        let selection = model_ref("fixture-1.2-high", None);
+        let invocation = Invocation::new(
+            &executable,
+            &fixture.0,
+            &selection,
+            "- say 'Blue'; then stop.",
+            None,
+            crate::platform::sandbox::Mode::Disabled,
+        )
+        .unwrap();
+        let outcome = invocation.run().await.unwrap();
+        assert_eq!(outcome.text, "Blue.");
+        assert_eq!(outcome.conversation, "fixture-thread");
+    }
+
+    #[test]
+    fn primary_cli_does_not_infer_separate_effort_or_bypass_required_sandbox() {
+        let fixture = Fixture::new();
+        let executable = fixture.executable("exit 9");
+        for (variant, mode, error) in [
+            (
+                Some("high"),
+                crate::platform::sandbox::Mode::Disabled,
+                Error::EffortUnavailable,
+            ),
+            (
+                None,
+                crate::platform::sandbox::Mode::Required,
+                Error::ConfinementUnavailable,
+            ),
+        ] {
+            assert_eq!(
+                Invocation::new(
+                    &executable,
+                    &fixture.0,
+                    &model_ref("fixture-1.2-high", variant),
+                    "prompt",
+                    None,
+                    mode,
+                )
+                .err(),
+                Some(error)
+            );
+        }
+    }
+
+    fn model_ref(slug: &str, variant: Option<&str>) -> model::Ref {
+        model::Ref {
+            provider_id: provider::Id("agy".into()),
+            id: slug.into(),
+            variant: variant.map(Into::into),
+            profile: None,
         }
     }
 

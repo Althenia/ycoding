@@ -1,4 +1,4 @@
-use super::{Local, error, messages, publish};
+use super::{Local, antigravity, error, messages, publish};
 use crate::{
     instructions,
     platform::shell::Shell,
@@ -99,6 +99,12 @@ impl Local {
                 model::Error::ProviderRetired,
                 None,
             ));
+        }
+        if let Some(selection) = selection
+            .as_ref()
+            .filter(|selection| antigravity::selected(selection))
+        {
+            self.check_antigravity(selection)?;
         }
         let binding =
             match selection.filter(|selection| selection.profile.is_some()) {
@@ -367,26 +373,36 @@ impl Local {
                     )
                     .into());
                 }
+                let external = antigravity::selected(target);
+                if external {
+                    self.check_antigravity(target)?;
+                }
                 if current.model.as_ref() == Some(target) && target.profile.is_none() {
                     return Ok(model_switch::Outcome::Switched);
                 }
-                let saved = self
-                    .0
-                    .services
-                    .credentials
-                    .all()
-                    .map_err(|error| IngressError::Invalid(error.to_string()))?;
-                let resolved = self.resolve_model(target, &saved, None).await?;
-                let budget = resolved.resolved.info.limit.context.get()
-                    - self.0.services.compaction.context_safety_margin_tokens;
-                if budget <= 0 {
-                    return Err(IngressError::Compaction(
-                        compaction_job::CompactionError::Conflict {
-                            id: None,
-                            message: "Target model has no positive compaction input budget".into(),
-                        },
-                    ));
-                }
+                let (binding, budget) = if external {
+                    (None, None)
+                } else {
+                    let saved = self
+                        .0
+                        .services
+                        .credentials
+                        .all()
+                        .map_err(|error| IngressError::Invalid(error.to_string()))?;
+                    let resolved = self.resolve_model(target, &saved, None).await?;
+                    let budget = resolved.resolved.info.limit.context.get()
+                        - self.0.services.compaction.context_safety_margin_tokens;
+                    if budget <= 0 {
+                        return Err(IngressError::Compaction(
+                            compaction_job::CompactionError::Conflict {
+                                id: None,
+                                message: "Target model has no positive compaction input budget"
+                                    .into(),
+                            },
+                        ));
+                    }
+                    (resolved.binding, Some(budget))
+                };
                 if let Some(admission) = &admission {
                     admission.validate(&self.0.services.store, Some(id))?;
                 }
@@ -401,18 +417,19 @@ impl Local {
                 if session.model.as_ref() == Some(target) && target.profile.is_none() {
                     return Ok(model_switch::Outcome::Switched);
                 }
-                let checked = self.check_model_switch(&session, target, budget)?;
-                if matches!(checked, model_switch::Outcome::Blocked(_))
-                    && !self
-                        .compact_for_switch(&session, target, budget, admission.as_ref())
-                        .await?
-                {
-                    return Ok(checked);
+                if let Some(budget) = budget {
+                    let checked = self.check_model_switch(&session, target, budget)?;
+                    if matches!(checked, model_switch::Outcome::Blocked(_))
+                        && !self
+                            .compact_for_switch(&session, target, budget, admission.as_ref())
+                            .await?
+                    {
+                        return Ok(checked);
+                    }
                 }
                 let reloaded = self.require_session(id)?;
                 let changed = reloaded.model.as_ref() != Some(target);
                 let selected = target.clone();
-                let binding = resolved.binding;
                 let attempted_id = id;
                 let id = id.clone();
                 let now = self.0.services.clock.now();

@@ -1,30 +1,12 @@
 use std::{
     ffi::OsStr,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 use ycoding_core::{
-    tools::builtin::antigravity::{Error, ambient_connection},
+    tools::builtin::antigravity::{Error, ambient_connection, executable},
     ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json},
 };
-
-fn executable(path: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(if cfg!(windows) { "agy.exe" } else { "agy" }))
-        .find(|candidate| {
-            let Ok(metadata) = candidate.metadata() else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            metadata.is_file()
-        })
-}
 
 fn status(value: &str) -> JsonValue {
     ObjectEncoder::new().field("status", value).finish()

@@ -70,14 +70,14 @@ pub(crate) fn antigravity_models(models: &[crate::connect::catalog::Model]) -> V
                 })
             });
         if valid {
-            result.push(json!({"providerID":"antigravity", "id":base.unwrap(), "name":name,
+            result.push(json!({"providerID":"agy", "id":base.unwrap(), "name":name,
                 "enabled":true, "agy":true,
                 "variants":entries.iter().map(|(slug, _, option)| json!({"id":option,"slug":slug})).collect::<Vec<_>>() }));
         } else {
             singles.extend(entries.into_iter().map(|(slug, label, _)| (slug, label)));
         }
     }
-    result.extend(singles.into_iter().map(|(slug, label)| json!({"providerID":"antigravity", "id":slug, "name":label, "enabled":true, "agy":true, "slug":slug})));
+    result.extend(singles.into_iter().map(|(slug, label)| json!({"providerID":"agy", "id":slug, "name":label, "enabled":true, "agy":true, "slug":slug})));
     result
 }
 
@@ -127,8 +127,8 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                 _ => (choice.title, None),
             };
             let footer = match &choice.pick {
-                Pick::Model(model) if model["agy"] == true => "agy · not runnable".into(),
-                Pick::CliOption(slug) => format!("agy · {slug} · not runnable"),
+                Pick::Model(model) if model["agy"] == true => "agy".into(),
+                Pick::CliOption(slug) => format!("agy · {slug}"),
                 _ => row_metadata(&choice.pick, stage, width, &title),
             };
             crate::dialog::SelectOption {
@@ -598,7 +598,7 @@ pub(crate) async fn refresh_provider_catalog(
 }
 
 fn provider_name(providers: &[Value], provider: &str) -> String {
-    if provider == "antigravity"
+    if (provider == "antigravity" || provider == "agy")
         && !providers
             .iter()
             .any(|entry| field(entry, "id") == Some(provider))
@@ -793,9 +793,15 @@ pub(crate) fn options_with_cli(
         }
         Stage::Variant(model, profile) => {
             if model["agy"] == true {
+                if !cli.contains(model) {
+                    return rows;
+                }
                 for variant in model["variants"].as_array().into_iter().flatten() {
-                    if let Some(name) = field(variant, "id") {
-                        let slug = field(variant, "slug").unwrap_or_default().to_owned();
+                    if let (Some(name), Some(slug)) = (
+                        field(variant, "id"),
+                        field(variant, "slug").filter(|slug| !slug.is_empty()),
+                    ) {
+                        let slug = slug.to_owned();
                         let mut row = OptionRow::new(name, Pick::CliOption(slug.clone()));
                         row.keywords = slug;
                         rows.push(row);
@@ -913,7 +919,14 @@ mod tests {
             .iter()
             .find(|m| m["name"] == "Gemini 4 Neon")
             .unwrap();
-        let filtered = options(&[], &Stage::Variant(neon.clone(), None), "xhigh", None, &[]);
+        let filtered = options_with_cli(
+            &[],
+            &Stage::Variant(neon.clone(), None),
+            "xhigh",
+            None,
+            &[],
+            &models,
+        );
         assert_eq!(filtered.len(), 1);
         assert!(
             matches!(&filtered[0].pick, Pick::CliOption(slug) if slug == "gemini-4-neon-xhigh")

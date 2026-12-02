@@ -102,6 +102,7 @@ pub struct Composed {
     pub plugins: Vec<ycoding_core::ycoding_schema::plugin::Info>,
     launch: ycoding_core::extension::Launch,
     pub(crate) generation: u64,
+    pub(crate) catalog_start: Arc<tokio::sync::Notify>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     watch_stop: watch::Sender<bool>,
     mcp_tools: tokio::sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
@@ -1214,8 +1215,9 @@ impl Factory {
                 .globals
                 .composition
                 .run(async {
-                    let mut accounts = self.globals.accounts.lock().await;
-                    Ok(catalog::Catalog::compose_current(
+                    let _discovery = self.globals.account_discovery.lock().await;
+                    let mut accounts = self.globals.accounts.lock().await.clone();
+                    let result = catalog::Catalog::compose_current(
                         &self.globals.catalog,
                         &disk,
                         &self.credentials,
@@ -1223,7 +1225,9 @@ impl Factory {
                         crate::ids::now_millis(),
                         false,
                     )
-                    .await)
+                    .await;
+                    *self.globals.accounts.lock().await = accounts;
+                    Ok(result)
                 })
                 .map_err(|_| Error::Rejected("Location catalog runtime is unavailable"))?
                 .map_err(|error| Error::Record(Box::new(error)))?
@@ -1355,17 +1359,47 @@ impl Factory {
         self.prepare_refresh(directory, false)
     }
 
+    pub(crate) fn prepare_initial(&self, directory: &LosslessString) -> Result<Prepared, Failure> {
+        self.prepare_catalog(directory, false, true)
+    }
+
     pub(crate) fn prepare_refresh(
         &self,
         directory: &LosslessString,
         force: bool,
     ) -> Result<Prepared, Failure> {
+        self.prepare_catalog(directory, force, false)
+    }
+
+    fn prepare_catalog(
+        &self,
+        directory: &LosslessString,
+        force: bool,
+        local: bool,
+    ) -> Result<Prepared, Failure> {
         let models_updated = self.globals.catalog.refreshed();
         let wellknown_updated = self.globals.wellknown.updated();
         let disk = self.read_configuration(directory)?;
         let mut catalog = self.globals.composition.run(async {
-            let mut accounts = self.globals.accounts.lock().await;
-            catalog::Catalog::compose_current(
+            if local {
+                let snapshots = self
+                    .globals
+                    .catalog
+                    .read_only()
+                    .map_err(|_| unavailable("local model catalog"))?;
+                let mut catalog = catalog::Catalog::from_config(snapshots, &disk)
+                    .map_err(|_| unavailable("configured account catalog"))?;
+                self.globals
+                    .accounts
+                    .lock()
+                    .await
+                    .seed(&mut catalog, &self.credentials)
+                    .map_err(|_| unavailable("configured account catalog"))?;
+                return Ok(catalog);
+            }
+            let _discovery = self.globals.account_discovery.lock().await;
+            let mut accounts = self.globals.accounts.lock().await.clone();
+            let result = catalog::Catalog::compose_current(
                 &self.globals.catalog,
                 &disk,
                 &self.credentials,
@@ -1373,9 +1407,11 @@ impl Factory {
                 crate::ids::now_millis(),
                 force,
             )
-            .await
-            .map(|composition| composition.catalog)
-            .map_err(|_| unavailable("configured account catalog"))
+            .await;
+            *self.globals.accounts.lock().await = accounts;
+            result
+                .map(|composition| composition.catalog)
+                .map_err(|_| unavailable("configured account catalog"))
         })?;
         for record in &mut catalog.providers {
             if record
@@ -1928,7 +1964,8 @@ impl Factory {
                 cancellation: Default::default(),
             };
             let (watch_stop, stopped) = watch::channel(false);
-            let watcher = self.watch(&prepared, generation, services.info.clone(), stopped)?;
+            let catalog_start = Arc::new(tokio::sync::Notify::new());
+            let watcher = self.watch(&prepared, generation, services.info.clone(), stopped, catalog_start.clone())?;
             let leaf = Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
                 permissions: services.permissions.clone(),
                 guardrails: services.guardrails.clone(),
@@ -2270,6 +2307,10 @@ impl Factory {
                 skill_resolver: Some(Arc::new(SkillResolver(skills.clone(), semantic.clone()))),
             })
             .with_instructions(instruction_context)
+            .with_antigravity(
+                ycoding_core::tools::builtin::antigravity::executable(&std::env::var_os("PATH").unwrap_or_default()),
+                services.permissions.clone(),
+            )
             .with_recall(ycoding_core::session::recall::Context {
                 memory: memory.clone(),
                 permissions: services.permissions.clone(),
@@ -2392,6 +2433,7 @@ impl Factory {
                 plugins,
                 launch,
                 generation,
+                catalog_start,
                 tasks: Mutex::new(reload_tasks),
                 watch_stop,
                 mcp_tools: tokio::sync::Mutex::new(Some(mcp_tools)),
@@ -2712,6 +2754,7 @@ impl Factory {
         generation: u64,
         info: location::Info,
         mut stopped: watch::Receiver<bool>,
+        catalog_start: Arc<tokio::sync::Notify>,
     ) -> Result<crate::dispatch::Boxed<()>, Failure> {
         use ycoding_core::platform::filesystem::watcher::{Input, Kind};
         let disk = &prepared.disk;
@@ -2803,6 +2846,7 @@ impl Factory {
             loop {
                 tokio::select! {
                     _ = stopped.changed() => break,
+                    _ = catalog_start.notified() => {},
                     result = models.changed() => if result.is_err() { break; },
                     result = wellknown.changed() => if result.is_err() { break; },
                     _ = notify.notified() => {

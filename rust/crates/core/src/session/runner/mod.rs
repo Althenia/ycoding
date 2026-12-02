@@ -1,3 +1,4 @@
+mod antigravity;
 mod auth_refresh;
 mod compaction;
 mod diagnostics;
@@ -238,6 +239,7 @@ struct ContinuationPlan {
 }
 struct Inner {
     services: Services,
+    antigravity: Option<antigravity::Host>,
     refresh: Option<Refresh>,
     instructions: Option<super::instruction_assembly::Context>,
     recall: Option<super::recall::Context>,
@@ -450,6 +452,7 @@ impl Local {
             });
         Self(Arc::new(Inner {
             services,
+            antigravity: None,
             refresh: None,
             instructions: None,
             recall: None,
@@ -472,6 +475,7 @@ impl Local {
     pub fn standalone(services: Services, state: Arc<super::standalone::State>) -> Self {
         Self(Arc::new(Inner {
             services,
+            antigravity: None,
             refresh: None,
             instructions: None,
             recall: None,
@@ -1403,6 +1407,38 @@ impl Local {
             let agent = agents
                 .resolve(session.agent.as_ref())
                 .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+            if let Some(selection) = session
+                .model
+                .as_ref()
+                .filter(|selection| antigravity::selected(selection))
+            {
+                if !eligible {
+                    return Ok(());
+                }
+                let Some(input) = pending.iter().find(|input| {
+                    matches!(
+                        input.delivery.as_ref().and_then(|value| value.as_str()),
+                        Some("steer" | "queue")
+                    )
+                }) else {
+                    return Ok(());
+                };
+                if !self
+                    .run_antigravity(
+                        local,
+                        &session,
+                        &agent.id,
+                        selection,
+                        input,
+                        request.cancellation.clone(),
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
+                force = false;
+                continue;
+            }
             let saved = services
                 .credentials
                 .all()
@@ -1659,6 +1695,7 @@ impl Local {
                                 .filter(|(_, _, automatic)| !automatic)
                                 .map(|(info, _, _)| info.id.clone())
                                 .collect(),
+                            false,
                         )
                         .await?
                     {

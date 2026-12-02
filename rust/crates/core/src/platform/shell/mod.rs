@@ -243,11 +243,7 @@ impl Shell {
                 .transpose()?
                 .unwrap_or_else(|| self.directory.clone()),
         );
-        let mode = match config.latest("shell_sandbox") {
-            Some(JsonValue::String(value)) if value.as_str() == Some("required") => Mode::Required,
-            Some(JsonValue::String(value)) if value.as_str() == Some("optional") => Mode::Optional,
-            _ => Mode::Disabled,
-        };
+        let mode = Mode::configured(Some(config));
         let mut selected = Selection::prepare(command, mode)?;
         selected.command.system = self.system.clone();
         selected.command.group_cleanup = true;

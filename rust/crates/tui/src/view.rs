@@ -943,7 +943,7 @@ pub(crate) fn landing_frame(
         profile: model.as_ref().and_then(|model| field(model, "profile")),
         model: model
             .as_ref()
-            .and_then(|model| chrome::model_label(model, &app.models, &[])),
+            .and_then(|model| chrome::model_label(model, &app.models, &app.providers)),
         variant: model.as_ref().and_then(|model| field(model, "variant")),
         pending: Vec::new(),
         leader: app
@@ -1386,6 +1386,7 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
     let content = width.saturating_sub(9);
     let mut lines = Vec::new();
     let mut cursor = None;
+    let mut options = Vec::new();
     let blank = || dialog::row(width, Vec::new());
     let pad = 2.min(height.saturating_sub(6));
     lines.resize_with(pad, blank);
@@ -1408,7 +1409,12 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
         ));
     }
     if let Some(editor) = &app.decision_draft {
-        let room = height.saturating_sub(lines.len());
+        let available = height.saturating_sub(lines.len());
+        let spacing = if available >= 6 { 3 } else { 0 };
+        if spacing > 0 {
+            lines.push(blank());
+        }
+        let room = available.saturating_sub(spacing);
         let has_input = editor.request.input_hint.is_some() && editor.structured.is_none();
         let editing = if has_input && room >= 2 {
             (room / 3).clamp(1, room - 1).min(4)
@@ -1454,6 +1460,9 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
             }
         }
         if room > 0 {
+            if !editor.request.actions.is_empty() {
+                options.push((lines.len(), 0));
+            }
             let action = editor
                 .selected
                 .and_then(|index| editor.request.actions.get(index))
@@ -1461,8 +1470,8 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
             let description = action.map_or_else(
                 || {
                     editor.request.input_hint.map_or_else(
-                        || "Tab to choose an action".into(),
-                        |text| format!("{text} · Tab choose action"),
+                        || "Tab choose action".into(),
+                        |text| format!("Tab choose action · {text}"),
                     )
                 },
                 |action| format!("▸ {action}  ·  Ctrl+G confirm"),
@@ -1476,18 +1485,28 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
                 )],
             ));
         }
+        if spacing > 0 {
+            lines.push(blank());
+        }
         if footer > 0 {
             lines.push(dialog::row(
                 width,
                 vec![(
                     6,
                     terminal::trim_cells(
-                        "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back",
+                        if content < 55 {
+                            "Tab · ^G confirm · Esc"
+                        } else {
+                            "Tab action · Ctrl+G confirm · PgUp/PgDn details · Esc back"
+                        },
                         content,
                     ),
                     style(SUBDUED, PANEL, false),
                 )],
             ));
+        }
+        if spacing > 0 {
+            lines.push(blank());
         }
     }
     CompactPanel {
@@ -1499,8 +1518,65 @@ fn decision_dialog(app: &App, size: (usize, usize)) -> crate::dialog::CompactPan
             cursor,
         }
         .centered(size),
-        options: Vec::new(),
+        options,
         close_row: pad,
+    }
+}
+
+#[cfg(test)]
+mod decision_layout_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decision_panel_insets_details_and_keeps_explicit_confirmation() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let request = crate::decision::Pending::parse(
+            crate::decision::Kind::Form,
+            "ses_sample",
+            &json!({"id":"form_sample","sessionID":"ses_sample","fields":[{"key":"answer","type":"string"}]}),
+        ).unwrap();
+        app.decision_draft = Some(crate::session::DecisionDraft {
+            structured: request.structured(),
+            request,
+            answer: terminal::Editor::default(),
+            selected: None,
+            scroll: 0,
+        });
+        for size in [(80, 24), (32, 12)] {
+            let panel = decision_dialog(&app, size);
+            let lines = &panel.panel.lines;
+            assert!(lines[panel.close_row + 1].text.trim().is_empty());
+            let action = lines
+                .iter()
+                .position(|line| line.text.contains("Tab choose action"))
+                .unwrap();
+            assert!(lines[action + 1].text.trim().is_empty());
+            assert!(lines.iter().any(|line| line.text.contains(if size.0 < 55 {
+                "^G confirm"
+            } else {
+                "Ctrl+G confirm"
+            })));
+            assert!(!lines[action].text.contains("▸"));
+            assert!(panel.panel.x > 0 && panel.panel.y > 0);
+        }
+        let size = (80, 24);
+        app.modal = Modal::Decision;
+        let panel = decision_dialog(&app, size);
+        let row = panel.panel.y + panel.options[0].0;
+        let col = panel.panel.x + 6;
+        assert_eq!(app.probe(terminal::Key::Click { row, col }, size), "none");
+        assert_eq!(app.decision_draft.as_ref().unwrap().selected, Some(0));
+        assert!(matches!(app.modal, Modal::Decision));
+        app.decision_draft.as_mut().unwrap().selected = None;
+        assert_eq!(app.probe(terminal::Key::Tab, size), "none");
+        assert_eq!(app.decision_draft.as_ref().unwrap().selected, Some(0));
     }
 }
 
@@ -3776,7 +3852,7 @@ mod tests {
         assert_eq!(selection.text(), "$ycoding");
 
         app.draft.clear();
-        app.transcript.messages.push(json!({"id":"skill_msg","type":"user","text":"$ycoding $HOME $20","metadata":{"skills":[{"id":"ycoding","name":"YCoding"}]},"time":{"created":1,"consumed":1}}));
+        app.transcript.messages.push(json!({"id":"skill_msg","type":"user","text":"A long wrapped message before invoking $ycoding and then another phrase $HOME $20","metadata":{"skills":[{"id":"ycoding","name":"YCoding"}]},"time":{"created":1,"consumed":1}}));
         let frame = super::frame(&app, size);
         let (row, col) = frame
             .lines
@@ -3798,6 +3874,13 @@ mod tests {
                 .iter()
                 .all(|cell| cell.0.foreground_color == Some(chrome::INFO))
         );
+        let background = cells[col].0.background_color;
+        assert!(
+            cells[col..col + 8]
+                .iter()
+                .all(|cell| cell.0.background_color == background)
+        );
+        assert_ne!(cells[col + 8].0.background_color, background);
         painted(&frame, row, col);
         let mut selection = crate::text_selection::Selection::new(frame, row, col, false);
         selection.update(row, col + 7);

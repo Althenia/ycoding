@@ -473,7 +473,9 @@ impl IsolatedBrowser {
         let ink = |role, bold| style(role, PANEL, bold);
         let visible =
             |text: &str| -> String { text.chars().filter(|ch| !ch.is_control()).collect() };
-        let line = |text, role, bold| row(width, vec![(2, text, ink(role, bold))]);
+        let line = |text, role, bold| row(width, vec![(3, text, ink(role, bold))]);
+        let blank = || row(width, Vec::new());
+        let padding = usize::from(height >= 10);
         let (state, reason, target) = if !self.origin.current(app) {
             (
                 "Status unknown",
@@ -508,7 +510,7 @@ impl IsolatedBrowser {
             }
         };
         let wrap =
-            |text: &str| crate::projects::wrap(&visible(text), width.saturating_sub(4).max(1));
+            |text: &str| crate::projects::wrap(&visible(text), width.saturating_sub(6).max(1));
         let reason = reason
             .into_iter()
             .flat_map(wrap)
@@ -517,10 +519,15 @@ impl IsolatedBrowser {
             .into_iter()
             .flat_map(|text| wrap(&format!("Target {text}")))
             .map(|text| line(text, SUBDUED, false));
-        let mut lines = vec![
-            line("Isolated browser".into(), TEXT, true),
-            line(state.into(), TEXT, false),
-        ];
+        let mut lines = Vec::new();
+        if padding > 0 {
+            lines.push(blank());
+        }
+        lines.push(line("Isolated browser".into(), TEXT, true));
+        if padding > 0 {
+            lines.push(blank());
+        }
+        lines.push(line(state.into(), TEXT, false));
         let notices = self
             .notice
             .filter(|_| self.origin.current(app))
@@ -566,7 +573,7 @@ impl IsolatedBrowser {
         for shortcut in shortcuts {
             if !hints.is_empty()
                 && terminal::cell_width(&hints) + 3 + terminal::cell_width(shortcut)
-                    > width.saturating_sub(4)
+                    > width.saturating_sub(6)
             {
                 footer.push(line(std::mem::take(&mut hints), SUBDUED, false));
             }
@@ -576,15 +583,22 @@ impl IsolatedBrowser {
             hints.push_str(shortcut);
         }
         footer.push(line(hints, SUBDUED, false));
+        let body_rows = height.saturating_sub(lines.len() + footer.len() + 2 * padding);
         lines.extend(
             notices
                 .chain(reason)
                 .chain(guidance)
                 .chain(target)
                 .chain(boundaries)
-                .take(height.saturating_sub(2 + footer.len())),
+                .take(body_rows),
         );
+        if padding > 0 {
+            lines.push(blank());
+        }
         lines.extend(footer);
+        if padding > 0 {
+            lines.push(blank());
+        }
         lines.truncate(height);
         let (x, y) = dialog::centered_origin(size, width, lines.len());
         Panel {
@@ -605,7 +619,7 @@ fn isolated_browser_start_panel(
 ) -> Panel {
     let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
     let height = dialog::bounded_height(size.1, size.1);
-    let inset = 2;
+    let inset = 3;
     let room = width.saturating_sub(2 * inset).max(1);
     let line = |text, role, bold| row(width, vec![(inset, text, style(role, PANEL, bold))]);
     let wrap = |text: &str, role| {
@@ -613,7 +627,16 @@ fn isolated_browser_start_panel(
             .into_iter()
             .map(move |text| line(text, role, false))
     };
-    let mut lines = vec![line("Start isolated browser".into(), TEXT, true)];
+    let padding = usize::from(height >= 10);
+    let blank = || row(width, Vec::new());
+    let mut lines = Vec::new();
+    if padding > 0 {
+        lines.push(blank());
+    }
+    lines.push(line("Start isolated browser".into(), TEXT, true));
+    if padding > 0 {
+        lines.push(blank());
+    }
     let mut description: Vec<_> = wrap(
         "Uses a fresh temporary Chrome profile. Do not sign in to personal accounts.",
         WARNING,
@@ -625,7 +648,8 @@ fn isolated_browser_start_panel(
             ERROR,
         ));
     }
-    lines.extend(description.into_iter().take(height.saturating_sub(3)));
+    let body_rows = height.saturating_sub(lines.len() + 2 + padding);
+    lines.extend(description.into_iter().take(body_rows));
     let field_row = lines.len();
     let text = input.text();
     if text.is_empty() {
@@ -647,6 +671,9 @@ fn isolated_browser_start_panel(
         format!("{submit} confirm · esc close")
     };
     lines.push(line(hint, SUBDUED, false));
+    if padding > 0 {
+        lines.push(blank());
+    }
     lines.truncate(height);
     let (x, y) = dialog::centered_origin(size, width, lines.len());
     Panel {
@@ -2579,6 +2606,25 @@ mod tests {
     const SIZE: (usize, usize) = (110, 50);
 
     #[test]
+    fn isolated_browser_prompt_keeps_insets_and_confirmation_visible() {
+        let app = app();
+        for size in [(80, 24), (32, 12)] {
+            let panel = super::isolated_browser_start_panel(
+                &app,
+                &crate::terminal::Editor::default(),
+                false,
+                size,
+            );
+            assert!(panel.x > 0 && panel.y > 0);
+            assert!(panel.lines[0].text.trim().is_empty());
+            assert_eq!(panel.lines[1].text.find("Start isolated browser"), Some(3));
+            assert!(panel.lines.last().unwrap().text.trim().is_empty());
+            assert!(panel.lines.iter().any(|line| line.text.contains("confirm")));
+            assert!(panel.cursor.is_some());
+        }
+    }
+
+    #[test]
     fn remote_palette_row_uses_the_shared_status_and_one_command() {
         let mut app = app();
         let (options, _, commands) = crate::palette::options(&app, SIZE.0);
@@ -3707,12 +3753,7 @@ mod tests {
             if from_models {
                 assert!(matches!(app.modal, Modal::Models { .. }));
                 let panel = crate::model::panel(&app, SIZE).unwrap();
-                assert!(
-                    panel
-                        .lines
-                        .iter()
-                        .any(|line| line.text.contains("not runnable"))
-                );
+                assert!(panel.lines.iter().any(|line| line.text.contains("agy")));
             } else {
                 assert!(matches!(app.modal, Modal::None));
             }
@@ -3921,10 +3962,7 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            text.contains("Fixture") && text.contains("not runnable"),
-            "{text}"
-        );
+        assert!(text.contains("Fixture") && text.contains("agy"), "{text}");
         app.press(Key::Enter, SIZE);
         let panel = crate::model::panel(&app, SIZE).unwrap();
         let text = panel
@@ -3934,9 +3972,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Low") && text.contains("High"), "{text}");
-        let previous = app.preferred_models.clone();
         app.press(Key::Enter, SIZE);
-        assert_eq!(app.preferred_models, previous);
+        assert_eq!(
+            app.preferred_models[&app.id],
+            json!({"providerID":"agy","id":"fixture-low"})
+        );
     }
 
     #[test]

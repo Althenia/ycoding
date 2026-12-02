@@ -1095,6 +1095,9 @@ impl Locations {
                     released: released.clone(),
                 },
             );
+        if let Some(composed) = &built.production {
+            composed.catalog_start.notify_one();
+        }
         if let Some(factory) = &self.0.factory {
             factory.usage_changed(Some(&location::Ref {
                 directory: built.info.directory.clone(),
@@ -1159,6 +1162,9 @@ impl Locations {
             .as_ref()
             .filter(|_| standalone.is_none())
             .map(|factory| {
+                if boot {
+                    return factory.prepare_initial(directory);
+                }
                 if !force {
                     return factory.prepare(directory);
                 }

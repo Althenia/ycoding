@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "9b7dc1c226a7b4bd4fcf868b8142853961782ec3776e58f40c9e300ced14b8a1"
+export const CONTRACT_DIGEST = "664650af45fd907f79d173e70befc589625722f82b6a98c01ac2d079b40dcd6b"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -78658,6 +78658,141 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.mcp_app_view_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_view_Request_query": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "messageID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 128,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "callID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_view_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.mcp_app_view_Request_params",
+      },
+      {
+        tag: 2,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.mcp_app_view_Request_query",
+      },
+    ],
+  },
+  "ycoding.v5.mcp_app_view_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Mcp_AppView",
+      },
+    ],
+  },
+  "ycoding.v5.Mcp_AppView": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "resourceUri",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 2048,
+          domainObligations: ["packages/schema/src/mcp.ts#Mcp.AppView"],
+        },
+      },
+      {
+        tag: 2,
+        name: "html",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf8BytesMax: 262144,
+          domainObligations: ["packages/schema/src/mcp.ts#Mcp.AppView"],
+        },
+      },
+      {
+        tag: 3,
+        name: "tool",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 4,
+        name: "input",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+      {
+        tag: 5,
+        name: "output",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
   "ycoding.v5.mcp_connect_Request_params": {
     oneofs: 0,
     fields: [
@@ -79088,141 +79223,6 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.Mcp_ResourceCatalog",
-      },
-    ],
-  },
-  "ycoding.v5.mcp_app_view_Request_params": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "sessionID",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-        constraints: {
-          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
-        },
-      },
-    ],
-  },
-  "ycoding.v5.mcp_app_view_Request_query": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "messageID",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-        constraints: {
-          utf16Min: 1,
-          utf16Max: 128,
-          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
-        },
-      },
-      {
-        tag: 2,
-        name: "callID",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-        constraints: {
-          utf16Min: 1,
-          utf16Max: 256,
-          domainObligations: ["packages/protocol/src/groups/mcp.ts#makeMcpGroup"],
-        },
-      },
-    ],
-  },
-  "ycoding.v5.mcp_app_view_Request": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "params",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.mcp_app_view_Request_params",
-      },
-      {
-        tag: 2,
-        name: "query",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.mcp_app_view_Request_query",
-      },
-    ],
-  },
-  "ycoding.v5.Mcp_AppView": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "resourceUri",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-        constraints: {
-          utf16Min: 1,
-          utf16Max: 2048,
-          domainObligations: ["packages/schema/src/mcp.ts#Mcp.AppView"],
-        },
-      },
-      {
-        tag: 2,
-        name: "html",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-        constraints: {
-          utf8BytesMax: 262144,
-          domainObligations: ["packages/schema/src/mcp.ts#Mcp.AppView"],
-        },
-      },
-      {
-        tag: 3,
-        name: "tool",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-      },
-      {
-        tag: 4,
-        name: "input",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.Value",
-      },
-      {
-        tag: 5,
-        name: "output",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.Value",
-      },
-    ],
-  },
-  "ycoding.v5.mcp_app_view_Result": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "data",
-        type: 11,
-        required: false,
-        repeated: false,
-        target: "ycoding.v5.Mcp_AppView",
       },
     ],
   },
@@ -80169,99 +80169,6 @@ export const messages = {
       },
     ],
   },
-  "ycoding.v5.model_profileLimits_Request": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "query",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LocationQuery",
-      },
-    ],
-  },
-  "ycoding.v5.model_profileLimits_Result": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "location",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.Location_Info",
-      },
-      {
-        tag: 2,
-        name: "data",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.model_profileLimits_Result_data",
-      },
-    ],
-  },
-  "ycoding.v5.model_profileLimits_Result_data": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "items",
-        type: 11,
-        required: false,
-        repeated: true,
-        target: "ycoding.v5.Model_ProfileLimit",
-      },
-    ],
-  },
-  "ycoding.v5.Model_ProfileLimit": {
-    oneofs: 0,
-    fields: [
-      {
-        tag: 1,
-        name: "providerID",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-      },
-      {
-        tag: 2,
-        name: "modelID",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-      },
-      {
-        tag: 3,
-        name: "profile",
-        type: 11,
-        required: true,
-        repeated: false,
-        target: "ycoding.v5.LosslessString",
-        constraints: {
-          utf16Min: 1,
-          domainObligations: ["packages/schema/src/model.ts#Model.ProfileName"],
-        },
-      },
-      {
-        tag: 4,
-        name: "context",
-        type: 3,
-        required: false,
-        repeated: false,
-        target: "",
-        constraints: {
-          integerMin: "-9007199254740991",
-          integerMax: "9007199254740991",
-          domainObligations: ["packages/schema/src/model.ts#Model.ProfileLimit"],
-        },
-      },
-    ],
-  },
   "ycoding.v5.model_list_Result": {
     oneofs: 0,
     fields: [
@@ -80663,6 +80570,99 @@ export const messages = {
           integerMin: "-9007199254740991",
           integerMax: "9007199254740991",
           domainObligations: ["packages/schema/src/model.ts#Model.Info"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.model_profileLimits_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LocationQuery",
+      },
+    ],
+  },
+  "ycoding.v5.model_profileLimits_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "location",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Location_Info",
+      },
+      {
+        tag: 2,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.model_profileLimits_Result_data",
+      },
+    ],
+  },
+  "ycoding.v5.model_profileLimits_Result_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "items",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.Model_ProfileLimit",
+      },
+    ],
+  },
+  "ycoding.v5.Model_ProfileLimit": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "providerID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "modelID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "profile",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          domainObligations: ["packages/schema/src/model.ts#Model.ProfileName"],
+        },
+      },
+      {
+        tag: 4,
+        name: "context",
+        type: 3,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "-9007199254740991",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/schema/src/model.ts#Model.ProfileLimit"],
         },
       },
     ],

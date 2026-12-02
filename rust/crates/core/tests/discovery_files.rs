@@ -47,6 +47,26 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn colon_named_command_is_discovered_from_nested_location_and_expands_multiline_arguments() {
+    let f = Fixture::new();
+    f.write(
+        "project/.ycoding/commands/tools:review.md",
+        "Review:\n$ARGUMENTS",
+    );
+    let options = f.options();
+    let config = Configuration::load(options).unwrap();
+    let service = command::Service::from_entries(&config.entries, &mut Vec::new()).unwrap();
+    let command = service.get(&"tools:review".into()).unwrap();
+    assert_eq!(
+        ycoding_core::session::command::arguments(
+            &command.template,
+            &"Intent: inspect\n\n# Details\nCheck this".into()
+        ),
+        "Review:\nIntent: inspect\n\n# Details\nCheck this".into()
+    );
+}
+
+#[test]
 fn markdown_agents_and_commands_obey_recursive_precedence_strict_fields_and_directory_collisions() {
     let f = Fixture::new();
     f.write("config/ycoding/ycoding.json", r#"{"default_agent":"review","agents":{"review":{"description":"global","mode":"primary"}},"commands":{"review":{"template":"inline","description":"retained","subtask":true}}}"#);

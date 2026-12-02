@@ -86,7 +86,7 @@ impl MarkdownCache {
 }
 
 const ORIGIN: usize = 3;
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER: [&str; 6] = ["⠋", "⠙", "⠸", "⠴", "⠦", "⠇"];
 const WHITE: Color = rgb(255, 255, 255);
 const ADDED: Color = rgb(103, 215, 164);
 const HINT: Color = rgb(93, 102, 115);
@@ -247,11 +247,18 @@ fn inline(text: &str, base: Color) -> Vec<Glyph> {
 }
 
 fn inline_rows(text: &str, base: Color) -> Vec<Vec<Glyph>> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    inline_events(pulldown_cmark::Parser::new(text), base)
+}
+
+fn inline_events<'a>(
+    events: impl IntoIterator<Item = pulldown_cmark::Event<'a>>,
+    base: Color,
+) -> Vec<Vec<Glyph>> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
     let mut result = vec![Vec::new()];
     let mut styles = Vec::new();
     let mut links = Vec::new();
-    for event in Parser::new(text) {
+    for event in events {
         match event {
             Event::Start(Tag::Strong) => styles.push((STRONG, true)),
             Event::Start(Tag::Emphasis) => styles.push((EMPHASIS, false)),
@@ -297,16 +304,42 @@ enum Block {
     Code(String, Vec<String>),
     Quote(Vec<String>),
     Rule,
+    Table(Vec<pulldown_cmark::Alignment>, Vec<Vec<Vec<Glyph>>>),
 }
 
 fn blocks(text: &str) -> Vec<Block> {
-    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
     let mut blocks = Vec::new();
-    let mut events = Parser::new(text).into_offset_iter();
+    let mut events = Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter();
     let mut lists: Vec<(Option<u64>, usize)> = Vec::new();
     let mut items = Vec::new();
     while let Some((event, range)) = events.next() {
         match event {
+            Event::Start(Tag::Table(alignments)) if lists.is_empty() => {
+                let mut lines = Vec::new();
+                let mut row = Vec::new();
+                let mut cell = Vec::new();
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::Start(Tag::TableCell) => cell.clear(),
+                        Event::End(TagEnd::TableCell) => {
+                            row.push(
+                                inline_events(std::mem::take(&mut cell), TEXT)
+                                    .into_iter()
+                                    .flatten()
+                                    .collect(),
+                            );
+                        }
+                        Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                            lines.push(std::mem::take(&mut row))
+                        }
+                        Event::End(TagEnd::Table) => break,
+                        Event::Start(Tag::TableHead | Tag::TableRow) => {}
+                        event => cell.push(event),
+                    }
+                }
+                blocks.push(Block::Table(alignments, lines));
+            }
             Event::Start(Tag::Heading { .. }) if lists.is_empty() => {
                 let source = &text[range];
                 let heading = source.lines().next().unwrap_or_default().trim();
@@ -439,6 +472,108 @@ fn markdown(text: &str, width: usize, theme: &str) -> Vec<Vec<Glyph>> {
                 }
             }
             Block::Rule => rows.push(glyphs(&"─".repeat(width), RULE, false)),
+            Block::Table(alignments, table) => {
+                let columns = alignments.len();
+                if columns == 0 {
+                    continue;
+                }
+                let cells = table
+                    .into_iter()
+                    .map(|mut row| {
+                        row.resize_with(columns, Vec::new);
+                        row.truncate(columns);
+                        row
+                    })
+                    .collect::<Vec<_>>();
+                let separators = columns.saturating_sub(1) * 3;
+                if width < separators + columns * 2 {
+                    for row in cells {
+                        for cell in row {
+                            rows.extend(wrap(&cell, width));
+                        }
+                    }
+                    continue;
+                }
+                let demands = (0..columns)
+                    .map(|column| {
+                        cells
+                            .iter()
+                            .map(|row| {
+                                row[column]
+                                    .iter()
+                                    .scan(0usize, |used, glyph| {
+                                        if *used >= width {
+                                            None
+                                        } else {
+                                            *used += glyph.0.width();
+                                            Some(*used)
+                                        }
+                                    })
+                                    .last()
+                                    .unwrap_or(0)
+                                    .min(width)
+                            })
+                            .max()
+                            .unwrap_or(0)
+                            .max(2)
+                    })
+                    .collect::<Vec<_>>();
+                let budget = width - separators;
+                let (mut low, mut high) = (2, width);
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    if demands
+                        .iter()
+                        .map(|demand| (*demand).min(mid))
+                        .sum::<usize>()
+                        <= budget
+                    {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                let mut widths = demands
+                    .iter()
+                    .map(|demand| (*demand).min(low))
+                    .collect::<Vec<_>>();
+                let mut spare = budget - widths.iter().sum::<usize>();
+                for (width, demand) in widths.iter_mut().zip(&demands) {
+                    if spare > 0 && *width < *demand {
+                        *width += 1;
+                        spare -= 1;
+                    }
+                }
+                for row in cells {
+                    let wrapped = row
+                        .iter()
+                        .zip(&widths)
+                        .map(|(cell, width)| wrap(cell, *width))
+                        .collect::<Vec<_>>();
+                    let height = wrapped.iter().map(Vec::len).max().unwrap_or(0);
+                    for line in 0..height {
+                        let mut output = Vec::new();
+                        for column in 0..columns {
+                            if column > 0 {
+                                output.extend(glyphs(" │ ", RULE, false));
+                            }
+                            let content = wrapped[column].get(line).map_or(&[][..], Vec::as_slice);
+                            let padding = widths[column].saturating_sub(glyph_width(content));
+                            let left = match alignments[column] {
+                                pulldown_cmark::Alignment::Right => padding,
+                                pulldown_cmark::Alignment::Center => padding / 2,
+                                _ => 0,
+                            };
+                            output.extend(glyphs(&" ".repeat(left), TEXT, false));
+                            output.extend_from_slice(content);
+                            if column + 1 < columns {
+                                output.extend(glyphs(&" ".repeat(padding - left), TEXT, false));
+                            }
+                        }
+                        rows.push(output);
+                    }
+                }
+            }
             Block::List(items) => {
                 for (marker, text) in items {
                     let mut item = glyphs(&marker, LIST, false);
@@ -786,8 +921,9 @@ pub(crate) fn user(
                             || vec![glyph],
                             |(_, label, skill)| {
                                 let mut glyphs = glyphs(label, INFO, false);
-                                if *skill && let Some(first) = glyphs.first_mut() {
-                                    first.2 = true;
+                                if *skill {
+                                    glyphs.insert(0, ("\u{200b}\u{200b}".into(), INFO, false));
+                                    glyphs.push(("\u{200b}\u{200b}\u{200b}".into(), INFO, false));
                                 }
                                 glyphs
                             },
@@ -810,22 +946,37 @@ pub(crate) fn user(
     let mut top = top.line();
     top.selectable = terminal::SelectionArea::None;
     frame.lines.push(top);
+    let mut in_skill = false;
     for row in rows {
         let mut canvas = frame.canvas();
         edge(&mut canvas, "│", "│");
-        canvas.glyphs(left + 2, &row);
-        let mut column = left + 2 + ORIGIN;
+        let mut x = left + 2 + ORIGIN;
         let mut ranges = Vec::new();
-        for (text, color, bold) in &row {
-            if text == "$" && *color == INFO && *bold {
-                ranges.push((column..column + 1, true));
+        let mut visible = Vec::new();
+        for (text, color, bold) in row {
+            if text == "\u{200b}\u{200b}" {
+                in_skill = true;
+                continue;
             }
-            column += terminal::cell_width(text);
+            if text == "\u{200b}\u{200b}\u{200b}" {
+                in_skill = false;
+                continue;
+            }
+            let end = x + terminal::cell_width(&text);
+            if in_skill {
+                canvas.paint(x, end, BACKGROUND);
+                if text == "$" {
+                    ranges.push((x..end, true));
+                }
+            }
+            x = end;
+            visible.push((text, color, bold));
         }
+        canvas.glyphs(left + 2, &visible);
         let mut line = canvas.line();
         let start = left + 2 + ORIGIN;
-        line.selectable = terminal::SelectionArea::Text(start..start + glyph_width(&row));
-        terminal::highlight_skills(&mut line, ranges, 0, width);
+        line.selectable = terminal::SelectionArea::Text(start..start + glyph_width(&visible));
+        terminal::highlight_skills(&mut line, ranges, 0, width + 4);
         frame.lines.push(line);
     }
     if !chips.is_empty() {
@@ -1506,9 +1657,18 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
         )
     } else if kind == "skill" {
         let name = field(&input, "name")
-            .or_else(|| field(&input, "id"))
-            .unwrap_or_default();
-        (format!("Skill \"{}\"", safe_detail(name)), String::new())
+            .filter(|name| !name.is_empty())
+            .or_else(|| field(&input, "id").filter(|name| !name.is_empty()))
+            .or_else(|| {
+                field(&part["state"]["structured"], "name").filter(|name| !name.is_empty())
+            });
+        (
+            name.map_or_else(
+                || "Skill (name unavailable)".to_owned(),
+                |name| format!("Skill \"{}\"", safe_detail(name)),
+            ),
+            String::new(),
+        )
     } else if kind == "subagent" {
         (
             "subagent".to_owned(),
@@ -2796,13 +2956,7 @@ fn thought(frame: &mut Frame, parts: &[&Value], message: &Value, key: &str) {
 }
 
 fn model_name(app: &App, model: &Value) -> String {
-    let provider = field(model, "providerID").unwrap_or_default();
-    let id = field(model, "id").unwrap_or_default();
-    app.models
-        .iter()
-        .find(|item| field(item, "providerID") == Some(provider) && field(item, "id") == Some(id))
-        .and_then(|item| field(item, "name"))
-        .map_or_else(|| format!("{provider}/{id}"), str::to_owned)
+    chrome::model_label(model, &app.models, &app.providers).unwrap_or_default()
 }
 
 fn provider_error(error: &Value) -> String {
@@ -3452,7 +3606,11 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                 }
             }
             detail.push_str(field(message, "text").unwrap_or_default());
-            let part = serde_json::json!({"id":field(message, "id").unwrap_or_default(), "name":"skill", "state":{"status":"completed", "input":{"name":field(message, "name").or_else(|| field(message, "skill")).unwrap_or_default()}, "content":[{"type":"text", "text":detail}]}});
+            let name = field(message, "name")
+                .filter(|name| !name.is_empty())
+                .or_else(|| field(message, "skill"))
+                .unwrap_or_default();
+            let part = serde_json::json!({"id":field(message, "id").unwrap_or_default(), "name":"skill", "state":{"status":"completed", "input":{"name":name}, "content":[{"type":"text", "text":detail}]}});
             let start = frame.lines.len();
             tool(&mut frame, &part, "");
             tool_details(&mut frame, &part, start);
@@ -3493,26 +3651,11 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                     format!("Switched variant to {variant}")
                 })
             } else {
-                let name = context.app.models.iter().find(|item| {
-                    item["providerID"] == model["providerID"] && item["id"] == model["id"]
-                });
-                match name.and_then(|item| field(item, "name")) {
-                    Some(name) => format!(
-                        "Switched model to {name}{}",
-                        variant.map_or(String::new(), |variant| format!(" ({variant})"))
-                    ),
-                    None => {
-                        let mut reference = format!(
-                            "{}/{}",
-                            field(model, "providerID").unwrap_or_default(),
-                            field(model, "id").unwrap_or_default()
-                        );
-                        if let Some(variant) = variant {
-                            reference.push_str(&format!(":{variant}"));
-                        }
-                        format!("Switched model to {reference}")
-                    }
-                }
+                format!(
+                    "Switched model to {}{}",
+                    model_name(context.app, model),
+                    variant.map_or(String::new(), |variant| format!(" ({variant})"))
+                )
             };
             frame.text(2, &text, SUBDUED);
         }
@@ -3606,7 +3749,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
                     if frame.still {
                         "⋯"
                     } else {
-                        SPINNER[(frame.now / 80 % 10) as usize]
+                        SPINNER[(frame.now / 80 % SPINNER.len() as u64) as usize]
                     }
                 );
             }
@@ -3659,6 +3802,130 @@ mod tests {
         assert_eq!(selected.text(), "$review");
         let plain = super::user(text, &[], &[], &receipt, true, 100, "ycoding");
         assert!(plain.iter().all(|line| line.skill_dollars.is_empty()));
+    }
+
+    #[test]
+    fn wrapped_skill_background_stays_on_token() {
+        let background =
+            crate::theme::semantic_style(super::style(super::INFO, super::BACKGROUND, false))
+                .background_color;
+        let surface =
+            crate::theme::semantic_style(super::style(super::INFO, super::SURFACE, false))
+                .background_color;
+        for label in ["✓", "✓✓"] {
+            let receipt = super::Receipt {
+                label: label.into(),
+                color: super::INFO,
+                retry: false,
+            };
+            let rows = super::user(
+                "Long wrapped message before the skill $daedalus and more text",
+                &[],
+                &[json!({"id":"daedalus", "name":"daedalus"})],
+                &receipt,
+                true,
+                70,
+                "ycoding",
+            );
+            let line = rows
+                .iter()
+                .find(|line| !line.skill_dollars.is_empty())
+                .unwrap();
+            let cells = super::terminal::cells(line, super::terminal::cell_width(&line.text));
+            let col = line.skill_dollars[0];
+            assert!(
+                cells[col..col + 9]
+                    .iter()
+                    .all(|cell| cell.0.background_color == background
+                        && cell.0.foreground_color == Some(super::INFO))
+            );
+            let left = cells.iter().position(|cell| cell.1 == "│").unwrap();
+            let right = cells.iter().rposition(|cell| cell.1 == "│").unwrap();
+            assert!(
+                cells[left..col]
+                    .iter()
+                    .chain(&cells[col + 9..=right])
+                    .all(|cell| cell.0.background_color == surface)
+            );
+        }
+    }
+
+    #[test]
+    fn completed_skill_uses_recorded_output_name() {
+        let message = json!({"id":"assistant", "type":"assistant", "content":[{"type":"tool", "id":"call", "name":"skill", "state":{"status":"completed", "input":{}, "structured":{"name":"daedalus"}, "content":[{"type":"text", "text":"Skill body"}]}}]});
+        let app = app(json!([message]));
+        let mut cache = super::MarkdownCache::default();
+        let mut context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let lines = super::assistant(&mut context, &app.transcript.messages[0], 100);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("Skill \"daedalus\""), "{text}");
+        assert!(text.contains("Loaded"), "{text}");
+        assert!(lines.iter().any(|line| line.hit.is_some()));
+        let event = json!({"id":"activation", "type":"skill", "name":"", "skill":"daedalus", "text":"Skill body"});
+        let lines = super::other(&context, &event, 100);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        assert!(text.contains("Skill \"daedalus\""), "{text}");
+    }
+
+    #[test]
+    fn model_identity_uses_provider_and_catalog_name() {
+        let model = json!({"providerID":"anthropic", "id":"claude-sonnet-5-5", "profile":"work", "variant":"high"});
+        let messages = json!([
+            {"id":"switch", "type":"model-switched", "model":model},
+            {"id":"reply", "type":"assistant", "agent":"build", "model":model, "content":[], "finish":"stop"}
+        ]);
+        let mut app = app(messages);
+        app.providers = vec![json!({"id":"anthropic", "name":"Claude"})];
+        app.models = vec![
+            json!({"providerID":"anthropic", "id":"claude-sonnet-5-5", "name":"Claude Sonnet 5.5"}),
+        ];
+        app.transcript.info["model"] = model.clone();
+        let identity = crate::view::session_identity(&app, "test", None);
+        assert_eq!(
+            identity.model.as_deref(),
+            Some("Anthropic/Claude Sonnet 5.5")
+        );
+        assert_eq!(identity.profile, Some("work"));
+        assert_eq!(identity.variant, Some("high"));
+        let mut cache = super::MarkdownCache::default();
+        let mut context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let switch = super::other(&context, &app.transcript.messages[0], 100)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        assert!(
+            switch.contains("Anthropic/Claude Sonnet 5.5 (high)"),
+            "{switch}"
+        );
+        let footer = super::assistant(&mut context, &app.transcript.messages[1], 100)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        assert!(footer.contains("Anthropic/Claude Sonnet 5.5"), "{footer}");
     }
 
     #[test]
@@ -3914,6 +4181,72 @@ mod tests {
             super::markdown("**settled**", 40, "github")
         );
         assert_eq!(cache.rebuilds(), 5);
+    }
+
+    #[test]
+    fn markdown_tables_render_in_assistant_messages() {
+        let source = "Before prose.\n\n| Acceptance target | Result |\n| :--- | ---: |\n| **Done** | [pass](https://example.com) |\n| a\\|b | `x\\|y` |\n\nAfter prose.\n\n```text\n| literal | pipe |\n|---|---|\n```";
+        let app =
+            app(json!([{"id":"a","type":"assistant","content":[{"type":"text","text":source}]}]));
+        let mut cache = super::MarkdownCache::default();
+        let mut context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let rows = super::assistant(&mut context, &app.transcript.messages[0], 80);
+        let lines = rows
+            .iter()
+            .map(|line| line.text.trim_end())
+            .collect::<Vec<_>>();
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("Before prose."));
+        assert!(rendered.contains("After prose."));
+        assert!(rendered.contains("Acceptance target"));
+        assert!(rendered.contains("Done"));
+        assert!(rendered.contains("pass (https://example.com)"));
+        assert!(rendered.contains("a|b"));
+        assert!(rendered.contains("x|y"));
+        assert!(!rendered.contains(":---"));
+        assert!(rendered.contains("|---|---|"));
+        let mut selection = crate::text_selection::Selection::new(
+            crate::terminal::Frame {
+                width: 84,
+                lines: rows.clone(),
+                cursor: None,
+            },
+            0,
+            0,
+            false,
+        );
+        selection.update(rows.len() - 1, 83);
+        let copied = selection.text();
+        assert!(copied.contains("a|b") && copied.contains("x|y"));
+        assert!(!copied.contains(":---"));
+        assert!(
+            rows.iter()
+                .flat_map(|line| &line.spans)
+                .any(|(style, text)| text.contains("Done")
+                    && style.attributes.has(crossterm::style::Attribute::Bold))
+        );
+        let narrow = super::markdown(
+            "| First column | Second column |\n|---|---|\n| longunbrokenword | short |",
+            20,
+            "ycoding",
+        );
+        assert!(narrow.iter().all(|row| super::glyph_width(row) <= 20));
+        let joined = narrow
+            .iter()
+            .flat_map(|row| row.iter().take_while(|glyph| glyph.0 != "│"))
+            .map(|glyph| glyph.0.as_str())
+            .filter(|text| *text != " ")
+            .collect::<String>();
+        assert!(joined.contains("longunbrokenword"));
     }
 
     #[test]
@@ -4576,6 +4909,62 @@ mod tests {
         }
         assert!(rows(&app, "+ src/usage.ts").is_some());
         assert!(rows(&app, "const fresh").is_none());
+    }
+
+    #[test]
+    fn running_activity_spinner_keeps_steady_ink_across_rendered_frames() {
+        let mut app = app(running());
+        let mut symbols = Vec::new();
+        for now in (0..800).step_by(80) {
+            app.transcript.clock = Some(now);
+            let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+            let row = frame
+                .lines
+                .iter()
+                .position(|line| line.text.contains("project_audit"))
+                .unwrap();
+            let backend = ratatui::backend::TestBackend::new(110, 50);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|target| crate::terminal::render_screen(target, &frame, false))
+                .unwrap();
+            let symbol = terminal.backend().buffer()[(5, row as u16)]
+                .symbol()
+                .chars()
+                .next()
+                .unwrap();
+            assert_eq!(((symbol as u32).saturating_sub(0x2800)).count_ones(), 3);
+            symbols.push(symbol);
+        }
+        assert!(symbols.windows(2).all(|pair| pair[0] != pair[1]));
+        app.transcript.still = true;
+        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 0);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("project_audit"))
+            .unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 50)).unwrap();
+        terminal
+            .draw(|target| crate::terminal::render_screen(target, &frame, false))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(5, row as u16)].symbol(), "⋯");
+        app.transcript.still = false;
+        app.settings
+            .update(&["animations"], serde_json::json!(false))
+            .unwrap();
+        app.transcript.clock = Some(160);
+        let frame = view::session_frame(&app, (110, 50), "local", None, &[], 1);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("project_audit"))
+            .unwrap();
+        terminal
+            .draw(|target| crate::terminal::render_screen(target, &frame, false))
+            .unwrap();
+        assert_eq!(terminal.backend().buffer()[(5, row as u16)].symbol(), "⋯");
     }
 
     #[test]

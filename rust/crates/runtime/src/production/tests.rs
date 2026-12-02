@@ -711,6 +711,88 @@ fn markdown_agents_defaults_requests_models_and_permissions_are_loaded() {
 }
 
 #[test]
+fn local_catalog_load_does_not_wait_for_optional_remote_discovery() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let remote = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        accepted_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        let body = r#"{"object":"list","data":[{"id":"discovered-model"}]}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let configuration = r#"{"providers":{"offline-discovery":{"package":"@ycoding-ai/ai/providers/openai-compatible","catalog":{"source":"openai-models"},"settings":{"baseURL":"ENDPOINT","apiKey":"fixture-key"},"models":{"configured-model":{}}}}}"#
+        .replace("ENDPOINT", &endpoint);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let load = std::thread::spawn(move || {
+        let f = fixture(&configuration, "{}");
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let subscriber = f
+            .feed
+            .subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
+                let _ = wake_tx.send(());
+            })
+            .unwrap();
+        let locations = f.locations();
+        let services = f.services(&locations);
+        let initial_generation = services.production.as_ref().unwrap().generation;
+        let found = f
+            .model(
+                &services,
+                r#"{"providerID":"offline-discovery","id":"configured-model"}"#,
+            )
+            .info
+            .model_id
+            == "configured-model".into();
+        ready_tx.send(found).unwrap();
+        drop(services);
+        loop {
+            wake_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let mut updated = false;
+            while let Some(item) = subscriber.next().unwrap() {
+                if matches!(item.payload, ycoding_core::event_feed::Payload::Ephemeral(ref event) if matches!(event.data, ycoding_core::event_feed::Data::CatalogUpdated(_)))
+                {
+                    updated = true;
+                }
+            }
+            if updated
+                && f.services(&locations)
+                    .production
+                    .as_ref()
+                    .unwrap()
+                    .generation
+                    != initial_generation
+            {
+                break;
+            }
+        }
+        let services = f.services(&locations);
+        let discovered = f.model(
+            &services,
+            r#"{"providerID":"offline-discovery","id":"discovered-model"}"#,
+        );
+        assert_eq!(discovered.info.model_id, "discovered-model".into());
+        drop(services);
+        locations.close().unwrap();
+    });
+    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let ready = ready_rx.recv_timeout(Duration::from_secs(2));
+    release_tx.send(()).unwrap();
+    remote.join().unwrap();
+    load.join().unwrap();
+    assert_eq!(ready, Ok(true));
+}
+
+#[test]
 fn unreachable_openai_model_discovery_keeps_the_location_and_its_configured_models() {
     let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1", unused.local_addr().unwrap());

@@ -9,6 +9,9 @@ use ycoding_schema::{event, schema::DateTimeUtcFromMillis, session_message};
 pub(crate) const PAGE: usize = 100;
 pub(crate) const HISTORY_STATUS: &str = "history-status";
 
+type Fragment = (&'static str, usize);
+type LiveFragments = BTreeMap<Fragment, String>;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Anchor {
     pub id: String,
@@ -31,6 +34,7 @@ pub(crate) struct Transcript {
     through: Option<u64>,
     older: BTreeSet<String>,
     promoted: BTreeSet<String>,
+    live: BTreeMap<String, LiveFragments>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +58,7 @@ impl Transcript {
         if !same_source {
             self.older.clear();
             self.promoted.clear();
+            self.live.clear();
         }
         let anchored = same_source
             && page.before.is_some()
@@ -77,10 +82,18 @@ impl Transcript {
             if let Some(&index) = incoming.get(id) {
                 next_canonical = index;
                 self.promoted.remove(id);
+                let canonical = &page.messages[index];
+                if message["retry"] != canonical["retry"]
+                    || message["reroutes"] != canonical["reroutes"]
+                {
+                    self.live.remove(id);
+                }
             } else if self.older.contains(id) {
                 kept.push(message);
             } else if self.promoted.contains(id) {
                 unprojected[next_canonical].push(message);
+            } else {
+                self.live.remove(id);
             }
         }
         kept.reverse();
@@ -89,7 +102,18 @@ impl Transcript {
             .zip(page.messages.iter().map(Some).chain([None]))
         {
             kept.extend(pending.into_iter().rev());
-            kept.extend(canonical.cloned());
+            if let Some(canonical) = canonical {
+                let mut message = canonical.clone();
+                if let Some(id) = field(canonical, "id")
+                    && let Some(live) = self.live.get_mut(id)
+                {
+                    merge_live_fragments(&mut message, live);
+                    if live.is_empty() {
+                        self.live.remove(id);
+                    }
+                }
+                kept.push(message);
+            }
         }
         self.messages = kept;
         self.info = snapshot["session"].clone();
@@ -183,6 +207,7 @@ impl Transcript {
                 if !keep && let Some(id) = field(message, "id") {
                     self.older.remove(id);
                     self.promoted.remove(id);
+                    self.live.remove(id);
                 }
                 keep
             });
@@ -270,6 +295,9 @@ impl Transcript {
         }
         let input = field(data, "inputID");
         match kind {
+            "session.text.delta" | "session.reasoning.delta" if event.get("durable").is_none() => {
+                return self.delta(session, kind, data);
+            }
             "session.input.admitted" => {
                 if let Some(id) = input
                     && data["input"]["type"] == "user"
@@ -329,15 +357,39 @@ impl Transcript {
             | "session.execution.failed"
             | "session.execution.interrupted" => {
                 self.running = false;
+                self.live.clear();
                 return Event::Resnapshot;
             }
             "session.step.started" => {
-                if let Some(id) = field(data, "assistantMessageID")
-                    && self.find(id).is_none()
-                {
-                    self.messages
-                        .push(json!({"id": id, "type": "assistant", "content": []}));
+                if let Some(id) = field(data, "assistantMessageID") {
+                    if let Some(message) = self.messages.iter_mut().find(|message| {
+                        message["type"] == "assistant" && field(message, "id") == Some(id)
+                    }) {
+                        if let Some(time) = message["time"].as_object_mut() {
+                            time.remove("completed");
+                        }
+                    } else {
+                        self.messages
+                            .push(json!({"id": id, "type": "assistant", "content": []}));
+                    }
                 }
+            }
+            "session.step.ended" | "session.step.failed" => {
+                if let Some(id) = field(data, "assistantMessageID") {
+                    self.live.remove(id);
+                    if let Some(message) = self.messages.iter_mut().find(|message| {
+                        message["type"] == "assistant" && field(message, "id") == Some(id)
+                    }) {
+                        message["time"]["completed"] = event["created"].clone();
+                    }
+                }
+                return Event::Resnapshot;
+            }
+            "session.retry.scheduled" | "session.step.rerouted" => {
+                if let Some(id) = field(data, "assistantMessageID") {
+                    self.live.remove(id);
+                }
+                return Event::Resnapshot;
             }
             "session.text.started"
             | "session.text.delta"
@@ -373,9 +425,6 @@ impl Transcript {
             | "session.deleted"
             | "session.archived"
             | "session.unarchived"
-            | "session.step.ended"
-            | "session.step.failed"
-            | "session.step.rerouted"
             | "session.compaction.ended"
             | "session.compaction.started"
             | "session.compaction.failed"
@@ -397,6 +446,51 @@ impl Transcript {
                 return Event::RecheckDecisions;
             }
             _ => return Event::Ignored,
+        }
+        Event::Applied
+    }
+
+    fn delta(&mut self, session: &str, kind: &str, data: &Value) -> Event {
+        let (Some(id), Some(ordinal), Some(delta)) = (
+            field(data, "assistantMessageID"),
+            fragment_ordinal(data),
+            field(data, "delta"),
+        ) else {
+            return Event::Ignored;
+        };
+        if field(data, "sessionID") != Some(session) {
+            return Event::Ignored;
+        }
+        let fragment = (fragment_kind(kind), ordinal);
+        let message = self
+            .messages
+            .iter_mut()
+            .find(|message| message["type"] == "assistant" && field(message, "id") == Some(id));
+        if message
+            .as_ref()
+            .is_some_and(|message| !message["time"]["completed"].is_null())
+        {
+            return Event::Ignored;
+        }
+        let part = message.and_then(|message| fragment_part(&mut message["content"], fragment));
+        if part.as_ref().is_some_and(|part| fragment_complete(part))
+            && !self
+                .live
+                .get(id)
+                .is_some_and(|live| live.contains_key(&fragment))
+        {
+            return Event::Ignored;
+        }
+        self.live
+            .entry(id.to_owned())
+            .or_default()
+            .entry(fragment)
+            .or_default()
+            .push_str(delta);
+        if let Some(part) = part
+            && let Value::String(text) = &mut part["text"]
+        {
+            text.push_str(delta);
         }
         Event::Applied
     }
@@ -436,23 +530,33 @@ impl Transcript {
                 return false;
             }
         } else {
-            let part_kind = if kind.starts_with("session.text.") {
-                "text"
-            } else {
-                "reasoning"
-            };
+            let part_kind = fragment_kind(kind);
+            let mut parts = content.iter_mut().filter(|part| part["type"] == part_kind);
             if kind.ends_with(".started") {
-                content.push(json!({"type": part_kind, "text": ""}));
-            } else if let Some(part) = content
-                .iter_mut()
-                .rev()
-                .find(|part| part["type"] == part_kind)
-            {
+                let count = parts.count();
+                let ordinal = fragment_ordinal(data).unwrap_or(count);
+                if ordinal != count {
+                    return ordinal < count;
+                }
+                let text = self
+                    .live
+                    .get(id)
+                    .and_then(|live| live.get(&(part_kind, ordinal)));
+                content.push(json!({"type": part_kind, "text": text.map_or("", String::as_str)}));
+            } else if let Some(part) = match fragment_ordinal(data) {
+                Some(ordinal) => parts.nth(ordinal),
+                None => parts.last(),
+            } {
                 if kind.ends_with(".delta") {
                     let mut text = part["text"].as_str().unwrap_or_default().to_owned();
                     text.push_str(data["delta"].as_str().unwrap_or_default());
                     part["text"] = Value::String(text);
                 } else {
+                    if let Some(ordinal) = fragment_ordinal(data)
+                        && let Some(live) = self.live.get_mut(id)
+                    {
+                        live.remove(&(part_kind, ordinal));
+                    }
                     part["text"] = data["text"].clone();
                 }
             } else {
@@ -461,6 +565,47 @@ impl Transcript {
         }
         true
     }
+}
+
+fn fragment_kind(kind: &str) -> &'static str {
+    if kind.starts_with("session.text.") {
+        "text"
+    } else {
+        "reasoning"
+    }
+}
+
+fn fragment_ordinal(data: &Value) -> Option<usize> {
+    usize::try_from(data["ordinal"].as_u64()?).ok()
+}
+
+fn fragment_part(content: &mut Value, (kind, ordinal): Fragment) -> Option<&mut Value> {
+    content
+        .as_array_mut()?
+        .iter_mut()
+        .filter(|part| part["type"] == kind)
+        .nth(ordinal)
+}
+
+fn fragment_complete(part: &Value) -> bool {
+    field(part, "text").is_some() || !part["time"]["completed"].is_null()
+}
+
+fn merge_live_fragments(message: &mut Value, live: &mut LiveFragments) {
+    if !message["time"]["completed"].is_null() {
+        live.clear();
+        return;
+    }
+    live.retain(|&fragment, text| {
+        let Some(part) = fragment_part(&mut message["content"], fragment) else {
+            return true;
+        };
+        if fragment_complete(part) {
+            return false;
+        }
+        part["text"] = json!(text);
+        true
+    });
 }
 
 fn legacy_running_compaction(message: &Value) -> bool {
@@ -541,6 +686,173 @@ mod tests {
             result["before"] = json!(before);
         }
         result
+    }
+
+    fn stream_app() -> crate::session::App {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_a".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.running = true;
+        app
+    }
+
+    fn stream_page(seq: u64, parts: Value, completed: bool) -> Value {
+        let mut page = snapshot("epoch_a", seq, None, &["msg_question"]);
+        let mut assistant =
+            json!({"id":"msg_reply","type":"assistant","content":parts,"time":{"created":1}});
+        if completed {
+            assistant["time"]["completed"] = json!(seq);
+        }
+        page["messages"].as_array_mut().unwrap().push(assistant);
+        page
+    }
+
+    fn stream_event(app: &mut crate::session::App, kind: &str, seq: Option<u64>, data: Value) {
+        let mut event = json!({"type":kind,"sourceEpoch":"epoch_a","created":seq,"data":data});
+        event["data"]["sessionID"] = json!("ses_a");
+        event["data"]["assistantMessageID"] = json!("msg_reply");
+        if let Some(seq) = seq {
+            event["durable"] = json!({"aggregateID":"ses_a","seq":seq});
+        }
+        app.transcript.event("ses_a", "epoch_a", &event);
+    }
+
+    fn stream_screen(
+        app: &mut crate::session::App,
+        screen: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) -> String {
+        *app.transcript.clock.get_or_insert(0) += 80;
+        let frame = crate::view::frame(app, (90, 28));
+        screen
+            .draw(|target| crate::terminal::render_screen(target, &frame, false))
+            .unwrap();
+        screen
+            .backend()
+            .buffer()
+            .content()
+            .chunks(90)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn streamed_reply_stays_visible_across_partial_snapshots_and_final_replay() {
+        let mut app = stream_app();
+        let mut screen =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 28)).unwrap();
+        let partial = |seq| stream_page(seq, json!([{"type":"text","text":""}]), false);
+        app.transcript
+            .latest("ses_a", "epoch_a", partial(10))
+            .unwrap();
+        stream_event(
+            &mut app,
+            "session.text.delta",
+            None,
+            json!({"ordinal":0,"delta":"Stable assistant reply"}),
+        );
+        assert!(stream_screen(&mut app, &mut screen).contains("Stable assistant reply"));
+        assert!(
+            app.transcript
+                .latest("ses_a", "epoch_a", partial(9))
+                .is_err()
+        );
+        for seq in [10, 11] {
+            app.transcript
+                .latest("ses_a", "epoch_a", partial(seq))
+                .unwrap();
+            assert!(
+                stream_screen(&mut app, &mut screen).contains("Stable assistant reply"),
+                "after snapshot {seq}"
+            );
+        }
+        stream_event(
+            &mut app,
+            "session.text.delta",
+            None,
+            json!({"ordinal":0,"delta":" grows"}),
+        );
+        let final_text = "Stable assistant reply grows";
+        assert!(stream_screen(&mut app, &mut screen).contains(final_text));
+        let finished = stream_page(13, json!([{"type":"text","text":final_text}]), false);
+        app.transcript.latest("ses_a", "epoch_a", finished).unwrap();
+        stream_event(
+            &mut app,
+            "session.text.delta",
+            None,
+            json!({"ordinal":0,"delta":" grows"}),
+        );
+        stream_event(
+            &mut app,
+            "session.text.ended",
+            Some(12),
+            json!({"ordinal":0,"text":final_text}),
+        );
+        for _ in 0..2 {
+            let painted = stream_screen(&mut app, &mut screen);
+            assert_eq!(painted.matches(final_text).count(), 1);
+            assert!(!painted.contains("grows grows"));
+        }
+    }
+
+    #[test]
+    fn early_deltas_join_their_started_part_and_discarded_output_stays_removed() {
+        let mut app = stream_app();
+        let mut screen =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 28)).unwrap();
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                stream_page(10, json!([{"type":"text","text":"Previous block"}]), false),
+            )
+            .unwrap();
+        stream_event(
+            &mut app,
+            "session.text.delta",
+            None,
+            json!({"ordinal":1,"delta":"Second block in flight"}),
+        );
+        let painted = stream_screen(&mut app, &mut screen);
+        assert!(!painted.contains("Previous blockSecond"));
+        stream_event(
+            &mut app,
+            "session.text.started",
+            Some(11),
+            json!({"ordinal":1}),
+        );
+        assert!(stream_screen(&mut app, &mut screen).contains("Second block in flight"));
+        stream_event(&mut app, "session.step.failed", Some(12), json!({}));
+        stream_event(
+            &mut app,
+            "session.execution.interrupted",
+            Some(13),
+            json!({}),
+        );
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                stream_page(13, json!([{"type":"text","text":"Previous block"}]), true),
+            )
+            .unwrap();
+        let painted = stream_screen(&mut app, &mut screen);
+        assert!(!painted.contains("Second block in flight"));
+        assert!(painted.contains("Previous block"));
+        app.transcript
+            .latest(
+                "ses_a",
+                "epoch_a",
+                snapshot("epoch_a", 14, None, &["msg_question"]),
+            )
+            .unwrap();
+        assert!(!stream_screen(&mut app, &mut screen).contains("Previous block"));
     }
 
     fn dots_write(epoch: &str, seq: u64, id: &str) -> Value {

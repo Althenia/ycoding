@@ -22,6 +22,9 @@ use ycoding_schema::{DomainEncode, JsonValue, model, provider};
 
 pub(crate) const PACKAGE: &str = "@ycoding-ai/ai/providers/claude-agent";
 const LIMIT: u64 = 1024 * 1024;
+const BRIDGE_FAILED: Error = Error::ClaudeAgent(
+    "Claude Agent SDK stopped without a valid reply; check the Bun runtime, SDK, and Claude Code installation",
+);
 
 #[derive(Clone)]
 pub(crate) struct Sdk {
@@ -67,11 +70,74 @@ impl AgentProcess {
             .take(LIMIT + 1)
             .read_until(b'\n', &mut line)
             .await
-            .map_err(|_| Error::ClaudeCliIncompatible)?;
+            .map_err(|_| BRIDGE_FAILED)?;
         if line.len() as u64 > LIMIT || line.last() != Some(&b'\n') {
-            return Err(Error::ClaudeCliIncompatible);
+            return Err(BRIDGE_FAILED);
         }
-        serde_json::from_slice(&line).map_err(|_| Error::ClaudeCliIncompatible)
+        let value: serde_json::Value = serde_json::from_slice(&line).map_err(|_| BRIDGE_FAILED)?;
+        if let Some(error) = value.get("error") {
+            return Err(match error.as_str() {
+                Some("sdk-version") => {
+                    Error::ClaudeAgent("Claude Agent SDK 0.3.280 or newer is required")
+                }
+                Some("sdk-load" | "sdk-mcp") => Error::ClaudeAgent(
+                    "Claude Agent SDK could not load its runtime or MCP dependencies; check the SDK installation",
+                ),
+                Some("cli-start") => Error::ClaudeAgent(
+                    "Claude Code could not start an Agent SDK session; check the CLI and SDK versions",
+                ),
+                Some("cli-version") => Error::ClaudeAgent(
+                    "Claude Code reported a different version in the Agent SDK session; check the configured executable",
+                ),
+                Some("cli-hooks") => Error::ClaudeAgent(
+                    "Claude Code did not apply YCoding's model and tool controls; check the CLI and SDK versions",
+                ),
+                Some("session-account") => Error::ClaudeAgent(
+                    "Claude Code did not confirm subscription authentication in the Agent SDK session; reconnect the selected profile",
+                ),
+                Some("model-capability") => Error::ClaudeAgent(
+                    "Claude Code did not confirm the selected model or effort; refresh models and select them again",
+                ),
+                Some("model-changed") => Error::ClaudeAgent(
+                    "Claude Code changed the selected model; refresh models and select the intended model again",
+                ),
+                Some("turn-auth") => Error::ClaudeAgent(
+                    "Claude Code authentication failed. Reconnect the selected Claude Code profile.",
+                ),
+                Some("turn-account") => Error::ClaudeAgent(
+                    "Claude Code could not use the selected subscription; check its account, organization, or billing status",
+                ),
+                Some("turn-rate-limit") => Error::ClaudeAgent(
+                    "Claude Code reached a subscription rate limit; check usage before retrying",
+                ),
+                Some("turn-provider") => Error::ClaudeAgent(
+                    "The Claude service returned an error; retry once it is available",
+                ),
+                Some("turn-request") => {
+                    Error::ClaudeAgent("The Claude service rejected the request as invalid")
+                }
+                Some("turn-effort") => Error::ClaudeAgent(
+                    "The Claude service rejected the selected effort because thinking was disabled",
+                ),
+                Some("turn-context") => Error::ClaudeAgent(
+                    "The Claude service rejected the request because the prompt was too long",
+                ),
+                Some("turn-setup") => Error::ClaudeAgent(
+                    "Claude Code could not prepare the turn for the selected model and profile",
+                ),
+                Some("turn-tool") => Error::ClaudeAgent(
+                    "Claude Code did not complete the turn with the tools approved by YCoding",
+                ),
+                Some("turn-stream") => {
+                    Error::ClaudeAgent("Claude Code did not return a consistent response stream")
+                }
+                Some("turn-result") => {
+                    Error::ClaudeAgent("Claude Code did not return a successful turn result")
+                }
+                _ => BRIDGE_FAILED,
+            });
+        }
+        Ok(value)
     }
 }
 
@@ -210,7 +276,9 @@ impl Sdk {
             process.receive().await
         })
         .await
-        .map_err(|_| Error::ClaudeCliIncompatible)?
+        .map_err(|_| {
+            Error::ClaudeAgent("Claude Code did not finish its capability check in time")
+        })?
     }
 
     async fn bind(
@@ -324,7 +392,7 @@ impl Sdk {
         let mut selectors = BTreeMap::new();
         for row in &models.models {
             if row.id.is_empty()
-                || row.name.is_empty()
+                || row.name.trim().is_empty()
                 || row.resolved.is_empty()
                 || selectors
                     .insert(row.id.as_str(), row.resolved.as_str())
@@ -357,7 +425,25 @@ impl Sdk {
                 continue;
             };
             let mut info = empty_model(provider::Id("anthropic".into()), id.clone().into())?;
-            info.name = row.name.into();
+            info.name = baseline
+                .iter()
+                .find(|model| {
+                    model.id.as_str() == Some(row.resolved.as_str())
+                        && model.model_id.as_str() == Some(row.resolved.as_str())
+                })
+                .map(|model| model.name.clone())
+                .unwrap_or_else(|| {
+                    let name = row.name.trim();
+                    let has_family = name
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("claude"));
+                    if row.resolved.starts_with("claude-") && !has_family {
+                        format!("Claude {name}").into()
+                    } else {
+                        name.into()
+                    }
+                });
             info.model_id = row.resolved.into();
             info.package = Some(PACKAGE.into());
             let mut settings = ycoding_schema::JsonObject::new();

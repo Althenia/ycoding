@@ -14,6 +14,7 @@ struct DraftSnapshot {
     cursor: usize,
     tokens: Vec<Token>,
     pasted: bool,
+    pasted_command: Option<String>,
     bytes: usize,
 }
 
@@ -43,6 +44,7 @@ fn push_snapshot(stack: &mut VecDeque<DraftSnapshot>, snapshot: DraftSnapshot) {
 pub(crate) struct Editor {
     buffer: Buffer,
     pub pasted: bool,
+    pasted_command: Option<String>,
     history: Option<EditHistory>,
     selection_anchor: Option<usize>,
     selection_column: Option<(usize, usize)>,
@@ -53,6 +55,7 @@ impl Clone for Editor {
         Self {
             buffer: self.buffer.clone(),
             pasted: self.pasted,
+            pasted_command: self.pasted_command.clone(),
             history: self.history.as_ref().map(|_| EditHistory::default()),
             selection_anchor: None,
             selection_column: None,
@@ -112,6 +115,7 @@ impl Editor {
             cursor: self.buffer.visible_cursor(),
             tokens: self.buffer.tokens.clone(),
             pasted: self.pasted,
+            pasted_command: self.pasted_command.clone(),
             bytes,
         }
     }
@@ -125,6 +129,7 @@ impl Editor {
         if before.text == self.buffer.visible()
             && before.tokens == self.buffer.tokens
             && before.pasted == self.pasted
+            && before.pasted_command == self.pasted_command
         {
             return;
         }
@@ -157,6 +162,7 @@ impl Editor {
         self.buffer
             .restore(&snapshot.text, snapshot.cursor, snapshot.tokens);
         self.pasted = snapshot.pasted;
+        self.pasted_command = snapshot.pasted_command;
     }
 
     pub fn clear_selection(&mut self) -> bool {
@@ -438,12 +444,31 @@ impl Editor {
         let lines = trimmed.matches('\n').count() + 1;
         if !self.fits(normalized.len()) {
             self.pasted = true;
+            self.pasted_command = None;
             return;
+        }
+        let before = self.before_edit();
+        let visible = self.buffer.visible();
+        let prefix = visible.trim_start();
+        let offset = visible.len() - prefix.len();
+        let name = prefix.strip_prefix('/').and_then(|rest| {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (end > 0).then_some(&rest[..end])
+        });
+        let boundary = name.map(|name| offset + 1 + name.len());
+        let insertion = self
+            .selected_range()
+            .map_or(self.buffer.visible_cursor(), |range| range.start);
+        if !self.pasted {
+            self.pasted_command = name
+                .filter(|_| boundary.is_some_and(|end| insertion >= end))
+                .map(str::to_owned);
+        } else if boundary.is_none_or(|end| insertion < end) {
+            self.pasted_command = None;
         }
         if !normalized.is_empty() {
             self.delete_selection();
         }
-        let before = self.before_edit();
         self.pasted = true;
         if compact && (lines >= 3 || trimmed.len() > 150) {
             let at = self.buffer.visible_cursor();
@@ -453,6 +478,10 @@ impl Editor {
             self.insert_text(&normalized);
         }
         self.after_edit(before);
+    }
+
+    pub(crate) fn permits_command(&self, name: &str) -> bool {
+        !self.pasted || self.pasted_command.as_deref() == Some(name)
     }
 
     pub(crate) fn attach(&mut self, files: Vec<clipboard::File>) {
@@ -1192,6 +1221,27 @@ mod tests {
         assert_eq!(editor.text(), "a [Image 1] tail");
         assert_eq!(editor.attachment_mentions(), marker);
         assert!(editor.selected_range().is_none());
+    }
+
+    #[test]
+    fn command_prefix_provenance_survives_undo_and_rejects_pasted_names() {
+        let mut editor = Editor::tracked();
+        editor.paste("/tools:review body".into(), false);
+        assert!(!editor.permits_command("tools:review"));
+        editor.clear();
+        editor.insert("/tools:");
+        editor.paste("review body".into(), false);
+        assert!(!editor.permits_command("tools:review"));
+        editor.clear();
+        editor.insert("/tools:review ");
+        editor.paste("first\n\nsecond".into(), true);
+        assert!(editor.permits_command("tools:review"));
+        editor.edit_bound(DraftEdit::Undo);
+        editor.edit_bound(DraftEdit::Redo);
+        assert!(editor.permits_command("tools:review"));
+        editor.buffer.place(1);
+        editor.paste("tools:".into(), false);
+        assert!(!editor.permits_command("tools:review"));
     }
 
     #[test]

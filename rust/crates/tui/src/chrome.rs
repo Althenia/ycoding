@@ -102,11 +102,17 @@ pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value])
         .and_then(|item| field(item, "name"))
         .map(str::to_owned)
         .unwrap_or_else(|| titlecase(&id.replace('-', " ")));
-    let provider_name = providers
+    let entry = providers
         .iter()
         .find(|item| field(item, "id") == Some(provider))
-        .and_then(|item| field(item, "name"))
-        .unwrap_or(provider);
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"id": provider}));
+    let provider_name = crate::connect::name(&entry);
+    let provider_name = if provider_name.is_empty() {
+        provider
+    } else {
+        &provider_name
+    };
     Some(format!("{provider_name}/{name}"))
 }
 

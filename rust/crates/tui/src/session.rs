@@ -292,11 +292,13 @@ impl Prompt {
             return None;
         }
         let files = draft.attachments();
-        let command = (!draft.pasted && files.is_empty())
+        let command = files
+            .is_empty()
             .then(|| text.strip_prefix('/'))
             .flatten()
             .and_then(|rest| rest.split_once(char::is_whitespace).or(Some((rest, ""))))
             .filter(|(name, _)| !name.is_empty())
+            .filter(|(name, _)| draft.permits_command(name))
             .filter(|(name, _)| {
                 commands
                     .iter()
@@ -2555,6 +2557,7 @@ impl App {
                     Key::Escape
                 } else if let Some(index) = view::legacy_dialog_index(self, dimensions, row, col) {
                     match &mut self.modal {
+                        Modal::Decision => Key::Tab,
                         Modal::Approval(selected) => {
                             *selected = index;
                             return Action::None;
@@ -3253,6 +3256,7 @@ impl App {
                 selected,
             } => {
                 use crate::model::{Pick, Stage, options_with_cli};
+                use crate::wire::field;
                 let choices = options_with_cli(
                     &self.models,
                     stage,
@@ -3322,27 +3326,27 @@ impl App {
                                             *stage = Stage::Variant(model, None);
                                             *selected = 0;
                                             filter.clear();
-                                        } else {
-                                            self.status(
-                                                "agy model execution is unavailable in YCoding",
-                                                true,
-                                            );
-                                        }
-                                        return Action::None;
-                                    }
-                                    let current = self
-                                        .preferred_models
-                                        .get(&self.id)
-                                        .unwrap_or(&self.transcript.info["model"]);
-                                    match crate::model::choose_catalog_model(
-                                        model,
-                                        current,
-                                        self.actions.models.as_ref(),
-                                    ) {
-                                        Ok(value) => Some(value),
-                                        Err(next) => {
-                                            *stage = next;
                                             None
+                                        } else {
+                                            field(&model, "slug")
+                                                .filter(|slug| !slug.is_empty())
+                                                .map(|slug| json!({"providerID":"agy", "id":slug}))
+                                        }
+                                    } else {
+                                        let current = self
+                                            .preferred_models
+                                            .get(&self.id)
+                                            .unwrap_or(&self.transcript.info["model"]);
+                                        match crate::model::choose_catalog_model(
+                                            model,
+                                            current,
+                                            self.actions.models.as_ref(),
+                                        ) {
+                                            Ok(value) => Some(value),
+                                            Err(next) => {
+                                                *stage = next;
+                                                None
+                                            }
                                         }
                                     }
                                 }
@@ -3365,12 +3369,8 @@ impl App {
                                     }
                                 }
                                 Pick::Selection(r) => Some(r),
-                                Pick::CliOption(_) => {
-                                    self.status(
-                                        "agy model execution is unavailable in YCoding",
-                                        true,
-                                    );
-                                    return Action::None;
+                                Pick::CliOption(slug) => {
+                                    Some(json!({"providerID":"agy", "id":slug}))
                                 }
                             };
                             *selected = 0;
@@ -9600,6 +9600,56 @@ mod tests {
     }
 
     #[test]
+    fn custom_command_with_pasted_multiline_arguments_reaches_admission() {
+        for selected in [false, true] {
+            let mut app = App::new(
+                Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_test".into()),
+            );
+            app.online = true;
+            app.fresh = true;
+            app.transcript.info =
+                json!({"agent":"build","model":{"providerID":"test","id":"test-model"}});
+            app.agents = vec![json!({"id":"build","mode":"primary"})];
+            app.models = vec![json!({"providerID":"test","id":"test-model","enabled":true})];
+            app.catalog.settle(true, None);
+            app.commands = vec![json!({"name":"tools:review"})];
+            for character in "/tools:review".chars() {
+                app.edit(Key::Char(character), (100, 30));
+            }
+            if selected {
+                app.edit(Key::Tab, (100, 30));
+            } else {
+                app.edit(Key::Char(' '), (100, 30));
+            }
+            app.edit(
+                Key::Paste("Intent: inspect\n\n# Details\nCheck this".into()),
+                (100, 30),
+            );
+            let Action::Send(prompt) = app.edit(Key::Enter, (100, 30)) else {
+                panic!("expected a submission, selected={selected}");
+            };
+            let receipt = Submission {
+                id: "msg_test".into(),
+                prompt,
+                state: SendState::Admitting,
+                epoch: "epoch".into(),
+                admitted: None,
+            };
+            let call = receipt.admission("ses_test");
+            assert_eq!(call.operation, "session.command");
+            assert_eq!(call.request["payload"]["command"], "tools:review");
+            assert_eq!(
+                call.request["payload"]["arguments"],
+                "Intent: inspect\n\n# Details\nCheck this"
+            );
+        }
+    }
+
+    #[test]
     fn unrecognized_slash_text_is_a_prompt() {
         let mut draft = Editor::default();
         draft.insert("/unknown argument");
@@ -12682,6 +12732,133 @@ mod tests {
         app.draft.insert("/resume");
         assert!(matches!(app.edit(Key::Enter, size), Action::List));
         assert!(matches!(app.modal, Modal::Sessions(_)));
+    }
+
+    #[test]
+    fn antigravity_picker_binds_home_and_session_targets() {
+        use crate::connect::catalog::Model;
+        for selection in [Selection::Home, Selection::Exact("ses_a".into())] {
+            let mut app = App::new(
+                Location {
+                    directory: "/repo".into(),
+                    workspace_id: None,
+                },
+                selection,
+            );
+            app.actions.models = Some(crate::cycle::Preference::default());
+            app.catalog.ready = true;
+            app.agents = vec![json!({"id":"build"})];
+            app.services.antigravity_models = crate::model::antigravity_models(&[
+                Model {
+                    slug: "neon-low".into(),
+                    label: "Neon (Low)".into(),
+                },
+                Model {
+                    slug: "neon-high".into(),
+                    label: "Neon (High)".into(),
+                },
+            ]);
+            let mut filter = Editor::default();
+            filter.insert("Neon");
+            app.modal = Modal::Models {
+                selected: 0,
+                filter,
+                stage: crate::model::Stage::List,
+            };
+            app.edit(Key::Enter, (100, 30));
+            app.edit(Key::Down, (100, 30));
+            app.edit(Key::Enter, (100, 30));
+            let selected = json!({"providerID":"agy","id":"neon-high"});
+            assert_eq!(app.preferred_models[&app.id], selected);
+            assert_eq!(crate::target::model(&app), Some(selected.clone()));
+            assert!(crate::target::ready(&mut app));
+            app.services.antigravity_models.clear();
+            assert_eq!(crate::target::model(&app), Some(selected));
+            assert!(!crate::target::ready(&mut app));
+        }
+    }
+
+    #[test]
+    fn antigravity_picker_selects_discovered_slugs_and_rejects_stale_choices() {
+        use crate::connect::catalog::Model;
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_a".into()),
+        );
+        let size = (100, 30);
+        app.actions.models = Some(crate::cycle::Preference::default());
+        let models = [
+            Model {
+                slug: "single.v1:free_2".into(),
+                label: "Solo".into(),
+            },
+            Model {
+                slug: "family-low".into(),
+                label: "Family (Low)".into(),
+            },
+            Model {
+                slug: "family-high".into(),
+                label: "Family (High)".into(),
+            },
+        ];
+        app.services.antigravity_models = crate::model::antigravity_models(&models);
+        let open = |app: &mut App, query: &str| {
+            let mut filter = Editor::default();
+            filter.insert(query);
+            app.modal = Modal::Models {
+                selected: 0,
+                filter,
+                stage: crate::model::Stage::List,
+            };
+        };
+        open(&mut app, "Solo");
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(
+            app.preferred_models[&app.id],
+            json!({"providerID":"agy","id":"single.v1:free_2"})
+        );
+        open(&mut app, "Family");
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::Variant(_, _),
+                ..
+            }
+        ));
+        assert!(matches!(app.edit(Key::Down, size), Action::None));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(
+            app.preferred_models[&app.id],
+            json!({"providerID":"agy","id":"family-high"})
+        );
+        open(&mut app, "Family");
+        app.edit(Key::Enter, size);
+        app.services.antigravity_models = crate::model::antigravity_models(&models[1..2]);
+        app.edit(Key::Enter, size);
+        assert_eq!(
+            app.preferred_models[&app.id],
+            json!({"providerID":"agy","id":"family-high"})
+        );
+        assert!(matches!(app.modal, Modal::Models { .. }));
+        app.services.antigravity_models = crate::model::antigravity_models(&models);
+        let grouped = app
+            .services
+            .antigravity_models
+            .iter_mut()
+            .find(|model| model["name"] == "Family")
+            .unwrap();
+        grouped["variants"][0]["variant"] = json!("independent-setting");
+        open(&mut app, "Family");
+        app.edit(Key::Enter, size);
+        app.edit(Key::Enter, size);
+        assert_eq!(
+            app.preferred_models[&app.id],
+            json!({"providerID":"agy","id":"family-low"})
+        );
     }
 
     #[test]

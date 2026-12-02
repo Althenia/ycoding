@@ -1160,6 +1160,283 @@ fn recovery_recall(
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_primary_turn_obeys_launch_permission_and_projects_only_the_agent_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::{
+        process::guardrails::{Guardrails, Limits, Paths, Settings},
+        session::run_coordinator::InterruptReason,
+        tools::policy::{Authority, permissions::Permissions},
+    };
+    use ycoding_schema::{
+        guardrail, model::Ref, permission, project_id::ProjectId, session_message::AssistantContent,
+    };
+
+    let fixture = delegation_filesystem_fixture::Fixture::new();
+    let executable = fixture.write("agy", r#"#!/bin/sh
+[ "$4" = exact-model-high ] || exit 9
+printf '%s\n' "$9" >> launched
+case "$9" in
+'--print=Start a conversation.')
+  [ "$#" -eq 9 ] || exit 9 ;;
+'--print=Start another conversation.')
+  [ "$#" -eq 9 ] || exit 9
+  printf '%s\n' '{"status":"SUCCESS","conversation_id":"other-thread","response":"Separate reply."}'
+  exit 0 ;;
+*)
+  [ "$#" -eq 11 ] && [ "${10}" = --conversation ] && [ "${11}" = own-thread ] || exit 9 ;;
+esac
+case "$9" in
+'--print=Fail after approval.')
+  printf '%s\n' '{"status":"ERROR","conversation_id":"own-thread","response":"Partial response"}'
+  exit 1 ;;
+'--print=Wait for cancellation.')
+  printf '%s\n' "$$" > pid
+  exec /bin/sleep 30 ;;
+esac
+printf '%s\n' '{"status":"SUCCESS","conversation_id":"own-thread","response":"Antigravity fixture reply.","steps":[{"type":"tool"}]}'
+"#);
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = support::store();
+    let directory = fixture.0.to_str().unwrap();
+    let sessions = ["ses_agy", "ses_other_agy"].map(|id| {
+        let mut record = support::record(id);
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        record
+    });
+    store
+        .submit(move |tx| {
+            for record in sessions {
+                ycoding_store::session::SessionTable::insert(tx, &record)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut services = recovery_services(
+        &store,
+        "http://127.0.0.1:1",
+        &fixture.0,
+        Vec::new(),
+        false,
+        registry(),
+    );
+    let service = services.store.clone();
+    let (requests, mut events) = mpsc::unbounded_channel();
+    let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+        if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+            requests.send(event).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    });
+    let authority = Authority {
+        store: store.client(),
+        agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+    };
+    let permissions = Permissions::new(
+        authority.clone(),
+        ProjectId::new("prj_one").unwrap(),
+        publish.clone(),
+    );
+    let guardrails = Guardrails::new(
+        authority,
+        permissions.clone(),
+        Settings {
+            paths: Paths {
+                workdir: directory.into(),
+                project: "/project".into(),
+                home: "/home/operator".into(),
+                tmpdir: None,
+                trusted_paths: vec![],
+            },
+            global_roots: vec![],
+            custom: Arc::new(Vec::new),
+            enabled: true,
+            limits: Limits::default(),
+            decide_reviews: false,
+            decide_hard_reviews: true,
+        },
+        publish,
+    );
+    services.guardrails = guardrails.clone();
+    let runner =
+        Arc::new(Local::new(services).with_antigravity(Some(executable), permissions.clone()));
+    let coordinator = Coordinator::new(runner.clone());
+    let id = session::Id::new("ses_agy").unwrap();
+    let other = session::Id::new("ses_other_agy").unwrap();
+    let selection =
+        Ref::decode(&parse_json(r#"{"providerID":"agy","id":"exact-model-high"}"#).unwrap())
+            .unwrap();
+    runner
+        .switch_model(&coordinator, &id, &selection, None)
+        .await
+        .unwrap();
+    runner
+        .switch_model(&coordinator, &other, &selection, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.get(&id).unwrap().unwrap().model,
+        Some(selection.clone())
+    );
+
+    let wait = std::time::Duration::from_secs(5);
+    for (index, (id, prompt, decision, success)) in [
+        (&id, "Do not approve this launch.", "reject", false),
+        (&id, "Start a conversation.", "once", true),
+        (&other, "Start another conversation.", "once", true),
+        (&id, "Follow up.", "once", true),
+        (&id, "Fail after approval.", "once", false),
+        (&id, "Wait for cancellation.", "once", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let launched = || std::fs::read_to_string(fixture.0.join("launched")).unwrap_or_default();
+        let before = launched();
+        let input_id = format!("msg_agy_{index}");
+        checkpoint::admit(
+            &service,
+            id.as_lossless().as_str().unwrap(),
+            &input_id,
+            prompt,
+            index as i64 + 5,
+        )
+        .await;
+        let completion = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(wait, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("Shell permission was not requested for {prompt}"))
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        let pending = permissions.list();
+        assert_eq!(pending.len(), 1);
+        let request = &pending[0];
+        assert_eq!(request.action.as_str(), Some("shell"));
+        assert!(
+            request.resources[0]
+                .as_str()
+                .unwrap()
+                .contains("--model exact-model-high")
+        );
+        assert!(request.resources[0].as_str().unwrap().contains(prompt));
+        assert!(
+            ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Object(
+                request.metadata.clone().unwrap()
+            ))
+            .contains("host-user filesystem, process, and network access")
+        );
+        assert_eq!(launched(), before);
+        permissions
+            .reply(&request.id, permission::Reply(decision.into()), None)
+            .unwrap();
+        if decision == "once" {
+            let asked = tokio::time::timeout(wait, events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("Guardrail review was not requested for {prompt}"))
+                .unwrap();
+            assert_eq!(asked.type_, "guardrail.asked");
+            let pending = guardrails.list_ordered();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(launched(), before);
+            guardrails
+                .reply(id, &pending[0].1.id, guardrail::Reply::Once)
+                .unwrap();
+        }
+        let pid = if index == 5 {
+            let pid = tokio::time::timeout(wait, async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(fixture.0.join("pid"))
+                        .ok()
+                        .and_then(|text| text.trim().parse::<i32>().ok())
+                        .filter(|pid| *pid > 1)
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            coordinator
+                .request_interrupt(id, InterruptReason::User)
+                .unwrap();
+            Some(pid)
+        } else {
+            None
+        };
+        let outcome = tokio::time::timeout(wait, completion)
+            .await
+            .unwrap_or_else(|_| panic!("Session did not settle for {prompt}"))
+            .unwrap();
+        assert_eq!(outcome.is_ok(), success, "{outcome:?}");
+        assert_eq!(
+            launched().lines().count() - before.lines().count(),
+            usize::from(decision == "once")
+        );
+        if let Some(pid) = pid {
+            assert!(matches!(
+                outcome,
+                Err(ycoding_core::session::run_coordinator::Error::Interrupted(
+                    InterruptReason::User
+                ))
+            ));
+            tokio::time::timeout(wait, async {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let messages = service.context(id).unwrap();
+        assert!(messages.iter().any(|message| matches!(message, session_message::Info::User(user) if user.id.as_lossless().as_str() == Some(&input_id) && user.time.consumed.is_some())));
+        let assistant = messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                session_message::Info::Assistant(assistant) => Some(assistant),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(assistant.model, selection);
+        assert!(assistant.time.completed.is_some());
+        assert_eq!(assistant.error.is_none(), success);
+        if success {
+            assert_eq!(assistant.cost.unwrap().get(), 0.0);
+            let tokens = assistant.tokens.as_ref().unwrap();
+            assert_eq!(
+                [
+                    tokens.input.get(),
+                    tokens.output.get(),
+                    tokens.reasoning.get(),
+                    tokens.cache.read.get(),
+                    tokens.cache.write.get(),
+                ],
+                [0.0; 5],
+            );
+            let expected = if index == 2 {
+                "Separate reply."
+            } else {
+                "Antigravity fixture reply."
+            };
+            assert!(
+                matches!(assistant.content.as_slice(), [AssistantContent::Text(text)] if text.text.as_str() == Some(expected))
+            );
+        } else {
+            assert!(assistant.content.is_empty());
+        }
+        assert!(service.pending_list(id).unwrap().is_empty());
+    }
+}
+
 async fn recovery_boundary(restart: bool) {
     let root = std::env::temp_dir().join(format!(
         "ycoding-skill-recovery-{}-{}-{restart}",

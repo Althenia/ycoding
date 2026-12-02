@@ -299,7 +299,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         let global = root.join("global");
         let sdk = global.join("node_modules/@anthropic-ai/claude-agent-sdk");
         std::fs::create_dir_all(&sdk).unwrap();
-        std::fs::write(sdk.join("package.json"), r#"{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.332","exports":{"./core":{"default":"./sdk.mjs"}}}"#).unwrap();
+        std::fs::write(sdk.join("package.json"), r#"{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.334","exports":{"./core":{"default":"./sdk.mjs"}}}"#).unwrap();
         std::fs::write(
             sdk.join("sdk.mjs"),
             include_str!("fixtures/claude_agent/sdk.mjs"),
@@ -548,6 +548,18 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         .filter(|model| model.provider_id == provider && model.id == "claude-budget".into())
         .collect::<Vec<_>>();
     assert_eq!(budget.len(), 1);
+    assert_eq!(
+        get("One", "claude-budget").unwrap().name.as_str(),
+        Some("Claude Budget")
+    );
+    assert_eq!(
+        get("One", "sonnet").unwrap().name.as_str(),
+        Some("Claude Sonnet 5.5")
+    );
+    assert_eq!(
+        get("One", "haiku").unwrap().name.as_str(),
+        Some("Claude Haiku 5.5")
+    );
     let budget_profiles = routes(budget[0]);
     assert_eq!(
         budget_profiles[&ycoding_schema::LosslessString::from("One")].1,
@@ -649,6 +661,115 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         std::fs::read_to_string(second_directory.join("prompt")).unwrap(),
         "/fixture @file"
     );
+    for (id, variant, prompt) in [("haiku", "low", "ping"), ("sonnet", "high", "test")] {
+        let request = || generate::Input {
+            prompt: prompt.into(),
+            model: Some(Ref {
+                provider_id: provider.clone(),
+                id: id.into(),
+                profile: Some(ProfileName("One".into())),
+                variant: Some(variant.into()),
+            }),
+        };
+        assert_eq!(service.text(request()).await.unwrap().as_str(), Some("one"));
+        assert_eq!(
+            std::fs::read_to_string(first_directory.join("prompt")).unwrap(),
+            prompt
+        );
+        let info = model::with_variant(
+            get("One", id).unwrap(),
+            request().model.unwrap().variant.as_ref(),
+        )
+        .unwrap();
+        let model =
+            model::from_catalog_model_with_claude(&info, None, Some(one), Some(&accounts_host))
+                .unwrap();
+        let mut request = Request::new(model);
+        request.messages.push(Message::user(prompt));
+        let mut assistant_failures = vec![(
+            serde_json::json!({"error":"authentication_failed"}),
+            "Reconnect the selected Claude Code profile",
+        )];
+        if id == "haiku" {
+            assistant_failures.extend([
+                (
+                    serde_json::json!({"error":"unknown", "api_error_status":400}),
+                    "rejected the request as invalid",
+                ),
+                (
+                    serde_json::json!({"error":"invalid_request", "api_error":"effort_requires_thinking"}),
+                    "the selected effort because thinking was disabled",
+                ),
+            ]);
+        }
+        let assistant_error = first_directory.join("assistant-error");
+        for (frame, diagnostic) in assistant_failures {
+            std::fs::write(&assistant_error, frame.to_string()).unwrap();
+            let failure = service
+                .executor
+                .generate(&request)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(failure.contains(diagnostic), "{failure}");
+            assert!(
+                !failure.contains("fixture-private-provider-detail"),
+                "{failure}"
+            );
+        }
+        std::fs::remove_file(assistant_error).unwrap();
+
+        if id == "haiku" {
+            use ycoding_ai::llm::FinishReason;
+            let result_file = first_directory.join("turn-result");
+            for (frame, finish) in [
+                (
+                    serde_json::json!({"receipt":{"stop_reason":null,"terminal_reason":"completed"}}),
+                    FinishReason::Stop,
+                ),
+                (
+                    serde_json::json!({"receipt":{"stop_reason":null},"streamStop":"max_tokens"}),
+                    FinishReason::Length,
+                ),
+            ] {
+                std::fs::write(&result_file, frame.to_string()).unwrap();
+                let response = service.executor.generate(&request).await.unwrap();
+                assert_eq!(response.text().as_str(), Some("one"));
+                assert_eq!(response.finish_reason, finish);
+            }
+            for (receipt, diagnostic) in [
+                (
+                    serde_json::json!({"stop_reason":null,"terminal_reason":"aborted_streaming"}),
+                    "did not return a successful turn result",
+                ),
+                (
+                    serde_json::json!({"subtype":"error_during_execution", "is_error":true, "stop_reason":null,
+                        "terminal_reason":"turn_setup_failed", "errors":["fixture-private-provider-detail"]}),
+                    "could not prepare the turn for the selected model and profile",
+                ),
+            ] {
+                std::fs::write(
+                    &result_file,
+                    serde_json::json!({"receipt":receipt}).to_string(),
+                )
+                .unwrap();
+                let failure = service
+                    .executor
+                    .generate(&request)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(failure.contains(diagnostic), "{failure}");
+                assert!(
+                    !failure.contains("fixture-private-provider-detail"),
+                    "{failure}"
+                );
+            }
+            std::fs::remove_file(result_file).unwrap();
+        }
+    }
     std::fs::write(second_directory.join("fallback"), "").unwrap();
     assert!(generate("Two", "low").await.is_err());
     assert!(fixture.requests.lock().unwrap().is_empty());
@@ -735,7 +856,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     ] {
         std::fs::write(profile.join("account-receipt"), receipt).unwrap();
         let error = select().await.unwrap_err();
-        assert!(format!("{error:?}").contains("did not report the capabilities"));
+        assert!(format!("{error:?}").contains("did not confirm subscription authentication"));
         assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
     }
     std::fs::remove_file(profile.join("account-receipt")).unwrap();
@@ -745,7 +866,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     std::fs::write(profile.join("version"), "2.1.333").unwrap();
     std::fs::write(profile.join("observed-version"), "2.1.332").unwrap();
     let changed = select().await.unwrap_err();
-    assert!(format!("{changed:?}").contains("did not report the capabilities"));
+    assert!(format!("{changed:?}").contains("reported a different version"));
     std::fs::remove_file(profile.join("observed-version")).unwrap();
     assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
     std::fs::remove_file(profile.join("prompt")).unwrap();

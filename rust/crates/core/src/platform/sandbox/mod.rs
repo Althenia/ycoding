@@ -5,6 +5,23 @@ pub enum Mode {
     Optional,
     Required,
 }
+impl Mode {
+    pub fn configured(config: Option<&crate::resources::config::Configuration>) -> Self {
+        match config.and_then(|config| config.latest("shell_sandbox")) {
+            Some(ycoding_schema::JsonValue::String(value))
+                if value.as_str() == Some("required") =>
+            {
+                Self::Required
+            }
+            Some(ycoding_schema::JsonValue::String(value))
+                if value.as_str() == Some("optional") =>
+            {
+                Self::Optional
+            }
+            _ => Self::Disabled,
+        }
+    }
+}
 pub struct Selection {
     pub command: Command,
     pub warnings: Vec<String>,

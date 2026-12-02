@@ -42,7 +42,7 @@ pub(crate) enum Stage {
     AntigravitySubscription {
         services: List,
         methods: List,
-        status: List,
+        status: Box<List>,
         catalog: catalog::State,
     },
     Methods(Value, List),
@@ -520,7 +520,7 @@ fn advance(
                         Some(Stage::AntigravitySubscription {
                             services,
                             methods,
-                            status: List::default(),
+                            status: Box::default(),
                             catalog: catalog::State::Loading(request.clone()),
                         }),
                         Next::Requests(vec![crate::services::Request::Connect(

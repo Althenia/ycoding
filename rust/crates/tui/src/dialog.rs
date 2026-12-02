@@ -385,6 +385,9 @@ pub(crate) fn compact_panel(
     let complete_rows = options.len().max(1);
     let whitespace = room.saturating_sub(complete_rows + footer_rows).min(3);
     let option_rows = room.saturating_sub(footer_rows + whitespace);
+    if whitespace > 0 {
+        lines.push(blank());
+    }
     let first = if selected < options.len() {
         selected.saturating_sub(option_rows.saturating_sub(1))
     } else {
@@ -434,7 +437,7 @@ pub(crate) fn compact_panel(
         }
     }
 
-    if footer_rows > 0 && whitespace > 0 {
+    if footer_rows > 0 && whitespace > 1 {
         lines.push(blank());
     }
     for text in footer.iter().take(footer_rows) {
@@ -447,7 +450,9 @@ pub(crate) fn compact_panel(
             )],
         ));
     }
-    let trailing = whitespace.saturating_sub(usize::from(footer_rows > 0));
+    let trailing = whitespace
+        .saturating_sub(1)
+        .saturating_sub(usize::from(footer_rows > 0));
     let padding = trailing.min(height.saturating_sub(lines.len()));
     lines.resize_with(lines.len() + padding, blank);
     CompactPanel {
@@ -885,6 +890,58 @@ mod tests {
     use super::*;
     use crate::terminal::{Frame, Ink};
     use crate::testing::{encode, fixture};
+
+    #[test]
+    fn compact_dialog_separates_heading_rows_and_footer() {
+        for size in [(80, 24), (32, 12)] {
+            let options = vec![CompactOption::from("Inspect request".to_owned())];
+            let panel = compact_panel(
+                "Pending decisions",
+                &options,
+                0,
+                "Empty",
+                &["Esc close".into()],
+                size,
+            );
+            let heading = panel.close_row;
+            let option = panel.options[0].0;
+            let footer = panel
+                .panel
+                .lines
+                .iter()
+                .position(|line| line.text.contains("Esc close"))
+                .unwrap();
+            assert!(option > heading + 1, "{size:?}: no space after heading");
+            assert!(footer > option + 1, "{size:?}: no space before footer");
+            assert!(panel.panel.lines[heading + 1].text.trim().is_empty());
+            let text = &panel.panel.lines[option].text;
+            let start = text.find("Inspect request").unwrap();
+            assert_eq!(terminal::cell_width(&text[..start]), 6);
+            let mut frame = Frame {
+                width: size.0,
+                lines: vec![Line::new("", Ink::Normal); size.1],
+                cursor: None,
+            };
+            let position = (panel.panel.x, panel.panel.y);
+            overlay(&mut frame, panel.panel);
+            let mut display = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+                size.0 as u16,
+                size.1 as u16,
+            ))
+            .unwrap();
+            display
+                .draw(|target| terminal::render_screen(target, &frame, true))
+                .unwrap();
+            let buffer = display.backend().buffer();
+            assert_eq!(
+                buffer
+                    .cell(((position.0 + 6) as u16, (position.1 + option) as u16))
+                    .unwrap()
+                    .symbol(),
+                "I"
+            );
+        }
+    }
 
     #[test]
     fn narrow_select_keeps_the_shortcut_and_keyboard_selection() {

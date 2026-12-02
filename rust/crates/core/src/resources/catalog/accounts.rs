@@ -7,10 +7,12 @@ use crate::resources::{auth, credential, cursor, model::UPSTREAM_PROVIDER_ID};
 use std::collections::BTreeMap;
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, provider};
 
+#[derive(Clone)]
 struct Inventory {
     selected: credential::Info,
     providers: Vec<ProviderRecord>,
 }
+#[derive(Clone)]
 pub struct AccountCatalog {
     pub preparation: auth::Preparation,
     pub claude: Option<auth::claude::Store>,

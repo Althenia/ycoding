@@ -61,6 +61,9 @@ pub(crate) fn model(app: &App) -> Option<Value> {
         }
     }
     let preferred = app.preferred_models.get(&None).filter(|_| app.id.is_none());
+    if let Some(model) = preferred.filter(|model| model["providerID"] == "agy") {
+        return Some(model.clone());
+    }
     let configured = agent(app)
         .map(|agent| &agent["model"])
         .filter(|model| field(model, "providerID").is_some());
@@ -166,6 +169,17 @@ fn valid(app: &App, model: &Value) -> bool {
 }
 
 fn info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
+    if model["providerID"] == "agy" {
+        let id = field(model, "id")?;
+        return app.services.antigravity_models.iter().find(|item| {
+            field(item, "slug") == Some(id)
+                || item["variants"].as_array().is_some_and(|variants| {
+                    variants
+                        .iter()
+                        .any(|variant| field(variant, "slug") == Some(id))
+                })
+        });
+    }
     app.models.iter().find(|item| {
         field(item, "providerID") == field(model, "providerID")
             && field(item, "id") == field(model, "id")

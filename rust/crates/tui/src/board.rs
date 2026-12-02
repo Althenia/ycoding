@@ -165,7 +165,12 @@ impl Board {
                 Line::new(format!("  {label}"), Ink::Subdued)
             }
         };
-        let mut lines = vec![Line::new("Swarm board", Ink::Primary)];
+        let padding = usize::from(size.1 >= 8);
+        let mut lines = Vec::new();
+        if padding > 0 {
+            lines.push(Line::new("", Ink::Normal));
+        }
+        lines.push(Line::new("Swarm board", Ink::Primary));
         if let Some(error) = &self.error {
             lines.push(Line::new("Swarm unavailable", Ink::Warning));
             lines.push(Line::new(error, Ink::Warning));
@@ -186,7 +191,7 @@ impl Board {
                 &format!("ROSTER  {active} active · {waiting} waiting · {blocked} blocked"),
             ));
             let rows = rows(&self.data);
-            let available = size.1.saturating_sub(5);
+            let available = size.1.saturating_sub(5 + 2 * padding);
             let limit = (available / 3).max(1);
             let roster_size = rows.len().clamp(1, limit);
             let feed_size = self.feed.len().clamp(1, limit);
@@ -251,7 +256,7 @@ impl Board {
         } else {
             lines.push(Line::new("Loading swarm…", Ink::Subdued));
         }
-        lines.truncate(size.1.saturating_sub(1));
+        lines.truncate(size.1.saturating_sub(1 + padding));
         let inset = if size.0 >= 20 { 3 } else { 0 };
         if size.1 > 0 {
             let hint = [
@@ -265,6 +270,9 @@ impl Board {
             .unwrap_or("esc");
             lines.push(Line::new(hint, Ink::Subdued));
         }
+        if padding > 0 && lines.len() < size.1 {
+            lines.push(Line::new("", Ink::Normal));
+        }
         let width = size.0;
         let lines = lines
             .into_iter()
@@ -276,7 +284,7 @@ impl Board {
                     Ink::Warning => crossterm::style::Color::Yellow,
                     _ => TEXT,
                 };
-                let close = index == 0 && width >= 20 && size.1 > 1;
+                let close = index == padding && width >= 20 && size.1 > 1;
                 let room = if close {
                     width.saturating_sub(8 + inset)
                 } else {
@@ -305,7 +313,7 @@ impl Board {
             .centered(viewport),
             options: Vec::new(),
             close_row: if width >= 20 && size.1 > 1 {
-                0
+                padding
             } else {
                 usize::MAX
             },

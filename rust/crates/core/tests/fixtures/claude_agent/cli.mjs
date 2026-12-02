@@ -11,7 +11,7 @@ assert.equal(process.cwd(), directory);
 const send = value => process.stdout.write(JSON.stringify(value) + "\n");
 const localValue = (name, defaults) => existsSync(join(directory, name))
   ? readFileSync(join(directory, name), "utf8").trim() : defaults;
-const version = localValue("version", "2.1.332");
+const version = localValue("version", "2.1.334");
 if (args[0] === "--version") {
   console.log(version + " (Claude Code)");
 } else if (args[2] === "auth" && args[3] === "login") {
@@ -44,7 +44,12 @@ if (args[0] === "--version") {
   const suffix = readFileSync(join(directory, "account-label"), "utf8");
   const resolved = "fixture-" + suffix;
   const budget = args.includes("--model=budget") && suffix === "one";
-  const model = budget ? "claude-budget" : resolved;
+  const selected = args.find(arg => arg.startsWith("--model="))?.slice(8);
+  const named = selected === "haiku" || selected === "sonnet";
+  const resolve = value => value === "budget" ? "claude-budget"
+    : value === "haiku" || value === "sonnet" ? `claude-${value}-5-5` : resolved;
+  const model = resolve(selected);
+  let activeModel = model;
   let toolHook;
   let toolsRequested = false;
   const toolId = "fixture-tool";
@@ -59,13 +64,16 @@ if (args[0] === "--version") {
     message: { model: served, role: "assistant", content },
   });
   const finish = (served, text) => {
+    const result = JSON.parse(localValue("turn-result", "{}"));
     event({ type: "message_start", message: { model: served } });
     event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
     assistant(served, [{ type: "text", text }]);
+    if (result.streamStop) event({ type: "message_delta", delta: { stop_reason: result.streamStop } });
     event({ type: "message_stop" });
     send({ type: "result", uuid: "result", session_id: "session", subtype: "success", is_error: false,
-      num_turns: 1, result: text, stop_reason: "end_turn", modelUsage: { [served]: {} },
-      usage: { input_tokens: 2, output_tokens: 1 } });
+      num_turns: 1, result: text, stop_reason: "end_turn",
+      modelUsage: { [served]: {}, ...(named ? { "claude-haiku-4-5-20251001": {} } : {}) },
+      usage: { input_tokens: 2, output_tokens: 1 }, ...result.receipt });
   };
   for await (const input of createInterface({ input: process.stdin })) {
     const message = JSON.parse(input);
@@ -97,9 +105,10 @@ if (args[0] === "--version") {
     } else if (message.type === "control_request") {
       if (message.request.subtype !== "initialize") {
         assert.ok(["set_model", "get_context_usage"].includes(message.request.subtype));
+        if (message.request.subtype === "set_model") activeModel = resolve(message.request.model);
         send({ type: "control_response", response: {
           subtype: "success", request_id: message.request_id,
-          response: message.request.subtype === "get_context_usage" ? { rawMaxTokens: 100000 } : {},
+          response: message.request.subtype === "get_context_usage" ? { model: activeModel, rawMaxTokens: 100000 } : {},
         } });
         continue;
       }
@@ -110,12 +119,15 @@ if (args[0] === "--version") {
           claude_code_version: localValue("observed-version", version), hooks_applied: true, hook_on_failure_supported: true,
           account: process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST !== undefined
             ? { apiProvider: "firstParty", tokenSource: "none" }
-            : JSON.parse(localValue("account-receipt", '{"apiProvider":"firstParty","subscriptionType":"Claude Pro"}')),
+            : JSON.parse(localValue("account-receipt", '{"apiProvider":"firstParty","subscriptionType":"Claude Max"}')),
           models: [
             { value: "default", displayName: "Default" },
             { value: "fixture", displayName: suffix, resolvedModel: resolved,
               supportedEffortLevels: [suffix === "one" ? "high" : "low"] },
             { value: resolved, displayName: resolved },
+            ...["haiku", "sonnet"].map(value => ({ value, displayName: value === "haiku" ? "Claude Haiku 5.5" : "Sonnet 5.5",
+              resolvedModel: `claude-${value}-5-5`, supportsEffort: true,
+              supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] })),
             ...(suffix === "one" ? [{ value: "budget", displayName: "Budget",
               resolvedModel: "claude-budget", supportedEffortLevels: ["high"] }] : []),
           ],
@@ -124,10 +136,21 @@ if (args[0] === "--version") {
     } else {
       assert.equal(message.type, "user");
       assert.equal(message.client_composed, true);
-      assert.ok(budget || args.includes("--model=fixture"));
-      assert.ok(args.includes("--effort=" + (suffix === "one" ? "high" : "low")));
+      assert.ok(budget || named || selected === "fixture");
+      assert.equal(args.find(arg => arg.startsWith("--effort=")),
+        "--effort=" + (selected === "haiku" ? "low" : selected === "sonnet" || suffix === "one" ? "high" : "low"));
+      send({ type: "system", subtype: "init", uuid: "init", session_id: "session", cwd: directory,
+        claude_code_version: version, model, apiKeySource: "none", permissionMode: "dontAsk",
+        tools: toolHook ? ["mcp__ycoding__tool_0"] : [], mcp_servers: [] });
       writeFileSync(join(directory, "prompt"), message.message.content);
       writeFileSync(join(directory, "pid"), String(process.pid));
+      const failure = JSON.parse(localValue("assistant-error", "null"));
+      if (failure) {
+        send({ type: "assistant", uuid: "assistant", session_id: "session", parent_tool_use_id: null,
+          ...failure, message: { model: "<synthetic>", role: "assistant",
+            content: [{ type: "text", text: "fixture-private-provider-detail" }] } });
+        continue;
+      }
       if (existsSync(join(directory, "hold"))) {
         event({ type: "message_start", message: { model } });
         event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } });

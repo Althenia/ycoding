@@ -269,7 +269,7 @@ impl Service {
         input_id: &ycoding_schema::LosslessString,
         now: i64,
     ) -> Result<Promotion, Error> {
-        self.promote_input_with_cues(id, input_id, now, Vec::new(), Vec::new())
+        self.promote_input_with_cues(id, input_id, now, Vec::new(), Vec::new(), false)
             .await
     }
 
@@ -280,6 +280,7 @@ impl Service {
         now: i64,
         cues: Vec<super::skill::LifecycleCue>,
         explicit: Vec<ycoding_schema::skill::Id>,
+        consume: bool,
     ) -> Result<Promotion, Error> {
         let _inbox = super::autonomy::inbox(&self.client, id).await;
         let id = id.as_lossless().clone();
@@ -337,6 +338,21 @@ impl Service {
                     },
                 )?;
                 super::skill::assign_cues(tx, &cues, &pending.id, &explicit, now)?;
+                if consume {
+                    super::projector::append(
+                        tx,
+                        &NewEvent {
+                            id: super::projector::random_event_id()?.as_lossless().clone(),
+                            aggregate_id: id.clone(),
+                            created: now,
+                            type_: "session.input.consumed.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &id)
+                                .field("inputIDs", &vec![pending.id])
+                                .finish(),
+                        },
+                    )?;
+                }
                 Ok(Promotion::Promoted)
             })?
             .await
