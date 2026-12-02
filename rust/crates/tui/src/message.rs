@@ -1635,18 +1635,13 @@ fn captured_side(
     (line, number): CapturedSide<'_>,
     width: usize,
     word_wrap: bool,
-    split: bool,
 ) -> (Vec<Vec<Glyph>>, Color, Color) {
     let (foreground, fill, gutter) = match line.kind {
         '+' => (ADDED, ADDED_ROW, ADDED_GUTTER),
         '-' => (ERROR, REMOVED_ROW, REMOVED_GUTTER),
         _ => (SUBDUED, BACKGROUND, GUTTER),
     };
-    let contents = if line.kind != ' ' && !split {
-        line.text.trim_start()
-    } else {
-        &line.text
-    };
+    let contents = &line.text;
     let heading = format!(" {number:<6} {} ", line.kind);
     let body_width = width.saturating_sub(terminal::cell_width(&heading));
     let mut rows = if body_width == 0 {
@@ -1679,8 +1674,8 @@ fn paint_captured_row(
     let inner = width.saturating_sub(17);
     let start = 6;
     let middle = if split { inner / 2 } else { inner };
-    let left = left.map(|side| captured_side(side, middle, word_wrap, split));
-    let right = right.map(|side| captured_side(side, inner - middle, word_wrap, split));
+    let left = left.map(|side| captured_side(side, middle, word_wrap));
+    let right = right.map(|side| captured_side(side, inner - middle, word_wrap));
     let rows = left
         .as_ref()
         .map_or(0, |(rows, _, _)| rows.len())
@@ -3374,6 +3369,20 @@ mod tests {
         assert!(text.iter().any(|row| row == "- parent"));
         assert!(text.iter().any(|row| row == "  - child"));
         assert!(text.iter().any(|row| row == "unfinished"));
+    }
+
+    #[test]
+    fn captured_unified_diff_preserves_source_indentation() {
+        let patch = "--- a/app.ts\n+++ b/app.ts\n@@ -1,2 +1,2 @@\n-    const a = 1\n+    const a = 2\n     return a\n";
+        for (width, preference) in [(70, None), (140, Some(false))] {
+            for word_wrap in [false, true] {
+                let lines = super::captured_diff(patch, "app.ts", width, preference, word_wrap);
+                assert_eq!(lines.len(), 3);
+                assert!(lines[0].text.contains("-     const a = 1"));
+                assert!(lines[1].text.contains("+     const a = 2"));
+                assert!(lines[2].text.contains("       return a"));
+            }
+        }
     }
 
     #[test]
