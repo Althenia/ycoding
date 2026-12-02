@@ -106,6 +106,24 @@ test("a draft and attachments remain editable without an available repository", 
   } finally { await page.close() }
 }, 30_000)
 
+test("repository refresh retains the selected target and draft while blocking launch", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?repositoryOptional=1`)
+    await wait(page, `document.querySelector('.new-session-composer button[aria-label="Repository"]:not([disabled])') !== null`)
+    await pickLandingRepository(page, "YCoding")
+    await type(page, ".new-session-composer textarea", "Keep my target")
+    await page.evaluate(`window.composerSetWorkspaceLoading(true)`)
+    await wait(page, `document.querySelector('.new-session-composer__helper').textContent.includes('Checking the selected repository')`)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]').textContent.trim()`)).toBe("YCoding")
+    expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').disabled`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer textarea').value`)).toBe("Keep my target")
+    await page.evaluate(`window.composerSetWorkspaceLoading(false)`)
+    await wait(page, `document.querySelector('.new-session-composer button[aria-label="New chat"]:not([disabled])') !== null`)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]').textContent.trim()`)).toBe("YCoding")
+  } finally { await page.close() }
+}, 30_000)
+
 test("a file still being read survives repository selection", async () => {
   const page = await browser!.openPage()
   try {
