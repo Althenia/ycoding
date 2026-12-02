@@ -25,7 +25,8 @@ export type Package = {
 export type Data = {
   binaries: { package: string; artifacts: string[] }[]
   targets: { artifact: string; triple: string }[]
-  nested: { crate: string; path: string; action: "include" | "exclude"; reason: string }[]
+  gitSources?: { source: string; crates: string[] }[]
+  nested: { crate: string; version?: string; path: string; action: "include" | "exclude"; reason: string }[]
   supplements: { source: string; revision: string; path: string; url: string; file: string; sha256: string; crates: string[] }[]
   elections: {
     crate: string
@@ -200,7 +201,9 @@ export function shippedPackages(input: Input) {
         if (!input.workspaceMembers.includes(found.id)) throw new Error(`shipped package ${key} is a path dependency outside the workspace`)
         continue
       }
-      if (entry.local || !registrySources.includes(found.source)) throw new Error(`shipped package ${key} has unsupported source ${found.source}`)
+      const reviewedGit = input.data.gitSources?.some((pin) => pin.source === found.source && pin.crates.includes(key))
+      if (!reviewedGit && (entry.local || !registrySources.includes(found.source)))
+        throw new Error(`shipped package ${key} has unsupported source ${found.source}`)
       shipped.set(key, found)
     }
   }
@@ -324,7 +327,14 @@ function validateData(data: Data) {
       throw new Error(`nested rule ${rule.crate} ${rule.path} has invalid action ${rule.action}`)
     if (rule.reason.trim().length === 0) throw new Error(`nested rule ${rule.crate} ${rule.path} needs a reason`)
   }
-  rejectDuplicates("nested rule", data.nested.map((entry) => `${entry.crate} ${entry.path}`))
+  const pins = data.gitSources ?? []
+  for (const pin of pins) {
+    const revision = /^git\+https:\/\/github\.com\/[\w.-]+\/[\w.-]+\?rev=([a-f0-9]{40})#\1$/.test(pin.source)
+    if (!revision || pin.crates.length === 0) throw new Error(`invalid Git license source pin ${pin.source}`)
+  }
+  rejectDuplicates("Git license source", pins.map((pin) => pin.source))
+  rejectDuplicates("Git license package", pins.flatMap((pin) => pin.crates))
+  rejectDuplicates("nested rule", data.nested.map((entry) => [entry.crate, entry.version, entry.path].filter(Boolean).join(" ")))
   rejectDuplicates("election", data.elections.map((entry) => `${entry.crate} ${entry.version}`))
   rejectDuplicates("correction", data.corrections.map((entry) => `${entry.crate} ${entry.version}`))
   rejectDuplicates("header", data.headers.map((entry) => `${entry.crate} ${entry.version} ${entry.file}`))
@@ -341,8 +351,13 @@ function rejectDuplicates(kind: string, keys: string[]) {
 function validateRuleTargets(input: Input, shipped: Package[]) {
   const keys = new Set(shipped.map((item) => `${item.name} ${item.version}`))
   const names = new Set(shipped.map((item) => item.name))
+  for (const pin of input.data.gitSources ?? [])
+    for (const crate of pin.crates)
+      if (!shipped.some((item) => `${item.name} ${item.version}` === crate && item.source === pin.source))
+        throw new Error(`Git license source pin for ${crate} does not match the shipped closure`)
   for (const item of input.data.nested)
-    if (!names.has(item.crate)) throw new Error(`nested license rule names ${item.crate}, which is not in the shipped closure`)
+    if (item.version === undefined ? !names.has(item.crate) : !keys.has(`${item.crate} ${item.version}`))
+      throw new Error(`nested license rule names ${[item.crate, item.version].filter(Boolean).join(" ")}, which is not in the shipped closure`)
   for (const item of input.data.supplements)
     for (const crate of item.crates)
       if (!keys.has(crate)) throw new Error(`supplement ${item.file} names ${crate}, which is not in the shipped closure`)
@@ -362,16 +377,18 @@ export async function collectPackage(item: Package, input: Input) {
   const directory = path.dirname(item.manifest_path)
   const top = await topLevelFiles(directory, item)
   const nested = (await nestedFiles(directory, top)).map((file) => classify(input.data, item, file))
-  for (const rule of input.data.nested.filter((entry) => entry.crate === item.name)) {
+  for (const rule of input.data.nested.filter((entry) => matchesNestedRule(entry, item))) {
     if (!(await Bun.file(path.join(directory, rule.path)).exists()))
       throw new Error(`nested license rule for ${key} names ${rule.path}, which does not exist`)
   }
   const supplements = supplementsFor(input.data, key)
   const label = (file: string) => `${key} (${file})`
   const documents: Document[] = []
-  for (const file of top) documents.push({ text: await readText(path.join(directory, file)), label: label(file) })
+  const gitOrigin = input.data.gitSources?.find((pin) => pin.source === item.source && pin.crates.includes(key))
+  const source = gitOrigin?.source.replace(/^git\+/, "").replace(/\?rev=[a-f0-9]{40}#/, "/tree/")
+  for (const file of top) documents.push({ text: await readText(path.join(directory, file)), label: label(file), source })
   for (const file of nested.filter((entry) => entry.action === "include"))
-    documents.push({ text: await readText(path.join(directory, file.path)), label: label(file.path) })
+    documents.push({ text: await readText(path.join(directory, file.path)), label: label(file.path), source })
   const election = input.data.elections.find((entry) => entry.crate === item.name && entry.version === item.version)
   const correction = input.data.corrections.find((entry) => entry.crate === item.name && entry.version === item.version)
   const headers = input.data.headers.filter((entry) => entry.crate === item.name && entry.version === item.version)
@@ -460,8 +477,14 @@ async function nestedFiles(directory: string, top: string[]) {
     .sort(compare)
 }
 
+function matchesNestedRule(rule: Data["nested"][number], item: Package) {
+  return rule.crate === item.name && (rule.version === undefined || rule.version === item.version)
+}
+
 function classify(data: Data, item: Package, file: string) {
-  const rule = data.nested.find((entry) => entry.crate === item.name && entry.path === file)
+  const matches = data.nested.filter((entry) => matchesNestedRule(entry, item) && entry.path === file)
+  if (matches.length > 1) throw new Error(`overlapping nested license rules for ${item.name} ${item.version} ${file}`)
+  const rule = matches[0]
   if (!rule)
     throw new Error(
       `${item.name} ${item.version} contains unclassified license file ${file}; add an include or exclude rule to script/rust-notices/sources.json`,
@@ -680,8 +703,8 @@ function render(
     "The native Rust binaries named in the closure below link the third-party crates and bundled",
     "native sources below; the TUI also compiles in the vendored highlight queries listed with their",
     "upstream sources.",
-    "Each text comes from published package files, license files at pinned upstream revisions",
-    "(supplements, bundled native sources, and vendored queries), repository-owned license files,",
+    "Each text comes from published package files, reviewed pinned Git checkouts, license files at",
+    "pinned upstream revisions, versioned attribution records, repository-owned license files,",
     "an owner-approved election of the canonical Apache-2.0 text, or a source-header notice with",
     "its comment markers removed. Texts are normalized to LF line endings without leading blank",
     "lines or trailing whitespace. When a crate offers a choice of licenses, every text it ships",
