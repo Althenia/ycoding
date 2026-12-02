@@ -577,6 +577,12 @@ pub enum SessionManage {
         text: String,
         status: String,
     },
+    SaveAutonomyDefault {
+        category: AutonomyCategory,
+        mode: Autonomy,
+        previous: Autonomy,
+        accept_yolo: bool,
+    },
     ApplyAutonomy {
         previous: AutonomyModes,
         modes: AutonomyModes,
@@ -640,6 +646,7 @@ impl SessionManage {
             Self::StopGoal { .. } => "stop goal",
             Self::SetGoal { .. } => "set goal",
             Self::ApplyAutonomy { .. } => "apply autonomy",
+            Self::SaveAutonomyDefault { .. } => "save autonomy default",
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
@@ -658,6 +665,7 @@ impl SessionManage {
                 | Self::StopGoal { .. }
                 | Self::SetGoal { .. }
                 | Self::ApplyAutonomy { .. }
+                | Self::SaveAutonomyDefault { .. }
         )
     }
 
@@ -1048,6 +1056,36 @@ pub enum Autonomy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AutonomyModes(pub [Autonomy; 3]);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutonomyCategory {
+    Permissions,
+    Guardrails,
+    Answers,
+}
+
+impl AutonomyCategory {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) const ALL: [Self; 3] = [Self::Permissions, Self::Guardrails, Self::Answers];
+
+    pub(crate) fn key(self) -> &'static str {
+        AutonomyModes::KEYS[self as usize]
+    }
+
+    pub(crate) fn mode(self, modes: AutonomyModes) -> Autonomy {
+        modes.0[self as usize]
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn yolo_prompt(self) -> String {
+        format!(
+            "Save YOLO as the default {} mode for new Sessions? {YOLO_RISK}",
+            self.key()
+        )
+    }
+}
+
+const YOLO_RISK: &str = "YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?";
+
 impl AutonomyModes {
     pub(crate) const KEYS: [&str; 3] = ["permissions", "guardrails", "answers"];
 
@@ -1075,7 +1113,8 @@ impl AutonomyModes {
         let mut prompt =
             format!("Change autonomy decisions to {permissions}/{guardrails}/{answers}?");
         if self.requires_yolo_acceptance() {
-            prompt.push_str(" YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?");
+            prompt.push(' ');
+            prompt.push_str(YOLO_RISK);
         }
         prompt
     }

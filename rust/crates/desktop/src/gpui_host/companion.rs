@@ -38,6 +38,7 @@ pub(super) enum Action {
     ResetGoalDraft,
     StageAutonomy(Owner, usize, ui::Autonomy),
     ResetAutonomyDraft,
+    SaveAutonomyDefault(Owner, ui::AutonomyCategory, bool),
 }
 
 pub(super) struct Panel {
@@ -141,6 +142,39 @@ impl Desktop {
     fn reset_goal_draft(&mut self) {
         self.inputs.remove(GOAL_FIELD);
         self.companion.goal_baseline = None;
+    }
+
+    fn autonomy_default_intent(
+        &self,
+        owner: &Owner,
+        category: ui::AutonomyCategory,
+        reset: bool,
+    ) -> Option<(Intent, ui::Autonomy)> {
+        if !self.companion.state.open
+            || self.visible_companion_tab() != Tab::Context
+            || !self.companion.expanded.contains(&POLICY_TITLE)
+        {
+            return None;
+        }
+        let Read::Ready(context) = &self.companion_data()?.context else {
+            return None;
+        };
+        let mode = if reset {
+            ui::Autonomy::Manual
+        } else {
+            category.mode(context.policy.as_ref().ok()?.configured_modes?)
+        };
+        let previous = category.mode(*context.defaults.as_ref().ok()?);
+        let change = ui::SessionManage::SaveAutonomyDefault {
+            category,
+            mode,
+            previous,
+            accept_yolo: false,
+        };
+        Some((
+            crate::companion::policy_intent(&self.state, owner, change)?,
+            mode,
+        ))
     }
 
     fn policy_draft_matches(&self, change: &ui::SessionManage) -> bool {
@@ -435,6 +469,42 @@ impl Desktop {
             }
             Action::ResetAutonomyDraft => {
                 self.companion.autonomy_draft = None;
+                None
+            }
+            Action::SaveAutonomyDefault(owner, category, reset) => {
+                if let Some((intent, mode)) = self.autonomy_default_intent(&owner, category, reset)
+                {
+                    if mode == ui::Autonomy::Yolo {
+                        self.prompt(
+                            "Confirm autonomy default",
+                            &category.yolo_prompt(),
+                            &["Cancel", "Accept risk & save YOLO default"],
+                            window,
+                            cx,
+                            move |root, _, _| {
+                                if root
+                                    .autonomy_default_intent(&owner, category, reset)
+                                    .as_ref()
+                                    != Some(&(intent.clone(), mode))
+                                {
+                                    return;
+                                }
+                                let mut accepted = intent;
+                                if let Intent::ManageSession {
+                                    change:
+                                        ui::SessionManage::SaveAutonomyDefault { accept_yolo, .. },
+                                    ..
+                                } = &mut accepted
+                                {
+                                    *accept_yolo = true;
+                                    root.write(accepted);
+                                }
+                            },
+                        );
+                    } else {
+                        self.write(intent);
+                    }
+                }
                 None
             }
             Action::ChangePolicy(owner, change) => {
@@ -1499,12 +1569,10 @@ impl Desktop {
         {
             return panel;
         }
-        for (index, category) in ["Permissions", "Guardrails", "Answers"]
-            .into_iter()
-            .enumerate()
-        {
-            let mut row = div().flex().flex_wrap().gap_1().child(title(category));
-            for (mode, label) in [
+        for (index, category) in ui::AutonomyCategory::ALL.into_iter().enumerate() {
+            let label = ["Permissions", "Guardrails", "Answers"][index];
+            let mut row = div().flex().flex_wrap().gap_1().child(title(label));
+            for (mode, mode_label) in [
                 (ui::Autonomy::Manual, "Manual"),
                 (ui::Autonomy::Auto, "Auto"),
                 (ui::Autonomy::Yolo, "YOLO"),
@@ -1512,9 +1580,9 @@ impl Desktop {
                 let sender = self.sender.clone();
                 let owner = owner.clone();
                 row = row.child(gpui_view::action_button(
-                    format!("companion-policy-{category}-{}", mode.value()),
-                    label.into(),
-                    format!("{category} {label}"),
+                    format!("companion-policy-{label}-{}", mode.value()),
+                    mode_label.into(),
+                    format!("{label} {mode_label}"),
                     Some(modes.0[index] == mode),
                     Rc::new(move || {
                         let _ = sender.send(super::Action::Companion(Action::StageAutonomy(
@@ -1525,7 +1593,36 @@ impl Desktop {
                     }),
                 ));
             }
-            panel = panel.child(row);
+            let saved = self.companion_data().and_then(|data| match &data.context {
+                Read::Ready(context) => context.defaults.as_ref().ok().copied(),
+                _ => None,
+            });
+            panel = panel.child(row).child(saved.map_or_else(
+                || "Saved default: Unknown".into(),
+                |saved| {
+                    format!(
+                        "Saved default: {}",
+                        match category.mode(saved) {
+                            ui::Autonomy::Manual => "Manual",
+                            ui::Autonomy::Auto => "Auto",
+                            ui::Autonomy::Yolo => "YOLO",
+                        }
+                    )
+                },
+            ));
+            for (reset, name) in [(false, "Save as default"), (true, "Reset default")] {
+                if self
+                    .autonomy_default_intent(owner, category, reset)
+                    .is_some()
+                {
+                    panel = panel.child(self.companion_button(
+                        format!("companion-policy-default-{label}-{reset}"),
+                        name,
+                        None,
+                        Action::SaveAutonomyDefault(owner.clone(), category, reset),
+                    ));
+                }
+            }
         }
         let change = ui::SessionManage::ApplyAutonomy { previous, modes };
         if self.companion.autonomy_draft.is_some()

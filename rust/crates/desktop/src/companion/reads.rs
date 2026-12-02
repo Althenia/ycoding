@@ -250,14 +250,15 @@ async fn context(
         }
         Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
     };
-    let (todos, diagnostics, usage, tasks, compact, guardrails, policy) = tokio::join!(
+    let (todos, diagnostics, usage, tasks, compact, guardrails, policy, defaults) = tokio::join!(
         load("session.todo.list"),
         load("session.diagnostics"),
         load("session.usage"),
         costs,
         load("session.compaction.list"),
         load("session.guardrail.status"),
-        load("session.autonomy.get")
+        load("session.autonomy.get"),
+        crate::application::autonomy_defaults(workspace, lease),
     );
     let mut sections = vec![
         section("Session usage", usage),
@@ -269,6 +270,7 @@ async fn context(
     }
     sections.push(section("Compaction history", compact));
     Ok(Context {
+        defaults: defaults.map_err(|error| error.to_string()),
         policy: policy
             .and_then(|value| SessionPolicy::reported(&value))
             .map_err(|error| error.to_string()),
