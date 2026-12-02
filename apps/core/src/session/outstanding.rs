@@ -50,10 +50,7 @@ pub fn read(
         if task.state.as_str() == Some("waiting") {
             waiting.insert(task.session_id.clone());
         }
-        if ["starting", "running", "cancelling"]
-            .iter()
-            .any(|state| task.state.as_str() == Some(*state))
-        {
+        if running_task(&task.state) {
             running.insert(task.session_id);
         }
         Ok(())
@@ -78,13 +75,8 @@ pub fn read(
     owed.extend(active.iter().map(|id| id.as_lossless().clone()));
     running.extend(active.iter().map(|id| id.as_lossless().clone()));
     running.extend(
-        jobs.list()
+        jobs.shell_sessions(false)
             .into_iter()
-            .filter(|info| info.kind == "shell" && info.status == job::Status::Running)
-            .filter_map(|info| {
-                let id = info.metadata?.get("sessionID")?.as_str()?.to_owned();
-                session::Id::new(id).ok()
-            })
             .map(|id| id.as_lossless().clone()),
     );
     let mut parents = BTreeMap::new();
@@ -110,6 +102,38 @@ pub fn read(
         failed,
         lost,
     })
+}
+
+fn running_task(state: &LosslessString) -> bool {
+    matches!(state.as_str(), Some("starting" | "running" | "cancelling"))
+}
+
+pub(crate) fn running_in<'a>(
+    snapshot: &Snapshot,
+    roots: impl Iterator<Item = &'a session::Id>,
+    jobs: &job::Jobs,
+    active: Vec<session::Id>,
+) -> Result<BTreeSet<LosslessString>, Error> {
+    let live = jobs
+        .shell_sessions(false)
+        .into_iter()
+        .chain(active)
+        .map(|id| id.as_lossless().clone())
+        .collect::<BTreeSet<_>>();
+    let mut running = BTreeSet::new();
+    let mut reader = super::family::Reader::Snapshot(snapshot);
+    for root in roots {
+        for id in super::family::members(&mut reader, root.as_lossless())? {
+            if live.contains(&id)
+                || snapshot
+                    .get::<TaskTable>(&super::key(&id))?
+                    .is_some_and(|task| running_task(&task.state))
+            {
+                running.insert(id);
+            }
+        }
+    }
+    ancestors(snapshot, &mut BTreeMap::new(), running)
 }
 
 #[derive(Clone)]

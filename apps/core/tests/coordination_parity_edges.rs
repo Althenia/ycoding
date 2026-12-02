@@ -501,7 +501,8 @@ async fn coordination_activity_capacity_and_completion_barriers() {
         .unwrap()
         .await
         .unwrap();
-    let coordination = Coordination::new(client.clone(), Feed::attach(&client));
+    let feed = Feed::attach(&client);
+    let coordination = Coordination::new(client.clone(), feed.clone());
     let group = coordination
         .create(c::CreateInput {
             name: "Synthetic parity".into(),
@@ -570,6 +571,38 @@ async fn coordination_activity_capacity_and_completion_barriers() {
     let beta = id("ses_beta");
     let owner = id("ses_owner");
     let mut failures = Vec::new();
+    let updates = feed
+        .subscribe_types(
+            ycoding_core::event_feed::Scope::Session(master.clone()),
+            &["coordination.updated"],
+            || {},
+        )
+        .unwrap();
+    runtime
+        .handle(&Payload::Ephemeral(ycoding_core::event_feed::Ephemeral {
+            id: "evt_member_idle".into(),
+            created: 1,
+            session: Some(beta.clone()),
+            location: None,
+            metadata: None,
+            data: ycoding_core::event_feed::Data::SessionIdle(Box::new(
+                ycoding_schema::session_status_event::IdleData {
+                    session_id: beta.clone(),
+                },
+            )),
+        }))
+        .await
+        .unwrap();
+    let mut invalidations = 0;
+    while updates.next().unwrap().is_some() {
+        invalidations += 1;
+    }
+    eprintln!("idle_board_invalidations={invalidations}");
+    record_failure(
+        &mut failures,
+        invalidations == 1,
+        "an idle member with no work must invalidate the board once",
+    );
     let info = runtime.get(&group.id).await.unwrap();
     let roster = runtime.roster(&master).await.unwrap();
     for (label, members) in [("get", info.members), ("roster", roster.members)] {
@@ -767,7 +800,7 @@ async fn coordination_activity_capacity_and_completion_barriers() {
         created: chrono::Utc::now().timestamp_millis(),
         type_: "session.input.admitted.1".into(),
         data: parse_json(&format!(
-            r#"{{"input":{{"data":{{"metadata":{{"source":"{}","groupID":"{}","memberSessionID":"ses_alpha","memberSequence":10000}}}}}}}}"#,
+            r#"{{"inputID":"msg_unrelated_receipt","input":{{"data":{{"metadata":{{"source":"{}","groupID":"{}","memberSessionID":"ses_alpha","memberSequence":10000}}}}}}}}"#,
             coordination::runtime::NOTICE,
             group.id.as_lossless().as_str().unwrap()
         ))
@@ -839,6 +872,76 @@ async fn coordination_activity_capacity_and_completion_barriers() {
         &mut failures,
         validated.load(Ordering::SeqCst) == 0,
         "L2-A/B: every capacity refusal must precede model validation",
+    );
+    // A child can release its parent's slot after the parent execution is already idle.
+    client
+        .submit(|tx| {
+            let mut task = tx
+                .get::<TaskTable>(&tuple_key(&[KeyPart::String(&"ses_worker".into())]))?
+                .unwrap();
+            task.state = "cancelling".into();
+            TaskTable::put(tx, &task)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let queued = session_message::Id::new("msg_after_child_cancel").unwrap();
+    runtime
+        .send_task(
+            &master,
+            coordination::runtime::SendInput {
+                session_id: beta.clone(),
+                text: "Continue".into(),
+                delivery: None,
+                message_id: Some(queued.clone()),
+                model: None,
+            },
+            coordination::runtime::TaskOptions {
+                title: "Continue".into(),
+                dependencies: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sessions.pending(&queued).unwrap().is_none());
+    let admissions = feed
+        .subscribe_types(
+            ycoding_core::event_feed::Scope::Session(beta.clone()),
+            &["session.input.admitted.1"],
+            || {},
+        )
+        .unwrap();
+    let event = sessions
+        .publish(tables::NewEvent {
+            id: "evt_child_slot_cancelled".into(),
+            aggregate_id: "ses_worker".into(),
+            created: 99,
+            type_: "session.task.updated.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &id("ses_worker"))
+                .field(
+                    "change",
+                    &ycoding_schema::session_orchestration::Change::Cancelled,
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
+    runtime
+        .handle(&Payload::Durable(event.clone()))
+        .await
+        .unwrap();
+    execution.await_idle(&beta).await;
+    runtime.handle(&Payload::Durable(event)).await.unwrap();
+    assert!(
+        sessions.pending(&queued).unwrap().is_some()
+            || sessions.message(&queued).unwrap().is_some(),
+        "the terminal child event must dispatch the queued assignment"
+    );
+    assert!(admissions.next().unwrap().is_some());
+    assert!(
+        admissions.next().unwrap().is_none(),
+        "replayed cancellation admitted a second input"
     );
     execution.shutdown().await.unwrap();
     assert!(failures.is_empty(), "{}", failures.join("\n"));

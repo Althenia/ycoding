@@ -205,7 +205,7 @@ impl Runtime {
     pub async fn get(&self, id: &c::GroupId) -> Result<c::Info, Error> {
         let group = self.0.coordination.get(id)?;
         let scope = scope(&group);
-        let running = self.running()?;
+        let running = self.running(&scope)?;
         let master = self
             .participant(&scope, &group.master_session_id, &running)
             .await?;
@@ -248,7 +248,7 @@ impl Runtime {
     pub async fn roster(&self, caller: &session::Id) -> Result<Roster, Error> {
         let scope = self.scope_for(caller)?;
         let group = self.0.coordination.get(&scope.group_id)?;
-        let running = self.running()?;
+        let running = self.running(&scope)?;
         let mut members = Vec::with_capacity(scope.member_session_ids.len());
         for id in &scope.member_session_ids {
             members.push(self.participant(&scope, id, &running).await?);
@@ -369,7 +369,7 @@ impl Runtime {
             return Ok(Some(waiting_message(target, &waiting)));
         }
         if let Nullable::Value(limit) = current.settings.concurrency {
-            let running = self.running()?;
+            let running = self.running(current)?;
             let mut busy = BTreeSet::new();
             for id in &current.member_session_ids {
                 if running.contains(id.as_lossless()) || self.0.sessions.has_pending(id)? {
@@ -580,7 +580,7 @@ impl Runtime {
                     readable(input.session_id.as_lossless())
                 )));
             }
-            if self.0.execution.active().contains(&input.session_id)
+            if self.0.execution.is_active(&input.session_id)
                 || self.background_work(&input.session_id)?
                 || self.has_detach_blocking_input(&input.session_id)?
                 || !self
@@ -594,7 +594,7 @@ impl Runtime {
                 .coordination
                 .remove_member(&scope.group_id, &input.session_id)
                 .await?;
-            self.complete_unowned_supervisors().await?;
+            self.complete_project_supervisors(&scope.master_session_id).await?;
             Ok(RemoveResult {
                 session_id: input.session_id,
                 removed: true,
@@ -1408,46 +1408,71 @@ impl Runtime {
         self.publish_change(id, Change::Supervising, None).await
     }
     async fn complete_unowned_supervisors(&self) -> Result<(), Error> {
-        let mut after: Option<LosslessString> = None;
+        let mut after: Option<Vec<u8>> = None;
         loop {
-            let snapshot = self.0.coordination.client().snapshot()?;
-            let mut rows = snapshot
-                .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
-                .into_iter()
-                .filter(|row| {
-                    row.state.as_str() == Some("supervising")
-                        && after.as_ref().is_none_or(|after| row.session_id > *after)
-                })
-                .collect::<Vec<_>>();
-            rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-            rows.truncate(100);
-            if rows.is_empty() {
+            let rows = self.0.coordination.client().snapshot()?.scan::<TaskTable>(
+                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+                100,
+            )?;
+            let Some(last) = rows.last() else {
                 return Ok(());
-            }
-            for row in &rows {
-                if has_owned_members(&snapshot, &row.session_id)? {
-                    continue;
+            };
+            after = Some(key(&last.session_id));
+            for row in rows {
+                if row.state.as_str() == Some("supervising") {
+                    self.complete_supervisor(&row.session_id).await?;
                 }
-                let current = self
-                    .0
-                    .coordination
-                    .client()
-                    .snapshot()?
-                    .get::<TaskTable>(&key(&row.session_id))?;
-                if !current.is_some_and(|current| current.state.as_str() == Some("supervising")) {
-                    continue;
-                }
-                let id = session::Id::new(row.session_id.clone())?;
-                let event = format!(
-                    "evt_task_ownership_completed_{}_{}",
-                    readable(&row.session_id),
-                    row.revision + 1
-                );
-                self.publish_change(&id, Change::Completed { excerpt: None }, Some(event.into()))
-                    .await?;
             }
-            after = rows.last().map(|row| row.session_id.clone());
         }
+    }
+
+    async fn complete_project_supervisors(&self, master: &session::Id) -> Result<(), Error> {
+        let snapshot = self.0.coordination.client().snapshot()?;
+        let prefix = tuple_key(&[
+            KeyPart::String(master.as_lossless()),
+            KeyPart::String(&"supervising".into()),
+        ]);
+        let mut after = None;
+        loop {
+            let page = snapshot.index_range::<TaskTable>(
+                "session_task_parent_state_updated_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: after.as_ref(),
+                    limit: 100,
+                },
+            )?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.cursor.clone());
+            for entry in page {
+                self.complete_supervisor(&entry.record.session_id).await?;
+            }
+        }
+    }
+
+    async fn complete_supervisor(&self, session: &LosslessString) -> Result<(), Error> {
+        let snapshot = self.0.coordination.client().snapshot()?;
+        let Some(current) = snapshot.get::<TaskTable>(&key(session))? else {
+            return Ok(());
+        };
+        if current.state.as_str() == Some("supervising") && !has_owned_members(&snapshot, session)?
+        {
+            let id = session::Id::new(session.clone())?;
+            let event = format!(
+                "evt_task_ownership_completed_{}_{}",
+                readable(session),
+                current.revision + 1
+            );
+            self.publish_change(&id, Change::Completed { excerpt: None }, Some(event.into()))
+                .await?;
+        }
+        Ok(())
     }
     async fn publish_change(
         &self,
@@ -1774,21 +1799,18 @@ impl Runtime {
         })
     }
     async fn state_of(&self, scope: &Scope, id: &session::Id) -> Result<c::MemberState, Error> {
-        Ok(self.participant(scope, id, &self.running()?).await?.state)
+        Ok(self
+            .participant(scope, id, &self.running(scope)?)
+            .await?
+            .state)
     }
-    fn running(&self) -> Result<BTreeSet<LosslessString>, Error> {
-        let orchestration = orchestration::Service::new(
-            self.0.sessions.clone(),
-            Arc::new(execution::ProcessExecution),
-        );
-        Ok(outstanding::read(
-            &self.0.sessions,
-            &orchestration,
+    fn running(&self, scope: &Scope) -> Result<BTreeSet<LosslessString>, Error> {
+        Ok(outstanding::running_in(
+            &self.0.coordination.client().snapshot()?,
+            std::iter::once(&scope.master_session_id).chain(&scope.member_session_ids),
             &self.0.jobs,
-            &self.0.execution.active(),
-            false,
-        )?
-        .running)
+            self.0.execution.active(),
+        )?)
     }
     fn owner_of(
         &self,
@@ -1949,26 +1971,34 @@ impl Runtime {
                         )
                         .await;
                 }
-                let board_only = if kind == "session.task.updated.1" {
-                    let change: Change = object.field("change")?;
-                    (!matches!(
-                        change,
-                        Change::Cancelled
-                            | Change::Failed { .. }
-                            | Change::Lost { .. }
-                            | Change::QuestionAsked { .. }
-                    ))
-                    .then_some(matches!(change, Change::Completed { .. }))
-                } else {
-                    None
-                };
                 let id = if kind == "coordination.member.owner.changed.1" {
                     c::OwnerChangedData::decode(&event.data)?.session_id
                 } else {
                     object.field("sessionID")?
                 };
-                let advance = if let Some(advance) = board_only {
-                    advance
+                let advance = if kind == "session.task.updated.1" {
+                    let change: Change = object.field("change")?;
+                    if matches!(
+                        change,
+                        Change::Cancelled
+                            | Change::Failed { .. }
+                            | Change::Lost { .. }
+                            | Change::QuestionAsked { .. }
+                    ) {
+                        self.under_ownership(&id, Box::pin(self.handle_durable(event, &id)))
+                            .await?;
+                    }
+                    matches!(
+                        change,
+                        Change::Cancelled
+                            | Change::Failed { .. }
+                            | Change::Lost { .. }
+                            | Change::Completed { .. }
+                            | Change::Supervising
+                            | Change::QuestionAnswered { .. }
+                            | Change::QuestionTimedOut { .. }
+                            | Change::QuestionAsked { .. }
+                    )
                 } else {
                     self.under_ownership(&id, Box::pin(self.handle_durable(event, &id)))
                         .await?;
@@ -2079,7 +2109,6 @@ impl Runtime {
                 return Ok(());
             }
             Some("coordination.member.owner.changed.1") => {
-                self.complete_unowned_supervisors().await?;
                 let change = c::OwnerChangedData::decode(&event.data)?;
                 let Some(scope) = self.0.coordination.member_of(id)? else {
                     return Ok(());
@@ -2087,6 +2116,8 @@ impl Runtime {
                 if scope.group_id != change.group_id {
                     return Ok(());
                 }
+                self.complete_project_supervisors(&scope.master_session_id)
+                    .await?;
                 let receiver = self.receiver_of(&scope, id, true).await?;
                 if receiver != change.owner_session_id {
                     return Ok(());

@@ -97,6 +97,8 @@ Claude account discovery requires the selected managed profile's `user:mcp_serve
 
 ### Native Dots access
 
+When global Dots access is off, the conversation worker waits for an access change. Enabling access wakes it to resolve the current profile and credentials.
+
 Trusted global `dots.enabled` and an explicit OpenAI OAuth `dots.profile` gate a private `NativeDots.Host`. Connections pin the exact credential, profile, account, and account generation. Server constructs the Host in global services and injects it as the fifth server-process callback argument. CLI consumes its Channels directly; native task admission and settlement have no HTTP fallback.
 
 YCoding separates three Dots surfaces that share no model catalog, Session identity, or execution authority:
@@ -400,7 +402,7 @@ Ownership is durable and independent of activity. Member idling, failure, interr
 
 Project startup recovery checks the exact ID of each durably admitted input. The input must still be pending and must not have been promoted or consumed. An execution-start event names the Session, not the input. A crash after execution start can still leave the input eligible if the run stopped before promoting input or starting a Step. Recovery skips paused Projects, archived or suspended members, pending decisions, uncertain prior work, and inboxes that also contain work from outside the current Project. An authorized Project caller can also reconcile an eligible admission with the native `project` tool by sending the original `messageID` and text. Neither path admits a second input or replays processed work. Rebuilding notification state after a feed overflow does not schedule pending inputs.
 
-With `taskTitle` or `dependsOnTaskIDs`, `project send` records a durable assignment and returns its ID without waiting for execution. The runtime dispatches it through normal Project admission once its dependencies succeed and the target can take work. `coordination.board` reads the current hierarchy, assignment states and results, owner handoffs, and pending decisions. The Master Session stream carries `coordination.updated` with the Project ID, revision, and server-resolved Master `sessionID`. A task update can invalidate the Board without changing the Project revision.
+With `taskTitle` or `dependsOnTaskIDs`, `project send` records a durable assignment and returns its ID without waiting for execution. The runtime dispatches it through normal Project admission once its dependencies succeed and the target can take work. `coordination.board` reads the current hierarchy, assignment states and results, owner handoffs, and pending decisions. The Master Session stream carries `coordination.updated` with the Project ID, revision, and server-resolved Master `sessionID`. A task update can invalidate the Board without changing the Project revision. When a child task finishes, fails, or acknowledges cancellation, the runtime rechecks queued assignments against their dependencies and available project slots.
 
 The local backend owns membership and optimistic revisions. A user message in the Master chat activates the Project. Interrupting the Master, including while idle, pauses it with `pausedReason` `interrupted`, and the pause persists across backend restarts; every other Project is active after a restart. An inactive Project refuses new sends until the next user message; answers, declines, escalations, and interrupts remain available.
 
