@@ -830,19 +830,14 @@ impl Desktop {
                 let children = activity
                     .children
                     .iter()
-                    .filter(|child| !running || child.status == "running")
+                    .filter(|child| {
+                        !running || crate::companion::activity_group(&child.status) == "Active"
+                    })
                     .collect::<Vec<_>>();
                 body = body.child(format!(
                     "Subagents · {} active · {} reported",
                     activity.active_total, activity.total
                 ));
-                if children.is_empty() {
-                    body = body.child(if running {
-                        "No running subagents in the loaded results."
-                    } else {
-                        "No subagents in the loaded results."
-                    });
-                }
                 let groups: &[&str] = if running {
                     &["Active"]
                 } else {
@@ -850,15 +845,26 @@ impl Desktop {
                 };
                 if let Some(owner) = data.map(|data| &data.owner) {
                     for &group in groups {
-                        let mut members = children
+                        let members = children
                             .iter()
                             .copied()
                             .filter(|child| {
                                 crate::companion::activity_group(&child.status) == group
                             })
-                            .peekable();
-                        if !running && members.peek().is_some() {
-                            body = body.child(title(group));
+                            .collect::<Vec<_>>();
+                        if group == "Other reported states" && members.is_empty() {
+                            continue;
+                        }
+                        if !running {
+                            body =
+                                body.child(title(&format!("{group} · {} loaded", members.len())));
+                        }
+                        if members.is_empty() {
+                            body = body.child(if group == "Active" {
+                                "No active subagents in the loaded results."
+                            } else {
+                                "No finished subagents in the loaded results."
+                            });
                         }
                         for child in members {
                             let label = format!(
