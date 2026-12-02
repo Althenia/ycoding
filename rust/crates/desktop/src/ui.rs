@@ -352,6 +352,20 @@ pub struct DesktopUpdate {
     pub desktop_artifacts_listed: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl DesktopUpdate {
+    pub(crate) fn install_blocker(&self) -> Option<&'static str> {
+        if !self.available {
+            return None;
+        }
+        Some(if self.desktop_artifacts_listed {
+            "This build checks for updates. Install the new version from the release page."
+        } else {
+            "This release does not list both the Desktop archive and its checksum manifest."
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DesktopUpdates {
     pub latest: Option<DesktopUpdate>,
@@ -391,6 +405,26 @@ mod desktop_update_tests {
             notes: "Synthetic release notes".into(),
             desktop_artifacts_listed: true,
         };
+        assert_eq!(
+            result.install_blocker(),
+            Some("This build checks for updates. Install the new version from the release page.")
+        );
+        assert_eq!(
+            DesktopUpdate {
+                desktop_artifacts_listed: false,
+                ..result.clone()
+            }
+            .install_blocker(),
+            Some("This release does not list both the Desktop archive and its checksum manifest.")
+        );
+        assert_eq!(
+            DesktopUpdate {
+                available: false,
+                ..result.clone()
+            }
+            .install_blocker(),
+            None
+        );
         let mut updates = DesktopUpdates::default();
         assert!(updates.start());
         updates.finish(Ok(result.clone()));
