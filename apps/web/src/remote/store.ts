@@ -366,7 +366,7 @@ export type RemoteStore = {
   readonly readAllNotifications: () => Promise<void>
   readonly loadMoreNotifications: () => Promise<void>
   readonly reloadNotifications: () => Promise<void>
-  readonly interrupt: () => Promise<void>
+  readonly interrupt: (expectedSessionID?: string) => Promise<void>
   readonly settlePendingInput: (kind: "remove" | "steer", messageID: string) => Promise<string | undefined>
   readonly deleteMessage: (messageID: string) => Promise<string | undefined>
   readonly dismissPrediction: (sessionID: string, scope: string, source: string) => void
@@ -4118,12 +4118,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       return describeOutcome(outcome, "Delete message")
     },
-    interrupt: async () => {
+    interrupt: async (expectedSessionID) => {
       const sessionID = container.state.activeSessionID
-      if (sessionID === undefined) return
+      if (sessionID === undefined || (expectedSessionID !== undefined && expectedSessionID !== sessionID) ||
+        container.state.transport.kind !== "open" || container.state.connection.kind === "offline") return
+      if (container.state.mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === sessionID && entry.state === "sending")) return
       await request(
         {
-          id: `interrupt_${now()}`,
+          id: `interrupt_${createMessageID()}`,
           kind: "interrupt",
           label: "Interrupt",
           state: "sending",
