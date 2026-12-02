@@ -17,8 +17,32 @@ pub(crate) enum State {
 pub(crate) enum Result {
     Ready { models: Vec<Model> },
     Missing,
-    Unavailable,
+    Unavailable(Failure),
     RuntimeUnavailable,
+}
+
+pub(crate) enum Failure {
+    HomeDirectory,
+    Timeout,
+    OutputLimit,
+    InvalidListing,
+    ProcessError,
+    CliFailure,
+    Unknown,
+}
+
+impl Failure {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::HomeDirectory => "The terminal home directory is unavailable.",
+            Self::Timeout => "The local CLI timed out while listing models.",
+            Self::OutputLimit => "The local CLI returned too much output.",
+            Self::InvalidListing => "The local CLI returned an unrecognized model list.",
+            Self::ProcessError => "YCoding could not start or read the local CLI.",
+            Self::CliFailure => "agy models exited unsuccessfully or reported diagnostics.",
+            Self::Unknown => "The local CLI did not return a usable model list.",
+        }
+    }
 }
 
 pub(crate) struct Model {
@@ -31,9 +55,7 @@ impl State {
         let message = match self {
             Self::Loading(_) => "Loading local models…",
             Self::Settled(Result::Missing) => "agy was not found on an absolute PATH entry.",
-            Self::Settled(Result::Unavailable) => {
-                "The local CLI did not return a usable model list."
-            }
+            Self::Settled(Result::Unavailable(reason)) => reason.message(),
             Self::Settled(Result::RuntimeUnavailable) => {
                 "The bundled runtime could not check the local CLI."
             }
@@ -108,7 +130,7 @@ async fn read_bundled() -> Option<Result> {
     decode(serde_json::from_slice(&bytes).ok()?)
 }
 
-fn decode(value: Value) -> Option<Result> {
+pub(crate) fn decode(value: Value) -> Option<Result> {
     match value["status"].as_str()? {
         "ready" => {
             let models = value["models"].as_array()?;
@@ -127,7 +149,15 @@ fn decode(value: Value) -> Option<Result> {
             Some(Result::Ready { models })
         }
         "missing" => Some(Result::Missing),
-        "unavailable" => Some(Result::Unavailable),
+        "unavailable" => Some(Result::Unavailable(match value["reason"].as_str() {
+            Some("home_directory") => Failure::HomeDirectory,
+            Some("timeout") => Failure::Timeout,
+            Some("output_limit") => Failure::OutputLimit,
+            Some("invalid_listing") => Failure::InvalidListing,
+            Some("process_error") => Failure::ProcessError,
+            Some("cli_failure") => Failure::CliFailure,
+            _ => Failure::Unknown,
+        })),
         _ => None,
     }
 }
