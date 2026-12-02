@@ -8,13 +8,17 @@ on:
         description: Run the existing macOS acceptance job independently
         type: boolean
         default: false
+      legacy_upgrade_only:
+        description: Run packaged legacy startup checks on the startup fix branch
+        type: boolean
+        default: false
       desktop_visual_capture:
         description: Capture synthetic Desktop reference scenes on macOS
         type: boolean
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.macos_only && '-macos-only' || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.legacy_upgrade_only && '-legacy-upgrade' || inputs.macos_only && '-macos-only' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -26,6 +30,7 @@ env:
 
 jobs:
   build-inputs:
+    if: ${{ !inputs.legacy_upgrade_only }}
     name: select Desktop, Web and native build inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -108,7 +113,7 @@ jobs:
   source:
     name: source verification (linux)
     needs: build-inputs
-    if: ${{ !cancelled() && !inputs.macos_only }}
+    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -177,7 +182,7 @@ jobs:
   desktop:
     name: desktop frontend verification
     needs: build-inputs
-    if: ${{ !cancelled() && !inputs.macos_only }}
+    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -206,7 +211,7 @@ jobs:
   build:
     name: native and Node builds (${{ matrix.settings.name }})
     needs: build-inputs
-    if: ${{ !cancelled() && !inputs.macos_only }}
+    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -285,7 +290,7 @@ jobs:
   native-windows:
     name: native runtime build (windows)
     needs: build-inputs
-    if: ${{ !cancelled() && !inputs.macos_only }}
+    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -341,7 +346,7 @@ jobs:
   native-clients:
     name: native client verification (linux)
     needs: build-inputs
-    if: ${{ !cancelled() && !inputs.macos_only }}
+    if: ${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -407,7 +412,7 @@ jobs:
   native-desktop-macos:
     name: native Desktop verification (macos)
     needs: build-inputs
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.legacy_upgrade_only }}
     # The Apple Silicon release runner; AppKit code compiles only here.
     runs-on: macos-26
     timeout-minutes: 60
@@ -606,3 +611,37 @@ jobs:
         timeout-minutes: 5
         working-directory: packages/core
         run: bun test --timeout 30000 test/project-inventory.test.ts
+
+  legacy-packaged-upgrade:
+    name: Packaged legacy startup (${{ matrix.os }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.legacy_upgrade_only && github.ref == 'refs/heads/fix-legacy-startup' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-2025]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+      - uses: ./.github/actions/setup-rust
+      - name: Build the candidate runtime
+        run: cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime
+      - name: Exercise the installed store through the candidate runtime
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python script/legacy-startup-rehearsal.py
+          else
+            python3 script/legacy-startup-rehearsal.py
+          fi
