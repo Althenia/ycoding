@@ -514,8 +514,6 @@ pub(crate) struct Projects {
     pub confirm: Option<(crate::confirm::Confirm, Write)>,
     pub scheduled: bool,
     pub recovery: Option<crate::project_views::Recovery>,
-    pub events: Option<ycoding_client::Subscription>,
-    pub listening: bool,
     position: usize,
     selected: Option<String>,
     track: std::cell::Cell<(crate::project_views::View, Track)>,
@@ -1372,18 +1370,6 @@ pub(crate) async fn subscribe(client: &Client) -> Option<ycoding_client::Subscri
     .await
     .ok()?
     .ok()
-}
-
-pub(crate) async fn next(events: &mut Option<ycoding_client::Subscription>) -> Option<String> {
-    let event = match events.as_mut()?.next().await {
-        Ok(Some(value)) => wire::decode(value).ok(),
-        _ => None,
-    };
-    let Some(event) = event else {
-        *events = None;
-        return None;
-    };
-    wire::field(&event, "type").map(str::to_owned)
 }
 
 pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {

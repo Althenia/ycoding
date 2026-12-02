@@ -173,7 +173,10 @@ type FakeSocket = {
  * delivered by hand, in any order. A real socket cannot be asked to publish a frame
  * after the connection that replaced it is already live.
  */
-async function fakeConnectionHarness(options: { readonly latencyUploadIntervalMs?: number } = {}) {
+async function fakeConnectionHarness(options: {
+  readonly latencyUploadIntervalMs?: number
+  readonly snapshot?: (sessionID: string) => Promise<unknown>
+} = {}) {
   const relay = await startRelayDouble({ advertisedSessions: ["ses_a", "ses_b"] })
   const sockets: FakeSocket[] = []
   const timers: (() => void)[] = []
@@ -219,6 +222,7 @@ async function fakeConnectionHarness(options: { readonly latencyUploadIntervalMs
           if (operation === "event.subscribe") return { status: "ok", value: { subscription_id: `sub_${input?.sessionID}` } }
           if (operation === "event.unsubscribe") socket.unsubscribes.push(String(input?.sessionID))
           if (operation === "session.snapshot") {
+            if (options.snapshot) return { status: "ok", value: await options.snapshot(String(input?.sessionID)) }
             return {
               status: "ok",
               value: { data: {
@@ -2010,6 +2014,91 @@ describe("remote store integration", () => {
     } finally {
       await test.stop()
     }
+  })
+
+  test("a late subscription for the same Session releases only its own wire ID", async () => {
+    const first = Promise.withResolvers<void>()
+    let admissions = 0
+    const test = await harness({ handler: async (request) => {
+      if (request.operation === "event.subscribe" && ++admissions === 1) await first.promise
+      return "default" as const
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      const older = test.store.selectSession("ses_a")
+      await waitFor(() => admissions === 1)
+      await test.store.selectSession("ses_a")
+      first.resolve()
+      await older
+      const admissionsSeen = test.relay.requests.filter((request) => request.operation === "event.subscribe")
+      expect(admissionsSeen).toHaveLength(2)
+      const releases = () => test.relay.requests.filter((request) => request.operation === "event.unsubscribe")
+      await waitFor(() => releases().length > 0)
+      expect(releases().map((r) => r.input?.subscription_id)).toEqual([`sub-${admissionsSeen[0]!.id}`])
+      await test.store.selectSession("ses_b")
+      await waitFor(() => releases().length === 2)
+      expect(releases()[1]?.input?.subscription_id).toBe(`sub-${admissionsSeen[1]!.id}`)
+      expect(test.store.state().activeSessionID).toBe("ses_b")
+    } finally { first.resolve(); await test.stop() }
+  })
+
+  test("an overflowing snapshot replay window preserves the live view and rereads canonical history", async () => {
+    const stalled = Promise.withResolvers<void>()
+    let reads = 0
+    const test = await fakeConnectionHarness({ snapshot: async (id) => {
+      const initial = ++reads === 1
+      if (initial) await stalled.promise
+      return { data: { sourceEpoch: "epoch_1", session: { id, title: initial ? "obsolete" : "recovered" },
+        messages: [{ id: "msg_prior", type: "user", text: "retained", time: { created: 1 } },
+          { id: "msg_stream", type: "assistant", time: { created: 2 }, content: Array.from({ length: 130 }, () => ({ type: "text", text: "" })) }],
+        watermark: { type: "log.synced", aggregateID: id, seq: 0 } } }
+    } })
+    const titles: (string | undefined)[] = []
+    const off = test.store.subscribe(() => titles.push(test.store.state().view?.title))
+    try {
+      await test.store.load()
+      const selecting = test.store.selectSession("ses_a")
+      await waitFor(() => reads === 1)
+      for (let part = 0; part < 130; part++) test.sockets[0]!.event("ses_a", {
+        type: "session.text.delta", data: { assistantMessageID: "msg_stream", ordinal: part, delta: "a" },
+      })
+      await test.flush()
+      const live = test.store.state().view?.messages.at(-1)
+      expect(live?.kind === "assistant" && live.parts.length).toBe(130)
+      stalled.resolve()
+      await selecting
+      await waitFor(() => test.store.state().view?.title === "recovered")
+      expect(titles).not.toContain("obsolete")
+      expect(test.store.state().view?.messages[0]?.id).toBe("msg_prior")
+      const recovered = test.store.state().view?.messages.at(-1)
+      expect(recovered?.kind === "assistant" && recovered.parts.map((part) => part.kind === "text" && part.text)).toEqual(Array(130).fill("a"))
+      expect(reads).toBe(2)
+    } finally { stalled.resolve(); off(); await test.stop() }
+  })
+
+  test("a suspended render timer drains bounded batches in order across parts and Sessions", async () => {
+    const test = await fakeConnectionHarness()
+    try {
+      await test.store.load()
+      await test.store.selectSession("ses_a")
+      const socket = test.sockets[0]!
+      const emit = (session: string, ordinal: number, delta: string, type = "session.text.delta") =>
+        socket.event(session, { type, data: { assistantMessageID: "msg_live", ordinal, delta } })
+      for (let i = 0; i < 100; i++) {
+        emit("ses_b", 1, "foreign")
+        emit("ses_a", 0, "a")
+        emit("ses_a", 0, "b")
+        emit("ses_a", 1, String(i) + ",", "session.reasoning.delta")
+      }
+      expect(test.store.state().view?.messages.some((message) => message.id === "msg_live")).toBe(true)
+      await test.flush()
+      const last = test.store.state().view?.messages.at(-1)
+      expect(last?.kind === "assistant" && last.parts).toMatchObject([
+        { kind: "text", text: "ab".repeat(100) },
+        { kind: "reasoning", text: Array.from({ length: 100 }, (_, i) => i + ",").join("") },
+      ])
+    } finally { await test.stop() }
   })
 
   test("a superseded selection releases its own stream and keeps the winner's", async () => {

@@ -416,6 +416,7 @@ type HydrationWindow = {
   readonly sessionID: string
   readonly events: unknown[]
   readonly streamed: ReadonlyMap<string, string>
+  overflow?: boolean
 }
 
 const publicDurableVersions = new Map<string, number>(Object.entries(durableVersions))
@@ -443,6 +444,19 @@ function sessionLogPosition(event: unknown, sessionID: string): number | null | 
 /** Live fragments carry no durable envelope; durable boundaries always do. */
 function isEphemeralEvent(payload: unknown): boolean {
   return typeof payload === "object" && payload !== null && !("durable" in payload)
+}
+
+// Only consecutive ephemeral fragments for the same part are interchangeable.
+function textDelta(event: unknown) {
+  if (typeof event !== "object" || event === null || "durable" in event ||
+    !("type" in event) || (event.type !== "session.text.delta" && event.type !== "session.reasoning.delta") ||
+    !("data" in event) || typeof event.data !== "object" || event.data === null) return
+  const data = event.data
+  if (!("assistantMessageID" in data) || typeof data.assistantMessageID !== "string" ||
+    !("ordinal" in data) || !Number.isSafeInteger(data.ordinal) ||
+    !("delta" in data) || typeof data.delta !== "string") return
+  return { type: event.type, epoch: Reflect.get(event, "sourceEpoch"), id: data.assistantMessageID,
+    ordinal: data.ordinal, delta: data.delta, event, data }
 }
 
 const offlineProbeMs = 2_000
@@ -602,7 +616,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let compactionAttemptedToken: number | undefined
   const requestReads = new Set<{ readonly sessionID: string; readonly live: { readonly event: unknown; readonly at: number }[] }>()
   let cancelBatch: (() => void) | undefined
-  let queued: { readonly sessionID: string; readonly event: unknown }[] = []
+  let queued: { readonly sessionID: string; event: unknown }[] = []
   let lastStatusKind: RemoteTransportStatus["kind"] = "idle"
   let connectionOpened = false
   let offlineDeviceID: string | undefined
@@ -993,10 +1007,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    */
   const isGoalSetting = (mutation: PendingMutation) => mutation.kind === "goal" && mutation.operation === "session.autonomy.set" && typeof mutation.input.goal === "string"
   const ownedSubscriptions = new WeakMap<RemoteTransport, Map<string, string>>()
-  const registerSubscription = (owner: RemoteTransport, sessionID: string, outcome: RemoteRequestOutcome) => {
+  const subscriptionID = (outcome: RemoteRequestOutcome) => {
     if (outcome.status !== "ok") return
     const id = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "subscription_id") : undefined
     if (typeof id !== "string" || !id) throw new Error("Invalid subscription identity")
+    return id
+  }
+  const registerSubscription = (owner: RemoteTransport, sessionID: string, id: string) => {
     const subscriptions = ownedSubscriptions.get(owner) ?? new Map<string, string>()
     subscriptions.set(sessionID, id)
     ownedSubscriptions.set(owner, subscriptions)
@@ -1126,7 +1143,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         }
       }
       if (hydration !== undefined && hydration.sessionID === item.sessionID && (key !== undefined || type === "session.retry.scheduled")) {
-        hydration.events.push(item.event)
+        if (!hydration.overflow) {
+          if (hydration.events.length < RemoteLimits.maxEventBatch) hydration.events.push(item.event)
+          else {
+            hydration.events.length = 0
+            hydration.overflow = true
+          }
+        }
       }
     }
     let listed: Partial<RemoteStoreState> = {}
@@ -1186,8 +1209,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const queueEvent = (sessionID: string, event: unknown) => {
+    if (sessionID !== container.state.view?.id) return
+    const previous = queued.at(-1)
+    if (previous?.sessionID === sessionID) {
+      const next = textDelta(event)
+      const prior = next && textDelta(previous.event)
+      if (next && prior && prior.type === next.type && prior.id === next.id &&
+        prior.ordinal === next.ordinal && prior.epoch === next.epoch &&
+        prior.delta.length + next.delta.length <= 65_536) {
+        previous.event = { ...prior.event, data: { ...prior.data, delta: prior.delta + next.delta } }
+        return
+      }
+    }
     queued.push({ sessionID, event })
-    cancelBatch ??= schedule(flush, batchMs)
+    // Background tabs can suspend the timer. Drain in wire order at the frame limit.
+    if (queued.length >= RemoteLimits.maxEventBatch) {
+      cancelBatch?.()
+      flush()
+    } else {
+      cancelBatch ??= schedule(flush, batchMs)
+    }
   }
 
   const loadFamilyActivity = async (owner: RemoteTransport, rootID: string) => {
@@ -1753,6 +1794,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * transcript is never erased or rewound.
    */
   const applySnapshot = (owned: HydrationWindow, payload: unknown, base: SessionView | undefined): { readonly view: SessionView; readonly before?: string; readonly parentID?: string } | "invalid" | "stale" => {
+    if (owned.overflow || hydration !== owned) return "stale"
     const sessionID = owned.sessionID
     const snapshot = readSnapshot(payload)
     if (snapshot === undefined || snapshot.watermark === undefined) return "invalid"
@@ -2186,7 +2228,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (teamWatching && owner !== undefined && container.state.team !== undefined) void loadTeam(owner, token, container.state.team.rootID, undefined, true)
       return "applied"
     } finally {
-      if (hydration === owned) hydration = undefined
+      if (hydration === owned) {
+        hydration = undefined
+        if (owned.overflow) void resyncSelected()
+      }
     }
   }
 
@@ -2647,8 +2692,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const sessionReads = loadSessionReads(sessionID, token, undefined, confirmed)
     const pendingInputs = loadPendingInputs(active, sessionID, token, snapshotStage.promise)
     const subscribed = await subscribing
-    registerSubscription(active, sessionID, subscribed)
-    if (subscribed.status !== "ok") {
+    const id = subscriptionID(subscribed)
+    if (token !== selectionToken || !isCurrentConnection(active) || container.state.activeSessionID !== sessionID) {
+      snapshotStage.resolve(false)
+      if (id) void active.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
+      return
+    }
+    if (!id) {
       snapshotStage.resolve(false)
       // The selection left the previous session behind, so its stream ends even when
       // this one is not available.
@@ -2663,12 +2713,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           : emptyTeam(rootID, "error") } : {}) })
       return
     }
-    if (token !== selectionToken || container.state.activeSessionID !== sessionID) {
-      snapshotStage.resolve(false)
-      // A superseded selection registered a subscription this store no longer shows.
-      releaseSubscription(active, sessionID)
-      return
-    }
+    registerSubscription(active, sessionID, id)
     const previous = subscribedSessionID
     subscribedSessionID = sessionID
     interactionToken = token
@@ -2699,7 +2744,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return await continueWithoutHistory("The session snapshot was not readable, so the current history is kept.")
       }
       if (applied === "stale") {
-        return await continueWithoutHistory()
+        await continueWithoutHistory()
+        if (owned.overflow && token === selectionToken && isCurrentConnection(active)) void resyncSelected()
+        return
       }
       const view = applied.view
       selectionReadyToken = token
@@ -4623,17 +4670,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     const resubscribed = await owner.request("event.subscribe", { sessionID })
-    registerSubscription(owner, sessionID, resubscribed)
-    if (!isCurrentConnection(owner)) return
-    if (container.state.activeSessionID !== sessionID) {
+    const id = subscriptionID(resubscribed)
+    if (!isCurrentConnection(owner) || token !== selectionToken || container.state.activeSessionID !== sessionID) {
       // A superseded reload registered a subscription this store no longer shows, so
       // release exactly what this connection just registered.
-      if (resubscribed.status === "ok") releaseSubscription(owner, sessionID)
+      if (id) void owner.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
       return
     }
     // A new socket starts unsubscribed, so ownership follows this response and only
     // while the same selection still owns the view.
-    subscribedSessionID = resubscribed.status === "ok" ? sessionID : undefined
+    if (id) registerSubscription(owner, sessionID, id)
+    subscribedSessionID = id ? sessionID : undefined
     interactionToken = subscribedSessionID === sessionID ? token : undefined
     syncInteraction()
     compactionAttemptedToken = undefined

@@ -878,6 +878,18 @@ fn question_answer(request: &Value, draft: &str) -> io::Result<Value> {
     Ok(answers)
 }
 
+pub(crate) fn location_form_changed(event: &Value) -> bool {
+    let data = &event["data"];
+    match event["type"].as_str() {
+        Some("form.created") => data["form"]["sessionID"] == "global",
+        Some(
+            "form.assessed" | "form.replied" | "form.cancelled" | "form.timed_out"
+            | "form.deferred",
+        ) => data["sessionID"] == "global",
+        _ => false,
+    }
+}
+
 pub(crate) async fn read_location(
     client: &Client,
     location: &Location,
@@ -1088,6 +1100,33 @@ mod tests {
             cancel.request,
             json!({"params":{"sessionID":"ses_child","requestID":"grq_exact"}})
         );
+    }
+
+    #[test]
+    fn only_global_form_events_invalidate_location_forms() {
+        for kind in [
+            "form.created",
+            "form.assessed",
+            "form.replied",
+            "form.cancelled",
+            "form.timed_out",
+            "form.deferred",
+        ] {
+            for (session, expected) in [("global", true), ("ses_background", false)] {
+                let data = if kind == "form.created" {
+                    json!({"form":{"id":"frm_test","sessionID":session}})
+                } else {
+                    json!({"id":"frm_test","sessionID":session})
+                };
+                assert_eq!(
+                    super::location_form_changed(&json!({"type":kind,"data":data})),
+                    expected
+                );
+            }
+        }
+        assert!(!super::location_form_changed(
+            &json!({"type":"session.text.delta","data":{"sessionID":"global"}})
+        ));
     }
 
     #[test]

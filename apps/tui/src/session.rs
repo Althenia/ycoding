@@ -6272,14 +6272,19 @@ async fn connected(
     app.rail_swarm = None;
     let mut swarm_read = 0u64;
     let mut attention_settings = app.settings.attention().clone();
-    let mut project_reads = 1u64;
-    {
-        let client = client.clone();
-        jobs.spawn(
-            async move { Reply::AttentionProjects(1, crate::projects::load(&client).await) },
-        );
-    }
+    let mut project_reads = 0u64;
+    let mut project_read_active = false;
+    let mut project_read_due = false;
     loop {
+        if project_read_due && !project_read_active {
+            project_read_due = false;
+            project_read_active = true;
+            let client = client.clone();
+            let read = project_reads;
+            jobs.spawn(async move {
+                Reply::AttentionProjects(read, crate::projects::load(&client).await)
+            });
+        }
         if let Some(swarm) = &mut app.rail_swarm
             && swarm.dirty
             && swarm.read.is_none()
@@ -6605,13 +6610,6 @@ async fn connected(
                 write(&mut jobs, client, Mutation::Woken, call);
             }
         }
-        if let Modal::Projects(state) = &mut app.modal
-            && app.id.is_some()
-            && !state.listening
-        {
-            state.listening = true;
-            state.events = crate::projects::subscribe(client).await;
-        }
         tokio::select! {
             biased;
             Some(event)=editor_rx.recv()=>{
@@ -6628,27 +6626,24 @@ async fn connected(
                     app.update_editor_selection(Some(selection));
                 }
             }
-            (kind, event)=async {match &mut app.modal {
-                Modal::Projects(state)=>(crate::projects::next(&mut state.events).await,None),
-                Modal::Board(board)=>{let event=match &mut board.events {Some(events)=>events.next().await.ok().flatten().and_then(|event|wire::decode(event).ok()),None=>None};(None,Some(event))},
-                _=>std::future::pending().await
-            }}, if matches!(&app.modal,Modal::Projects(state) if state.events.is_some()) || matches!(&app.modal,Modal::Board(board) if board.events.is_some())=>{
-                if let (Modal::Board(board),Some(event))=(&mut app.modal,event) {
-                    if let Some(event)=event {board.event(&event);} else {board.events=None;board.error=Some("Swarm event stream disconnected".into());}
+            event=async {
+                match &mut app.modal {
+                    Modal::Board(board) => board.events.as_mut().unwrap().next().await.ok().flatten().and_then(|event| wire::decode(event).ok()),
+                    _ => unreachable!(),
                 }
-                if let (Modal::Projects(state),Some(kind))=(&mut app.modal,kind) && crate::projects::refreshes(&kind) && !state.scheduled {
-                    state.scheduled=true;
-                    let client=client.clone();
-                    jobs.spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        Reply::Projects(crate::projects::load(&client).await)
-                    });
+            }, if matches!(&app.modal,Modal::Board(board) if board.events.is_some())=>{
+                if let Modal::Board(board)=&mut app.modal {
+                    if let Some(event)=event {board.event(&event);} else {board.events=None;board.error=Some("Swarm event stream disconnected".into());}
                 }
             }
             event=stream.next()=>{
                 let event=match event {Ok(Some(value))=>wire::decode(value),_=>return Ok(Flow::Lost)};
                 let Ok(event)=event else {return Ok(Flow::Lost);};
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost);}
+                if decision::location_form_changed(&event) {
+                    app.forms_fresh = false;
+                    needs_forms = true;
+                }
                 app.prediction_event(&event);
                 if wire::field(&event, "type") == Some("coordination.subagent.request.blocked") {
                     if app.rail_blockers.remember(&event) && let Some(swarm) = &mut app.rail_swarm {
@@ -6682,10 +6677,8 @@ async fn connected(
                 }
                 notification_event(app, &event);
                 if wire::field(&event,"type").is_some_and(|kind|kind.starts_with("coordination.") || kind=="server.connected") {
-                    let client=client.clone();
                     project_reads=project_reads.wrapping_add(1);
-                    let read=project_reads;
-                    jobs.spawn(async move {Reply::AttentionProjects(read, crate::projects::load(&client).await)});
+                    project_read_due=true;
                 }
                 if app.id.is_none() { continue; }
                 if wire::field(&event["data"],"sessionID")==app.id.as_deref() {
@@ -6820,6 +6813,7 @@ async fn connected(
                         }
                     }
                     Reply::AttentionProjects(read,result)=>{
+                        project_read_active=false;
                         if read!=project_reads {continue;}
                         if let Ok(snapshot)=&result {
                             app.apply_inline_projects(snapshot);
@@ -6880,9 +6874,7 @@ async fn connected(
                                 && state.project_ref().is_some_and(|state| state.id==project)
                         }).and_then(|state| state.settle(&write,result));
                         project_reads=project_reads.wrapping_add(1);
-                        let read=project_reads;
-                        let client=client.clone();
-                        jobs.spawn(async move {Reply::AttentionProjects(read,crate::projects::load(&client).await)});
+                        project_read_due=true;
                         if let Some(id)=open {
                             app.composer.tab=None;
                             if app.id.as_ref()!=Some(&id) {return Ok(Flow::Switch(id));}
@@ -7176,7 +7168,7 @@ async fn connected(
                     }
                     if Instant::now()>=next_refresh {
                         next_refresh=Instant::now()+Duration::from_secs(10);
-                        needs_forms|=!reading_forms;
+                        needs_forms |= !app.forms_fresh && !reading_forms;
                         if app.transcript.running {changes_dirty=true;}
                         if !app.fresh && app.busy.is_none() {needs_sync|=!syncing;}
                         if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=!syncing;}

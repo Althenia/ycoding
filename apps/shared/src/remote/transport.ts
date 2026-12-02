@@ -150,6 +150,7 @@ export function clientFrameDelay(sentAt: number[], now: number): number {
 type Pending = {
   readonly operation: string
   readonly admissionRequestID?: string
+  superseded?: boolean
   readonly scope: Scope
   readonly resolve: (outcome: RemoteRequestOutcome) => void
   readonly timeout: number
@@ -160,6 +161,7 @@ type Pending = {
   sent: boolean
   transmit: () => void
 }
+type EventSubscription = { readonly id: string; readonly requestID: string; hydration: "active" | "idle" | "invalidated" }
 type Owner = {
   readonly socket: WebSocket
   readonly connection: Connection
@@ -167,7 +169,7 @@ type Owner = {
   readonly logs: Map<string, { readonly requestID: string; readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
   readonly snapshots: Map<string, string>
   readonly sessionEpochs: Map<string, string>
-  readonly subscriptions: Map<string, { readonly id: string; hydration: "active" | "idle" | "invalidated" }>
+  readonly subscriptions: Map<string, EventSubscription>
   readonly sentAt: number[]
   readonly assets: ReservationBudget
   carrier?: MoqCarrier
@@ -365,6 +367,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (decision.type === "resync") {
         if (decision.scope.target.case === "session") {
           const subscription = value.subscriptions.get(decision.scope.target.value)
+          if (decision.subscriptionID && subscription && decision.subscriptionID !== subscription.id &&
+            !value.logs.has(decision.subscriptionID)) continue
           if (subscription) subscription.hydration = "invalidated"
           handlers.onResync?.(decision.scope.target.value, decision.messageID)
         }
@@ -518,11 +522,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           )
           value.connection.beginHydration(fields.subscription_id)
           if (entry.scope.target.case === "session") {
-            value.subscriptions.set(entry.scope.target.value, { id: fields.subscription_id, hydration: "active" })
+            if (entry.superseded) {
+              value.snapshots.delete(decision.requestID)
+              entry.resolve({ status: "ok", value: result })
+              continue
+            }
+            const subscription: EventSubscription = { id: fields.subscription_id, requestID: decision.requestID, hydration: "active" }
+            value.subscriptions.set(entry.scope.target.value, subscription)
             const epoch = value.snapshots.get(decision.requestID)
             if (epoch !== undefined) {
               value.snapshots.delete(decision.requestID)
-              value.subscriptions.set(entry.scope.target.value, { id: fields.subscription_id, hydration: "idle" })
+              subscription.hydration = "idle"
               process(value, value.connection.completeHydration(fields.subscription_id, epoch, now()))
             }
           }
@@ -531,7 +541,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           const subscription = value.subscriptions.get(entry.scope.target.value)
           const projection = fields.data as { sourceEpoch?: string }
           if (projection.sourceEpoch) value.sessionEpochs.set(entry.scope.target.value, projection.sourceEpoch)
-          if (subscription && projection.sourceEpoch) {
+          if (subscription && subscription.requestID === entry.admissionRequestID && projection.sourceEpoch) {
             subscription.hydration = "idle"
             process(value, value.connection.completeHydration(subscription.id, projection.sourceEpoch, now()))
           } else if (
@@ -805,10 +815,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       operation === "session.snapshot" && prepared.scope.target.case === "session"
         ? [...value.pending].findLast(
             ([, pending]) =>
-              pending.operation === "event.subscribe" &&
+              !pending.superseded && pending.operation === "event.subscribe" &&
               pending.scope.target.case === "session" &&
               pending.scope.target.value === prepared.scope.target.value,
-          )?.[0]
+          )?.[0] ?? value.subscriptions.get(prepared.scope.target.value)?.requestID
         : undefined
     const admitted = value.connection.request(
       prepared.codec.operation.operationId,
@@ -883,11 +893,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             value.connection.state === "established"
           ) {
             const subscription = value.subscriptions.get(prepared.scope.target.value)
-            if (subscription?.hydration === "active" && value.sourceEpoch) {
+            if (subscription?.hydration === "active" && subscription.requestID === admissionRequestID && value.sourceEpoch) {
               subscription.hydration = "idle"
               process(value, value.connection.completeHydration(subscription.id, value.sourceEpoch, now()))
             } else if (
-              !subscription &&
               value.sourceEpoch &&
               admissionRequestID !== undefined &&
               value.pending.has(admissionRequestID)
@@ -916,12 +925,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             }, entry.timeout)
         },
       }
+      if (operation === "event.subscribe" && prepared.scope.target.case === "session") {
+        for (const pending of value.pending.values())
+          if (pending.operation === operation && pending.scope.target.case === "session" &&
+            pending.scope.target.value === prepared.scope.target.value) pending.superseded = true
+      }
       value.pending.set(id, entry)
       input.signal?.addEventListener("abort", abort, { once: true })
       process(value, admitted.decisions)
       if (operation === "session.snapshot" && prepared.scope.target.case === "session") {
         const subscription = value.subscriptions.get(prepared.scope.target.value)
-        if (subscription?.hydration === "invalidated") {
+        if (subscription?.hydration === "invalidated" && subscription.requestID === admissionRequestID) {
           value.connection.beginHydration(subscription.id)
           subscription.hydration = "active"
         }

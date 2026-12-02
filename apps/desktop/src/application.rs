@@ -256,6 +256,7 @@ struct ActiveTool {
 
 #[derive(Default, Clone, Copy)]
 struct Reads {
+    transcript: bool,
     rail: bool,
     chat: bool,
     page: bool,
@@ -265,6 +266,7 @@ struct Reads {
 
 impl Reads {
     const ALL: Self = Self {
+        transcript: true,
         rail: true,
         chat: true,
         page: true,
@@ -273,6 +275,7 @@ impl Reads {
     };
 
     fn union(&mut self, other: Self) {
+        self.transcript |= other.transcript;
         self.rail |= other.rail;
         self.chat |= other.chat;
         self.page |= other.page;
@@ -450,19 +453,23 @@ async fn run(
 ) {
     let (notice_tx, mut notices) = mpsc::unbounded_channel();
     let binding = workspace.clone();
-    let lifecycle = Arc::new(Lifecycle::new(backend, factory, move |notice| {
-        match &notice {
-            Notice::Ready { ready, client } => {
-                if binding.connect(ready.revision, client.clone()).is_err() {
-                    return;
+    let lifecycle = Arc::new(Lifecycle::buffered(
+        backend,
+        factory,
+        move |notice, permit| {
+            match &notice {
+                Notice::Ready { ready, client } => {
+                    if binding.connect(ready.revision, client.clone()).is_err() {
+                        return;
+                    }
                 }
+                Notice::State(_) => binding.disconnect(),
+                Notice::Event { revision, .. } if binding.revision() != Some(*revision) => return,
+                Notice::Event { .. } => {}
             }
-            Notice::State(_) => binding.disconnect(),
-            Notice::Event { revision, .. } if binding.revision() != Some(*revision) => return,
-            Notice::Event { .. } => {}
-        }
-        let _ = notice_tx.send(notice);
-    }));
+            let _ = notice_tx.send((notice, permit));
+        },
+    ));
     let mut jobs = JoinSet::new();
     let mut view = View::default();
     let mut pending_reads = Reads::default();
@@ -1282,7 +1289,7 @@ async fn run(
                 }
             }
             notice = notices.recv() => {
-                let Some(notice) = notice else { break; };
+                let Some((notice, _permit)) = notice else { break; };
                 match notice {
                     Notice::State(state) => {
                         if let Some(job) = view.editor_watch.take() { job.abort(); }
@@ -1736,7 +1743,8 @@ async fn run(
             continue;
         };
         if view.refresh.is_none()
-            && (pending_reads.rail
+            && (pending_reads.transcript
+                || pending_reads.rail
                 || pending_reads.chat
                 || pending_reads.page
                 || pending_reads.directories
@@ -2839,6 +2847,16 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     ) {
         return Reads::default();
     }
+    if matches!(
+        kind,
+        "session.text.delta" | "session.reasoning.delta" | "session.tool.input.delta"
+    ) && let Some(session) = session
+    {
+        return Reads {
+            transcript: Some(session) == selected,
+            ..Reads::default()
+        };
+    }
     let rail = kind.starts_with("session.") || kind.starts_with("session_");
     let task_changed = matches!(kind, "session.task.updated" | "session.task.updated.1")
         && !matches!(
@@ -2851,6 +2869,7 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
         && (selected == session || (rail && session.is_none()) || task_changed || family_guardrail);
     let directories = kind.starts_with("project.") || kind.starts_with("location.");
     Reads {
+        transcript: false,
         rail,
         chat,
         page: chat || directories,
@@ -2962,7 +2981,11 @@ async fn refresh_with_usage(
         });
     };
     let chat = async {
-        let Some(id) = request.selected.as_deref().filter(|_| request.reads.chat) else {
+        let Some(id) = request
+            .selected
+            .as_deref()
+            .filter(|_| request.reads.chat || request.reads.transcript)
+        else {
             return;
         };
         update(&snapshot, |state| {
@@ -2975,23 +2998,32 @@ async fn refresh_with_usage(
             if !matches!(state.chat.context_transcript, ui::Read::Ready(_)) {
                 state.chat.context_transcript = ui::Read::Loading;
             }
-            state.chat.requests = ui::Read::Loading;
-            state.chat.pending_inputs = ui::Read::Loading;
-            state.chat.files = ui::Read::Loading;
-            state.chat.revert = ui::Read::Loading;
+            if request.reads.chat {
+                state.chat.requests = ui::Read::Loading;
+                state.chat.pending_inputs = ui::Read::Loading;
+                state.chat.files = ui::Read::Loading;
+                state.chat.revert = ui::Read::Loading;
+            }
         });
-        let (session, transcript, pending, inputs, files, running) = tokio::join!(
+        let (session, transcript, details) = tokio::join!(
             async {
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.session_at(&lease, id).await
             },
             workspace.transcript(id),
-            workspace.pending(id),
-            workspace.pending_inputs(id),
-            workspace.file_changes(id),
             async {
-                let lease = workspace.lease(Some(request.revision), false)?;
-                workspace.running_at(&lease, id).await
+                if !request.reads.chat {
+                    return None;
+                }
+                Some(tokio::join!(
+                    workspace.pending(id),
+                    workspace.pending_inputs(id),
+                    workspace.file_changes(id),
+                    async {
+                        let lease = workspace.lease(Some(request.revision), false)?;
+                        workspace.running_at(&lease, id).await
+                    }
+                ))
             }
         );
         let mut changed_recent = None;
@@ -3008,28 +3040,33 @@ async fn refresh_with_usage(
                 .as_ref()
                 .ok()
                 .and_then(|record| record.item.model.clone());
-            if let Ok(session) = session {
-                state.chat.tool_session = Some(session_tools::Session::from(&session));
-                state.chat.revert = ui::Read::Ready(ui::AtRevision {
-                    revision: request.revision,
-                    value: session.item.revert.clone(),
-                });
-                let mut row = session_row(session.item);
-                row.status_known = running.is_ok();
-                row.running = running.unwrap_or(false);
-                row.waiting = pending.as_ref().is_ok_and(|pending| {
-                    !pending.value.data.permissions.is_empty()
-                        || !pending.value.data.forms.is_empty()
-                        || pending.value.data.questions.is_some()
-                        || pending.value.data.reviews.is_some()
-                        || pending.value.data.guardrails.is_some()
-                        || !pending.value.data.child_questions.is_empty()
-                });
-                state.chat.session = Some(row);
-            } else if let Err(error) = session {
-                state.chat.tool_session = None;
-                state.chat.revert = ui::Read::Failed(error.to_string());
-                state.notice = Some(error.to_string());
+            if let Some((pending, inputs, files, running)) = details {
+                if let Ok(session) = session {
+                    state.chat.tool_session = Some(session_tools::Session::from(&session));
+                    state.chat.revert = ui::Read::Ready(ui::AtRevision {
+                        revision: request.revision,
+                        value: session.item.revert.clone(),
+                    });
+                    let mut row = session_row(session.item);
+                    row.status_known = running.is_ok();
+                    row.running = running.unwrap_or(false);
+                    row.waiting = pending.as_ref().is_ok_and(|pending| {
+                        !pending.value.data.permissions.is_empty()
+                            || !pending.value.data.forms.is_empty()
+                            || pending.value.data.questions.is_some()
+                            || pending.value.data.reviews.is_some()
+                            || pending.value.data.guardrails.is_some()
+                            || !pending.value.data.child_questions.is_empty()
+                    });
+                    state.chat.session = Some(row);
+                } else if let Err(error) = session {
+                    state.chat.tool_session = None;
+                    state.chat.revert = ui::Read::Failed(error.to_string());
+                    state.notice = Some(error.to_string());
+                }
+                state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
+                state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
+                state.chat.files = to_read(files, |files| files.data);
             }
             let transcript = transcript.and_then(|mut transcript| {
                 if transcript.revision != request.revision || transcript.value.session_id != id {
@@ -3107,9 +3144,6 @@ async fn refresh_with_usage(
                 state.chat.context = ui::Read::Failed(error.clone());
                 state.chat.context_transcript = ui::Read::Failed(error.clone());
             }
-            state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
-            state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
-            state.chat.files = to_read(files, |files| files.data);
         });
         if let (Some(path), Some(recent)) = (recent_models_path, changed_recent) {
             let _ = preferences::save_recent_models(path, &recent);
@@ -5366,6 +5400,41 @@ fn tab_list(value: &Value, id: &str) -> Result<Value, WorkspaceError> {
 mod workspace_page_tests {
     use super::*;
     use crate::preferences::Mode;
+
+    #[tokio::test]
+    async fn background_text_fragments_do_not_refresh_visible_session_or_rail() {
+        let client = workspace_support::Script::new(|_| {
+            Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        for n in 0..32 {
+            let event = json!({"type":"session.text.delta","data":{"sessionID":format!("ses_other_{n}"),"assistantMessageID":"msg_stream","ordinal":0,"delta":"a"}});
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: invalidation(Some(&event), Some("ses_visible")),
+                    selected: Some("ses_visible".into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+        }
+        assert_eq!(client.calls().len(), 0);
+    }
 
     #[test]
     fn reconnect_retains_only_read_only_session_content() {
@@ -7911,11 +7980,12 @@ mod workspace_page_tests {
                 );
                 if step == 1 {
                     let payload = workspace_support::request_data(&request);
+                    let payload = ycoding_client::to_json(payload).unwrap();
+                    let actual: Value =
+                        serde_json::from_str(&ycoding_schema::stringify_json(&payload)).unwrap();
                     assert_eq!(
-                        payload,
-                        workspace_support::json_domain(
-                            json!({"params":{"sessionID":"ses_example"},"query":{"limit":100,"before":"cursor-1"}})
-                        )
+                        actual,
+                        json!({"params":{"sessionID":"ses_example"},"query":{"limit":100,"before":"cursor-1"}})
                     );
                 }
                 let messages = if step == 0 {

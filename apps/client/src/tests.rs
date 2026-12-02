@@ -927,3 +927,58 @@ async fn stale_source_batch_and_stale_connection_result_are_not_delivered() {
     );
     assert!(matches!(result, Err(Error::Unknown)));
 }
+
+#[tokio::test]
+async fn stalled_consumer_overflows_only_its_subscription() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let request =
+        value(r#"{"params":{"sessionID":"ses_fixture"},"query":{"after":4,"follow":true}}"#);
+    let (slow, ()) = tokio::join!(
+        client.subscribe(
+            "session.log",
+            Scope::Session(SESSION.into()),
+            request.clone()
+        ),
+        async {
+            let call = peer.request("session.log").await;
+            peer.accept(call, "session.log", session_scope(), "sub-slow")
+                .await;
+        }
+    );
+    let mut slow = slow.unwrap();
+    let (fast, ()) = tokio::join!(
+        client.subscribe("session.log", Scope::Session(SESSION.into()), request),
+        async {
+            let call = peer.request("session.log").await;
+            peer.accept(call, "session.log", session_scope(), "sub-fast")
+                .await;
+        }
+    );
+    let mut fast = fast.unwrap();
+    for seq in 5..=5 + limits::EVENT_BATCH_COUNT {
+        peer.log_item("sub-slow", SOURCE, seq, false);
+        peer.now += Budgets::default().interactive_coalesce_ms;
+        peer.flush().await;
+    }
+    let unsubscribe = peer.request("event.unsubscribe").await;
+    assert_eq!(
+        decode_strict::<v5::EventUnsubscribeRequest>(&unsubscribe.payload)
+            .unwrap()
+            .subscription_id,
+        "sub-slow"
+    );
+    assert!(matches!(slow.next().await, Err(Error::ResyncRequired(_))));
+    assert_eq!(slow.cursor(), Some(4));
+    peer.log_item("sub-fast", SOURCE, 42, false);
+    peer.now += Budgets::default().interactive_coalesce_ms;
+    peer.flush().await;
+    assert!(
+        timeout(GUARD, fast.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fast.cursor(), Some(42));
+}

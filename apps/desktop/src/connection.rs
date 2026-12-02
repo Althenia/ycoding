@@ -2,7 +2,7 @@ use std::future::{Future, pending};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::backend::{Backend, BackendError, OwnedProcess};
@@ -19,6 +19,7 @@ const FIRST_EVENT: Duration = Duration::from_secs(2);
 const NATIVE_RETIREMENT: Duration = Duration::from_secs(10);
 const RECONNECT_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 const RENDER_EVENT_BYTES: usize = 16_384;
+const RENDER_EVENT_SLOTS: usize = 64;
 
 pub type Revision = u64;
 
@@ -105,6 +106,14 @@ impl Lifecycle {
         factory: Arc<dyn ClientFactory>,
         publish: impl Fn(Notice) + Send + 'static,
     ) -> Self {
+        Self::buffered(backend, factory, move |notice, _permit| publish(notice))
+    }
+
+    pub(crate) fn buffered(
+        backend: Arc<dyn Backend>,
+        factory: Arc<dyn ClientFactory>,
+        publish: impl Fn(Notice, Option<OwnedSemaphorePermit>) + Send + 'static,
+    ) -> Self {
         Self::start(
             backend,
             factory,
@@ -117,7 +126,7 @@ impl Lifecycle {
         backend: Arc<dyn Backend>,
         factory: Arc<dyn ClientFactory>,
         password: impl Fn() -> Option<String> + Send + 'static,
-        publish: impl Fn(Notice) + Send + 'static,
+        publish: impl Fn(Notice, Option<OwnedSemaphorePermit>) + Send + 'static,
     ) -> Self {
         let (commands, receiver) = mpsc::channel(16);
         let worker = tokio::spawn(async move {
@@ -126,6 +135,7 @@ impl Lifecycle {
                 factory,
                 password,
                 publish,
+                event_slots: Arc::new(Semaphore::new(RENDER_EVENT_SLOTS)),
                 commands: receiver,
                 revision: 0,
             }
@@ -170,6 +180,7 @@ struct Owner<A, P> {
     factory: Arc<dyn ClientFactory>,
     password: A,
     publish: P,
+    event_slots: Arc<Semaphore>,
     commands: mpsc::Receiver<Command>,
     revision: Revision,
 }
@@ -289,7 +300,7 @@ where
 impl<A, P> Owner<A, P>
 where
     A: Fn() -> Option<String>,
-    P: Fn(Notice),
+    P: Fn(Notice, Option<OwnedSemaphorePermit>),
 {
     async fn run(mut self) -> Result<(), LifecycleError> {
         self.state(State::Idle);
@@ -456,24 +467,33 @@ where
         let Some(client) = attempt.client.as_ref().cloned() else {
             return LifecycleError::Worker.into();
         };
-        (self.publish)(Notice::Ready {
-            ready: Ready {
-                revision,
-                mode: selection.mode(),
-                version: health.version,
-                pid: health.pid,
+        (self.publish)(
+            Notice::Ready {
+                ready: Ready {
+                    revision,
+                    mode: selection.mode(),
+                    version: health.version,
+                    pid: health.pid,
+                },
+                client: client.clone(),
             },
-            client: client.clone(),
-        });
+            None,
+        );
         if let Some(reply) = reply.take() {
             let _ = reply.send(Ok(()));
         }
         loop {
-            let event = match during(
-                &mut self.commands,
-                &mut attempt.process,
-                client.next_event(attempt.lifetime.clone()),
-            )
+            let (event, permit) = match during(&mut self.commands, &mut attempt.process, async {
+                // Holding a renderer slot across delivery keeps a slow UI behind the
+                // native driver's bounded subscription. Lifecycle commands stay live.
+                let permit = self
+                    .event_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("event slots stay open");
+                (client.next_event(attempt.lifetime.clone()).await, permit)
+            })
             .await
             {
                 Ok(event) => event,
@@ -489,7 +509,7 @@ where
                 Ok(Some(ClientEvent::Resync | ClientEvent::Event(_))) => Event::Resync,
                 _ => return End::Interrupted,
             };
-            (self.publish)(Notice::Event { revision, event });
+            (self.publish)(Notice::Event { revision, event }, Some(permit));
         }
     }
 
@@ -669,7 +689,7 @@ where
     }
 
     fn state(&self, state: State) {
-        (self.publish)(Notice::State(state));
+        (self.publish)(Notice::State(state), None);
     }
 }
 
