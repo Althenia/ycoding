@@ -132,11 +132,15 @@ impl Roots {
             &self.cache,
             &self.state,
             &self.tmp,
-            &self.log,
             &self.bin,
             &self.repos,
         ] {
             fs::create_dir_all(path).map_err(|cause| io_error(path, cause))?;
+        }
+        match crate::observability::ensure_log_directory(&self.log) {
+            Ok(()) => {}
+            Err(cause) if cause.kind() == ErrorKind::InvalidData => {}
+            Err(cause) => return Err(io_error(&self.log, cause)),
         }
         for name in [
             "agents",
@@ -152,12 +156,6 @@ impl Roots {
         }
         seed(&self.config.join("ycoding.jsonc"), b"{}\n")?;
         self.seed_user_prompts()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.log, fs::Permissions::from_mode(0o700))
-                .map_err(|cause| io_error(&self.log, cause))?;
-        }
         Ok(())
     }
 

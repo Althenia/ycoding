@@ -132,6 +132,21 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
 
     let target = directory.0.join("data/ycoding/core.redb");
     fs::create_dir_all(target.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let existing_directories = {
+        use std::os::unix::fs::PermissionsExt;
+        let log = target.with_file_name("log");
+        fs::create_dir(&log).unwrap();
+        let paths = [
+            (config.clone(), 0o750),
+            (prompts.clone(), 0o750),
+            (log, 0o1700),
+        ];
+        for (path, mode) in &paths {
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        paths
+    };
     let catalog = native::catalog(native::DatabaseKind::Core);
     let store = Store::initialize(
         &target,
@@ -265,6 +280,59 @@ async fn legacy_startup_fills_missing_canonical_prompts_without_replacing_custom
         "{diagnostic}"
     );
     assert!(missing.is_dir());
+    #[cfg(unix)]
+    for (path, mode) in existing_directories {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_succeeds_without_logging_to_an_unsafe_legacy_directory() {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = Directory::new();
+    let log = directory.0.join("data/ycoding/log");
+    fs::create_dir_all(&log).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o755)).unwrap();
+    let existing = log.join("ycoding.log");
+    fs::write(&existing, b"existing log fixture\n").unwrap();
+    let config = directory.0.join("config/ycoding");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("ycoding.jsonc"), b"{}\n").unwrap();
+
+    let mut command = directory.command("test-v1", "latest");
+    command.env("YCODING_PRINT_LOGS", "1");
+    let mut runtime = Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+    let ready = ycoding_core::ycoding_schema::parse_json(&runtime.ready()).unwrap();
+    assert!(launcher::string(&ready, "url").starts_with("http://"));
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    let mut diagnostic = String::new();
+    runtime
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut diagnostic)
+        .unwrap();
+    assert!(
+        diagnostic.contains("diagnostic log directory")
+            && diagnostic.contains("inaccessible to group and other users"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("server startup"));
+    assert!(config.join("prompts/project.md").is_file());
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(fs::read(&existing).unwrap(), b"existing log fixture\n");
 }
 
 fn bun_source(source: &Path) -> Child {
