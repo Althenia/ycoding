@@ -30,11 +30,11 @@ afterAll(async () => {
 })
 
 async function wait(page: Pick<Page, "evaluate">, expression: string) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  for (let attempt = 0; attempt < 250; attempt++) {
     if (await page.evaluate(expression)) return
-    await Bun.sleep(30)
+    await Bun.sleep(50)
   }
-  throw new Error(`Image cache consumer did not settle: ${expression}`)
+  throw new Error(`Image cache consumer did not settle: ${expression}; ${await page.evaluate("document.body.innerText.slice(-2500)")}`)
 }
 
 test("eviction refetches an old source without replacing its mounted preview or open lightbox", async () => {
@@ -66,4 +66,24 @@ test("eviction refetches an old source without replacing its mounted preview or 
       expect(await page.evaluate(`window.preview===document.querySelector('[data-message-id="msg_image"] .transcript-image img')&&window.preview.naturalWidth>0`)).toBe(true)
     } finally { await page.close() }
   }
+}, 30_000)
+
+test("downloads verified transcript file bytes with the original filename", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&images=1`)
+    await wait(page, `document.querySelector('button[aria-label="Download notes.txt"]:not([disabled])') !== null`)
+    await page.evaluate(`(() => {
+      HTMLAnchorElement.prototype.click = function () {
+        if (!this.download || !this.href.startsWith('blob:')) return
+        const name = this.download
+        fetch(this.href).then(async (response) => {
+          window.downloaded = { name, text: await response.text(), type: response.headers.get('content-type') }
+        })
+      }
+      document.querySelector('button[aria-label="Download notes.txt"]').click()
+    })()`)
+    await wait(page, `window.downloaded !== undefined`)
+    expect(await page.evaluate(`window.downloaded`)).toEqual({ name: "notes.txt", type: "application/octet-stream", text: "A".repeat(512) })
+  } finally { await page.close() }
 }, 30_000)

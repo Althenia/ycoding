@@ -878,6 +878,8 @@ Use `src/ui/icon.tsx` for named currentColor SVG actions, with names for control
 
 ## Components
 
+Transcript file attachments use the existing file chip as a named download action. Keep the filename and size visible, and show read failures alongside the attachment. Download uses the active Session and device.
+
 | Surface | Owner and treatment |
 | --- | --- |
 | Landing, header, footer and recovery | `src/ui/site.tsx` and `src/styles/site.css`: type-led masthead, live installation plate, open navigation, owned controls and bounded 404 actions. |

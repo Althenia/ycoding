@@ -497,10 +497,11 @@ let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || l
   : []
 const pendingOperations: { readonly operation: string; readonly sessionID: string; readonly input?: Readonly<Record<string, unknown>> }[] = []
 const staleInputs = new Set<string>()
+const notesDigest = "32beecb58a128af8248504600bd203dcc676adf41045300485655e6b8780a01d"
 const imageDigests = ["a", "b", "c"].map((letter) => `${letter}${"0".repeat(63)}`)
 if (accountParams.get("images") === "1") messages = [...messages,
   { id: "msg_images", type: "user", text: "Compare [Image 1] with [Image 2] and keep the spacing from the second one.", files: imageDigests.slice(0, 2).map((digest, index) => ({ name: `layout-${index + 1}.png`, mime: "image/png", content: { type: "managed", digest, bytes: 2_048 } })), time: { created: ago(1), consumed: ago(1) } },
-  { id: "msg_image_only", type: "user", text: "[Image 1]", files: [{ name: "screenshot.png", mime: "image/png", content: { type: "managed", digest: imageDigests[2], bytes: 2_048 } }, { name: "notes.txt", mime: "text/plain", content: { type: "managed", digest: "d".repeat(64), bytes: 512 } }], time: { created: ago(1), consumed: ago(1) } },
+  { id: "msg_image_only", type: "user", text: "[Image 1]", files: [{ name: "screenshot.png", mime: "image/png", content: { type: "managed", digest: imageDigests[2], bytes: 2_048 } }, { name: "notes.txt", mime: "text/plain", content: { type: "managed", digest: notesDigest, bytes: 512 } }], time: { created: ago(1), consumed: ago(1) } },
 ]
 
 const ledgerTool = (index: number, name: string, input: Record<string, unknown>) => ({
@@ -1087,6 +1088,7 @@ function createFixtureStore(): Fixture {
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (operation === "session.attachment.read") {
       const digest = input?.digest
+      if (digest === notesDigest) return { status: "ok", value: { data: new Uint8Array(512).fill(65), mime: "text/plain", release: () => {} } }
       if (typeof digest !== "string" || !imageDigests.includes(digest)) return { status: "failed", error: { code: "not_found", message: "Attachment not found" } }
       return fixtureImage(digest).then((data) => ({ status: "ok", value: { data, mime: "image/png", release: () => {} } }))
     }
