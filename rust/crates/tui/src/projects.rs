@@ -1,0 +1,2371 @@
+use crate::{
+    dialog::style,
+    terminal::{Frame, Line},
+    wire,
+};
+use crossterm::style::{Color, ContentStyle};
+use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use ycoding_client::{Client, Scope};
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+pub(crate) const BACKGROUND: Color = rgb(21, 24, 29);
+pub(crate) const TEXT: Color = rgb(242, 244, 247);
+pub(crate) const PLAIN: Color = rgb(255, 255, 255);
+pub(crate) const QUIET: Color = rgb(152, 162, 179);
+pub(crate) const INFO: Color = rgb(121, 184, 255);
+pub(crate) const BORDER: Color = rgb(59, 66, 77);
+pub(crate) const FOCUSED: Color = rgb(121, 184, 255);
+pub(crate) const FOCUSED_TEXT: Color = rgb(15, 17, 21);
+pub(crate) const SUCCESS: Color = rgb(103, 215, 164);
+pub(crate) const WARNING: Color = rgb(240, 190, 98);
+pub(crate) const ERROR: Color = rgb(239, 125, 132);
+const MINT: Color = rgb(103, 215, 164);
+pub(crate) const TRACK: Color = rgb(37, 37, 39);
+pub(crate) const THUMB: Color = rgb(154, 158, 163);
+pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+pub(crate) struct Canvas {
+    rows: Vec<Vec<(ContentStyle, String)>>,
+    width: usize,
+}
+
+impl Canvas {
+    pub fn new(size: (usize, usize)) -> Self {
+        Self::filled(size, BACKGROUND)
+    }
+
+    pub fn filled((width, height): (usize, usize), bg: Color) -> Self {
+        Self {
+            rows: vec![vec![(style(TEXT, bg, false), " ".into()); width]; height],
+            width,
+        }
+    }
+
+    pub fn text(
+        &mut self,
+        x: usize,
+        y: usize,
+        limit: usize,
+        text: &str,
+        fg: Color,
+        bold: bool,
+    ) -> usize {
+        let limit = limit.min(self.width);
+        let Some(row) = self.rows.get_mut(y) else {
+            return x;
+        };
+        let mut at = x;
+        for part in text.graphemes(true) {
+            let cells = part.width();
+            if cells == 0 {
+                continue;
+            }
+            if at + cells > limit {
+                break;
+            }
+            let bg = row[at].0.background_color.unwrap_or(BACKGROUND);
+            row[at] = (style(fg, bg, bold), part.to_owned());
+            for offset in 1..cells {
+                row[at + offset] = (style(fg, bg, bold), String::new());
+            }
+            at += cells;
+        }
+        at
+    }
+
+    pub fn band(&mut self, x: usize, y: usize, width: usize, bg: Color) {
+        let limit = (x + width).min(self.width);
+        if let Some(row) = self.rows.get_mut(y) {
+            for cell in row.iter_mut().take(limit).skip(x) {
+                cell.0.background_color = Some(bg);
+            }
+        }
+    }
+
+    pub fn border(
+        &mut self,
+        area: (usize, usize, usize, usize),
+        color: Color,
+        title: (&str, Color),
+    ) {
+        let (x, y, w, h) = area;
+        if w < 2 || h < 2 {
+            return;
+        }
+        let end = x + w;
+        let horizontal = "─".repeat(w - 2);
+        self.text(x, y, end, &format!("┌{horizontal}┐"), color, false);
+        self.text(x, y + h - 1, end, &format!("└{horizontal}┘"), color, false);
+        for row in y + 1..y + h - 1 {
+            self.text(x, row, end, "│", color, false);
+            self.text(end - 1, row, end, "│", color, false);
+        }
+        if !title.0.is_empty() && title.0.width() + 4 <= w {
+            self.text(x + 2, y, end - 1, title.0, title.1, false);
+        }
+    }
+
+    pub fn frame(self, cursor: Option<(u16, u16)>) -> Frame {
+        let width = self.width;
+        let lines = self
+            .rows
+            .into_iter()
+            .map(|row| {
+                let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+                for (style, text) in row.into_iter().filter(|(_, text)| !text.is_empty()) {
+                    match spans.last_mut() {
+                        Some((last, joined)) if *last == style => joined.push_str(&text),
+                        _ => spans.push((style, text)),
+                    }
+                }
+                let mut line = Line::new(
+                    spans
+                        .iter()
+                        .map(|(_, text)| text.as_str())
+                        .collect::<String>(),
+                    crate::terminal::Ink::Normal,
+                );
+                line.spans = spans;
+                line
+            })
+            .collect();
+        Frame {
+            width,
+            lines,
+            cursor,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Track {
+    size: usize,
+    viewport: usize,
+    thumb: f64,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            viewport: 0,
+            thumb: 1.0,
+        }
+    }
+}
+
+impl Track {
+    pub fn update(mut self, size: usize, viewport: usize) -> Self {
+        if viewport != self.viewport {
+            let range = self.size.saturating_sub(self.viewport) as f64;
+            self.thumb = (viewport.max(1) as f64).min(range).max(0.01);
+            self.viewport = viewport;
+        }
+        self.size = size;
+        self
+    }
+
+    pub fn visible(&self) -> bool {
+        self.size > self.viewport
+    }
+
+    pub fn draw(&self, canvas: &mut Canvas, x: usize, top: usize, (thumb, track): (Color, Color)) {
+        if !self.visible() {
+            return;
+        }
+        let rail = self.viewport * 2;
+        let ratio =
+            self.thumb.max(1.0) / ((self.size - self.viewport) as f64 + self.thumb.max(1.0));
+        let length = ((rail as f64 * ratio).floor() as usize).clamp(1, rail);
+        for row in 0..self.viewport {
+            canvas.band(x, top + row, 1, track);
+            let glyph = match length.saturating_sub(row * 2) {
+                0 => continue,
+                1 => "▀",
+                _ => "█",
+            };
+            canvas.text(x, top + row, x + 1, glyph, thumb, false);
+        }
+    }
+}
+
+pub(crate) fn truncate(text: &str, width: usize) -> String {
+    crate::terminal::trim_cells(text, width)
+}
+
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for part in text.graphemes(true) {
+        current.push_str(part);
+        if part == " " || part == "-" || part == "/" {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    let mut line = String::new();
+    for word in words {
+        if line.width() + word.trim_end().width() <= width {
+            line.push_str(&word);
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(line.trim_end().to_owned());
+        }
+        let mut rest = word;
+        while rest.trim_end().width() > width {
+            let mut head = String::new();
+            let mut used = 0;
+            for part in rest.graphemes(true) {
+                if used + part.width() > width {
+                    break;
+                }
+                used += part.width();
+                head.push_str(part);
+            }
+            rest = rest[head.len()..].to_owned();
+            lines.push(head);
+        }
+        line = rest;
+    }
+    if !line.trim_end().is_empty() || lines.is_empty() {
+        lines.push(line.trim_end().to_owned());
+    }
+    lines
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Idle,
+    Running,
+    Waiting,
+    Failed,
+}
+
+impl State {
+    fn parse(value: &Value) -> Self {
+        match value.as_str() {
+            Some("running") => Self::Running,
+            Some("waiting") => Self::Waiting,
+            Some("failed") => Self::Failed,
+            _ => Self::Idle,
+        }
+    }
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Failed => "failed",
+        }
+    }
+    pub fn glyph(self, animated: Option<usize>) -> &'static str {
+        match (self, animated) {
+            (Self::Running, Some(tick)) => SPINNER[tick % SPINNER.len()],
+            (Self::Running, None) => "●",
+            (Self::Idle, _) => "○",
+            (Self::Waiting, _) => "?",
+            (Self::Failed, _) => "✗",
+        }
+    }
+    pub fn color(self, selected: bool) -> Color {
+        if selected {
+            return FOCUSED_TEXT;
+        }
+        match self {
+            Self::Running => SUCCESS,
+            Self::Waiting => WARNING,
+            Self::Failed => ERROR,
+            Self::Idle => QUIET,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Member {
+    pub session: String,
+    pub title: String,
+    pub state: State,
+    pub directory: String,
+    pub driven_by: Option<String>,
+    pub owner: Option<String>,
+    pub last_activity: u64,
+}
+
+impl Member {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            session: wire::field(value, "sessionID")?.to_owned(),
+            title: value["title"].as_str().unwrap_or_default().to_owned(),
+            state: State::parse(&value["state"]),
+            directory: value["location"]["directory"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            driven_by: value["drivenBy"]["title"].as_str().map(str::to_owned),
+            owner: wire::field(&value["owner"], "sessionID").map(str::to_owned),
+            last_activity: value["lastActivity"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Project {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub concurrency: Option<u64>,
+    pub master: Member,
+    pub members: Vec<Member>,
+    pub revision: u64,
+    pub created: u64,
+    pub paused_reason: Option<String>,
+    pub delegated: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectRole {
+    Master,
+    Supervisor,
+    Member,
+}
+
+impl Project {
+    pub(crate) fn role(&self, session: &str) -> Option<ProjectRole> {
+        if self.master.session == session {
+            Some(ProjectRole::Master)
+        } else if self.members.iter().any(|member| member.session == session) {
+            Some(ProjectRole::Member)
+        } else if self
+            .members
+            .iter()
+            .any(|member| member.owner.as_deref() == Some(session))
+        {
+            Some(ProjectRole::Supervisor)
+        } else {
+            None
+        }
+    }
+
+    pub fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: wire::field(value, "id")?.to_owned(),
+            name: value["name"].as_str().unwrap_or_default().to_owned(),
+            active: value["active"] == true,
+            concurrency: value["settings"]["concurrency"].as_u64(),
+            master: Member::parse(&value["master"])?,
+            members: value["members"]
+                .as_array()
+                .map(|items| items.iter().filter_map(Member::parse).collect())
+                .unwrap_or_default(),
+            revision: value["revision"].as_u64().unwrap_or(0),
+            created: value["time"]["created"].as_u64().unwrap_or(0),
+            paused_reason: value["pausedReason"].as_str().map(str::to_owned),
+            delegated: Some(value["settings"]["delegatedDecisions"].clone())
+                .filter(|value| !value.is_null()),
+        })
+    }
+
+    pub fn roster(&self) -> impl Iterator<Item = (&'static str, &Member)> {
+        std::iter::once(("MASTER", &self.master))
+            .chain(self.members.iter().map(|member| ("MEMBER", member)))
+    }
+
+    fn running(&self) -> usize {
+        self.members
+            .iter()
+            .filter(|member| member.state == State::Running)
+            .count()
+    }
+
+    pub fn meter(&self) -> String {
+        let running = self.running();
+        let Some(limit) = self.concurrency else {
+            let noun = if running == 1 { "member" } else { "members" };
+            return format!("{running} {noun} running · no limit");
+        };
+        let cells = limit.min(8) as usize;
+        let ratio = if limit == 0 {
+            0.0
+        } else {
+            running as f64 / limit as f64
+        };
+        let filled = ((ratio.min(1.0) * cells as f64).round() as usize).min(cells);
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(cells - filled));
+        let at_limit = if running as u64 >= limit {
+            " · at limit"
+        } else {
+            ""
+        };
+        format!("{bar} {running}/{limit} members running{at_limit}")
+    }
+
+    pub fn meter_bar(&self) -> String {
+        let meter = self.meter();
+        let Some(limit) = self.concurrency else {
+            return meter;
+        };
+        let limit = limit.max(1);
+        let cells = limit.min(8) as usize;
+        let filled =
+            ((self.running() as f64 / limit as f64).min(1.0) * cells as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled.min(cells)),
+            "░".repeat(cells - filled.min(cells))
+        );
+        let rest = meter.split(' ').skip(1).collect::<Vec<_>>().join(" ");
+        format!("{bar} {rest}")
+    }
+
+    fn live(&self) -> Vec<(State, String)> {
+        [State::Running, State::Waiting, State::Failed, State::Idle]
+            .into_iter()
+            .filter_map(|state| {
+                let count = self
+                    .roster()
+                    .filter(|(_, member)| member.state == state)
+                    .count();
+                (count > 0).then(|| {
+                    let glyph = if state == State::Running {
+                        "⠋"
+                    } else {
+                        state.glyph(None)
+                    };
+                    (state, format!("{glyph}{count}"))
+                })
+            })
+            .collect()
+    }
+}
+
+fn status_label(active: bool) -> &'static str {
+    if active { "● active" } else { "○ paused" }
+}
+
+fn active_color(active: bool, selected: bool) -> Color {
+    if selected {
+        FOCUSED_TEXT
+    } else if active {
+        SUCCESS
+    } else {
+        QUIET
+    }
+}
+
+fn cell(text: &str, width: usize) -> String {
+    let fitted = truncate(text, width);
+    let pad = width.saturating_sub(fitted.width());
+    format!("{fitted}{}", " ".repeat(pad))
+}
+
+fn age(elapsed: u64) -> String {
+    let seconds = elapsed / 1000;
+    if seconds < 60 {
+        return format!("{seconds}s ago");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}m ago");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours}h ago");
+    }
+    format!("{}d ago", hours / 24)
+}
+
+pub(crate) enum Outcome {
+    None,
+    Back,
+    Open(String),
+    Refresh,
+    Write(Write),
+    Notifications(Value),
+}
+
+#[derive(Default)]
+pub(crate) struct Projects {
+    pub notifications: Value,
+    pub items: Option<Vec<Project>>,
+    pub error: Option<String>,
+    pub loaded_at: Option<u64>,
+    pub global: Option<Value>,
+    pub choices: Vec<Choice>,
+    pub current: Option<String>,
+    pub clock: u64,
+    pub view: crate::project_views::View,
+    pub section: usize,
+    pub busy: Option<crate::project_views::Origin>,
+    pub failure: Option<String>,
+    pub draft: crate::project_views::Draft,
+    pub form: crate::project_form::Form,
+    pub pane: Option<crate::project_members::Pane>,
+    pub entry: crate::project_members::Mode,
+    pub confirm: Option<(crate::confirm::Confirm, Write)>,
+    pub scheduled: bool,
+    pub recovery: Option<crate::project_views::Recovery>,
+    pub events: Option<ycoding_client::Subscription>,
+    pub listening: bool,
+    position: usize,
+    selected: Option<String>,
+    track: std::cell::Cell<(crate::project_views::View, Track)>,
+}
+
+impl Projects {
+    fn len(&self) -> usize {
+        self.items.as_ref().map_or(0, Vec::len)
+    }
+
+    pub(crate) fn cursor_index(&self) -> usize {
+        self.items
+            .as_ref()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .position(|item| Some(&item.id) == self.selected.as_ref())
+            })
+            .unwrap_or_else(|| self.position.min(self.len()))
+    }
+
+    pub(crate) fn select_index(&mut self, index: usize) {
+        self.position = index;
+        self.selected = self
+            .items
+            .as_ref()
+            .and_then(|items| items.get(index))
+            .map(|item| item.id.clone());
+    }
+
+    fn project(&self) -> Option<&Project> {
+        self.project_ref()
+    }
+
+    pub(crate) fn track(&self, viewport: usize) -> Track {
+        let size = 2 * usize::from(self.error.is_some())
+            + usize::from(self.error.is_none() && self.items.is_none())
+            + usize::from(self.items.as_ref().is_some_and(Vec::is_empty))
+            + self.len()
+            + 2;
+        let (view, track) = self.track.get();
+        let track = if view == self.view {
+            track
+        } else {
+            Track::default()
+        }
+        .update(size, viewport);
+        self.track.set((self.view, track));
+        track
+    }
+
+    pub fn new(current: Option<String>, clock: u64) -> Self {
+        Self {
+            current,
+            clock,
+            ..Self::default()
+        }
+    }
+
+    pub fn apply(&mut self, result: Result<Snapshot, String>, now: u64) {
+        match result {
+            Ok(snapshot) => {
+                self.items = Some(snapshot.projects);
+                self.global = snapshot.global;
+                self.choices = snapshot.roots;
+                self.error = None;
+                self.loaded_at = Some(now);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        if !matches!(
+            self.view,
+            crate::project_views::View::List | crate::project_views::View::New
+        ) && self.project_ref().is_none()
+        {
+            self.view = crate::project_views::View::List;
+            self.pane = None;
+        }
+    }
+
+    pub fn at(&self, now: u64) -> u64 {
+        self.clock + now.saturating_sub(self.clock) / 5_000 * 5_000
+    }
+
+    pub fn render(&self, size: (usize, usize), now: u64, home: &str, tick: usize) -> Frame {
+        use crate::project_views::View;
+        let clock = self.at(now);
+        let (width, height) = size;
+        let mut canvas = Canvas::new(size);
+        if width < 8 || height < 6 {
+            return canvas.frame(None);
+        }
+        let wide = width >= 120;
+        let right = width - 3;
+        canvas.text(3, 1, right, "▌▐", MINT, false);
+        let name = self
+            .project_ref()
+            .map(|project| project.name.as_str())
+            .unwrap_or_default();
+        let suffix = match self.view {
+            View::List => String::new(),
+            View::New => " › New project".into(),
+            View::Settings => format!(" › {name} › Settings"),
+            View::Members => format!(" › {name} › Members"),
+        };
+        canvas.text(5, 1, right, &format!(" Projects{suffix}"), TEXT, false);
+        let back = if self.view == View::New {
+            " esc cancel"
+        } else {
+            " esc back"
+        };
+        let mut end = right.saturating_sub(back.width());
+        canvas.text(end, 1, right, back, TEXT, false);
+        if wide && self.view != View::New {
+            let label = updated_label(self.loaded_at, clock);
+            end = end.saturating_sub(label.width().max(1));
+            canvas.text(end, 1, right, &label, QUIET, false);
+        }
+        let hint = middle(&self.hint(), width - 3);
+        if self.view != View::List {
+            let caret = self.render_detail(&mut canvas, size, clock, home, tick);
+            canvas.text(3, height - 1, width, &hint, QUIET, false);
+            return self.finish(canvas, size, caret);
+        }
+        let content = height - 4;
+        let project = self.project();
+        let preview = wide && project.is_some();
+        let left = width - 6 - if preview { 44 } else { 0 };
+        let list = content.saturating_sub(8);
+        self.list(&mut canvas, (3, 3, left, list), width, wide);
+        self.legend(&mut canvas, (3, 3 + content.saturating_sub(7), left, 7));
+        if let (true, Some(project)) = (preview, project) {
+            preview_panel(&mut canvas, project, (width - 45, 3, 42, content), tick);
+        }
+        canvas.text(3, height - 1, width, &hint, QUIET, false);
+        self.finish(canvas, size, None)
+    }
+
+    fn finish(&self, canvas: Canvas, size: (usize, usize), caret: Option<(u16, u16)>) -> Frame {
+        let mut frame = canvas.frame(caret);
+        if let Some((confirm, _)) = &self.confirm {
+            confirm.overlay(&mut frame, size);
+            frame.cursor = None;
+        }
+        frame
+    }
+
+    fn list(
+        &self,
+        canvas: &mut Canvas,
+        area: (usize, usize, usize, usize),
+        width: usize,
+        wide: bool,
+    ) {
+        let (x, y, w, h) = area;
+        if h < 3 || w < 5 {
+            return;
+        }
+        canvas.border(area, INFO, (&format!("▸ PROJECTS {}", self.len()), INFO));
+        let inner = x + 2;
+        let limit = x + w - 2;
+        let available = width.saturating_sub(11 + if wide { 44 } else { 0 });
+        let (status, master) = (available >= 53, available >= 63);
+        let mut header = vec![cell("PROJECT", 16)];
+        if status {
+            header.push(cell("STATUS", 9));
+        }
+        if master {
+            header.push(cell("MASTER", 8));
+        }
+        header.push(cell("MEMBERS", 7));
+        header.push("LIVE".into());
+        canvas.text(
+            inner,
+            y + 1,
+            limit,
+            &truncate(&format!("  {}", header.join(" ")), limit - inner),
+            QUIET,
+            false,
+        );
+        let cursor = self.cursor_index();
+        let len = self.len();
+        let footer = if cursor < len && self.project().is_some() {
+            2
+        } else {
+            0
+        };
+        let top = y + 2;
+        let bottom = y + h - 1 - footer;
+        let track = self.track(bottom.saturating_sub(top));
+        track.draw(canvas, limit - 1, top, (THUMB, TRACK));
+        let limit = limit - usize::from(track.visible());
+        let mut row = top;
+        let line = |canvas: &mut Canvas, row: &mut usize, text: &str, fg: Color| {
+            if *row < bottom {
+                canvas.text(inner, *row, limit, text, fg, false);
+            }
+            *row += 1;
+        };
+        if let Some(error) = &self.error {
+            line(canvas, &mut row, error, ERROR);
+            line(canvas, &mut row, "[r] Retry", TEXT);
+        }
+        if self.error.is_none() && self.items.is_none() {
+            line(canvas, &mut row, "Loading projects…", TEXT);
+        }
+        if self.items.as_ref().is_some_and(Vec::is_empty) {
+            line(canvas, &mut row, "No projects", TEXT);
+        }
+        for (index, project) in self.items.iter().flatten().enumerate() {
+            if row >= bottom {
+                break;
+            }
+            let selected = cursor == index;
+            if selected {
+                canvas.band(inner, row, limit - inner, FOCUSED);
+            }
+            let plain = if selected { FOCUSED_TEXT } else { TEXT };
+            let mut at = canvas.text(
+                inner,
+                row,
+                limit,
+                if selected { "▸ " } else { "  " },
+                plain,
+                false,
+            );
+            at = canvas.text(
+                at,
+                row,
+                limit,
+                &format!("{} ", cell(&project.name, 16)),
+                plain,
+                false,
+            );
+            if status {
+                at = canvas.text(
+                    at,
+                    row,
+                    limit,
+                    &format!("{} ", cell(status_label(project.active), 9)),
+                    active_color(project.active, selected),
+                    false,
+                );
+            }
+            if master {
+                at = canvas.text(
+                    at,
+                    row,
+                    limit,
+                    &format!("{} ", cell(&project.master.title, 8)),
+                    plain,
+                    false,
+                );
+            }
+            at = canvas.text(
+                at,
+                row,
+                limit,
+                &format!("{} ", cell(&project.members.len().to_string(), 7)),
+                plain,
+                false,
+            );
+            for (position, (state, text)) in project.live().into_iter().enumerate() {
+                let text = if position == 0 {
+                    text
+                } else {
+                    format!(" {text}")
+                };
+                at = canvas.text(at, row, limit, &text, state.color(selected), false);
+            }
+            canvas.text(
+                at,
+                row,
+                limit,
+                " ›",
+                if selected { plain } else { QUIET },
+                false,
+            );
+            row += 1;
+        }
+        row += 1;
+        if row < bottom {
+            if cursor == len {
+                canvas.band(inner, row, limit - inner, FOCUSED);
+            }
+            let marker = if cursor == len { "▸ " } else { "  " };
+            canvas.text(
+                inner,
+                row,
+                limit,
+                &format!("{marker}[n] + New project"),
+                INFO,
+                false,
+            );
+        }
+        if footer > 0 {
+            canvas.text(
+                inner,
+                y + h - 3,
+                limit,
+                "[a] Add session  [m] Members",
+                INFO,
+                false,
+            );
+            canvas.text(
+                inner,
+                y + h - 2,
+                limit,
+                "[Enter] Open master  [D] Delete  [s] Settings",
+                INFO,
+                false,
+            );
+        }
+    }
+
+    fn legend(&self, canvas: &mut Canvas, area: (usize, usize, usize, usize)) {
+        let (x, y, w, _) = area;
+        if w < 5 {
+            return;
+        }
+        canvas.border(area, BORDER, ("LEGEND", QUIET));
+        let inner = x + 2;
+        let limit = x + w - 2;
+        let mut at = canvas.text(inner, y + 1, limit, "LIVE ", TEXT, false);
+        for (index, (state, text)) in [
+            (State::Running, "● running"),
+            (State::Idle, "○ idle"),
+            (State::Waiting, "? waiting on you"),
+            (State::Failed, "✗ failed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                at = canvas.text(at, y + 1, limit, " ", TEXT, false);
+            }
+            at = canvas.text(at, y + 1, limit, text, state.color(false), false);
+        }
+        let mut at = canvas.text(inner, y + 2, limit, "STATUS ", TEXT, false);
+        at = canvas.text(
+            at,
+            y + 2,
+            limit,
+            "● active",
+            active_color(true, false),
+            false,
+        );
+        at = canvas.text(at, y + 2, limit, " ", TEXT, false);
+        canvas.text(
+            at,
+            y + 2,
+            limit,
+            "○ paused",
+            active_color(false, false),
+            false,
+        );
+        for (offset, text) in [
+            "[k] action · (k) unavailable · › opens · ✎ editable",
+            "▸ filled band = cursor · ● = this Session",
+            "MEMBERS excludes the Master · LIVE includes it",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            canvas.text(inner, y + 3 + offset, limit, text, TEXT, false);
+        }
+    }
+}
+
+fn preview_panel(
+    canvas: &mut Canvas,
+    project: &Project,
+    area: (usize, usize, usize, usize),
+    tick: usize,
+) {
+    let (x, y, w, h) = area;
+    if h < 3 {
+        return;
+    }
+    canvas.border(
+        area,
+        BORDER,
+        (&format!("{} · preview", project.name), QUIET),
+    );
+    let inner = x + 2;
+    let limit = x + w - 2;
+    let content = limit - inner;
+    let bottom = y + h - 1;
+    let mut row = y + 1;
+    let mut lines: Vec<Vec<(String, Color)>> = Vec::new();
+    for text in wrap(&project.name, content) {
+        lines.push(vec![(text, TEXT)]);
+    }
+    for text in wrap(&format!("Master {}", project.master.title), content) {
+        lines.push(vec![(text, TEXT)]);
+    }
+    lines.push(vec![(truncate(&project.master.directory, content), TEXT)]);
+    lines.push(vec![
+        ("Status ".into(), TEXT),
+        (
+            status_label(project.active).into(),
+            active_color(project.active, false),
+        ),
+    ]);
+    lines.push(vec![(truncate(&project.meter_bar(), content), QUIET)]);
+    lines.push(vec![(" ".into(), TEXT)]);
+    lines.push(vec![(
+        format!("MEMBERS {} + MASTER", project.members.len()),
+        TEXT,
+    )]);
+    for (role, member) in project.roster() {
+        lines.push(Vec::new());
+        let color = member.state.color(false);
+        lines.push(vec![
+            (format!("{role} {}", member.title), TEXT),
+            (" ".into(), TEXT),
+            (member.state.glyph(Some(tick)).into(), color),
+            (format!(" {}", member.state.word()), color),
+        ]);
+        if let Some(driver) = &member.driven_by {
+            lines.push(vec![(format!("↳ driven by {driver}"), QUIET)]);
+        }
+    }
+    for spans in lines {
+        if row >= bottom.saturating_sub(1) {
+            break;
+        }
+        let mut at = inner;
+        for (text, color) in spans {
+            at = canvas.text(at, row, limit, &text, color, false);
+        }
+        row += 1;
+    }
+    canvas.text(
+        inner,
+        bottom - 1,
+        limit,
+        "[Enter] Open master chat",
+        INFO,
+        false,
+    );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Choice {
+    pub session: String,
+    pub title: String,
+    pub directory: String,
+    pub updated: u64,
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Snapshot {
+    pub projects: Vec<Project>,
+    pub global: Option<Value>,
+    pub roots: Vec<Choice>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Master {
+    Session(String),
+    Directory(String, Option<String>),
+    Created(String),
+    Unconfirmed,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Write {
+    Create {
+        name: String,
+        master: Master,
+    },
+    Update {
+        project: String,
+        revision: u64,
+        change: Value,
+        action: &'static str,
+    },
+    Attach {
+        project: String,
+        session: String,
+    },
+    NewMember {
+        project: String,
+        directory: String,
+        title: Option<String>,
+    },
+    Detach {
+        project: String,
+        session: String,
+    },
+    DeleteSession {
+        session: String,
+        reopen: Option<String>,
+    },
+    DeleteProject {
+        project: String,
+    },
+}
+
+impl Write {
+    pub fn action(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "create project",
+            Self::Update { action, .. } => action,
+            Self::Attach { .. } => "add Session",
+            Self::NewMember { .. } => "create Session",
+            Self::Detach { .. } => "remove Session",
+            Self::DeleteSession { .. } => "delete Session",
+            Self::DeleteProject { .. } => "delete project",
+        }
+    }
+}
+
+pub(crate) fn age_label(elapsed: u64) -> String {
+    if elapsed < 1_000 {
+        "now".into()
+    } else {
+        age(elapsed)
+    }
+}
+
+pub(crate) fn updated_label(loaded_at: Option<u64>, clock: u64) -> String {
+    loaded_at
+        .map(|at| format!("updated {}", age(clock.saturating_sub(at))))
+        .unwrap_or_default()
+}
+
+pub(crate) fn middle(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width <= 3 {
+        return truncate(text, width);
+    }
+    let parts = text.graphemes(true).collect::<Vec<_>>();
+    let left = (width - 3) / 2;
+    let right = width - 3 - left;
+    let mut head = String::new();
+    let mut used = 0;
+    for part in &parts {
+        if used + part.width() > left {
+            break;
+        }
+        used += part.width();
+        head.push_str(part);
+    }
+    let mut tail = Vec::new();
+    let mut used = 0;
+    for part in parts.iter().rev() {
+        if used + part.width() > right {
+            break;
+        }
+        used += part.width();
+        tail.push(*part);
+    }
+    tail.reverse();
+    format!("{head}...{}", tail.concat())
+}
+
+pub(crate) fn recent_directories(choices: &[Choice]) -> Vec<String> {
+    let mut sorted = choices.iter().collect::<Vec<_>>();
+    sorted.sort_by_key(|choice| std::cmp::Reverse(choice.updated));
+    let mut seen = Vec::new();
+    for choice in sorted {
+        if !choice.directory.is_empty() && !seen.contains(&choice.directory) {
+            seen.push(choice.directory.clone());
+        }
+    }
+    seen
+}
+
+pub(crate) fn picker_rows(
+    choices: &[Choice],
+    query: &str,
+    hide: bool,
+    chosen: Option<&str>,
+) -> Vec<crate::project_form::Row> {
+    use crate::project_form::Row;
+    let words = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let matches = choices
+        .iter()
+        .filter(|choice| !hide || choice.project.is_none())
+        .filter(|choice| {
+            let haystack = format!("{} {}", choice.title, choice.directory).to_lowercase();
+            words.iter().all(|word| haystack.contains(word))
+        })
+        .collect::<Vec<_>>();
+    let mut rows = vec![
+        Row::item("find", "Find")
+            .edit(query)
+            .value(if query.is_empty() {
+                "title or directory"
+            } else {
+                query
+            }),
+    ];
+    for choice in matches.iter().take(50) {
+        let row = match &choice.project {
+            Some(project) => {
+                let mut row =
+                    Row::item(choice.session.clone(), choice.title.clone()).disabled(true);
+                row.badge = Some(format!("in {project}"));
+                row.tone = Some(QUIET);
+                row
+            }
+            None => {
+                let mark = if chosen == Some(choice.session.as_str()) {
+                    "● "
+                } else {
+                    ""
+                };
+                Row::item(choice.session.clone(), format!("{mark}{}", choice.title))
+            }
+        };
+        rows.push(crate::project_form::Row {
+            detail: Some(choice.directory.clone()),
+            ..row
+        });
+    }
+    if matches.is_empty() {
+        rows.push(Row::info("find:none", "No matching Sessions"));
+    }
+    if matches.len() > 50 {
+        rows.push(Row::info(
+            "find:more",
+            format!("{} more · type to narrow", matches.len() - 50),
+        ));
+    }
+    rows
+}
+
+fn list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(crate) fn delegation_summary(project: Option<&Value>, global: Option<&Value>) -> String {
+    let Some(global) = global else {
+        return "global policy unavailable".into();
+    };
+    if global["enabled"] != true {
+        return "globally disabled".into();
+    }
+    let Some(project) = project else {
+        return format!(
+            "inherit global ({})",
+            list(&global["categories"]).join(", ")
+        );
+    };
+    let categories = list(&project["categories"]);
+    if categories.is_empty() {
+        return "custom · delegation disabled".into();
+    }
+    format!("custom narrowing ({})", categories.join(", "))
+}
+
+pub(crate) fn narrowing_error(proposed: &Value, global: &Value) -> Option<String> {
+    if global["enabled"] != true {
+        return Some("Delegated decisions are disabled by the global policy".into());
+    }
+    let allowed = list(&global["categories"]);
+    if let Some(widened) = list(&proposed["categories"])
+        .into_iter()
+        .find(|item| !allowed.contains(item))
+    {
+        return Some(format!(
+            "{widened} is not allowed by the global policy ({})",
+            allowed.join(", ")
+        ));
+    }
+    for (field, label) in [("actions", "Actions"), ("resources", "Resources")] {
+        if global[field].is_array() {
+            let bound = list(&global[field]);
+            if list(&proposed[field])
+                .iter()
+                .any(|item| !bound.contains(item))
+            {
+                return Some(format!(
+                    "{label} must stay within the global policy: {}",
+                    bound.join(", ")
+                ));
+            }
+        }
+    }
+    match (global["expiresAt"].as_u64(), proposed["expiresAt"].as_u64()) {
+        (Some(limit), Some(value)) if value > limit => {
+            Some("Expiry cannot be later than the global policy allows".into())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_concurrency(text: &str) -> Result<Option<u64>, String> {
+    let trimmed = text.trim().to_lowercase();
+    if trimmed.is_empty() || trimmed == "none" || trimmed == "no limit" {
+        return Ok(None);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(value) if value >= 1 && trimmed.chars().all(|ch| ch.is_ascii_digit()) => Ok(Some(value)),
+        _ => Err("Concurrency must be a whole number of at least 1, or no limit".into()),
+    }
+}
+
+pub(crate) fn parse_list(text: &str, field: &str) -> Result<Option<Vec<String>>, String> {
+    let (singular, plural) = if field == "actions" {
+        ("action", "actions")
+    } else {
+        ("resource", "resources")
+    };
+    let items = text
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > 32 {
+        return Err(format!("At most 32 {plural} are allowed"));
+    }
+    if items.iter().any(|item| item.encode_utf16().count() > 512) {
+        return Err(format!("Each {singular} must be 1 to 512 characters"));
+    }
+    Ok(Some(items))
+}
+
+pub(crate) fn parse_expiry(text: &str, now: u64) -> Result<Option<u64>, String> {
+    let trimmed = text.trim().to_lowercase();
+    if trimmed.is_empty() || trimmed == "never" || trimmed == "none" {
+        return Ok(None);
+    }
+    let error = || "Expiry must be never or a duration such as 30m, 2h, or 1d".to_owned();
+    let unit = match trimmed.chars().last() {
+        Some('m') => 60_000,
+        Some('h') => 3_600_000,
+        Some('d') => 86_400_000,
+        _ => return Err(error()),
+    };
+    let digits = &trimmed[..trimmed.len() - 1];
+    if digits.is_empty() || digits.starts_with('0') || !digits.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return Err(error());
+    }
+    let count = digits.parse::<u64>().map_err(|_| error())?;
+    Ok(Some(now + count * unit))
+}
+
+pub(crate) fn created_label(millis: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (millis / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{} {day}", MONTHS[(month - 1) as usize])
+}
+
+pub(crate) fn master_choices(projects: &[Project]) -> Vec<(String, String)> {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for project in projects {
+        if !seen.iter().any(|(id, _)| id == &project.master.session) {
+            seen.push((project.master.session.clone(), project.master.title.clone()));
+        }
+    }
+    seen
+}
+
+pub(crate) fn refreshes(kind: &str) -> bool {
+    matches!(
+        kind,
+        "session.created"
+            | "session.deleted"
+            | "session.archived"
+            | "session.moved"
+            | "session.renamed"
+            | "server.connected"
+    ) || [
+        "session.execution.",
+        "form.",
+        "permission.",
+        "guardrail.",
+        "coordination.",
+    ]
+    .iter()
+    .any(|prefix| kind.starts_with(prefix))
+}
+
+pub(crate) const NOTIFICATION_KINDS: [&str; 5] =
+    ["question", "permission", "review", "failure", "completion"];
+pub(crate) const DELEGATED_CATEGORIES: [&str; 3] = ["question", "permission", "review"];
+
+pub(crate) async fn read(
+    client: &Client,
+    operation: &str,
+    scope: Scope,
+    request: Value,
+) -> Result<Value, String> {
+    attempt(client, operation, scope, request)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+async fn attempt(
+    client: &Client,
+    operation: &str,
+    scope: Scope,
+    request: Value,
+) -> Result<Value, (String, bool)> {
+    match tokio::time::timeout(
+        wire::READ_TIMEOUT,
+        client.call(operation, scope, wire::encode(request)),
+    )
+    .await
+    {
+        Err(_) => Err((format!("{operation} timed out"), false)),
+        Ok(Err(ycoding_client::Error::Server { type_name, payload })) => Err((
+            wire::decode(payload)
+                .ok()
+                .and_then(|value| wire::field(&value, "message").map(str::to_owned))
+                .unwrap_or(type_name),
+            true,
+        )),
+        Ok(Err(error)) => Err((error.to_string(), false)),
+        Ok(Ok(value)) => wire::decode(value).map_err(|error| (error.to_string(), false)),
+    }
+}
+
+pub(crate) async fn subscribe(client: &Client) -> Option<ycoding_client::Subscription> {
+    tokio::time::timeout(
+        wire::READ_TIMEOUT,
+        client.subscribe(
+            "event.subscribe",
+            Scope::Global,
+            wire::encode(json!({"scope":{"global":{}}})),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+pub(crate) async fn next(events: &mut Option<ycoding_client::Subscription>) -> Option<String> {
+    let event = match events.as_mut()?.next().await {
+        Ok(Some(value)) => wire::decode(value).ok(),
+        _ => None,
+    };
+    let Some(event) = event else {
+        *events = None;
+        return None;
+    };
+    wire::field(&event, "type").map(str::to_owned)
+}
+
+pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
+    let global = read(client, "coordination.settings", Scope::Machine, json!({}))
+        .await
+        .ok()
+        .map(|value| value["data"].clone())
+        .filter(|value| value.is_object());
+    let list = read(client, "coordination.list", Scope::Machine, json!({})).await?;
+    let mut projects = Vec::new();
+    for summary in list["data"].as_array().into_iter().flatten() {
+        let Some(id) = wire::field(summary, "id") else {
+            continue;
+        };
+        let detail = read(
+            client,
+            "coordination.get",
+            Scope::Machine,
+            json!({"params":{"groupID":id}}),
+        )
+        .await?;
+        projects.push(
+            Project::parse(&detail["data"]).ok_or_else(|| "Invalid Project data".to_owned())?,
+        );
+    }
+    let mut roots = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut query = json!({"parentID":null,"background":"exclude","limit":200});
+        if let Some(cursor) = &cursor {
+            query["cursor"] = json!(cursor);
+        }
+        let page = read(
+            client,
+            "session.list",
+            Scope::Machine,
+            json!({"query":query}),
+        )
+        .await?;
+        for session in page["data"]["data"].as_array().into_iter().flatten() {
+            if !session["time"]["archived"].is_null() {
+                continue;
+            }
+            let Some(id) = wire::field(session, "id") else {
+                continue;
+            };
+            roots.push(Choice {
+                session: id.to_owned(),
+                title: session["title"].as_str().unwrap_or_default().to_owned(),
+                directory: session["location"]["directory"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                updated: session["time"]["updated"].as_u64().unwrap_or(0),
+                project: None,
+            });
+        }
+        cursor = page["data"]["cursor"]["next"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    for root in &mut roots {
+        root.project = projects
+            .iter()
+            .find(|project| {
+                project
+                    .roster()
+                    .any(|(_, member)| member.session == root.session)
+            })
+            .map(|project| project.name.clone());
+    }
+    Ok(Snapshot {
+        projects,
+        global,
+        roots,
+    })
+}
+
+pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option<String>, String> {
+    match write {
+        Write::Create { name, master } => {
+            let session = match master {
+                Master::Session(id) | Master::Created(id) => id.clone(),
+                Master::Unconfirmed => return Err(UNCONFIRMED.into()),
+                Master::Directory(directory, title) => {
+                    let title = title.clone().unwrap_or_else(|| name.clone());
+                    match create_session(client, directory, Some(&title)).await {
+                        Ok(id) => {
+                            *master = Master::Created(id.clone());
+                            id
+                        }
+                        Err((error, true)) => return Err(error),
+                        Err((error, false)) => {
+                            *master = Master::Unconfirmed;
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            if matches!(master, Master::Created(_)) {
+                let list = read(client, "coordination.list", Scope::Machine, json!({})).await?;
+                if let Some(owner) = list["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|summary| {
+                        wire::field(summary, "masterSessionID") == Some(session.as_str())
+                    })
+                {
+                    if wire::field(owner, "name") == Some(name.as_str()) {
+                        return Ok(Some(session));
+                    }
+                    return Err("The Session belongs to another Project".into());
+                }
+            }
+            let created = read(
+                client,
+                "coordination.create",
+                Scope::Machine,
+                json!({"payload":{"name":name,"masterSessionID":session,"memberSessionIDs":[]}}),
+            )
+            .await?;
+            Ok(Some(
+                wire::field(&created["data"]["master"], "sessionID")
+                    .unwrap_or(&session)
+                    .to_owned(),
+            ))
+        }
+        Write::Update {
+            project,
+            revision,
+            change,
+            ..
+        } => {
+            let mut payload = change.clone();
+            payload["revision"] = json!(revision);
+            read(
+                client,
+                "coordination.update",
+                Scope::Machine,
+                json!({"params":{"groupID":project},"payload":payload}),
+            )
+            .await?;
+            Ok(None)
+        }
+        Write::Attach { project, session } => {
+            read(
+                client,
+                "coordination.attach",
+                Scope::Machine,
+                json!({"params":{"groupID":project},"payload":{"sessionID":session}}),
+            )
+            .await?;
+            Ok(None)
+        }
+        Write::NewMember {
+            project,
+            directory,
+            title,
+        } => {
+            let session = create_session(client, directory, title.as_deref())
+                .await
+                .map_err(|(error, _)| error)?;
+            read(
+                client,
+                "coordination.attach",
+                Scope::Machine,
+                json!({"params":{"groupID":project},"payload":{"sessionID":session}}),
+            )
+            .await?;
+            Ok(None)
+        }
+        Write::Detach { project, session } => {
+            read(
+                client,
+                "coordination.detach",
+                Scope::Machine,
+                json!({"params":{"groupID":project,"sessionID":session}}),
+            )
+            .await?;
+            Ok(None)
+        }
+        Write::DeleteSession {
+            session, reopen, ..
+        } => {
+            read(
+                client,
+                "session.remove",
+                Scope::Session(session.clone()),
+                json!({"params":{"sessionID":session}}),
+            )
+            .await?;
+            Ok(reopen.clone())
+        }
+        Write::DeleteProject { project } => {
+            read(
+                client,
+                "coordination.delete",
+                Scope::Machine,
+                json!({"params":{"groupID":project}}),
+            )
+            .await?;
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) const UNCONFIRMED: &str = "Session creation outcome unknown. Check Sessions before choosing an existing Session; creation will not be repeated.";
+
+async fn create_session(
+    client: &Client,
+    directory: &str,
+    title: Option<&str>,
+) -> Result<String, (String, bool)> {
+    let directory = directory.trim().to_owned();
+    if !(directory == "~" || directory.starts_with("~/") || directory.starts_with('/')) {
+        return Err(("Choose an absolute directory".to_owned(), true));
+    }
+    let id = crate::session::new_id("ses").map_err(|error| (error.to_string(), true))?;
+    let mut payload = json!({"id":id,"location":{"directory":directory}});
+    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        payload["title"] = json!(title.trim());
+    }
+    let location = ycoding_client::Location {
+        directory,
+        workspace_id: None,
+    };
+    let created = attempt(
+        client,
+        "session.create",
+        Scope::Location(location),
+        json!({"payload":payload}),
+    )
+    .await?;
+    Ok(wire::field(&created["data"], "id")
+        .unwrap_or(&id)
+        .to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::Key;
+    use crate::testing::{compare, encode, fixture};
+
+    const MINUTE: u64 = 60_000;
+    const NOW: u64 = 1_800_000_000_000;
+
+    struct Fixture {
+        id: &'static str,
+        title: &'static str,
+        directory: &'static str,
+        state: &'static str,
+        activity: u64,
+        updated: u64,
+    }
+
+    fn fixtures() -> Vec<Fixture> {
+        let row = |id, title, directory, state, activity, updated| Fixture {
+            id,
+            title,
+            directory,
+            state,
+            activity,
+            updated,
+        };
+        vec![
+            row(
+                "ses_lead00000001",
+                "Lead",
+                "/home/dev/Workspace/api",
+                "running",
+                0,
+                4 * MINUTE,
+            ),
+            row(
+                "ses_docsworker001",
+                "Docs worker",
+                "/home/dev/Workspace/docs",
+                "idle",
+                90_000,
+                90 * MINUTE,
+            ),
+            row(
+                "ses_apiworker0001",
+                "Api worker",
+                "/home/dev/Workspace/api",
+                "running",
+                180 * MINUTE,
+                180 * MINUTE,
+            ),
+            row(
+                "ses_infraworker01",
+                "Infra worker",
+                "/home/dev/Workspace/infra",
+                "waiting",
+                240 * MINUTE,
+                240 * MINUTE,
+            ),
+            row(
+                "ses_designrev0001",
+                "Design review",
+                "/home/dev/Workspace/design",
+                "running",
+                300 * MINUTE,
+                300 * MINUTE,
+            ),
+            row(
+                "ses_scribe0000001",
+                "Scribe",
+                "/home/dev/Workspace/docs",
+                "idle",
+                600 * MINUTE,
+                600 * MINUTE,
+            ),
+            row(
+                "ses_notesworker01",
+                "Notes worker",
+                "/home/dev/Workspace/docs",
+                "idle",
+                700 * MINUTE,
+                700 * MINUTE,
+            ),
+            row(
+                "ses_scratch000001",
+                "Scratch",
+                "/home/dev/tmp",
+                "idle",
+                2880 * MINUTE,
+                2880 * MINUTE,
+            ),
+            row(
+                "ses_planning00001",
+                "Planning",
+                "/home/dev/Workspace/plan",
+                "idle",
+                5000 * MINUTE,
+                5000 * MINUTE,
+            ),
+        ]
+    }
+
+    fn participant(id: &str) -> Value {
+        let item = fixtures().into_iter().find(|item| item.id == id).unwrap();
+        let mut value = json!({
+            "sessionID":item.id,"title":item.title,"location":{"directory":item.directory},
+            "state":item.state,"lastActivity":NOW - item.activity,"pending":[]
+        });
+        if id == "ses_apiworker0001" {
+            value["drivenBy"] = json!({"sessionID":"ses_driver000001","title":"Migration agent"});
+        }
+        value
+    }
+
+    fn project(
+        id: &str,
+        name: &str,
+        active: bool,
+        master: &str,
+        members: &[&str],
+        concurrency: Value,
+    ) -> Project {
+        Project::parse(&json!({
+            "id":id,"name":name,"revision":1,"active":active,"master":participant(master),
+            "members":members.iter().map(|id| participant(id)).collect::<Vec<_>>(),
+            "settings":{"concurrency":concurrency},"time":{"created":1_700_000_000_000u64,"updated":1_700_000_100_000u64}
+        }))
+        .unwrap()
+    }
+
+    fn ready() -> Vec<Project> {
+        vec![
+            project(
+                "cgrp_docssweep001",
+                "Docs sweep",
+                false,
+                "ses_scribe0000001",
+                &["ses_notesworker01"],
+                Value::Null,
+            ),
+            project(
+                "cgrp_release0001",
+                "Release train",
+                true,
+                "ses_lead00000001",
+                &[
+                    "ses_docsworker001",
+                    "ses_apiworker0001",
+                    "ses_infraworker01",
+                    "ses_designrev0001",
+                ],
+                json!(2),
+            ),
+            project(
+                "cgrp_paused000001",
+                "A very long project name that truncates",
+                true,
+                "ses_scratch000001",
+                &[],
+                json!(1),
+            ),
+        ]
+    }
+
+    fn snapshot(projects: Vec<Project>) -> Snapshot {
+        let roots = fixtures()
+            .into_iter()
+            .map(|item| Choice {
+                session: item.id.into(),
+                title: item.title.into(),
+                directory: item.directory.into(),
+                updated: NOW - item.updated,
+                project: projects
+                    .iter()
+                    .find(|project| {
+                        project
+                            .roster()
+                            .any(|(_, member)| member.session == item.id)
+                    })
+                    .map(|project| project.name.clone()),
+            })
+            .collect();
+        Snapshot {
+            projects,
+            global: Some(json!({"enabled":true,"categories":["permission","review"]})),
+            roots,
+        }
+    }
+
+    fn keys(script: &str) -> Vec<Key> {
+        script
+            .split(' ')
+            .filter(|part| !part.is_empty())
+            .flat_map(|part| match part {
+                "up" => vec![Key::Up],
+                "down" => vec![Key::Down],
+                "left" => vec![Key::Left],
+                "right" => vec![Key::Right],
+                "home" => vec![Key::Home],
+                "end" => vec![Key::End],
+                "enter" => vec![Key::Enter],
+                "escape" => vec![Key::Escape],
+                "tab" => vec![Key::Tab],
+                "backtab" => vec![Key::BackTab],
+                "ctrl+u" => vec![Key::Ctrl('u')],
+                text if text.starts_with("type:") => text[5..].chars().map(Key::Char).collect(),
+                text => text.chars().map(Key::Char).collect(),
+            })
+            .collect()
+    }
+
+    fn state(result: Option<Result<Vec<Project>, String>>, script: &str) -> Projects {
+        let mut state = Projects::new(None, NOW);
+        if let Some(result) = result {
+            state.apply(result.map(snapshot), NOW);
+        }
+        for key in keys(script) {
+            state.key(&key);
+        }
+        state
+    }
+
+    fn check(cases: Vec<(&str, (usize, usize), Projects)>, tick: usize) {
+        let failures = cases
+            .into_iter()
+            .filter_map(|(name, size, state)| {
+                let frame = state.render(size, NOW, "", tick);
+                compare(
+                    name,
+                    &fixture(&format!("{name}.panel")),
+                    &encode(&frame, (0, 0, size.0, size.1)),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn projects_cells_match_the_bun_oracle() {
+        check(
+            vec![
+                (
+                    "projects-list-80x24",
+                    (80, 24),
+                    state(Some(Ok(ready())), ""),
+                ),
+                (
+                    "projects-list-110x30",
+                    (110, 30),
+                    state(Some(Ok(ready())), ""),
+                ),
+                (
+                    "projects-list-140x40",
+                    (140, 40),
+                    state(Some(Ok(ready())), ""),
+                ),
+                (
+                    "projects-down-110x30",
+                    (110, 30),
+                    state(Some(Ok(ready())), "down"),
+                ),
+                (
+                    "projects-down-140x40",
+                    (140, 40),
+                    state(Some(Ok(ready())), "down down"),
+                ),
+                (
+                    "projects-end-110x30",
+                    (110, 30),
+                    state(Some(Ok(ready())), "end"),
+                ),
+                (
+                    "projects-end-up-80x24",
+                    (80, 24),
+                    state(Some(Ok(ready())), "down down down down up"),
+                ),
+                (
+                    "projects-home-80x24",
+                    (80, 24),
+                    state(Some(Ok(ready())), "end home"),
+                ),
+                ("projects-loading-110x30", (110, 30), state(None, "")),
+                (
+                    "projects-error-110x30",
+                    (110, 30),
+                    state(Some(Err("Projects backend offline".into())), ""),
+                ),
+                (
+                    "projects-empty-140x40",
+                    (140, 40),
+                    state(Some(Ok(Vec::new())), ""),
+                ),
+            ],
+            0,
+        );
+    }
+
+    #[test]
+    fn project_actions_match_the_bun_oracle() {
+        let ready = |script| state(Some(Ok(ready())), script);
+        check(
+            vec![
+                ("projects-new-110x30", (110, 30), ready("n")),
+                ("projects-new-80x24", (80, 24), ready("n")),
+                (
+                    "projects-new-named-110x30",
+                    (110, 30),
+                    ready("n type:Alpha enter"),
+                ),
+                (
+                    "projects-new-directory-110x30",
+                    (110, 30),
+                    ready("n type:Alpha enter right"),
+                ),
+                (
+                    "projects-new-chosen-110x30",
+                    (110, 30),
+                    ready("n type:Alpha enter down down enter"),
+                ),
+                (
+                    "projects-new-find-110x30",
+                    (110, 30),
+                    ready("n type:Alpha enter down enter type:docs enter"),
+                ),
+                (
+                    "projects-new-required-110x30",
+                    (110, 30),
+                    ready("n enter c"),
+                ),
+                (
+                    "projects-new-master-110x30",
+                    (110, 30),
+                    ready("n type:Alpha enter c"),
+                ),
+                ("projects-open-new-110x30", (110, 30), ready("end enter")),
+                ("projects-settings-110x30", (110, 30), ready("s")),
+                ("projects-settings-80x24", (80, 24), ready("s")),
+                ("projects-settings-edit-110x30", (110, 30), ready("s enter")),
+                (
+                    "projects-settings-down-110x30",
+                    (110, 30),
+                    ready("s down down down"),
+                ),
+                (
+                    "projects-settings-members-110x30",
+                    (110, 30),
+                    ready("s tab"),
+                ),
+                (
+                    "projects-settings-delegation-110x30",
+                    (110, 30),
+                    ready("down s tab tab"),
+                ),
+                (
+                    "projects-settings-notifications-110x30",
+                    (110, 30),
+                    ready("s backtab"),
+                ),
+                (
+                    "projects-settings-required-110x30",
+                    (110, 30),
+                    ready("s enter ctrl+u enter"),
+                ),
+                ("projects-members-110x30", (110, 30), ready("m")),
+                ("projects-members-140x40", (140, 40), ready("m")),
+                (
+                    "projects-members-down-110x30",
+                    (110, 30),
+                    ready("down m down down"),
+                ),
+                ("projects-members-add-110x30", (110, 30), ready("a")),
+                ("projects-members-new-110x30", (110, 30), ready("m n")),
+            ],
+            0,
+        );
+    }
+
+    #[test]
+    fn project_confirmations_keep_their_route_and_center_the_actions() {
+        for (size, input) in [
+            ((110, 30), "down m down x"),
+            ((110, 30), "D"),
+            ((80, 24), "D"),
+            ((110, 30), "D up"),
+            ((140, 40), "D left"),
+            ((110, 30), "down m down D"),
+        ] {
+            let projects = state(Some(Ok(ready())), input);
+            let (confirm, _) = projects.confirm.as_ref().unwrap();
+            let frame = projects.render(size, NOW, "", 0);
+            let heading = frame
+                .lines
+                .iter()
+                .find(|line| line.text.contains(&confirm.title))
+                .expect("confirmation title is visible");
+            let cells = crate::terminal::cells(heading, size.0);
+            let panel: Vec<_> = cells
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| cell.0.background_color == Some(crate::dialog::PANEL))
+                .map(|(column, _)| column)
+                .collect();
+            let edges = (panel[0], size.0 - panel[panel.len() - 1] - 1);
+            assert!(edges.0 > 0 && edges.1 > 0 && edges.0.abs_diff(edges.1) <= 1);
+            assert!(frame.lines.iter().any(|line| line.text.contains("Cancel")));
+            let action = crate::project_form::titlecase(&confirm.label);
+            assert!(frame.lines.iter().any(|line| line.text.contains(&action)));
+        }
+    }
+
+    #[test]
+    fn projects_keys_open_the_master_and_return() {
+        let mut projects = state(Some(Ok(ready())), "down");
+        assert!(matches!(projects.key(&Key::Enter), Outcome::Open(id) if id == "ses_lead00000001"));
+        assert!(matches!(projects.key(&Key::Escape), Outcome::Back));
+        assert!(matches!(projects.key(&Key::Char('r')), Outcome::Refresh));
+        projects.key(&Key::End);
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        assert_eq!(projects.view, crate::project_views::View::New);
+    }
+
+    fn written(projects: &mut Projects, script: &str) -> Option<Write> {
+        let mut last = None;
+        for key in keys(script) {
+            if let Outcome::Write(write) = projects.key(&key) {
+                last = Some(write);
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn project_deletion_confirms_before_writing_and_reports_failures() {
+        let mut projects = state(Some(Ok(ready())), "");
+        assert!(written(&mut projects, "D up enter").is_none());
+        assert!(projects.confirm.is_none());
+        let write = written(&mut projects, "D enter").unwrap();
+        assert!(
+            matches!(&write, Write::DeleteProject { project } if project == "cgrp_docssweep001")
+        );
+        assert!(projects.busy.is_some());
+        assert!(written(&mut projects, "D enter").is_none());
+        assert_eq!(
+            projects.settle(&write, Err("Project not found".into())),
+            None
+        );
+        assert_eq!(
+            projects.failure.as_deref(),
+            Some("Failed to delete project: Project not found")
+        );
+        assert!(projects.busy.is_none());
+    }
+
+    #[test]
+    fn new_project_creates_with_the_chosen_master_and_opens_it() {
+        let mut projects = state(Some(Ok(ready())), "");
+        let write = written(
+            &mut projects,
+            "n type:Alpha enter down enter type:plan enter down enter c",
+        )
+        .unwrap();
+        assert!(
+            matches!(&write, Write::Create { name, master: Master::Session(id) } if name == "Alpha" && id == "ses_planning00001")
+        );
+        assert_eq!(
+            projects.settle(&write, Ok(Some("ses_planning00001".into()))),
+            Some("ses_planning00001".into())
+        );
+        let mut fresh = state(Some(Ok(ready())), "");
+        let write = written(
+            &mut fresh,
+            "n type:Beta enter right down enter type:/srv/beta enter c",
+        )
+        .unwrap();
+        assert!(
+            matches!(&write, Write::Create { master: Master::Directory(directory, None), .. } if directory == "/srv/beta")
+        );
+        let mut taken = state(Some(Ok(ready())), "");
+        assert!(written(&mut taken, "n type:Gamma enter c").is_none());
+        assert_eq!(taken.failure.as_deref(), Some("Choose a master Session"));
+    }
+
+    #[test]
+    fn project_settings_send_revisioned_updates() {
+        let mut projects = state(Some(Ok(ready())), "");
+        let write = written(&mut projects, "s enter ctrl+u type:Docs enter").unwrap();
+        assert!(
+            matches!(&write, Write::Update { project, revision: 1, change, action: "rename project" }
+            if project == "cgrp_docssweep001" && change == &json!({"name":"Docs"}))
+        );
+        projects.settle(&write, Ok(None));
+        assert!(written(&mut projects, "down down enter ctrl+u type:0 enter").is_none());
+        assert_eq!(
+            projects.failure.as_deref(),
+            Some("Concurrency must be a whole number of at least 1, or no limit")
+        );
+        let write = written(&mut projects, "enter ctrl+u type:3 enter").unwrap();
+        assert!(
+            matches!(&write, Write::Update { change, .. } if change == &json!({"settings":{"concurrency":3}}))
+        );
+        let mut release = state(Some(Ok(ready())), "");
+        let write = written(&mut release, "down s down right").unwrap();
+        assert!(
+            matches!(&write, Write::Update { change, action: "change master", .. } if change == &json!({
+                "masterSessionID":"ses_docsworker001",
+                "memberSessionIDs":["ses_lead00000001","ses_apiworker0001","ses_infraworker01","ses_designrev0001"]
+            }))
+        );
+        let mut delegated = state(Some(Ok(ready())), "");
+        let write = written(&mut delegated, "s tab tab enter").unwrap();
+        assert!(
+            matches!(&write, Write::Update { change, action: "update delegation", .. }
+            if change == &json!({"settings":{"concurrency":null,"delegatedDecisions":{"categories":["permission","review"]}}}))
+        );
+    }
+
+    #[test]
+    fn project_members_attach_create_and_detach() {
+        let mut projects = state(Some(Ok(ready())), "");
+        let write = written(&mut projects, "a down enter").unwrap();
+        assert!(
+            matches!(&write, Write::Attach { project, session } if project == "cgrp_docssweep001" && session == "ses_planning00001")
+        );
+        projects.settle(&write, Ok(None));
+        assert_eq!(
+            projects.pane.as_ref().map(|pane| pane.mode),
+            Some(crate::project_members::Mode::Members)
+        );
+        let write = written(&mut projects, "n type:/srv/notes enter c").unwrap();
+        assert!(
+            matches!(&write, Write::NewMember { directory, title: None, .. } if directory == "/srv/notes")
+        );
+        projects.settle(&write, Err("Choose an absolute directory".into()));
+        assert_eq!(
+            projects
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.failure.as_deref()),
+            Some("Failed to create Session: Choose an absolute directory")
+        );
+        let mut release = state(Some(Ok(ready())), "");
+        let write = written(&mut release, "down m down x down enter").unwrap();
+        assert!(
+            matches!(&write, Write::Detach { project, session } if project == "cgrp_release0001" && session == "ses_docsworker001")
+        );
+        let mut master = state(Some(Ok(ready())), "");
+        assert!(written(&mut master, "m x").is_none());
+        assert!(master.confirm.is_none());
+    }
+
+    #[test]
+    fn notification_scope_and_categories_produce_config_updates() {
+        let mut project = state(Some(Ok(ready())), "s tab tab tab");
+        project.notifications = json!({"scope":"all"});
+        let result = project.key(&Key::Enter);
+        assert!(matches!(result,Outcome::Notifications(value) if value["scope"]=="coordinators"));
+        project.notifications = json!({"scope":"selected","sessionIDs":["ses_lead00000001"],"categories":["question","failure"]});
+        let rows = project.rows();
+        assert!(rows.iter().any(|row| {
+            row.key == "scope"
+                && row
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| value.contains("selected"))
+        }));
+        project.form.focus(&rows, "kind:failure");
+        let result = project.key(&Key::Enter);
+        assert!(
+            matches!(result,Outcome::Notifications(value) if value["categories"]==json!(["question"]) && value["sessionIDs"]==json!(["ses_lead00000001"]))
+        );
+    }
+
+    #[test]
+    fn projects_refresh_on_live_events_and_tick_every_five_seconds() {
+        for kind in [
+            "session.created",
+            "session.renamed",
+            "session.execution.started",
+            "coordination.updated",
+            "permission.asked",
+            "server.connected",
+        ] {
+            assert!(refreshes(kind), "{kind}");
+        }
+        for kind in [
+            "session.usage.updated",
+            "vcs.branch.updated",
+            "message.updated",
+        ] {
+            assert!(!refreshes(kind), "{kind}");
+        }
+        let projects = Projects::new(None, NOW);
+        assert_eq!(projects.at(NOW + 4_999), NOW);
+        assert_eq!(projects.at(NOW + 12_000), NOW + 10_000);
+        let mut loaded = state(Some(Ok(ready())), "m");
+        loaded.loaded_at = Some(NOW);
+        let frame = loaded.render((110, 30), NOW + 12_000, "", 0);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("updated 10s ago"))
+        );
+    }
+
+    fn many() -> Vec<Project> {
+        (1..=12)
+            .map(|index| {
+                project(
+                    &format!("cgrp_many{index:08}"),
+                    &format!("Project {index:02}"),
+                    index % 2 == 1,
+                    "ses_planning00001",
+                    &[],
+                    Value::Null,
+                )
+            })
+            .collect()
+    }
+
+    fn rendered(projects: Vec<Project>, script: &str, size: (usize, usize)) -> Projects {
+        let mut state = Projects::new(None, NOW);
+        state.render(size, NOW, "", 0);
+        state.apply(Ok(snapshot(projects)), NOW);
+        state.render(size, NOW, "", 0);
+        for key in keys(script) {
+            state.key(&key);
+            state.render(size, NOW, "", 0);
+        }
+        state
+    }
+
+    #[test]
+    fn project_lists_scroll_like_the_bun_oracle() {
+        let size = (80, 24);
+        check(
+            vec![
+                (
+                    "projects-many-down-80x24",
+                    size,
+                    rendered(many(), &["down"; 10].join(" "), size),
+                ),
+                (
+                    "projects-many-end-80x24",
+                    size,
+                    rendered(many(), "end", size),
+                ),
+                (
+                    "projects-many-back-80x24",
+                    size,
+                    rendered(many(), "end up up up up up up up up", size),
+                ),
+                (
+                    "projects-many-new-110x30",
+                    (110, 30),
+                    rendered(many(), &format!("{} n", ["down"; 11].join(" ")), (110, 30)),
+                ),
+            ],
+            0,
+        );
+    }
+
+    #[test]
+    fn project_creation_recovers_and_retries_with_the_created_session() {
+        let script = "n type:Alpha enter right down enter type:/srv/alpha enter c";
+        let mut projects = state(Some(Ok(ready())), "");
+        let mut write = written(&mut projects, script).unwrap();
+        assert!(
+            matches!(&write, Write::Create { master: Master::Directory(directory, None), .. } if directory == "/srv/alpha")
+        );
+        if let Write::Create { master, .. } = &mut write {
+            *master = Master::Created("ses_new00000001".into());
+        }
+        assert_eq!(
+            projects.settle(&write, Err("Coordination unavailable".into())),
+            None
+        );
+        assert!(projects.failure.is_none());
+        let mut reopened = state(Some(Ok(ready())), "");
+        let mut again = written(&mut reopened, script).unwrap();
+        if let Write::Create { master, .. } = &mut again {
+            *master = Master::Created("ses_new00000001".into());
+        }
+        reopened.settle(&again, Err("Coordination unavailable".into()));
+        reopened.key(&Key::Escape);
+        reopened.key(&Key::Char('n'));
+        check(
+            vec![
+                ("projects-recovery-110x30", (110, 30), projects),
+                ("projects-recovery-reopen-110x30", (110, 30), reopened),
+            ],
+            0,
+        );
+        let mut retry = state(Some(Ok(ready())), "");
+        let mut write = written(&mut retry, script).unwrap();
+        if let Write::Create { master, .. } = &mut write {
+            *master = Master::Created("ses_new00000001".into());
+        }
+        retry.settle(&write, Err("Coordination unavailable".into()));
+        assert!(written(&mut retry, "left up up up enter").is_none());
+        assert_eq!(retry.draft.directory, "/srv/alpha");
+        let write = written(&mut retry, "c").unwrap();
+        assert!(
+            matches!(&write, Write::Create { name, master: Master::Created(id) } if name == "Alpha" && id == "ses_new00000001")
+        );
+        assert_eq!(
+            retry.settle(&write, Ok(Some("ses_new00000001".into()))),
+            Some("ses_new00000001".into())
+        );
+        assert!(retry.recovery.is_none());
+        let mut unknown = state(Some(Ok(ready())), "");
+        let mut write = written(&mut unknown, script).unwrap();
+        if let Write::Create { master, .. } = &mut write {
+            *master = Master::Unconfirmed;
+        }
+        unknown.settle(&write, Err("session.create timed out".into()));
+        assert_eq!(
+            unknown
+                .recovery
+                .as_ref()
+                .map(|recovery| recovery.message.as_str()),
+            Some(UNCONFIRMED)
+        );
+        assert!(written(&mut unknown, "c").is_none());
+        let mut plain = state(Some(Ok(ready())), "");
+        let write = written(&mut plain, script).unwrap();
+        plain.settle(&write, Err("Choose an absolute directory".into()));
+        assert!(plain.recovery.is_none());
+        assert_eq!(
+            plain.failure.as_deref(),
+            Some("Failed to create project: Choose an absolute directory")
+        );
+    }
+
+    #[test]
+    fn projects_keep_the_selected_project_across_reloads() {
+        let mut projects = state(Some(Ok(ready())), "down");
+        let mut reordered = ready();
+        reordered.reverse();
+        projects.apply(Ok(snapshot(reordered)), 0);
+        assert_eq!(projects.cursor_index(), 1);
+        assert_eq!(projects.project().unwrap().name, "Release train");
+    }
+}

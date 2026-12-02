@@ -1,0 +1,1424 @@
+use crate::{dialog::SelectOption, session::App, wire};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Sessions,
+    New,
+    Refresh,
+    Share,
+    Rename,
+    Fork,
+    GoalToggle,
+    Compact,
+    Context,
+    SessionMemory,
+    Undo,
+    Redo,
+    GoalSet,
+    Defer,
+    Sidebar,
+    Terminals,
+    ApprovalManual,
+    ApprovalAuto,
+    ApprovalYolo,
+    Approval,
+    Reviews,
+    Pending,
+    RetrySend,
+    DiscardSend,
+    Changes,
+    RetryChanges,
+    Shells,
+    Models,
+    Agents,
+    Mcp,
+    Subagents,
+    SwarmBoard,
+    AgentCycle,
+    AgentCycleReverse,
+    ModelCycle,
+    ModelCycleReverse,
+    FavoriteCycle,
+    FavoriteCycleReverse,
+    VariantCycle,
+    Help,
+    Exit,
+    Projects,
+    Workspaces,
+    Editor,
+    ClearEditorSelection,
+    Skills,
+    Btw,
+    BtwSend,
+    Suggest,
+    Prompt,
+    Move,
+    Cd,
+    Connect,
+    Settings,
+    Status,
+    Pair,
+    Debug,
+    Scrap,
+    FrontendRoute(usize, usize),
+    Dots,
+    KeepAwake,
+    RemoteToggle,
+    Docs,
+    Timeline,
+    Daybreak,
+    Thinking,
+    Copy,
+    Export,
+    ExportAttachment,
+    Themes,
+    Variants,
+    Diff,
+    FirstMessage,
+    LastMessage,
+    LastUser,
+    Scrollbar,
+    Grouping,
+    Background,
+    Interrupt,
+    Steer,
+    Parent,
+    NextChild,
+    PreviousChild,
+    QuickSwitch(usize),
+    Stash,
+    StashPop,
+    StashList,
+    Find,
+    SessionSkills,
+    CopyLast,
+    RefreshProviders,
+    Telemetry,
+    ThemeMode,
+    ThemeLock,
+    Suspend,
+    TerminalTitle,
+    Animations,
+    FileContext,
+    DiffWrap,
+    PasteSummary,
+    LoadOlder,
+    RetryHistory,
+    ProjectMembers,
+    ProjectSettings,
+    NextMessage,
+    PreviousMessage,
+    NextUser,
+    PreviousUser,
+    LineUp,
+    LineDown,
+    HalfPageUp,
+    HalfPageDown,
+    Chrome,
+    IsolatedBrowser,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Always,
+    Session,
+    Reverted,
+    SessionPalette,
+    SessionSlash,
+    SideChat,
+    Running,
+    Interruptible,
+    Child,
+    Drafted,
+    EditorSelection,
+    Stashed,
+    Older,
+    HistoryError,
+    SendRetry,
+    SendRecovery,
+    Project,
+    ProjectComposer,
+    Home,
+}
+
+struct Entry {
+    command: Command,
+    title: &'static str,
+    category: &'static str,
+    slash: &'static [&'static str],
+    footer: &'static str,
+    scope: Scope,
+    description: Option<&'static str>,
+}
+
+const fn entry(
+    command: Command,
+    title: &'static str,
+    category: &'static str,
+    slash: &'static [&'static str],
+    footer: &'static str,
+    scope: Scope,
+) -> Entry {
+    Entry {
+        command,
+        title,
+        category,
+        slash,
+        footer,
+        scope,
+        description: None,
+    }
+}
+
+const fn described(mut entry: Entry, description: &'static str) -> Entry {
+    entry.description = Some(description);
+    entry
+}
+
+const ENTRIES: &[Entry] = &[
+    entry(
+        Command::RetrySend,
+        "Retry send",
+        "Session",
+        &[],
+        "",
+        Scope::SendRetry,
+    ),
+    entry(
+        Command::DiscardSend,
+        "Discard previous submission recovery",
+        "Session",
+        &[],
+        "",
+        Scope::SendRecovery,
+    ),
+    entry(
+        Command::Sessions,
+        "Switch session",
+        "Session",
+        &["sessions", "resume", "continue"],
+        "⌃x l",
+        Scope::Always,
+    ),
+    entry(
+        Command::Projects,
+        "Projects",
+        "Session",
+        &["projects"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::New,
+        "New session",
+        "Session",
+        &["new", "clear"],
+        "⌃x n",
+        Scope::Always,
+    ),
+    entry(
+        Command::Workspaces,
+        "Manage workspaces",
+        "Session",
+        &["workspaces"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Models,
+        "Switch model",
+        "Agent",
+        &["models", "mo"],
+        "⌃x m",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::ModelCycle,
+            "Model cycle",
+            "Agent",
+            &[],
+            "f2",
+            Scope::Always,
+        ),
+        "Next recently used model",
+    ),
+    described(
+        entry(
+            Command::ModelCycleReverse,
+            "Model cycle reverse",
+            "Agent",
+            &[],
+            "shift+f2",
+            Scope::Always,
+        ),
+        "Previous recently used model",
+    ),
+    described(
+        entry(
+            Command::FavoriteCycle,
+            "Favorite cycle",
+            "Agent",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Next favorite model",
+    ),
+    described(
+        entry(
+            Command::FavoriteCycleReverse,
+            "Favorite cycle reverse",
+            "Agent",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Previous favorite model",
+    ),
+    entry(
+        Command::Agents,
+        "Switch agent",
+        "Agent",
+        &["agents"],
+        "⌃x a",
+        Scope::Always,
+    ),
+    entry(
+        Command::Mcp,
+        "MCP servers",
+        "Agent",
+        &["mcps"],
+        "",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::AgentCycle,
+            "Agent cycle",
+            "Agent",
+            &[],
+            "tab",
+            Scope::Always,
+        ),
+        "Next agent",
+    ),
+    entry(
+        Command::VariantCycle,
+        "Variant cycle",
+        "Agent",
+        &[],
+        "⌃t",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::AgentCycleReverse,
+            "Agent cycle reverse",
+            "Agent",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Previous agent",
+    ),
+    entry(
+        Command::Connect,
+        "Connect integration",
+        "Integration",
+        &["connect"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::RefreshProviders,
+        "Refresh models and providers",
+        "Integration",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Variants,
+        "Switch model variant",
+        "Agent",
+        &["variants"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Settings,
+        "Open settings",
+        "System",
+        &["settings"],
+        "",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::Telemetry,
+            "Telemetry: off",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle telemetry on this machine",
+    ),
+    entry(
+        Command::Status,
+        "View status",
+        "System",
+        &["status"],
+        "⌃x s",
+        Scope::Always,
+    ),
+    entry(
+        Command::Pair,
+        "Pair device",
+        "System",
+        &["pair"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Debug,
+        "View debug info",
+        "System",
+        &["debug"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Themes,
+        "Switch theme",
+        "System",
+        &["themes"],
+        "⌃x t",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::ThemeMode,
+            "Switch to light mode",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle between dark and light",
+    ),
+    described(
+        entry(
+            Command::ThemeLock,
+            "Lock theme mode",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Keep the current mode instead of following the terminal theme",
+    ),
+    entry(
+        Command::Help,
+        "Help",
+        "System",
+        &["help"],
+        "⌃x ?",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::Docs,
+            "Open documentation",
+            "System",
+            &["docs"],
+            "",
+            Scope::Always,
+        ),
+        "Open the YCoding documentation in your browser",
+    ),
+    entry(
+        Command::Exit,
+        "Exit the app",
+        "System",
+        &["exit", "quit", "q"],
+        "⌃c, ⌃d",
+        Scope::Always,
+    ),
+    described(
+        entry(
+            Command::Suspend,
+            "Suspend terminal",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Send YCoding to the background",
+    ),
+    described(
+        entry(
+            Command::TerminalTitle,
+            "Disable terminal title",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle terminal title updates",
+    ),
+    described(
+        entry(
+            Command::Animations,
+            "Disable animations",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle interface animations",
+    ),
+    described(
+        entry(
+            Command::FileContext,
+            "Disable file context",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle editor file context in prompts",
+    ),
+    described(
+        entry(
+            Command::DiffWrap,
+            "Disable diff wrapping",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle diff line wrapping",
+    ),
+    described(
+        entry(
+            Command::PasteSummary,
+            "Disable paste summary",
+            "System",
+            &[],
+            "",
+            Scope::Always,
+        ),
+        "Toggle compact summaries of pasted text",
+    ),
+    entry(
+        Command::Refresh,
+        "Refresh interaction status",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::LoadOlder,
+        "Load older history",
+        "Session",
+        &[],
+        "",
+        Scope::Older,
+    ),
+    entry(
+        Command::RetryHistory,
+        "Retry history",
+        "Session",
+        &[],
+        "",
+        Scope::HistoryError,
+    ),
+    described(
+        entry(
+            Command::FirstMessage,
+            "First message",
+            "Session",
+            &[],
+            "",
+            Scope::Session,
+        ),
+        "Scroll to the start of the transcript",
+    ),
+    described(
+        entry(
+            Command::LastMessage,
+            "Last message",
+            "Session",
+            &[],
+            "",
+            Scope::Session,
+        ),
+        "Scroll to the end of the transcript",
+    ),
+    entry(
+        Command::ProjectMembers,
+        "Project members",
+        "Projects",
+        &[],
+        "",
+        Scope::ProjectComposer,
+    ),
+    entry(
+        Command::ProjectSettings,
+        "Project settings",
+        "Projects",
+        &["project-settings"],
+        "",
+        Scope::Project,
+    ),
+    entry(
+        Command::Find,
+        "Find in loaded history",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Share,
+        "Share session",
+        "Session",
+        &["share"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Rename,
+        "Rename session",
+        "Session",
+        &["rename"],
+        "⌃r",
+        Scope::Session,
+    ),
+    entry(
+        Command::Timeline,
+        "Jump to message",
+        "Session",
+        &["timeline"],
+        "⌃x g",
+        Scope::Session,
+    ),
+    entry(
+        Command::SessionSkills,
+        "Session skills",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Fork,
+        "Fork session",
+        "Session",
+        &["fork"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Daybreak,
+        "Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)",
+        "Session",
+        &["daybreak"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::GoalToggle,
+        "Goal: off (toggle on)",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Compact,
+        "Compact session",
+        "Session",
+        &["compact", "summarize"],
+        "⌃x c",
+        Scope::Session,
+    ),
+    entry(
+        Command::Undo,
+        "Undo previous message",
+        "Session",
+        &["undo"],
+        "⌃x u",
+        Scope::Session,
+    ),
+    entry(
+        Command::Redo,
+        "Redo",
+        "Session",
+        &["redo"],
+        "⌃x r",
+        Scope::Reverted,
+    ),
+    entry(
+        Command::Sidebar,
+        "Hide sidebar",
+        "Session",
+        &[],
+        "⌃x b",
+        Scope::Session,
+    ),
+    entry(
+        Command::Thinking,
+        "Collapse thinking",
+        "Session",
+        &["thinking", "toggle-thinking"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Scrollbar,
+        "Toggle session scrollbar",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Grouping,
+        "Show tool calls individually",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::LastUser,
+        "Jump to last user message",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::CopyLast,
+        "Copy last assistant message",
+        "Session",
+        &[],
+        "⌃x o",
+        Scope::Session,
+    ),
+    entry(
+        Command::Copy,
+        "Copy session transcript",
+        "Session",
+        &["copy"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Export,
+        "Export session transcript",
+        "Session",
+        &["export"],
+        "⌃x x",
+        Scope::Session,
+    ),
+    entry(
+        Command::ExportAttachment,
+        "Export attachment",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::Terminals,
+        "Inspect Session terminal",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Interrupt,
+        "Interrupt session",
+        "Session",
+        &[],
+        "",
+        Scope::Interruptible,
+    ),
+    entry(
+        Command::Steer,
+        "Send and steer now",
+        "Prompt",
+        &[],
+        "",
+        Scope::Running,
+    ),
+    entry(
+        Command::Background,
+        "Background blocking tools",
+        "Session",
+        &[],
+        "",
+        Scope::Running,
+    ),
+    entry(
+        Command::Subagents,
+        "Toggle subagent picker",
+        "Session",
+        &[],
+        "↓, ⌃x ↓",
+        Scope::Session,
+    ),
+    entry(
+        Command::SwarmBoard,
+        "Open swarm board",
+        "Session",
+        &[],
+        "⌃x w",
+        Scope::Session,
+    ),
+    entry(
+        Command::Parent,
+        "Go to parent session",
+        "Session",
+        &[],
+        "",
+        Scope::Child,
+    ),
+    entry(
+        Command::NextChild,
+        "Next subagent",
+        "Session",
+        &[],
+        "",
+        Scope::Child,
+    ),
+    entry(
+        Command::PreviousChild,
+        "Previous subagent",
+        "Session",
+        &[],
+        "",
+        Scope::Child,
+    ),
+    entry(
+        Command::Editor,
+        "Open editor",
+        "Session",
+        &["editor"],
+        "⌃x e",
+        Scope::Always,
+    ),
+    entry(
+        Command::Btw,
+        "Open BTW side chat",
+        "Session",
+        &["btw"],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::Suggest,
+        "Suggest next message",
+        "Session",
+        &["suggest"],
+        "",
+        Scope::SessionPalette,
+    ),
+    described(
+        entry(
+            Command::Prompt,
+            "Generate prompt",
+            "Session",
+            &["prompt"],
+            "",
+            Scope::Always,
+        ),
+        "Draft a prompt from a rough intent",
+    ),
+    entry(
+        Command::BtwSend,
+        "Send to main chat",
+        "Session",
+        &["btw-send"],
+        "",
+        Scope::SideChat,
+    ),
+    entry(
+        Command::Cd,
+        "Change working directory",
+        "Session",
+        &["cd"],
+        "",
+        Scope::SessionSlash,
+    ),
+    entry(
+        Command::Shells,
+        "Shell output",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Changes,
+        "Captured changes",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::RetryChanges,
+        "Retry captured changes",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Pending,
+        "Pending prompts",
+        "Session",
+        &[],
+        "⌃x q",
+        Scope::Session,
+    ),
+    entry(
+        Command::Reviews,
+        "Pending decisions",
+        "Session",
+        &[],
+        "⌃x r",
+        Scope::Session,
+    ),
+    entry(
+        Command::Approval,
+        "Autonomous",
+        "Session",
+        &[],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::GoalSet,
+        "Set autonomous goal",
+        "Session",
+        &["goal"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::ApprovalManual,
+        "Set approval mode to Always Ask",
+        "Session",
+        &["always-ask"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::ApprovalAuto,
+        "Set approval mode to Auto",
+        "Session",
+        &["auto"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::ApprovalYolo,
+        "Set approval mode to YOLO",
+        "Session",
+        &["yolo"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Defer,
+        "Toggle deferred reviews",
+        "Session",
+        &["defer"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Daybreak,
+        "Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)",
+        "Session",
+        &["daybreak"],
+        "",
+        Scope::Home,
+    ),
+    described(
+        entry(
+            Command::Move,
+            "Move session",
+            "Session",
+            &["move"],
+            "",
+            Scope::Always,
+        ),
+        "Move to another project dir",
+    ),
+    entry(
+        Command::Chrome,
+        "Connect Chrome",
+        "Session",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::IsolatedBrowser,
+        "Isolated browser",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::Context,
+        "Open context breakdown",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::SessionMemory,
+        "Session memory",
+        "Session",
+        &[],
+        "",
+        Scope::SessionPalette,
+    ),
+    entry(
+        Command::Skills,
+        "Skills",
+        "Prompt",
+        &["skills"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Diff,
+        "Open diff viewer",
+        "VCS",
+        &["diff"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Scrap,
+        "Open scrap screen",
+        "Debug",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Dots,
+        "Dots connection",
+        "Services",
+        &["dots"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::KeepAwake,
+        "Keep machine awake",
+        "Machine",
+        &["keep-awake"],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::RemoteToggle,
+        "Remote connection",
+        "Remote",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Stash,
+        "Stash prompt",
+        "Prompt",
+        &[],
+        "",
+        Scope::Drafted,
+    ),
+    entry(
+        Command::StashPop,
+        "Stash pop",
+        "Prompt",
+        &[],
+        "",
+        Scope::Stashed,
+    ),
+    entry(
+        Command::ClearEditorSelection,
+        "Remove editor context",
+        "Prompt",
+        &[],
+        "",
+        Scope::EditorSelection,
+    ),
+    entry(
+        Command::StashList,
+        "Stash list",
+        "Prompt",
+        &[],
+        "",
+        Scope::Stashed,
+    ),
+];
+
+const PROMOTED: &[Command] = &[Command::Sessions, Command::Models, Command::Settings];
+
+pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
+    match command {
+        Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
+        Command::Diff => app.settings.builtin_enabled("diff-viewer"),
+        _ => true,
+    }
+}
+
+fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
+    let session = app.id.is_some();
+    let reverted = session && crate::actions::reverted(app);
+    let side = session && crate::drafting::side_chat(app);
+    let interruptible = app.interruptible();
+    let running = session && app.transcript.running;
+    let child = session && !side && wire::field(&app.transcript.info, "parentID").is_some();
+    let drafted = !app.draft.text().is_empty();
+    let stashed = crate::navigate::stashed(app);
+    let older = session && app.transcript.before.is_some();
+    let failed = session && crate::browse::failed(app);
+    let retry = session && app.can_retry_send();
+    let recover = session && app.has_send_recovery();
+    let project = session && crate::browse::owned(app);
+    ENTRIES.iter().filter(move |entry| match entry.scope {
+        Scope::Always => route_enabled(app, entry.command),
+        Scope::Older => older,
+        Scope::HistoryError => failed,
+        Scope::SendRetry => retry,
+        Scope::SendRecovery => recover,
+        Scope::Project => project,
+        Scope::ProjectComposer => project && !side,
+        Scope::Session | Scope::SessionPalette => session,
+        Scope::Reverted => reverted,
+        Scope::SessionSlash => false,
+        Scope::SideChat => side,
+        Scope::Running => running,
+        Scope::Interruptible => interruptible,
+        Scope::Child => child,
+        Scope::Drafted => drafted,
+        Scope::EditorSelection => app.can_clear_editor_selection(),
+        Scope::Stashed => stashed,
+        Scope::Home => !session,
+    })
+}
+
+fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
+    let session = app.id.is_some();
+    let reverted = session && crate::actions::reverted(app);
+    let side = session && crate::drafting::side_chat(app);
+    let project = session && crate::browse::owned(app);
+    ENTRIES.iter().filter(move |entry| match entry.scope {
+        Scope::Always | Scope::SessionPalette => route_enabled(app, entry.command),
+        Scope::Project => project,
+        Scope::Session | Scope::SessionSlash => session,
+        Scope::Reverted => reverted,
+        Scope::SideChat => side,
+        Scope::Home => !session,
+        Scope::Running
+        | Scope::Interruptible
+        | Scope::Child
+        | Scope::Drafted
+        | Scope::EditorSelection
+        | Scope::Stashed
+        | Scope::Older
+        | Scope::HistoryError
+        | Scope::SendRetry
+        | Scope::SendRecovery
+        | Scope::ProjectComposer => false,
+    })
+}
+
+pub(crate) fn options(app: &App, width: usize) -> (Vec<SelectOption>, Vec<usize>, Vec<Command>) {
+    let mut entries = available(app)
+        .filter(|entry| crate::history::listed(app, entry.command))
+        .filter(|entry| crate::system::listed(app, entry.command))
+        .collect::<Vec<_>>();
+    if app.id.is_none() {
+        let (prompt, rest) = entries
+            .into_iter()
+            .partition::<Vec<_>, _>(|entry| entry.category == "Prompt");
+        let at = rest
+            .iter()
+            .position(|entry| entry.category == "Services")
+            .unwrap_or(rest.len());
+        entries = [&rest[..at], &prompt[..], &rest[at..]].concat();
+    }
+    let mut options: Vec<_> = entries
+        .iter()
+        .map(|entry| SelectOption {
+            title: if entry.command == Command::Sidebar && !crate::rail::visible(app, width) {
+                "Show sidebar".into()
+            } else if let Some(title) = crate::actions::title(app, entry.command)
+                .or_else(|| crate::history::title(app, entry.command))
+            {
+                title
+            } else if let Some(title) = crate::navigate::title(app, entry.command) {
+                title
+            } else if let Some(title) = crate::system::title(app, entry.command) {
+                title
+            } else {
+                entry.title.into()
+            },
+            description: entry.description.map(str::to_owned),
+            category: entry.category.into(),
+            keywords: entry
+                .slash
+                .iter()
+                .map(|name| format!("/{name}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            footer: footer(app, entry),
+            status: matches!(
+                entry.command,
+                Command::Sidebar | Command::KeepAwake | Command::RemoteToggle
+            ),
+            current: false,
+        })
+        .collect();
+    let promoted = PROMOTED
+        .iter()
+        .filter_map(|command| entries.iter().position(|entry| entry.command == *command))
+        .collect();
+    let mut commands: Vec<_> = entries.iter().map(|entry| entry.command).collect();
+    for (package, manifest) in app.frontend_manifests().iter().enumerate() {
+        for (index, route) in manifest.routes.iter().enumerate() {
+            options.push(SelectOption {
+                title: route.title.clone(),
+                description: Some(format!("Extension {}", manifest.id)),
+                category: "Extensions".into(),
+                keywords: format!("{} {}", manifest.id, route.name),
+                footer: String::new(),
+                status: false,
+                current: false,
+            });
+            commands.push(Command::FrontendRoute(package, index));
+        }
+    }
+    (options, promoted, commands)
+}
+
+fn footer(app: &App, entry: &Entry) -> String {
+    let shown = crate::keymap::footer(app, entry.command, entry.footer);
+    match entry.command {
+        Command::KeepAwake => crate::services::palette_status(app),
+        Command::RemoteToggle => crate::services::remote_palette_status(app),
+        Command::Projects if app.id.is_none() => String::new(),
+        Command::Help if shown == app.keymap.led("⌃x ?") => String::new(),
+        _ => shown,
+    }
+}
+
+pub(crate) fn slash(app: &App, name: &str) -> Option<Command> {
+    let name = name.to_lowercase();
+    slashable(app)
+        .find(|entry| entry.slash.contains(&name.as_str()))
+        .map(|entry| entry.command)
+}
+
+pub(crate) fn slash_entries(app: &App) -> Vec<(Command, &'static str, &'static [&'static str])> {
+    slashable(app)
+        .filter(|entry| !entry.slash.is_empty())
+        .map(|entry| {
+            (
+                entry.command,
+                entry.description.unwrap_or(entry.title),
+                entry.slash,
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        launch::Selection,
+        session::Modal,
+        terminal::Key,
+        testing::{compare, encode, fixture},
+    };
+    use serde_json::json;
+    use ycoding_client::Location;
+
+    fn home() -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/palette-keyboard".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.services.keep_awake = Some(json!({"state": "off"}));
+        app
+    }
+
+    fn shown(app: &App) -> Vec<[String; 5]> {
+        let (options, _, _) = options(app, 110);
+        let view = crate::dialog::View::new(&options, "", &[]);
+        view.order
+            .iter()
+            .map(|&index| &options[index])
+            .map(|option| {
+                [
+                    option.category.clone(),
+                    option.title.clone(),
+                    option.description.clone().unwrap_or_default(),
+                    option.footer.clone(),
+                    option.keywords.clone(),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn home_palette_rows_follow_the_bun_catalog() {
+        let bun = fixture("palette-catalog-home.tsv")
+            .lines()
+            .map(|line| line.split('\t').map(str::to_owned).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let app = home();
+        let rows = shown(&app);
+        let at = rows
+            .iter()
+            .map(|row| {
+                bun.iter()
+                    .position(|cells| cells.as_slice() == row.as_slice())
+                    .unwrap_or_else(|| panic!("{row:?} is not in the Bun home catalog"))
+            })
+            .collect::<Vec<_>>();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{rows:#?}");
+        let session = |rows: Vec<Vec<String>>| {
+            rows.into_iter()
+                .filter(|cells| cells[0] == "Session")
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            session(rows.iter().map(|row| row.to_vec()).collect()),
+            session(bun.clone())
+        );
+        let (listed, promoted, commands) = options(&app, 110);
+        assert_eq!(
+            promoted
+                .iter()
+                .map(|&index| listed[index].title.as_str())
+                .collect::<Vec<_>>(),
+            ["Switch session", "Switch model", "Open settings"]
+        );
+        assert!(commands.contains(&Command::Chrome));
+        assert_eq!(slash(&app, "daybreak"), Some(Command::Daybreak));
+        let mut session = home();
+        session.id = Some("ses_palette_keyboard".into());
+        let titles = shown(&session)
+            .into_iter()
+            .map(|row| row[1].clone())
+            .collect::<Vec<_>>();
+        let position = |title: &str| titles.iter().position(|item| item.starts_with(title));
+        assert_eq!(
+            titles
+                .iter()
+                .filter(|title| title.starts_with("Daybreak:"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            position("Daybreak:").map(|at| &titles[at - 1]),
+            Some(&"Fork session".to_owned())
+        );
+        assert!(position("Connect Chrome") > position("Move session"));
+        assert!(position("Isolated browser") > position("Connect Chrome"));
+        assert!(position("Open context breakdown") > position("Isolated browser"));
+        assert!(position("Pending decisions").is_some());
+    }
+
+    #[test]
+    fn home_palette_cells_match_the_bun_oracle() {
+        let failures = [(110, 50)]
+            .into_iter()
+            .filter_map(|size| {
+                let mut app = home();
+                app.press(Key::Ctrl('p'), size);
+                assert!(matches!(app.modal, Modal::Commands(_)));
+                let frame = crate::view::frame(&app, size);
+                let name = format!("palette-home-{}x{}", size.0, size.1);
+                compare(
+                    &name,
+                    &fixture(&format!("{name}.panel")),
+                    &encode(&frame, crate::dialog::palette_geometry(size)),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn connect_chrome_opens_the_scrollable_connection_instructions() {
+        let size = (80, 18);
+        let mut app = home();
+        app.press(Key::Ctrl('p'), size);
+        for ch in "connect chrome".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+        assert!(matches!(app.modal, Modal::Chrome(0)));
+        let text = |app: &App| {
+            crate::view::frame(app, size)
+                .lines
+                .iter()
+                .map(|line| line.text.trim_end().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let first = text(&app);
+        let title = first
+            .iter()
+            .position(|line| line.contains("Chrome connection"))
+            .unwrap();
+        assert!(first[title].ends_with("esc"));
+        assert!(
+            first
+                .iter()
+                .skip(title + 1)
+                .any(|line| line.contains("In chrome://extensions"))
+        );
+        assert!(
+            first
+                .iter()
+                .any(|line| line.contains("Page Up/Page Down scroll · Escape close"))
+        );
+        app.press(Key::PageDown, size);
+        assert!(matches!(app.modal, Modal::Chrome(scroll) if scroll > 0));
+        let last = text(&app);
+        assert!(last.iter().any(|line| line.contains("127.0.0.1")));
+        assert!(
+            last.iter()
+                .any(|line| line.contains("Page Up/Page Down scroll · Escape close"))
+        );
+        app.press(Key::PageUp, size);
+        assert!(matches!(app.modal, Modal::Chrome(0)));
+        app.press(Key::Escape, size);
+        assert!(matches!(app.modal, Modal::None));
+    }
+}

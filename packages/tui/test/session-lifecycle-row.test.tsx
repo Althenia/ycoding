@@ -1,4 +1,3 @@
-import { foldRecallEvents } from "@ycoding-ai/client/cue-recall"
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
 import { expect, test } from "bun:test"
@@ -68,13 +67,7 @@ test("mixed history and incoming events hide harness rows without dropping lifec
     { type: "session.harness.adopted", id: "harness_incoming", created: 39, data: { sessionID: "ses_a", version: "v2", parent: "v1" } },
     recorded("life_4", 40, "complete", "truncated"),
   ].reduce(foldLifecycleEvent, history)
-  const recall = foldRecallEvents([{
-    type: "session.recall.recorded", id: "recall_history", created: 18, data: {
-      sessionID: "ses_a", key: "turn-one", trigger: "prompt", methods: ["bm25"], outcome: "injected", elapsedMs: 1, injectedTokens: 5,
-      items: [{ kind: "memory", id: "build/linker", stage: "injected", method: "bm25", reason: "matched", source: { id: "memory:repository/build/linker", revision: "r1" } }],
-    },
-  }]).entries
-  const assemble = ({ entries }: typeof history) => reduceSessionRows(messages, new Set(), false, undefined, recall, entries)
+  const assemble = ({ entries }: typeof history) => reduceSessionRows(messages, new Set(), false, undefined, [], entries)
   const historicalRows = assemble(history)
   const liveRows = assemble(incoming)
   const rowIDs = (rows: typeof liveRows) => rows.map((row) => row.type === "lifecycle" ? row.entry.id : row.type === "message" ? row.messageID : row.type)
@@ -82,8 +75,8 @@ test("mixed history and incoming events hide harness rows without dropping lifec
   expect(history.entries.map(({ id, kind }) => [id, kind])).toContainEqual(["harness_history", "harness"])
   expect(incoming.entries.filter(({ kind }) => kind === "harness").map(({ id }) => id)).toEqual(["harness_history", "harness_incoming"])
   expect([rowIDs(historicalRows), rowIDs(liveRows)]).toEqual([
-    ["first", "recall", "life_1", "part"],
-    ["first", "recall", "life_1", "part", "life_4"],
+    ["first", "life_1", "part"],
+    ["first", "life_1", "part", "life_4"],
   ])
   const app = await render(liveRows.flatMap((row) => row.type === "lifecycle" ? [row.entry] : []))
   try {

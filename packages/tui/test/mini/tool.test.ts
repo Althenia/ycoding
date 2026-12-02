@@ -93,5 +93,10 @@ describe("Mini tool presentation", () => {
     })
 
     expect(toolInlineInfo(skill).title).toBe('Skill "review"  Loaded')
+    if (skill.state.status !== "completed") throw new Error("Expected completed test skill")
+    const reused = { ...skill, state: { ...skill.state, structured: { alreadyActive: true } } }
+    expect(toolInlineInfo(reused).title).toBe('Skill "review"  Already present')
+    const resource = { ...reused, state: { ...reused.state, input: { id: "review", resource: "notes.md" } } }
+    expect(toolInlineInfo(resource).title).toBe('Skill "review"  Resource read')
   })
 })

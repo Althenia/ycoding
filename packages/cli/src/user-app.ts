@@ -221,8 +221,8 @@ export async function openUserApp(selection: UserAppSelection, options: UserAppO
     client = make({
       endpoint,
       location,
-      socket: (url, headers) => {
-        const owned = userAppSocket(url, headers)
+      socket: (url, headers, protocols) => {
+        const owned = userAppSocket(url, headers, protocols)
         sockets.push(owned)
         return owned.socket
       },

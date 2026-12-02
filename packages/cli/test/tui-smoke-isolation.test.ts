@@ -51,7 +51,7 @@ process.exit(${mode === "failed-exit" ? 7 : 0})
       await Bun.write(
         preload,
         `import { mock } from "bun:test"
-mock.module(${JSON.stringify(path.resolve(import.meta.dir, "../script/computer-use.ts"))}, () => ({ verifyPackagedComputerHelper: async () => {} }))
+mock.module(${JSON.stringify(path.resolve(import.meta.dir, "../script/package-macos-interaction.ts"))}, () => ({ verifyMacOSInteractionPackage: () => {} }))
 const spawn = Bun.spawn
 const spawnSync = Bun.spawnSync
 Bun.spawn = (args, options) => spawn([process.execPath, ${JSON.stringify(stub)}, ...args.slice(1)], options)

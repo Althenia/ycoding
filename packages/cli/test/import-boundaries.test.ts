@@ -216,6 +216,7 @@ describe("CLI frontend import boundaries", () => {
               file,
             ) &&
             file !== "packages/cli/src/commands/handlers/serve-shared.ts" &&
+            file !== "packages/cli/src/commands/handlers/remote/attachment.ts" &&
             file !== "packages/cli/src/commands/handlers/remote/enroll.ts" &&
             file !== "packages/cli/src/commands/handlers/remote/connect.ts" &&
             file !== "packages/cli/src/commands/handlers/remote/disconnect.ts" &&

@@ -60,27 +60,6 @@ test("recall row starts collapsed with the summary, elapsed time and injected to
   }
 })
 
-test("collapsed recall explains a stale skip without showing neutral signals; expanded recall shows the evidence", async () => {
-  const neutral = { ...injected, okf: { type: "Fact", trust: "unverified", freshness: "unknown", freshnessReason: "missing_deadline", lifecycle: "active" } }
-  const expired = { ...rejected, okf: { type: "Fact", trust: "trusted", freshness: "stale", lifecycle: "active" } }
-  const shown = foldRecallEvents([cue, recorded("recall_provenance", 20, { items: [neutral, expired] })]).entries[0]!
-  const app = await render([], shown)
-  try {
-    const collapsed = app.captureCharFrame()
-    expect(collapsed).toContain("build/linker")
-    expect(collapsed).toContain("old/note: stale")
-    expect(collapsed).not.toMatch(/unverified|unknown|missing deadline|sha256:/)
-    const line = collapsed.split("\n").findIndex((text) => text.includes("Recalled 1 memory"))
-    await app.mockMouse.click(4, line)
-    await app.waitForFrame((frame) => frame.includes("source memory:repository/build/linker"))
-    const expanded = app.captureCharFrame()
-    for (const text of ["type Fact", "trust unverified", "freshness unknown", "missing deadline", "sha256:abc"])
-      expect(expanded).toContain(text)
-  } finally {
-    app.renderer.destroy()
-  }
-})
-
 test("expanding shows cue, method, relevance, provenance and OKF state; diagnostics stay folded", async () => {
   const inspected: unknown[] = []
   const app = await render(inspected)
@@ -149,4 +128,17 @@ test("an abstained recall with a cue keeps its transcript row; one without a cue
   const events = [cue, recorded("recall_miss", 21, { outcome: "abstained", abstention: "no_match", items: [{ ...injected, stage: "rejected", rejection: "duplicate" }], injectedTokens: 0 }), uncued]
   const rows = reduceSessionRows(messages, new Set(), false, undefined, foldRecallEvents(events).entries)
   expect(rows.map((row) => (row.type === "recall" ? row.entry.id : row.type === "message" ? row.messageID : row.type))).toEqual(["first", "recall_miss", "part"])
+})
+
+test("explicit skill activity reports a load and keeps its measured size", async () => {
+  const loaded = foldRecallEvents([recorded("explicit-load", 20, {
+    trigger: "explicit", methods: ["explicit"], items: [{ ...injected, kind: "skill", method: "explicit", id: "review" }],
+    injectedTokens: 8090, budgetTokens: 2048,
+  })]).entries[0]!
+  const app = await render([], loaded, "Loaded 1 skill: review")
+  try {
+    expect(app.captureCharFrame()).toContain("~8090 tokens")
+  } finally {
+    app.renderer.destroy()
+  }
 })

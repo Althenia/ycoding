@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { V5ClientError, YCoding } from "@ycoding-ai/client/v5"
-import { BUN_BINARY, platformBinary } from "../src/binary"
+import { smokeArtifact, verifyNativeArtifact } from "./smoke-artifact"
 
 const KEY = "runtime-smoke-openrouter-key"
 const PASSWORD = "runtime-smoke-password"
@@ -189,6 +189,9 @@ function responsesText(responseID: string, content: string) {
 }
 
 async function main() {
+  const artifact = smokeArtifact(process.argv.slice(2), path.resolve(import.meta.dirname, ".."))
+  if (artifact.kind === "native") await verifyNativeArtifact(artifact)
+  if (!(await Bun.file(artifact.runtime).exists()) || !(await Bun.file(artifact.frontend).exists())) throw new Error("Smoke artifact pair is missing")
   const root = await mkdtemp(path.join(os.tmpdir(), "ycoding-runtime-smoke-"))
   const home = path.join(root, "home")
   const config = path.join(root, "config")
@@ -353,7 +356,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         return new Response(streamResponse({ index, content: GOAL_SYNTHESIS_TEXT }), {
           headers: { "content-type": "text/event-stream" },
         })
-      if (text.includes("User-proxy steer request:")) {
+      if (text.includes(artifact.kind === "native" ? "Goal steer request:" : "User-proxy steer request:")) {
         const activeGoal = text.match(/Active goal: ([^\\"]+)/)?.[1]
         const steer = text.includes("Phase: continue") ? GOAL_STEER_CONTINUED : GOAL_STEER_START
         return new Response(streamResponse({ index, content: `${steer}. Goal: ${activeGoal ?? ""}` }), {
@@ -449,14 +452,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     }),
   )
 
-  const dir = path.resolve(import.meta.dirname, "..")
-  const outdir = path.resolve(
-    dir,
-    process.argv.find((arg) => arg.startsWith("--dir="))?.slice("--dir=".length) ?? "dist",
-  )
-  const platform = process.platform === "win32" ? "windows" : process.platform
-  const binary = path.join(outdir, `tui-${platform}-${process.arch}`, "bin", platformBinary(BUN_BINARY))
-  if (!(await Bun.file(binary).exists())) throw new Error(`TUI artifact not found: ${binary}`)
+  const binary = artifact.runtime
 
   const env = {
     ...process.env,
@@ -466,6 +462,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     XDG_CACHE_HOME: cache,
     XDG_STATE_HOME: state,
     YCODING_PASSWORD: PASSWORD,
+    YCODING_VERSION: undefined,
     YCODING_DB: undefined,
     YCODING_CONFIG_DIR: path.join(config, "ycoding"),
     YCODING_CONFIG: undefined,
@@ -473,7 +470,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     YCODING_DISABLE_CHANNEL_DB: "1",
     YCODING_CONFIG_PROJECT_DISABLE: "0",
   }
-  const server = Bun.spawn([binary, "serve", "--stdio", "--port", "0"], {
+  const server = Bun.spawn([binary, "serve", "--stdio", "--port", "0", ...(artifact.kind === "native" ? ["--frontend-executable", artifact.frontend] : [])], {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
@@ -802,6 +799,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     if ((await client.session.autonomy.set({ sessionID: modeSession.id, payload: { answers: "manual" } })).answers !== "manual")
       throw new Error("The answers mode did not reset to manual")
 
+    evidenceSessionID = goalSession.id
     phase = "goal autonomous continuation"
     const goalText = "Choose the safest database default and finish the task"
     const goalSet = await client.session.autonomy.set({
@@ -820,7 +818,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       throw new Error(`Expected one Goal continuation, got ${completedGoal.goal?.iteration ?? "missing"}`)
     const steerRequest = requests.find(
       (request) =>
-        request.text.includes("User-proxy steer request:") &&
+        request.text.includes(artifact.kind === "native" ? "Goal steer request:" : "User-proxy steer request:") &&
         request.text.includes("Phase: continue") &&
         request.text.includes(`Active goal: ${canonicalGoal}`),
     )
@@ -829,7 +827,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const continuation = requests.find(
       (request) =>
         request.text.includes(`${GOAL_STEER_CONTINUED}. Goal: ${canonicalGoal}`) &&
-        !request.text.includes("User-proxy steer request:"),
+        !request.text.includes(artifact.kind === "native" ? "Goal steer request:" : "User-proxy steer request:"),
     )
     if (!continuation) throw new Error("Goal mode did not issue a user-proxy steer continuation request")
 

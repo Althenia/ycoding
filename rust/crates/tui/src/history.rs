@@ -1,0 +1,1873 @@
+use crate::{
+    actions::{self, Variant, toast},
+    dialog::{
+        self, FOCUSED, FOCUSED_TEXT, INFO, Layout, Outcome, PANEL, Panel, SUBDUED, Select,
+        SelectOption, TEXT, View, style,
+    },
+    palette::Command,
+    session::App,
+    terminal::{self, Frame, Key},
+    wire,
+};
+use crossterm::style::Color;
+use serde_json::{Value, json};
+use std::time::Duration;
+use ycoding_client::{Client, Location, Scope};
+
+const SUCCESS: Color = Color::Rgb {
+    r: 103,
+    g: 215,
+    b: 164,
+};
+const QUIET: Color = Color::Rgb {
+    r: 111,
+    g: 120,
+    b: 133,
+};
+const OVERLAY: Color = Color::Rgb {
+    r: 37,
+    g: 42,
+    b: 51,
+};
+
+#[derive(Default)]
+pub(crate) struct State {
+    dialog: Option<Dialog>,
+    pub diff: Option<crate::diff::Diff>,
+    diff_request: u64,
+    pub preview: Option<String>,
+}
+
+enum Dialog {
+    Timeline(Select, Option<String>),
+    Message(Select, String, String),
+    Export(Export),
+    Result(Select, String),
+    Themes(Select, bool),
+    Variants(Select),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Markdown,
+    Json,
+    Option,
+    Copy,
+    Export,
+}
+
+#[derive(Clone, Copy)]
+struct Export {
+    json: bool,
+    debug: bool,
+    thinking: bool,
+    active: Field,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Copy,
+    Export {
+        json: bool,
+        thinking: bool,
+        copy: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Op {
+    Transcript(Purpose),
+    Daybreak(Value),
+    Diff { mode: &'static str, request: u64 },
+}
+
+pub(crate) struct Clip {
+    pub text: String,
+    pub success: Option<&'static str>,
+    pub failure: &'static str,
+}
+
+pub(crate) enum Next {
+    None,
+    Op(Op),
+    Clip(Clip),
+    Act(actions::Next),
+}
+
+pub(crate) struct Done {
+    op: Op,
+    session: Option<String>,
+    result: Result<Value, String>,
+}
+
+pub(crate) fn engaged(app: &App) -> bool {
+    app.history.dialog.is_some() || app.history.diff.is_some()
+}
+
+pub(crate) fn arguments(command: Command) -> bool {
+    command == Command::Daybreak
+}
+
+pub(crate) fn theme(app: &App) -> &str {
+    let name = app
+        .history
+        .preview
+        .as_deref()
+        .unwrap_or_else(|| app.settings.theme_name());
+    if crate::theme::known(name) {
+        name
+    } else {
+        crate::theme::DEFAULT
+    }
+}
+
+pub(crate) fn title(app: &App, command: Command) -> Option<String> {
+    match command {
+        Command::Thinking if app.settings.thinking_hidden() => Some("Expand thinking".into()),
+        Command::Thinking => Some("Collapse thinking".into()),
+        Command::Daybreak => Some(daybreak_title(
+            app.transcript.info["daybreak"].as_str().unwrap_or_default(),
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn listed(app: &App, command: Command) -> bool {
+    command != Command::Variants || {
+        let (list, current) = variants(app);
+        !list.is_empty() || current.is_some()
+    }
+}
+
+pub(crate) fn run(app: &mut App, command: Command) -> Next {
+    match command {
+        Command::Copy if app.id.is_some() => Next::Op(Op::Transcript(Purpose::Copy)),
+        Command::Export if app.id.is_some() => {
+            app.history.dialog = Some(Dialog::Export(Export {
+                json: false,
+                debug: false,
+                thinking: true,
+                active: Field::Markdown,
+            }));
+            Next::None
+        }
+        Command::Timeline => {
+            let (_, targets) = timeline(app, crate::fork::local_offset);
+            let message = targets.into_iter().next().flatten().map(|(id, _)| id);
+            app.history.dialog = Some(Dialog::Timeline(Select::default(), message));
+            Next::None
+        }
+        Command::Thinking => {
+            let next = if app.settings.thinking_hidden() {
+                "show"
+            } else {
+                "hide"
+            };
+            if app
+                .settings
+                .update(&["session", "thinking"], json!(next))
+                .is_err()
+            {
+                toast(
+                    app,
+                    Variant::Error,
+                    None,
+                    "Failed to update CLI config",
+                    5000,
+                );
+            }
+            Next::None
+        }
+        Command::Themes => {
+            let current = theme(app).to_owned();
+            let select = Select {
+                selected: crate::theme::names()
+                    .position(|name| name == current)
+                    .unwrap_or_default(),
+                ..Select::default()
+            };
+            app.history.preview = None;
+            app.history.dialog = Some(Dialog::Themes(select, true));
+            Next::None
+        }
+        Command::Variants => {
+            let (list, current) = variants(app);
+            if list.is_empty() && current.is_none() {
+                toast(
+                    app,
+                    Variant::Info,
+                    Some("No variants available"),
+                    "The current model does not support any variants.",
+                    5000,
+                );
+                return Next::None;
+            }
+            app.history.dialog = Some(Dialog::Variants(Select::default()));
+            Next::None
+        }
+        Command::Daybreak => daybreak(app, None),
+        Command::Diff => {
+            let (tree, single, view) = app.settings.diff_viewer();
+            app.history.diff = Some(crate::diff::Diff::configured(tree, single, view));
+            app.history.load_diff("working")
+        }
+        _ => Next::None,
+    }
+}
+
+impl State {
+    fn load_diff(&mut self, mode: &'static str) -> Next {
+        self.diff_request = self.diff_request.wrapping_add(1);
+        Next::Op(Op::Diff {
+            mode,
+            request: self.diff_request,
+        })
+    }
+}
+
+fn centered(index: usize, count: usize, viewport: usize) -> usize {
+    index
+        .saturating_sub(viewport / 2)
+        .min(count.saturating_sub(viewport))
+}
+
+pub(crate) fn submit(app: &mut App) -> Option<Next> {
+    let draft_text = app.draft.text();
+    let text = draft_text.trim();
+    let rest = text.strip_prefix("/daybreak")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let argument = rest.trim().to_owned();
+    app.draft.clear();
+    Some(daybreak(
+        app,
+        (!argument.is_empty()).then_some(argument.as_str()),
+    ))
+}
+
+fn selection(app: &App) -> Value {
+    let model = app
+        .preferred_models
+        .get(&app.id)
+        .cloned()
+        .unwrap_or_else(|| app.transcript.info["model"].clone());
+    let mut model = model;
+    if model.get("modelID").is_none() {
+        model["modelID"] = model["id"].clone();
+    }
+    model
+}
+
+fn model_info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
+    app.models.iter().find(|item| {
+        item["providerID"] == model["providerID"]
+            && (item["id"] == model["modelID"] || item["modelID"] == model["modelID"])
+    })
+}
+
+fn variants(app: &App) -> (Vec<String>, Option<String>) {
+    let model = selection(app);
+    (
+        crate::cycle::variants(app, &model),
+        model["variant"].as_str().map(str::to_owned),
+    )
+}
+
+fn advertised(app: &App) -> Vec<String> {
+    let model = selection(app);
+    let Some(info) = model_info(app, &model) else {
+        return Vec::new();
+    };
+    let list = match model["profile"].as_str() {
+        Some(profile) => info["profiles"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["name"] == profile))
+            .map(|item| &item["daybreak"]),
+        None => Some(&info["daybreak"]),
+    };
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn daybreak_label(daybreak: &str) -> &'static str {
+    match daybreak {
+        "daybreak_blue" => "blue",
+        "daybreak_red" => "red",
+        _ => "off",
+    }
+}
+
+pub(crate) fn daybreak_title(daybreak: &str) -> String {
+    format!(
+        "Daybreak: {} (cycle off→blue→red, /daybreak blue|red|off)",
+        daybreak_label(daybreak)
+    )
+}
+
+fn daybreak_success(daybreak: &Value) -> String {
+    match daybreak.as_str() {
+        None => "Daybreak disabled".into(),
+        Some(program) => format!("Daybreak {} enabled", daybreak_label(program)),
+    }
+}
+
+pub(crate) fn plan(
+    current: Option<&str>,
+    advertised: &[String],
+    argument: Option<&str>,
+) -> Result<Value, String> {
+    let has = |program: &str| advertised.iter().any(|item| item == program);
+    let token = argument.and_then(|text| text.split_whitespace().next());
+    let Some(token) = token else {
+        return match current {
+            Some("daybreak_red") => Ok(Value::Null),
+            Some("daybreak_blue") if has("daybreak_red") => Ok(json!("daybreak_red")),
+            Some("daybreak_blue") => Ok(Value::Null),
+            _ if has("daybreak_blue") => Ok(json!("daybreak_blue")),
+            _ if has("daybreak_red") => Ok(json!("daybreak_red")),
+            _ => Err("Daybreak is not available for this model".into()),
+        };
+    };
+    if token == "off" {
+        return Ok(Value::Null);
+    }
+    let program = match token {
+        "blue" | "daybreak_blue" => "daybreak_blue",
+        "red" | "daybreak_red" => "daybreak_red",
+        _ => return Err("Daybreak accepts blue, red, or off".into()),
+    };
+    if !has(program) {
+        return Err(format!(
+            "Daybreak {} is not available for this model",
+            daybreak_label(program)
+        ));
+    }
+    Ok(json!(program))
+}
+
+fn daybreak(app: &mut App, argument: Option<&str>) -> Next {
+    let current = app.transcript.info["daybreak"].as_str().map(str::to_owned);
+    let advertised = advertised(app);
+    match plan(current.as_deref(), &advertised, argument) {
+        Err(message) => {
+            toast(app, Variant::Error, None, message, 3000);
+            Next::None
+        }
+        Ok(value) if app.id.is_none() => {
+            toast(app, Variant::Success, None, daybreak_success(&value), 3000);
+            Next::None
+        }
+        Ok(value) => Next::Op(Op::Daybreak(value)),
+    }
+}
+
+fn timeline(
+    app: &App,
+    offset: impl Fn(i64) -> i64,
+) -> (Vec<SelectOption>, Vec<Option<(String, String)>>) {
+    let mut options = Vec::new();
+    let mut targets = Vec::new();
+    for message in app.transcript.messages.iter().rev() {
+        if wire::field(message, "type") != Some("user") {
+            continue;
+        }
+        let (Some(id), Some(text)) = (wire::field(message, "id"), message["text"].as_str()) else {
+            continue;
+        };
+        let footer = message["time"]["created"]
+            .as_i64()
+            .map(|created| crate::fork::clock(created, offset(created)))
+            .unwrap_or_default();
+        options.push(option(text.replace('\n', " "), None, footer, false));
+        targets.push(Some((id.to_owned(), text.to_owned())));
+    }
+    if app.transcript.before.is_some() {
+        options.push(option(
+            "Load older history".into(),
+            Some("Timeline lists loaded prompts"),
+            String::new(),
+            false,
+        ));
+        targets.push(None);
+    }
+    (options, targets)
+}
+
+pub(crate) fn followed(
+    select: &Select,
+    options: &[SelectOption],
+    size: (usize, usize),
+    matches: impl Fn(usize) -> bool,
+) -> Select {
+    let mut select = select.clone();
+    let view = View::new(options, &select.filter.text(), &[]);
+    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    follow(&mut select, &view, viewport, matches);
+    select
+}
+
+pub(crate) fn follow(
+    select: &mut Select,
+    view: &View,
+    viewport: usize,
+    matches: impl Fn(usize) -> bool,
+) {
+    let found = view.order.iter().position(|at| matches(*at));
+    let index = found.unwrap_or_else(|| select.selected.min(view.order.len().saturating_sub(1)));
+    if index != select.selected {
+        select.move_to(index, view, viewport, false);
+    }
+}
+
+fn option(title: String, description: Option<&str>, footer: String, current: bool) -> SelectOption {
+    SelectOption {
+        title,
+        description: description.map(str::to_owned),
+        category: String::new(),
+        keywords: String::new(),
+        footer,
+        status: false,
+        current,
+    }
+}
+
+const MESSAGE_ACTIONS: [&str; 6] = [
+    "Copy message",
+    "Copy as markdown",
+    "Open in editor",
+    "Fork from here",
+    "Revert to here",
+    "Jump to message",
+];
+
+fn message_options() -> Vec<SelectOption> {
+    MESSAGE_ACTIONS
+        .iter()
+        .map(|title| {
+            let footer = if *title == "Open in editor" {
+                "⌃x e"
+            } else {
+                ""
+            };
+            option((*title).into(), None, footer.into(), false)
+        })
+        .collect()
+}
+
+fn theme_options(app: &App) -> Vec<SelectOption> {
+    let initial = app.settings.theme_name();
+    crate::theme::names()
+        .map(|name| {
+            option(
+                name.into(),
+                (name == crate::theme::DEFAULT).then_some("default"),
+                String::new(),
+                name == initial,
+            )
+        })
+        .collect()
+}
+
+fn variant_options(app: &App) -> Vec<SelectOption> {
+    variants(app)
+        .0
+        .into_iter()
+        .map(|variant| option(variant, None, String::new(), false))
+        .collect()
+}
+
+fn result_options(path: &str) -> Vec<SelectOption> {
+    ["", "Open in editor", "Copy path", "Dismiss"]
+        .iter()
+        .map(|title| SelectOption {
+            title: if title.is_empty() {
+                path.to_owned()
+            } else {
+                (*title).to_owned()
+            },
+            description: None,
+            category: "Written to".into(),
+            keywords: String::new(),
+            footer: String::new(),
+            status: false,
+            current: false,
+        })
+        .collect()
+}
+
+pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    if let Some(diff) = app.history.diff.as_mut() {
+        return match diff.bound_key(&key, size, &app.keymap) {
+            crate::diff::Outcome::None => Next::None,
+            crate::diff::Outcome::Close => {
+                app.history.diff = None;
+                Next::None
+            }
+            crate::diff::Outcome::Reload => {
+                let mode = diff.mode;
+                app.history.load_diff(mode)
+            }
+            crate::diff::Outcome::Preference(name, value) => {
+                if let Err(error) = app.settings.update(&["diffs", name], value) {
+                    toast(
+                        app,
+                        Variant::Error,
+                        Some("Could not save diff preference"),
+                        &error,
+                        5000,
+                    );
+                }
+                Next::None
+            }
+        };
+    }
+    let Some(dialog) = app.history.dialog.take() else {
+        return Next::None;
+    };
+    match dialog {
+        Dialog::Timeline(mut select, message) => {
+            let (options, targets) = timeline(app, crate::fork::local_offset);
+            let view = View::new(&options, &select.filter.text(), &[]);
+            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            follow(&mut select, &view, viewport, |at| {
+                targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+            });
+            match select.bound_key(key, &app.keymap, &view, viewport) {
+                Outcome::Close => {}
+                Outcome::Submit(index) => match targets[index].clone() {
+                    Some((id, text)) => {
+                        app.history.dialog = Some(Dialog::Message(Select::default(), id, text));
+                    }
+                    None => {
+                        app.history.dialog = Some(Dialog::Timeline(select, None));
+                        return Next::Act(actions::Next::Older);
+                    }
+                },
+                Outcome::None => {
+                    let view = View::new(&options, &select.filter.text(), &[]);
+                    let target = view.order.get(select.selected).map(|at| &targets[*at]);
+                    if let Some(Some((id, _))) = target {
+                        app.transcript.anchor = Some(crate::transcript::Anchor {
+                            id: id.clone(),
+                            line: 0,
+                        });
+                    }
+                    let message =
+                        target.map_or(message, |target| target.as_ref().map(|(id, _)| id.clone()));
+                    app.history.dialog = Some(Dialog::Timeline(select, message));
+                }
+            }
+            Next::None
+        }
+        Dialog::Message(mut select, id, text) => {
+            let options = message_options();
+            let view = View::new(&options, &select.filter.text(), &[]);
+            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            match select.bound_key(key, &app.keymap, &view, viewport) {
+                Outcome::Close => Next::None,
+                Outcome::Submit(index) => match MESSAGE_ACTIONS[index] {
+                    "Copy message" | "Copy as markdown" => Next::Clip(Clip {
+                        text,
+                        success: None,
+                        failure: "Failed to copy to clipboard",
+                    }),
+                    "Fork from here" => {
+                        app.actions.fork = Some(crate::fork::Picker::Forking);
+                        Next::Act(actions::Next::Act(actions::Op::Fork(Some(id), Some(text))))
+                    }
+                    "Revert to here" => Next::Act(actions::Next::Act(actions::Op::Undo(id, text))),
+                    _ => Next::None,
+                },
+                Outcome::None => {
+                    app.history.dialog = Some(Dialog::Message(select, id, text));
+                    Next::None
+                }
+            }
+        }
+        Dialog::Export(mut export) => {
+            let order = [
+                Field::Markdown,
+                Field::Json,
+                Field::Option,
+                Field::Copy,
+                Field::Export,
+            ];
+            match key {
+                Key::Escape => return Next::None,
+                Key::Tab => {
+                    let at = order
+                        .iter()
+                        .position(|field| *field == export.active)
+                        .unwrap_or_default();
+                    export.active = order[(at + 1) % order.len()];
+                }
+                Key::Enter => match export.active {
+                    Field::Markdown => export.json = false,
+                    Field::Json => export.json = true,
+                    Field::Option if export.json => export.debug = !export.debug,
+                    Field::Option => export.thinking = !export.thinking,
+                    Field::Copy | Field::Export => {
+                        return Next::Op(Op::Transcript(Purpose::Export {
+                            json: export.json,
+                            thinking: export.thinking,
+                            copy: export.active == Field::Copy,
+                        }));
+                    }
+                },
+                _ => {}
+            }
+            app.history.dialog = Some(Dialog::Export(export));
+            Next::None
+        }
+        Dialog::Result(mut select, path) => {
+            let options = result_options(&path);
+            let view = View::new(&options, &select.filter.text(), &[]);
+            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            match select.bound_key(key, &app.keymap, &view, viewport) {
+                Outcome::Close => Next::None,
+                Outcome::Submit(1) => {
+                    open(&path);
+                    app.history.dialog = Some(Dialog::Result(select, path));
+                    Next::None
+                }
+                Outcome::Submit(2) => {
+                    app.history.dialog = Some(Dialog::Result(select, path.clone()));
+                    Next::Clip(Clip {
+                        text: path,
+                        success: None,
+                        failure: "Failed to copy to clipboard",
+                    })
+                }
+                Outcome::Submit(3) => Next::None,
+                _ => {
+                    app.history.dialog = Some(Dialog::Result(select, path));
+                    Next::None
+                }
+            }
+        }
+        Dialog::Themes(mut select, fresh) => {
+            let options = theme_options(app);
+            let view = View::new(&options, &select.filter.text(), &[]);
+            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            if fresh {
+                select.offset = centered(select.selected, options.len(), viewport);
+            }
+            let key = match key {
+                Key::Left => Key::Up,
+                Key::Right => Key::Down,
+                key => key,
+            };
+            let before = select.filter.text().clone();
+            match select.bound_key(key, &app.keymap, &view, viewport) {
+                Outcome::Close => {
+                    app.history.preview = None;
+                    Next::None
+                }
+                Outcome::Submit(index) => {
+                    app.history.preview = None;
+                    if app
+                        .settings
+                        .update(&["theme", "name"], json!(options[index].title))
+                        .is_err()
+                    {
+                        toast(
+                            app,
+                            Variant::Error,
+                            None,
+                            "Failed to update CLI config",
+                            5000,
+                        );
+                    }
+                    Next::None
+                }
+                Outcome::None => {
+                    let view = View::new(&options, &select.filter.text(), &[]);
+                    app.history.preview = if select.filter.text() != before {
+                        (!select.filter.text().is_empty())
+                            .then(|| view.order.first().map(|at| options[*at].title.clone()))
+                            .flatten()
+                    } else {
+                        view.order
+                            .get(select.selected)
+                            .map(|at| options[*at].title.clone())
+                            .or(app.history.preview.take())
+                    };
+                    app.history.dialog = Some(Dialog::Themes(select, false));
+                    Next::None
+                }
+            }
+        }
+        Dialog::Variants(mut select) => {
+            let options = variant_options(app);
+            let (_, current) = variants(app);
+            let model = selection(app);
+            let mut input = json!({"providerID": model["providerID"], "modelID": model["modelID"]});
+            if let Some(profile) = model["profile"].as_str() {
+                input["profile"] = json!(profile);
+            }
+            if key == Key::Ctrl('u') && current.is_some() {
+                crate::cycle::select(app, &input, Some(None));
+                return Next::None;
+            }
+            let view = View::new(&options, &select.filter.text(), &[]);
+            let viewport = dialog::viewport(Layout::Dialog, size, &view);
+            match select.bound_key(key, &app.keymap, &view, viewport) {
+                Outcome::Close => {}
+                Outcome::Submit(index) => {
+                    crate::cycle::select(app, &input, Some(Some(options[index].title.clone())));
+                }
+                Outcome::None => app.history.dialog = Some(Dialog::Variants(select)),
+            }
+            Next::None
+        }
+    }
+}
+
+fn open(path: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+async fn call(
+    client: &Client,
+    operation: &'static str,
+    scope: Scope,
+    request: Value,
+) -> Result<Value, String> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.call(operation, scope, wire::encode(request)),
+    )
+    .await
+    .map_err(|_| format!("{operation} timed out"))?
+    .map_err(actions::failure)?;
+    wire::decode(result).map_err(|error| error.to_string())
+}
+
+pub(crate) async fn perform(
+    client: &Client,
+    location: &Location,
+    session: Option<String>,
+    op: Op,
+) -> Done {
+    let result = match (&op, session.as_deref()) {
+        (Op::Diff { mode, .. }, _) => {
+            call(
+                client,
+                "vcs.diff",
+                Scope::Location(location.clone()),
+                json!({"query": {"mode": mode, "context": 12}}),
+            )
+            .await
+        }
+        (Op::Transcript(_), Some(id)) => {
+            call(
+                client,
+                "message.list",
+                Scope::Session(id.into()),
+                json!({"params": {"sessionID": id}}),
+            )
+            .await
+        }
+        (Op::Daybreak(daybreak), Some(id)) => {
+            call(
+                client,
+                "session.daybreak.set",
+                Scope::Session(id.into()),
+                json!({"params": {"sessionID": id}, "payload": {"daybreak": daybreak}}),
+            )
+            .await
+        }
+        _ => Err("No session is open".into()),
+    };
+    Done {
+        op,
+        session,
+        result,
+    }
+}
+
+pub(crate) fn settle(app: &mut App, done: Done) -> Option<Clip> {
+    let current = done.session.is_none() || done.session == app.id;
+    match (done.op, done.result) {
+        (Op::Diff { mode, request }, result) => {
+            if current
+                && app.history.diff_request == request
+                && let Some(diff) = app.history.diff.as_mut()
+                && diff.mode == mode
+            {
+                diff.loaded(result);
+            }
+            None
+        }
+        (Op::Daybreak(value), Ok(_)) => {
+            if current {
+                app.transcript.info["daybreak"] = value.clone();
+            }
+            toast(app, Variant::Success, None, daybreak_success(&value), 3000);
+            None
+        }
+        (Op::Daybreak(_), Err(error)) => {
+            toast(
+                app,
+                Variant::Error,
+                Some("Failed to change Daybreak"),
+                error,
+                5000,
+            );
+            None
+        }
+        (Op::Transcript(Purpose::Copy), Ok(mut value)) if current => {
+            let messages = value["data"].as_array_mut().map(std::mem::take)?;
+            let offset = crate::fork::local_offset(crate::session::epoch_millis() as i64);
+            Some(Clip {
+                text: crate::export::markdown(&app.transcript.info, &messages, true, offset),
+                success: Some("Session transcript copied to clipboard!"),
+                failure: "Failed to copy session transcript",
+            })
+        }
+        (Op::Transcript(Purpose::Copy), _) => {
+            toast(
+                app,
+                Variant::Error,
+                None,
+                "Failed to copy session transcript",
+                5000,
+            );
+            None
+        }
+        (
+            Op::Transcript(Purpose::Export {
+                json,
+                thinking,
+                copy,
+            }),
+            Ok(mut value),
+        ) if current => {
+            let messages = value["data"].as_array_mut().map(std::mem::take)?;
+            let offset = crate::fork::local_offset(crate::session::epoch_millis() as i64);
+            let content = if json {
+                crate::export::json(&app.transcript.info, &messages)
+            } else {
+                crate::export::markdown(&app.transcript.info, &messages, thinking, offset)
+            };
+            if copy {
+                return Some(Clip {
+                    text: content,
+                    success: Some("Copied to clipboard"),
+                    failure: "Failed to export session",
+                });
+            }
+            match write(&content, if json { "json" } else { "md" }) {
+                Ok(path) => app.history.dialog = Some(Dialog::Result(Select::default(), path)),
+                Err(_) => toast(app, Variant::Error, None, "Failed to export session", 5000),
+            }
+            None
+        }
+        (Op::Transcript(Purpose::Export { .. }), _) => {
+            toast(app, Variant::Error, None, "Failed to export session", 5000);
+            None
+        }
+    }
+}
+
+fn write(content: &str, extension: &str) -> std::io::Result<String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let random = crate::launch::random_hex()?;
+    let path = std::env::temp_dir().join(format!(
+        "session-{}-{}-{}-{}-{}.{extension}",
+        &random[..8],
+        &random[8..12],
+        &random[12..16],
+        &random[16..20],
+        &random[20..32]
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(content.as_bytes())?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+pub(crate) fn copied(app: &mut App, clip: &Clip, result: std::io::Result<()>) {
+    match (result, clip.success) {
+        (Ok(()), Some(message)) => toast(app, Variant::Success, None, message, 5000),
+        (Ok(()), None) => {}
+        (Err(_), _) => toast(app, Variant::Error, None, clip.failure, 5000),
+    }
+}
+
+pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
+    if let Some(diff) = &app.history.diff {
+        *frame = diff.render_with_keys(size, theme(app), &app.keymap);
+        return;
+    }
+    let Some(dialog) = &app.history.dialog else {
+        return;
+    };
+    let panel = match dialog {
+        Dialog::Timeline(select, message) => {
+            let (options, targets) = timeline(app, crate::fork::local_offset);
+            let select = followed(select, &options, size, |at| {
+                targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+            });
+            panel(
+                "Session timeline · loaded history",
+                &select,
+                &options,
+                size,
+                &[],
+                &[],
+            )
+        }
+        Dialog::Message(select, ..) => panel(
+            "Message actions",
+            select,
+            &message_options(),
+            size,
+            &[],
+            &[],
+        ),
+        Dialog::Export(export) => export_panel(export, size),
+        Dialog::Result(select, path) => panel(
+            "Export complete",
+            select,
+            &result_options(path),
+            size,
+            &[0],
+            &[],
+        ),
+        Dialog::Themes(select, fresh) => {
+            let options = theme_options(app);
+            let mut select = select.clone();
+            if *fresh {
+                let view = View::new(&options, &select.filter.text(), &[]);
+                select.offset = centered(
+                    select.selected,
+                    options.len(),
+                    dialog::viewport(Layout::Dialog, size, &view),
+                );
+            }
+            panel(
+                "Select theme",
+                &select,
+                &options,
+                size,
+                &[],
+                &[("", "←/→ preview")],
+            )
+        }
+        Dialog::Variants(select) => {
+            let (list, current) = variants(app);
+            let connected = current
+                .as_ref()
+                .and_then(|current| list.iter().position(|item| item == current))
+                .into_iter()
+                .collect::<Vec<_>>();
+            let hints: &[(&str, &str)] = if current.is_some() {
+                &[("ctrl+u", "Clear selection"), ("⌃t", "cycle")]
+            } else {
+                &[("⌃t", "cycle")]
+            };
+            panel(
+                "Select variant",
+                select,
+                &variant_options(app),
+                size,
+                &connected,
+                hints,
+            )
+        }
+    };
+    dialog::overlay(frame, panel);
+}
+
+#[cfg(test)]
+pub(crate) fn timeline_panel(
+    app: &App,
+    size: (usize, usize),
+    offset: impl Fn(i64) -> i64,
+) -> Option<Panel> {
+    let Some(Dialog::Timeline(select, message)) = &app.history.dialog else {
+        return None;
+    };
+    let (options, targets) = timeline(app, offset);
+    let select = followed(select, &options, size, |at| {
+        targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+    });
+    Some(panel(
+        "Session timeline · loaded history",
+        &select,
+        &options,
+        size,
+        &[],
+        &[],
+    ))
+}
+
+fn panel(
+    title: &str,
+    select: &Select,
+    options: &[SelectOption],
+    size: (usize, usize),
+    connected: &[usize],
+    hints: &[(&str, &str)],
+) -> Panel {
+    let view = View::new(options, &select.filter.text(), &[]);
+    let mut panel = dialog::select_panel(title, select, options, &view, size, Layout::Dialog);
+    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    if !view.order.is_empty() && !connected.is_empty() {
+        let heading = view.categories.iter().any(|category| !category.is_empty());
+        for (row, index) in view.order.iter().enumerate().skip(select.offset) {
+            let row = row - select.offset + if heading { 3 } else { 0 };
+            if row >= viewport || !connected.contains(index) {
+                continue;
+            }
+            let Some(line) = panel.lines.get_mut(dialog::LIST_TOP + row) else {
+                continue;
+            };
+            let active = view.order.get(select.selected) == Some(index);
+            let fg = if active { FOCUSED_TEXT } else { SUCCESS };
+            let bg = if active { FOCUSED } else { PANEL };
+            let mut cells = terminal::cells(line, panel.width);
+            if let Some(cell) = cells.get_mut(3) {
+                *cell = (style(fg, bg, false), "✓".into());
+            }
+            *line = rebuild(cells);
+        }
+    }
+    if !hints.is_empty() {
+        let mut cells = Vec::new();
+        let mut at = 6;
+        for (label, text) in hints {
+            if !label.is_empty() {
+                cells.push((at, (*label).to_owned(), style(TEXT, PANEL, false)));
+                at += terminal::cell_width(label) + 1;
+            }
+            cells.push((at, (*text).to_owned(), style(SUBDUED, PANEL, false)));
+            at += terminal::cell_width(text) + 2;
+        }
+        let raised = hints.iter().any(|(label, _)| label.is_empty());
+        let row = dialog::LIST_TOP + viewport + usize::from(!raised);
+        for _ in 0..3 {
+            if panel.lines.len() < size.1 {
+                panel.lines.push(dialog::row(panel.width, Vec::new()));
+            }
+        }
+        if row < panel.lines.len() {
+            panel.lines[row] = dialog::row(panel.width, cells);
+        }
+    }
+    panel.centered(size)
+}
+
+fn rebuild(cells: Vec<(crossterm::style::ContentStyle, String)>) -> terminal::Line {
+    let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+    for (style, text) in cells {
+        match spans.last_mut() {
+            Some((last, value)) if *last == style => value.push_str(&text),
+            _ => spans.push((style, text)),
+        }
+    }
+    let mut line = terminal::Line::new(
+        spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        terminal::Ink::Composer,
+    );
+    line.spans = spans;
+    line
+}
+
+fn export_panel(export: &Export, size: (usize, usize)) -> Panel {
+    let panel = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+    let blank = || dialog::row(panel, Vec::new());
+    let field = |active: bool, selected: bool| {
+        if active || selected { INFO } else { QUIET }
+    };
+    let format = |json: bool, at: usize| {
+        let fg = field(
+            export.active == if json { Field::Json } else { Field::Markdown },
+            export.json == json,
+        );
+        let mark = if export.json == json { "◉" } else { "○" };
+        let label = if json { "JSON" } else { "Markdown" };
+        (at, format!("{mark} {label}"), style(fg, PANEL, false))
+    };
+    let (checked, label) = if export.json {
+        (export.debug, "Events (debug)")
+    } else {
+        (export.thinking, "Include thinking")
+    };
+    let option = style(field(export.active == Field::Option, checked), PANEL, false);
+    let primary = export.active == Field::Export;
+    let right = panel.saturating_sub(2);
+    let export_at = right.saturating_sub(14);
+    let copy_at = export_at.saturating_sub(13);
+    let lines = vec![
+        blank(),
+        dialog::row(
+            panel,
+            vec![
+                (2, "Export session".into(), style(TEXT, PANEL, true)),
+                (
+                    right.saturating_sub(3),
+                    "esc".into(),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ],
+        ),
+        blank(),
+        dialog::row(
+            panel,
+            vec![
+                (2, "Export as:".into(), style(TEXT, PANEL, false)),
+                format(false, 14),
+                format(true, 27),
+            ],
+        ),
+        blank(),
+        dialog::row(
+            panel,
+            vec![
+                (2, if checked { "[x]" } else { "[ ]" }.into(), option),
+                (6, label.into(), option),
+            ],
+        ),
+        blank(),
+        dialog::row(
+            panel,
+            vec![
+                (copy_at, "    Copy    ".into(), style(TEXT, OVERLAY, false)),
+                (
+                    export_at,
+                    "    Export    ".into(),
+                    if primary {
+                        style(FOCUSED_TEXT, FOCUSED, false)
+                    } else {
+                        style(TEXT, PANEL, false)
+                    },
+                ),
+            ],
+        ),
+        blank(),
+    ];
+    let (x, y) = dialog::centered_origin(size, panel, lines.len());
+    Panel {
+        x,
+        y,
+        width: panel,
+        lines,
+        cursor: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        launch::Selection,
+        testing::{compare, encode, fixture},
+        view,
+    };
+
+    fn app(variants: Value, extra: Value) -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/palette-keyboard".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_palette_keyboard".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.info = json!({
+            "id": "ses_palette_keyboard",
+            "title": "Palette keyboard",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test-model"},
+            "cost": 0,
+            "time": {"created": 1, "updated": 2},
+        });
+        if let Some(object) = extra.as_object() {
+            for (key, value) in object {
+                app.transcript.info[key] = value.clone();
+            }
+        }
+        app.models = vec![
+            json!({"providerID": "test", "id": "test-model", "modelID": "test-model", "name": "Test Model", "enabled": true, "variants": variants}),
+        ];
+        app.agents =
+            vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
+        app.branch = Some("main".into());
+        app.autonomy = json!({
+            "mode": "normal", "permissions": "manual", "guardrails": "manual", "answers": "manual",
+            "effective": {"permissions": "manual", "guardrails": "manual", "answers": "manual", "inherited": {}, "deferred": false, "guardrailsEnabled": true},
+        });
+        app.transcript.messages = vec![
+            json!({"id": "msg_user_1", "type": "user", "text": "Plan the rail\nwith sections", "time": {"created": 1_700_000_000_000_i64, "consumed": 1_700_000_000_001_i64}}),
+            json!({"id": "msg_asst_1", "type": "assistant", "agent": "build", "model": {"providerID": "test", "id": "test-model"}, "content": [{"type": "text", "text": "Done"}], "time": {"created": 1_700_000_001_000_i64, "completed": 1_700_000_002_000_i64}}),
+            json!({"id": "msg_user_2", "type": "user", "text": "Now ship it", "time": {"created": 1_700_003_600_000_i64, "consumed": 1_700_003_600_001_i64}}),
+        ];
+        app
+    }
+
+    fn plain() -> App {
+        app(json!([]), json!({}))
+    }
+
+    fn keys(app: &mut App, keys: &[Key], size: (usize, usize)) {
+        for key in keys {
+            app.press(key.clone(), size);
+        }
+    }
+
+    fn slash(app: &mut App, name: &str, size: (usize, usize)) {
+        for ch in format!("/{name}").chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+    }
+
+    fn render(app: &App, size: (usize, usize)) -> String {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        match timeline_panel(app, size, |_| 0) {
+            Some(panel) => dialog::overlay(&mut frame, panel),
+            None => overlay(app, &mut frame, size),
+        }
+        actions::overlay(app, &mut frame, size);
+        crate::theme::apply(&mut frame, theme(app));
+        encode(&frame, (0, 0, size.0, size.1))
+    }
+
+    fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
+        let name = format!("history-{name}-{}x{}", size.0, size.1);
+        compare(
+            &name,
+            &fixture(&format!("{name}.panel")),
+            &render(app, size),
+        )
+    }
+
+    #[test]
+    fn history_export_centers_the_complete_dialog() {
+        let export = Export {
+            json: false,
+            thinking: false,
+            debug: false,
+            active: Field::Export,
+        };
+        let panel = export_panel(&export, (80, 24));
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.lines.len()),
+            (1, 8, 78, 9)
+        );
+        assert!(
+            panel
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Export session"))
+        );
+    }
+
+    #[test]
+    fn history_dialogs_retain_navigation_and_export_choices() {
+        let mut failures = Vec::new();
+        let wide = (110, 50);
+        for size in [wide, (80, 24)] {
+            for name in ["timeline", "export", "themes"] {
+                let mut app = plain();
+                slash(&mut app, name, size);
+                let label = match name {
+                    "timeline" => "Session timeline",
+                    "export" => "Export session",
+                    _ => "Select theme",
+                };
+                assert!(render(&app, size).contains(label));
+            }
+            let mut app = app(json!([{"id": "low"}, {"id": "high"}]), json!({}));
+            slash(&mut app, "variants", size);
+            assert!(render(&app, size).contains("Select variant"));
+        }
+        let cases: Vec<(&str, &str, Vec<Key>)> = vec![
+            ("timeline-down", "timeline", vec![Key::Down]),
+            ("timeline-message", "timeline", vec![Key::Enter]),
+            ("export-tab", "export", vec![Key::Tab]),
+            ("export-json", "export", vec![Key::Tab, Key::Enter]),
+            (
+                "export-debug",
+                "export",
+                vec![Key::Tab, Key::Enter, Key::Tab, Key::Enter],
+            ),
+            (
+                "export-thinking",
+                "export",
+                vec![Key::Tab, Key::Tab, Key::Enter],
+            ),
+            (
+                "export-button",
+                "export",
+                vec![Key::Tab, Key::Tab, Key::Tab, Key::Tab],
+            ),
+            ("variants-none", "variants", vec![]),
+            ("daybreak-none", "daybreak", vec![]),
+        ];
+        for (name, command, steps) in cases {
+            let mut app = plain();
+            slash(&mut app, command, wide);
+            keys(&mut app, &steps, wide);
+            if command == "export" {
+                let Some(Dialog::Export(export)) = app.history.dialog else {
+                    panic!("export dialog unexpectedly closed");
+                };
+                match name {
+                    "export-tab" => assert!(export.active == Field::Json),
+                    "export-json" => assert!(export.json),
+                    "export-debug" => assert!(export.json && export.debug),
+                    "export-thinking" => assert!(!export.thinking),
+                    "export-button" => assert!(export.active == Field::Export),
+                    _ => unreachable!(),
+                }
+            } else {
+                let label = match command {
+                    "timeline" if name == "timeline-message" => "Message actions",
+                    "timeline" => "Session timeline",
+                    "variants" => "No variants available",
+                    _ => "/daybreak",
+                };
+                assert!(render(&app, wide).contains(label));
+            }
+        }
+        let mut filtered = plain();
+        slash(&mut filtered, "themes", wide);
+        keys(
+            &mut filtered,
+            &"one".chars().map(Key::Char).collect::<Vec<_>>(),
+            wide,
+        );
+        assert!(render(&filtered, wide).contains("Select theme"));
+        assert!(render(&filtered, wide).contains("one"));
+        let mut timeline = plain();
+        slash(&mut timeline, "timeline", wide);
+        keys(
+            &mut timeline,
+            &"ship".chars().map(Key::Char).collect::<Vec<_>>(),
+            wide,
+        );
+        assert_eq!(
+            timeline
+                .transcript
+                .anchor
+                .as_ref()
+                .map(|anchor| anchor.id.as_str()),
+            Some("msg_user_2")
+        );
+        let text = render(&timeline, wide);
+        assert!(text.contains("|         Session timeline · loaded history"));
+        assert!(text.contains("|            ship"));
+        let mut themed = plain();
+        slash(&mut themed, "themes", wide);
+        themed.press(Key::Down, wide);
+        assert_eq!(theme(&themed), "zenburn");
+        themed.press(Key::Escape, wide);
+        assert_eq!(theme(&themed), "ycoding");
+        let mut app = app(
+            json!([{"id": "low"}, {"id": "high"}]),
+            json!({"model": {"providerID": "test", "id": "test-model", "variant": "high"}}),
+        );
+        slash(&mut app, "variants", wide);
+        assert!(render(&app, wide).contains("Select variant"));
+        let mut app = plain();
+        keys(
+            &mut app,
+            &"/daybreak green".chars().map(Key::Char).collect::<Vec<_>>(),
+            wide,
+        );
+        app.press(Key::Enter, wide);
+        failures.extend(check("daybreak-bad", &app, wide));
+        let mut app = plain();
+        slash(&mut app, "copy", wide);
+        let messages = app.transcript.messages.clone();
+        let clip = settle(
+            &mut app,
+            Done {
+                op: Op::Transcript(Purpose::Copy),
+                session: Some("ses_palette_keyboard".into()),
+                result: Ok(json!({"data": messages})),
+            },
+        )
+        .unwrap();
+        copied(&mut app, &clip, Ok(()));
+        failures.extend(check("copy", &app, wide));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    fn act(app: &mut App, text: &str, size: (usize, usize)) {
+        for ch in text.chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+    }
+
+    #[test]
+    fn palette_rows_follow_the_bun_catalog() {
+        let bun = fixture("palette-catalog-session.tsv");
+        let app = app(json!([{"id": "low"}]), json!({}));
+        let (options, _, commands) = crate::palette::options(&app, 110);
+        for command in [
+            Command::Timeline,
+            Command::Daybreak,
+            Command::Thinking,
+            Command::Copy,
+            Command::Export,
+            Command::Themes,
+            Command::Diff,
+        ] {
+            let at = commands.iter().position(|item| *item == command).unwrap();
+            let option = &options[at];
+            let row = bun
+                .lines()
+                .map(|line| line.split('\t').collect::<Vec<_>>())
+                .find(|cells| cells[1] == option.title)
+                .unwrap_or_else(|| panic!("{} is not in the Bun catalog", option.title));
+            assert_eq!(row[0], option.category, "{}", option.title);
+            assert_eq!(row[3], option.footer, "{}", option.title);
+            assert_eq!(row[4], option.keywords, "{}", option.title);
+        }
+        assert!(commands.contains(&Command::Variants));
+        let (_, _, commands) = crate::palette::options(&plain(), 110);
+        assert!(!commands.contains(&Command::Variants));
+        assert_eq!(
+            crate::palette::slash(&plain(), "toggle-thinking"),
+            Some(Command::Thinking)
+        );
+    }
+
+    #[test]
+    fn thinking_and_theme_choices_persist_to_the_cli_config() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-tui-history-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("cli.json");
+        std::fs::write(&file, "{\n  // mine\n  \"session\": {},\n}\n").unwrap();
+        let size = (110, 50);
+        let mut app = plain();
+        app.apply_settings(crate::settings::Settings::read(Some(file.clone())));
+        assert_eq!(
+            crate::palette::options(&app, 110)
+                .0
+                .iter()
+                .filter(|option| option.title == "Collapse thinking")
+                .count(),
+            1
+        );
+        act(&mut app, "/thinking", size);
+        assert!(app.settings.thinking_hidden());
+        assert_eq!(
+            title(&app, Command::Thinking).as_deref(),
+            Some("Expand thinking")
+        );
+        slash(&mut app, "themes", size);
+        keys(
+            &mut app,
+            &"one-dark-pro".chars().map(Key::Char).collect::<Vec<_>>(),
+            size,
+        );
+        assert_eq!(theme(&app), "one-dark-pro");
+        app.press(Key::Enter, size);
+        assert_eq!(app.settings.theme_name(), "one-dark-pro");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("// mine"));
+        assert!(saved.contains("\"thinking\": \"hide\""));
+        assert!(saved.contains("\"name\": \"one-dark-pro\""));
+        let reopened = crate::settings::Settings::read(Some(file.clone()));
+        assert!(reopened.thinking_hidden());
+        assert_eq!(reopened.theme_name(), "one-dark-pro");
+        let frame = view::frame(&app, size);
+        let ycoding = Some(Color::Rgb {
+            r: 21,
+            g: 24,
+            b: 29,
+        });
+        assert!(frame.lines.iter().all(|line| {
+            line.spans
+                .iter()
+                .all(|(style, _)| style.background_color != ycoding)
+        }));
+        std::fs::write(&file, "{ \"session\": ").unwrap();
+        let mut broken = plain();
+        broken.apply_settings(crate::settings::Settings::read(Some(file.clone())));
+        act(&mut broken, "/thinking", size);
+        let toast = broken.actions.toast.as_ref().unwrap();
+        assert_eq!(toast.variant, Variant::Error);
+        assert_eq!(toast.message, "Failed to update CLI config");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn daybreak_plans_cycle_and_reject_like_bun() {
+        let blue = vec!["daybreak_blue".to_owned()];
+        let both = vec!["daybreak_blue".to_owned(), "daybreak_red".to_owned()];
+        assert_eq!(plan(None, &blue, None), Ok(json!("daybreak_blue")));
+        assert_eq!(
+            plan(Some("daybreak_blue"), &both, None),
+            Ok(json!("daybreak_red"))
+        );
+        assert_eq!(plan(Some("daybreak_blue"), &blue, None), Ok(Value::Null));
+        assert_eq!(plan(Some("daybreak_red"), &both, None), Ok(Value::Null));
+        assert_eq!(plan(None, &[], Some("off")), Ok(Value::Null));
+        assert_eq!(
+            plan(None, &[], None),
+            Err("Daybreak is not available for this model".into())
+        );
+        assert_eq!(
+            plan(None, &blue, Some("red")),
+            Err("Daybreak red is not available for this model".into())
+        );
+        assert_eq!(
+            plan(None, &blue, Some("green")),
+            Err("Daybreak accepts blue, red, or off".into())
+        );
+        let size = (110, 50);
+        let mut app = app(json!([]), json!({}));
+        app.models[0]["daybreak"] = json!(["daybreak_blue"]);
+        assert!(matches!(
+            run(&mut app, Command::Daybreak),
+            Next::Op(Op::Daybreak(value)) if value == json!("daybreak_blue")
+        ));
+        keys(
+            &mut app,
+            &"/daybreak ".chars().map(Key::Char).collect::<Vec<_>>(),
+            size,
+        );
+        assert!(submit(&mut app).is_some());
+        assert_eq!(app.draft.text(), "");
+        settle(
+            &mut app,
+            Done {
+                op: Op::Daybreak(json!("daybreak_blue")),
+                session: Some("ses_palette_keyboard".into()),
+                result: Ok(json!({})),
+            },
+        );
+        assert_eq!(app.transcript.info["daybreak"], "daybreak_blue");
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Daybreak blue enabled"
+        );
+        assert_eq!(
+            title(&app, Command::Daybreak).as_deref(),
+            Some("Daybreak: blue (cycle off→blue→red, /daybreak blue|red|off)")
+        );
+    }
+
+    #[test]
+    fn copy_and_export_format_the_loaded_transcript() {
+        let mut app = plain();
+        assert!(matches!(
+            run(&mut app, Command::Copy),
+            Next::Op(Op::Transcript(Purpose::Copy))
+        ));
+        let messages = json!({"data": [{"type": "user", "text": "Hi"}]});
+        let clip = settle(
+            &mut app,
+            Done {
+                op: Op::Transcript(Purpose::Copy),
+                session: Some("ses_palette_keyboard".into()),
+                result: Ok(messages.clone()),
+            },
+        )
+        .unwrap();
+        assert!(
+            clip.text
+                .starts_with("# Palette keyboard\n\n**Session ID:** ses_palette_keyboard\n")
+        );
+        assert!(clip.text.ends_with("## User\n\nHi\n"));
+        copied(&mut app, &clip, Ok(()));
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Session transcript copied to clipboard!"
+        );
+        copied(&mut app, &clip, Err(std::io::Error::other("closed")));
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Failed to copy session transcript"
+        );
+        assert!(
+            settle(
+                &mut app,
+                Done {
+                    op: Op::Transcript(Purpose::Copy),
+                    session: Some("ses_palette_keyboard".into()),
+                    result: Err("gone".into()),
+                },
+            )
+            .is_none()
+        );
+        let size = (110, 50);
+        slash(&mut app, "export", size);
+        keys(&mut app, &[Key::Tab, Key::Tab, Key::Tab], size);
+        let next = key(&mut app, Key::Enter, size);
+        let Next::Op(op) = next else {
+            panic!("copy did not start an export")
+        };
+        assert_eq!(
+            op,
+            Op::Transcript(Purpose::Export {
+                json: false,
+                thinking: true,
+                copy: true
+            })
+        );
+        slash(&mut app, "export", size);
+        keys(
+            &mut app,
+            &[Key::Tab, Key::Enter, Key::Tab, Key::Tab, Key::Tab],
+            size,
+        );
+        let Next::Op(op) = key(&mut app, Key::Enter, size) else {
+            panic!("export did not start")
+        };
+        assert!(
+            settle(
+                &mut app,
+                Done {
+                    op,
+                    session: Some("ses_palette_keyboard".into()),
+                    result: Ok(messages),
+                },
+            )
+            .is_none()
+        );
+        let Some(Dialog::Result(_, path)) = &app.history.dialog else {
+            panic!("export did not open the result dialog")
+        };
+        let path = path.clone();
+        assert!(path.ends_with(".json"));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"messages\""));
+        let text = render(&app, size);
+        assert!(text.contains("Export complete"));
+        assert!(text.contains("Written to"));
+        assert!(text.contains("Copy path"));
+        app.press(Key::Down, size);
+        app.press(Key::Down, size);
+        assert!(matches!(
+            key(&mut app, Key::Enter, size),
+            Next::Clip(Clip { text, .. }) if text == path
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn variants_stage_the_chosen_variant_and_clear_it() {
+        let size = (110, 50);
+        let mut app = app(json!([{"id": "low"}, {"id": "high"}]), json!({}));
+        slash(&mut app, "variants", size);
+        app.press(Key::Down, size);
+        app.press(Key::Enter, size);
+        assert!(app.history.dialog.is_none());
+        let staged = &app.preferred_models[&app.id];
+        assert_eq!(staged["variant"], "high");
+        slash(&mut app, "variants", size);
+        app.press(Key::Ctrl('u'), size);
+        assert!(app.preferred_models[&app.id]["variant"].is_null());
+    }
+
+    #[test]
+    fn timeline_selection_follows_the_message_when_new_prompts_arrive() {
+        let size = (110, 50);
+        let mut app = plain();
+        let input = |app: &mut App, kind: &str, seq: u64, id: &str| {
+            app.transcript.event(
+                "ses_palette_keyboard",
+                "epoch_a",
+                &json!({"type": kind, "created": 1_700_007_200_000_i64, "sourceEpoch": "epoch_a",
+                    "durable": {"aggregateID": "ses_palette_keyboard", "seq": seq},
+                    "data": {"inputID": id, "input": {"type": "user", "delivery": "steer", "data": {"text": "Brand new prompt"}}}}),
+            );
+        };
+        let selected = |app: &App| {
+            let Some(Dialog::Timeline(select, message)) = &app.history.dialog else {
+                panic!("Timeline is open");
+            };
+            let (options, targets) = timeline(app, |_| 0);
+            let select = followed(select, &options, size, |at| {
+                targets[at].as_ref().map(|(id, _)| id.as_str()) == message.as_deref()
+            });
+            targets[select.selected].clone().map(|(id, _)| id)
+        };
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('g'), size);
+        assert_eq!(selected(&app).as_deref(), Some("msg_user_2"));
+        app.press(Key::Down, size);
+        assert_eq!(selected(&app).as_deref(), Some("msg_user_1"));
+        input(&mut app, "session.input.admitted", 1, "msg_user_3");
+        input(&mut app, "session.input.promoted", 2, "msg_user_3");
+        let (_, targets) = timeline(&app, |_| 0);
+        assert_eq!(
+            targets[0].as_ref().map(|(id, _)| id.as_str()),
+            Some("msg_user_3")
+        );
+        assert_eq!(selected(&app).as_deref(), Some("msg_user_1"));
+        assert!(
+            render(&app, size)
+                .lines()
+                .any(|line| line.contains("Plan the rail with sections"))
+        );
+        app.press(Key::Enter, size);
+        let Some(Dialog::Message(_, id, text)) = &app.history.dialog else {
+            panic!("Enter opens message actions");
+        };
+        assert_eq!(id, "msg_user_1");
+        assert_eq!(text, "Plan the rail\nwith sections");
+        app.press(Key::Escape, size);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('g'), size);
+        app.press(Key::Down, size);
+        app.press(Key::Down, size);
+        assert_eq!(selected(&app).as_deref(), Some("msg_user_1"));
+        input(&mut app, "session.input.deleted", 3, "msg_user_1");
+        assert_eq!(selected(&app).as_deref(), Some("msg_user_2"));
+        app.press(Key::Enter, size);
+        assert!(
+            matches!(&app.history.dialog, Some(Dialog::Message(_, id, _)) if id == "msg_user_2")
+        );
+    }
+
+    #[test]
+    fn timeline_fork_from_here_forks_the_selected_message() {
+        let size = (110, 50);
+        let mut app = plain();
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('g'), size);
+        app.press(Key::Down, size);
+        app.press(Key::Enter, size);
+        assert!(
+            matches!(&app.history.dialog, Some(Dialog::Message(_, id, _)) if id == "msg_user_1")
+        );
+        let fork = MESSAGE_ACTIONS
+            .iter()
+            .position(|action| *action == "Fork from here")
+            .unwrap();
+        keys(&mut app, &vec![Key::Down; fork], size);
+        assert_eq!(
+            app.press(Key::Enter, size),
+            Some(actions::Op::Fork(
+                Some("msg_user_1".into()),
+                Some("Plan the rail\nwith sections".into())
+            ))
+        );
+        assert!(app.history.dialog.is_none());
+        assert!(matches!(
+            app.actions.fork,
+            Some(crate::fork::Picker::Forking)
+        ));
+    }
+
+    #[test]
+    fn diff_viewer_loads_switches_source_and_returns() {
+        let size = (110, 50);
+        let mut app = plain();
+        for ch in "/diff".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        assert!(matches!(
+            app.edit_history(Key::Enter, size),
+            Some(Op::Diff {
+                mode: "working",
+                request: 1
+            })
+        ));
+        assert!(engaged(&app));
+        assert!(
+            view::frame(&app, size).lines[2]
+                .text
+                .contains("Loading diff…")
+        );
+        settle(
+            &mut app,
+            Done {
+                op: Op::Diff {
+                    mode: "working",
+                    request: 1,
+                },
+                session: None,
+                result: Ok(json!({"data": []})),
+            },
+        );
+        assert!(
+            view::frame(&app, size).lines[2]
+                .text
+                .contains("No changes to show")
+        );
+        assert!(app.edit_history(Key::Char('d'), size).is_none());
+        assert!(app.edit_history(Key::Down, size).is_none());
+        assert!(matches!(
+            app.edit_history(Key::Enter, size),
+            Some(Op::Diff {
+                mode: "branch",
+                request: 2
+            })
+        ));
+        assert!(app.edit_history(Key::Char('d'), size).is_none());
+        assert!(app.edit_history(Key::Up, size).is_none());
+        assert!(matches!(
+            app.edit_history(Key::Enter, size),
+            Some(Op::Diff {
+                mode: "working",
+                request: 3
+            })
+        ));
+        settle(
+            &mut app,
+            Done {
+                op: Op::Diff {
+                    mode: "working",
+                    request: 1,
+                },
+                session: None,
+                result: Err("old result".into()),
+            },
+        );
+        assert!(
+            view::frame(&app, size).lines[2]
+                .text
+                .contains("Loading diff…")
+        );
+        app.press(Key::Escape, size);
+        assert!(!engaged(&app));
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('g'), size);
+        assert!(matches!(app.history.dialog, Some(Dialog::Timeline(..))));
+        app.press(Key::Escape, size);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('x'), size);
+        assert!(matches!(app.history.dialog, Some(Dialog::Export(_))));
+        app.press(Key::Escape, size);
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('t'), size);
+        assert!(matches!(app.history.dialog, Some(Dialog::Themes(..))));
+    }
+}

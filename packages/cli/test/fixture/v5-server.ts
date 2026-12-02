@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { decodeDomain, encodeDomain } from "@ycoding-ai/client/v5"
 import { InvalidRequestErrorSchema, Streaming, WireLimit } from "@ycoding-ai/protocol/v5"
+import { MOQ_SUBPROTOCOL } from "@ycoding-ai/protocol/v5/moq"
 import { ScriptedPeer } from "../../../client/test/fixture/v5-peer"
 import type { ModelInfo, SessionInfo } from "@ycoding-ai/client/v5"
 
@@ -51,7 +52,7 @@ export function v5Server(
     port: 0,
     async fetch(request, server) {
       const pathname = new URL(request.url).pathname
-      if (pathname !== "/ws/v5/local") options.httpRequests?.push(`${request.method} ${pathname}`)
+      if (pathname !== "/moq/v5/local") options.httpRequests?.push(`${request.method} ${pathname}`)
       if (pathname === "/api/service/stop") {
         const body: unknown = await request.json()
         const accepted =
@@ -68,11 +69,14 @@ export function v5Server(
       }
       const response = await options.http?.(request)
       if (response) return response
-      if (new URL(request.url).pathname !== "/ws/v5/local") return new Response("Not found", { status: 404 })
+      if (new URL(request.url).pathname !== "/moq/v5/local") return new Response("Not found", { status: 404 })
       authorizations.push(request.headers.get("authorization"))
+      const offered = request.headers.get("sec-websocket-protocol")?.split(",").map((token) => token.trim())
+      if (!offered?.includes(MOQ_SUBPROTOCOL)) return new Response("Subprotocol required", { status: 400 })
       const peer = new ScriptedPeer(randomUUID())
       peers.add(peer)
-      if (server.upgrade(request, { data: { peer } })) return undefined
+      if (server.upgrade(request, { data: { peer }, headers: { "Sec-WebSocket-Protocol": MOQ_SUBPROTOCOL } }))
+        return undefined
       return new Response("Upgrade required", { status: 400 })
     },
     websocket: {
@@ -83,9 +87,10 @@ export function v5Server(
         peer.socket.addEventListener("close", () => {
           for (const close of streams.values()) close(false)
         }, { once: true })
-        peer.socket.deliver = (bytes) => {
+        peer.socket.transmit = (bytes) => {
           socket.sendBinary(bytes)
         }
+        peer.start()
         peer.onRequest = (dispatch) => {
           const name = dispatch.operation.diagnosticName
           const data = decodeDomain(dispatch.operation.requestType, dispatch.request.payload)
@@ -150,7 +155,7 @@ export function v5Server(
       },
       message(socket, message) {
         if (typeof message === "string") throw new Error("v5 requires binary frames")
-        socket.data.peer.receive(new Uint8Array(message))
+        socket.data.peer.accept(new Uint8Array(message))
       },
       close(socket) {
         peers.delete(socket.data.peer)

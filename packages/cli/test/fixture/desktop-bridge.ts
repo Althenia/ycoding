@@ -14,8 +14,10 @@ import {
   FrameSchema,
   decodeStrict,
   session_get_RequestSchema,
+  WireLimit,
 } from "@ycoding-ai/protocol/v5"
 import { frame, FrameReader } from "@ycoding-ai/protocol/v5/framing"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "@ycoding-ai/protocol/v5/moq"
 import { WebSocketServer } from "ws"
 import { NodeServices } from "@effect/platform-node"
 import type { main } from "../../src/main"
@@ -202,6 +204,7 @@ if (mode.startsWith("entry-")) {
   const listener = new WebSocketServer({
     host: "127.0.0.1",
     port: 0,
+    handleProtocols: (protocols) => (protocols.has(MOQ_SUBPROTOCOL) ? MOQ_SUBPROTOCOL : false),
     verifyClient: (info, accept) => {
       attempts++
       privateAuth =
@@ -215,17 +218,25 @@ if (mode.startsWith("entry-")) {
   listener.on("connection", (socket) => {
     sockets.add(socket)
     socket.on("close", () => sockets.delete(socket))
+    const carrier = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES })
+    const transmit = (messages: readonly Uint8Array[]) => messages.forEach((message) => socket.send(message))
+    transmit(carrier.start())
     socket.on("message", (data) => {
-      const payload = new Uint8Array(data)
-      incoming.push(payload)
-      const reservation = server.admitIncoming(payload.length)
-      if (!reservation) throw new Error("Protocol fixture rejected admission")
-      server.acceptIncoming(reservation, decodeStrict(FrameSchema, payload), 0)
-      const next = server.prepareHandoff(0)
-      if (!next) throw new Error("Protocol fixture did not reply")
-      expected = encodeStrict(FrameSchema, next.frame)
-      server.handoff(next, expected.length, 0)
-      socket.send(mode === "text" ? "invalid-text" : Buffer.from(mode === "malformed" ? [255] : expected))
+      const received = carrier.receive(new Uint8Array(data as Buffer))
+      if (received.failure) throw new Error("Protocol fixture carrier failed")
+      transmit(received.send)
+      for (const payload of received.frames) {
+        incoming.push(payload)
+        const reservation = server.admitIncoming(payload.length)
+        if (!reservation) throw new Error("Protocol fixture rejected admission")
+        server.acceptIncoming(reservation, decodeStrict(FrameSchema, payload), 0)
+        const next = server.prepareHandoff(0)
+        if (!next) throw new Error("Protocol fixture did not reply")
+        expected = encodeStrict(FrameSchema, next.frame)
+        server.handoff(next, expected.length, 0)
+        if (mode === "text") socket.send("invalid-text")
+        else transmit(carrier.send(mode === "malformed" ? new Uint8Array([255]) : expected))
+      }
     })
   })
   const { bridgeDesktop } = await import("../../src/desktop-bridge")
