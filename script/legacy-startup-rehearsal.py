@@ -148,6 +148,7 @@ def rehearse(root):
     assert native.is_file(), f"Candidate runtime is missing at {native}"
     environment["YCODING_PASSWORD"] = "synthetic-rehearsal-password"
     client_environment = dict(environment, XDG_DATA_HOME=str(root / "candidate-client"))
+    preserved_backups = None
     for _ in range(2):
         with candidate(native.resolve(), environment, project, root) as transport:
             if seed_session:
@@ -164,6 +165,15 @@ def rehearse(root):
         if sys.platform == "darwin":
             assert log.stat().st_mode & 0o7777 == 0o755
             assert {path.name: path.read_bytes() for path in log.iterdir() if path.is_file()} == old_logs
+        else:
+            backups = {}
+            for path in database.parent.glob(f"{database.name}.pre-upgrade*-backup"):
+                with path.open("rb") as file:
+                    backups[path.name] = hashlib.file_digest(file, "sha256").hexdigest()
+            assert backups, "The archived Windows store is missing its pre-upgrade backup"
+            if preserved_backups is not None:
+                assert backups == preserved_backups, "The second startup changed the pre-upgrade backup"
+            preserved_backups = backups
     store_evidence = "Existing Session" if seed_session else "Existing empty native store"
     print(f"{store_evidence} survived two candidate starts; canonical prompts, customizations and log preservation verified.")
 

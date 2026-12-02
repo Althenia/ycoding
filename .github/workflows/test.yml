@@ -18,7 +18,7 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.legacy_upgrade_only && '-legacy-upgrade' || inputs.macos_only && '-macos-only' || '' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.legacy_upgrade_only && format('-legacy-upgrade-{0}', github.sha) || inputs.macos_only && '-macos-only' || '' }}
   cancel-in-progress: true
 
 permissions:
