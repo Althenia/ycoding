@@ -82,6 +82,7 @@ impl Local {
         input: &Pending,
         mut cancellation: Cancellation,
     ) -> Result<bool, Error> {
+        local.check_antigravity(selection)?;
         let services = &local.0.services;
         let id = &session.id;
         let now = || services.clock.now();
@@ -116,7 +117,6 @@ impl Local {
         }
         let data = session_pending::UserData::decode(&input.data)
             .map_err(|_| error("model.agy", "Antigravity CLI prompt is invalid."))?;
-        local.check_antigravity(selection)?;
         let host = local
             .0
             .antigravity

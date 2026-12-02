@@ -737,6 +737,35 @@ fn transcript_rows(
         .gap_2()
         .w_full()
         .min_w_0();
+    if let Some(history) = state.chat.transcript_pages.as_ref().filter(|history| {
+        state.connection.revision() == Some(history.revision)
+            && state.connection.generation == history.generation
+            && state.chat.selected_session.as_deref() == Some(&history.page.session)
+            && matches!(&state.chat.transcript, Read::Ready(transcript) if transcript.revision == history.revision)
+    }) {
+        if let Some(error) = &history.error {
+            panel = panel.child(crate::view::safe_text(error));
+        }
+        if let Some(cursor) = &history.page.before {
+            if history.loading {
+                panel = panel.child("Reading older history…");
+            } else {
+                let intent = Intent::MoreTranscript {
+                    revision: history.revision,
+                    session_id: history.page.session.clone(),
+                    cursor: cursor.clone(),
+                };
+                let submit = submit.clone();
+                panel = panel.child(action_button(
+                    "more-transcript".into(),
+                    "Load older messages".into(),
+                    "Load older messages".into(),
+                    None,
+                    Rc::new(move || submit(intent.clone())),
+                ));
+            }
+        }
+    }
     let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
     let messages = match &state.chat.transcript {
         Read::Unavailable => return panel.child("Transcript unavailable."),
@@ -789,6 +818,7 @@ fn transcript_rows(
         }
         let selector = format!("transcript-{}-{}", messages.revision, message.id);
         let mut row = div()
+            .scene_probe(&format!("transcript-message-{}", message.id))
             .debug_selector(|| selector)
             .flex()
             .flex_col()
@@ -1574,6 +1604,62 @@ impl RenderOnce for TranscriptText {
 mod conversation_layout_tests {
     use super::*;
     use gpui::{Context, TestAppContext, px, size};
+
+    #[gpui::test]
+    fn load_older_button_emits_the_resident_owner_and_cursor(cx: &mut TestAppContext) {
+        struct Fixture {
+            state: ui::State,
+            actions: Rc<std::cell::RefCell<Vec<Intent>>>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div().size_full().flex().child(transcript(
+                    &self.state,
+                    Default::default(),
+                    Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                    Rc::new(|_, _, _, _| {}),
+                    None,
+                ))
+            }
+        }
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_fixture".into());
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: vec![],
+        });
+        state.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 4,
+            generation: 0,
+            loading: false,
+            error: None,
+            prepend: 0,
+            page: crate::workspace::transcript_paging::Page {
+                session: "ses_fixture".into(),
+                epoch: "epoch".into(),
+                watermark: Some(3),
+                before: Some("cursor".into()),
+                messages: vec![],
+            },
+        });
+        let actions = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let output = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture {
+            state,
+            actions: output,
+        });
+        let button = cx.debug_bounds("more-transcript").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        assert!(
+            matches!(&actions.borrow()[..], [Intent::MoreTranscript { revision: 4, session_id, cursor }] if session_id == "ses_fixture" && cursor == "cursor")
+        );
+    }
 
     #[gpui::test]
     fn quoted_reasoning_fences_are_inset_and_copy_exact_code(cx: &mut TestAppContext) {

@@ -119,7 +119,20 @@ async fn check_directory(directory: &Path) -> Result<(), Error> {
     {
         return Err(Error::ClaudeCliProfileUnavailable);
     }
-    Ok(())
+    match fs::symlink_metadata(directory.join(".credentials.json")).await {
+        Ok(file) if file.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if file.nlink() != 1 {
+                    return Err(Error::ClaudeCliProfileUnavailable);
+                }
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Error::ClaudeCliProfileUnavailable),
+    }
 }
 
 async fn output(
@@ -260,6 +273,31 @@ esac
     }
 
     const MATCH: &str = r#"printf '{"configDirectory":"%s","authMethod":"claude.ai","loggedIn":true}\n' "$CLAUDE_CONFIG_DIR""#;
+
+    #[tokio::test]
+    async fn subprocess_rejects_credentials_linked_outside_the_selected_profile() {
+        let fixture = Fixture::new();
+        let profile = fixture.0.join("profile");
+        let outside = fixture.0.join("other-profile-credentials");
+        let credentials = profile.join(".credentials.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let exe = fixture.executable(MATCH);
+
+        symlink(&outside, &credentials).unwrap();
+        assert_eq!(
+            probe(&exe, &profile).await,
+            Err(Error::ClaudeCliProfileUnavailable)
+        );
+        std::fs::remove_file(&credentials).unwrap();
+        std::fs::hard_link(&outside, &credentials).unwrap();
+        assert_eq!(
+            probe(&exe, &profile).await,
+            Err(Error::ClaudeCliProfileUnavailable)
+        );
+        std::fs::remove_file(&credentials).unwrap();
+        std::fs::write(&credentials, "{}").unwrap();
+        assert!(probe(&exe, &profile).await.is_ok());
+    }
 
     #[tokio::test]
     async fn subprocess_requires_the_exact_profile_and_authentication_method() {

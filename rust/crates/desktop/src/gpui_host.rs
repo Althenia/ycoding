@@ -710,7 +710,32 @@ impl Desktop {
             }
         } else {
             self.retained_transcript = None;
-            if self.state.chat.transcript != snapshot.chat.transcript
+            let older_loaded = self
+                .state
+                .chat
+                .transcript_pages
+                .as_ref()
+                .zip(snapshot.chat.transcript_pages.as_ref())
+                .is_some_and(|(old, new)| {
+                    old.revision == new.revision
+                        && old.generation == new.generation
+                        && old.page.session == new.page.session
+                        && old.prepend != new.prepend
+                })
+                && self.state.chat.transcript != snapshot.chat.transcript;
+            if older_loaded {
+                let scroll = self.scroll.clone();
+                let previous_max = scroll.max_offset().y;
+                let previous_offset = scroll.offset();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, _| {
+                        let mut offset = previous_offset;
+                        offset.y -= scroll.max_offset().y - previous_max;
+                        scroll.set_offset(offset);
+                        window.refresh();
+                    });
+                });
+            } else if self.state.chat.transcript != snapshot.chat.transcript
                 && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
             {
                 self.scroll.scroll_to_bottom();

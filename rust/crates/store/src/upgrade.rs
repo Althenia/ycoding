@@ -94,24 +94,30 @@ fn upgrade(path: &Path, options: Options, free_bytes: FreeBytes<'_>) -> Result<O
     let budget = Budget::canonical(path)?;
     let mut builder = Database::builder();
     builder.set_cache_size(options.cache_bytes);
-    let outcome = match builder.open_read_only(path) {
-        Ok(database) => upgrade_open(path, path, database, options, free_bytes, &budget),
-        Err(DatabaseError::RepairAborted) => backup::recover(path, &budget, |staged| {
-            drop(budget.open(staged, &builder)?);
-            upgrade_open(
-                path,
-                staged,
-                builder.open_read_only(staged)?,
-                options,
-                free_bytes,
-                &budget,
-            )
-        }),
+    match builder.open_read_only(path) {
+        Ok(database) => {
+            let outcome = upgrade_open(path, path, database, options, free_bytes, &budget)?;
+            #[cfg(unix)]
+            backup::reclaim_recovery_stages(path, &budget)?;
+            Ok(outcome)
+        }
+        Err(DatabaseError::RepairAborted) => {
+            #[cfg(unix)]
+            backup::reclaim_recovery_stages(path, &budget)?;
+            backup::recover(path, &budget, |staged| {
+                drop(budget.open(staged, &builder)?);
+                upgrade_open(
+                    path,
+                    staged,
+                    builder.open_read_only(staged)?,
+                    options,
+                    free_bytes,
+                    &budget,
+                )
+            })
+        }
         Err(error) => Err(error.into()),
-    }?;
-    #[cfg(unix)]
-    backup::reclaim_recovery_stages(path, &budget)?;
-    Ok(outcome)
+    }
 }
 
 fn upgrade_open(

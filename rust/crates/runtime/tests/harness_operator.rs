@@ -1,10 +1,10 @@
-#![cfg(target_os = "linux")]
-
 use std::{fs, process::Command};
-use ycoding_core::platform::{git, worktree};
 
+#[cfg(target_os = "linux")]
 #[test]
 fn native_operator_adoption_commits_only_exact_approved_bytes() {
+    use ycoding_core::platform::{git, worktree};
+
     let root = std::env::temp_dir().join(format!("ycoding-native-adoption-{}", std::process::id()));
     let config_home = root.join("config");
     let state_home = root.join("state");
@@ -259,6 +259,18 @@ fn native_report_distinguishes_fixture_pipeline_from_improvement() {
     let report = String::from_utf8(result.stdout).unwrap();
     assert!(report.contains("mismatched-execution"));
     assert!(!report.contains("tokenDelta"));
+    for reason in [
+        "baseline-sufficient",
+        "proposal-unavailable",
+        "proposal-invalid",
+    ] {
+        fs::write(&path, unmatched.replace("mismatched-execution", reason)).unwrap();
+        let result = run();
+        assert!(result.status.success(), "{reason}");
+        let report = String::from_utf8(result.stdout).unwrap();
+        assert!(report.contains(reason));
+        assert!(!report.contains("tokenDelta"));
+    }
     let wrong_pair = fixture
         .replace(r#""source":"synthetic""#, r#""source":"recorded","measurement":"native-dry-run","task":"harness-task-other","round":1,"phase":"candidate","baseline":{"outcome":"failed","tokens":20,"latencyMs":15}"#);
     fs::write(&path, wrong_pair).unwrap();

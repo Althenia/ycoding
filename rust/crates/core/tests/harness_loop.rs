@@ -220,6 +220,44 @@ async fn probes_are_dry_no_tool_runs_and_nothing_is_written_outside_the_store() 
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proposal_receipts_distinguish_empty_unavailable_and_invalid_replies() {
+    bounded(async {
+        for (reply, reason, outcome) in [
+            (r#"{"candidates":[]}"#, "no-candidate", "succeeded"),
+            (" ", "proposal-unavailable", "preparation-failed"),
+            (
+                r#"{"candidates":false}"#,
+                "proposal-invalid",
+                "preparation-failed",
+            ),
+        ] {
+            let fake = Fake::new();
+            fake.proposal_reply(reply);
+            let rig = Rig::new(fake, vec![TEXT], |_, _| registry()).await;
+            rig.run("ses_one", "proposal", "Read the fixture").await;
+
+            let mut reports = std::fs::read_dir(rig.scratch.0.join("comparisons")).unwrap();
+            let path = reports.next().unwrap().unwrap().path();
+            assert!(reports.next().is_none());
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(report["pairs"], serde_json::json!([]));
+            assert_eq!(
+                report["unpaired"],
+                serde_json::json!([{ "reason": reason }])
+            );
+            let events = rig.events("ses_one");
+            let before = &events[position(&events, "session.harness.before.1")].1;
+            let after = &events[position(&events, "session.harness.after.1")].1;
+            assert_eq!(text(after, "outcome").as_deref(), Some(outcome));
+            assert_eq!(text(before, "runID"), text(after, "runID"));
+            assert_eq!(rig.current_version().await, rules::genesis());
+        }
+    })
+    .await;
+}
+
 struct Observed {
     rig: Rig,
     sources: Vec<String>,

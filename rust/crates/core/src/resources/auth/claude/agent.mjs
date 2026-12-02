@@ -176,17 +176,21 @@ async function run(input) {
       id: model.value, name: model.displayName, resolved: model.resolvedModel ?? model.value,
       efforts: model.supportsEffort === false ? [] : model.supportedEffortLevels ?? [],
     }));
+    async function contextWindow(expected) {
+      const { model, rawMaxTokens } = await session.getContextUsage({ detail: "summary" });
+      return model === expected && Number.isSafeInteger(rawMaxTokens) && rawMaxTokens > 0
+        ? rawMaxTokens : null;
+    }
     if (input.model === undefined) {
+      const available = [];
       for (const model of models) {
         try {
           await session.setModel(model.id);
-          const summary = await session.getContextUsage({ detail: "summary" });
-          if (Number.isSafeInteger(summary.rawMaxTokens) && summary.rawMaxTokens > 0) model.context = summary.rawMaxTokens;
-        } catch {
-          // This CLI did not expose a context window for the model.
-        }
+        } catch { continue; }
+        const context = await contextWindow(model.resolved).catch(() => null);
+        if (context !== null) available.push({ ...model, context });
       }
-      send({ models });
+      send({ models: available });
       return;
     }
 
@@ -195,17 +199,13 @@ async function run(input) {
         (input.effort !== undefined && !matches[0].efforts.includes(input.effort))) {
       throw new AgentFault("model-capability");
     }
+    const expected = matches[0].resolved;
     if (!input.turn) {
-      const summary = await session.getContextUsage({ detail: "summary" });
-      if (summary.model !== matches[0].resolved ||
-          !Number.isSafeInteger(summary.rawMaxTokens) || summary.rawMaxTokens <= 0) {
-        throw new AgentFault("model-capability");
-      }
+      if (await contextWindow(expected) === null) throw new AgentFault("model-capability");
       send({ ready: true });
       return;
     }
 
-    const expected = matches[0].resolved;
     let turn = input.turn;
     let completeText = "";
     let streamedText = "";
@@ -214,14 +214,16 @@ async function run(input) {
     let seenAssistant = false;
     let streamStopped = false;
     let streamStopReason;
-    function begin(promptText) {
+    async function begin(promptText) {
+      phase = "model-capability";
+      if (await contextWindow(expected) === null) throw new AgentFault("model-capability");
+      phase = "turn-stream";
       writer.enqueue({
         type: "user", uuid: randomUUID(), session_id: "", parent_tool_use_id: null,
         message: { role: "user", content: promptText },
       });
     }
-    phase = "turn-stream";
-    begin(turn.prompt);
+    await begin(turn.prompt);
     for await (const message of session) {
       if (message.type === "system") {
         if (["model_refusal_fallback", "model_fallback", "model_consent_fallback", "model_changed"].includes(message.subtype)) {
@@ -322,7 +324,7 @@ async function run(input) {
       streamStopReason = undefined;
       pending.clear();
       byName.clear();
-      begin(turn.prompt);
+      await begin(turn.prompt);
     }
     throw new AgentFault("turn-result");
   } finally {

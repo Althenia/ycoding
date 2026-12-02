@@ -1209,6 +1209,67 @@ fn an_unclean_store_recovers_committed_rows_at_startup() {
     assert_eq!(run(&path).unwrap(), Outcome::Current);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unclean_store_recovers_when_an_abandoned_stage_fills_the_budget() {
+    use std::fs::{self, DirBuilder, File, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::time::{Duration, SystemTime};
+
+    let directory = Directory::new();
+    let path = directory.database();
+    Store::initialize(&path, Options::core(), target(), identity())
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "seed_unclean_store", "--ignored"])
+        .env("YCODING_UNCLEAN_STORE", &path)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(17));
+    assert!(matches!(
+        redb::ReadOnlyDatabase::open(&path),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+
+    let stage = directory.0.join("ycoding.redb.tmp-101-1");
+    DirBuilder::new().mode(0o700).create(&stage).unwrap();
+    let create = |name| {
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(stage.join(name))
+            .unwrap()
+    };
+    let mut marker = create(".owned");
+    std::io::Write::write_all(&mut marker, b"ycoding-redb-recovery\x01").unwrap();
+    let recovered = create("recovered.redb");
+    recovered.set_len(64 * 1024 * 1024 * 1024).unwrap();
+    assert!(recovered.metadata().unwrap().blocks() * 512 < 1024 * 1024);
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    marker.set_modified(old).unwrap();
+    recovered.set_modified(old).unwrap();
+    File::open(&stage).unwrap().set_modified(old).unwrap();
+    drop((marker, recovered));
+
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+
+    assert!(!fs::exists(stage).unwrap());
+    let store = open(&path);
+    assert!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<session::SessionTable>(&tuple_key(&[KeyPart::String(&s("ses_root"))]))
+            .unwrap()
+            .is_some()
+    );
+    store.shutdown().unwrap();
+    assert!(!backup::upgrade_path(&path).exists());
+}
+
 #[test]
 fn an_unclean_store_is_not_replaced_if_its_sealed_backup_fails_validation() {
     let directory = Directory::new();

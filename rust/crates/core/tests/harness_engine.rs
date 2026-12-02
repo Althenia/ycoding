@@ -492,11 +492,25 @@ async fn adaptive_mode_skips_when_the_baseline_is_sufficient() {
         50,
         vec![(Signal::Retry, 1)],
     );
-    let rig = setup.rig();
+    let mut rig = setup.rig();
+    let comparisons = rig.directory.with_file_name("comparisons");
+    rig.engine = rig.engine.with_comparison_directory(comparisons.clone());
     let prepared = rig.engine.prepare(task(), ceiling()).await.unwrap();
     assert_eq!(prepared.version, rules::genesis());
     assert!(prepared.baseline.is_some() && prepared.probes.is_empty());
     assert!(rig.proposing.proposed.lock().unwrap().is_empty());
+    let path = fs::read_dir(comparisons)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(report["pairs"], serde_json::json!([]));
+    assert_eq!(
+        report["unpaired"],
+        serde_json::json!([{ "reason": "baseline-sufficient" }])
+    );
     assert_eq!(
         rig.events.details(),
         [

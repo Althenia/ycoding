@@ -816,6 +816,7 @@ pub struct Chat {
     pub tool_session: Option<crate::session_tools::Session>,
     pub revert: Read<AtRevision<Option<String>>>,
     pub transcript: Read<AtRevision<Vec<Message>>>,
+    pub(crate) transcript_pages: Option<TranscriptPages>,
     pub context: Read<AtRevision<Option<crate::companion::ContextReport>>>,
     pub context_transcript: Read<AtRevision<crate::companion::ContextTranscript>>,
     pub transcript_history: Option<TranscriptHistory>,
@@ -826,6 +827,16 @@ pub struct Chat {
     pub pending_input_busy: bool,
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TranscriptPages {
+    pub revision: u64,
+    pub generation: u64,
+    pub page: crate::workspace::transcript_paging::Page,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub prepend: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1318,6 +1329,11 @@ pub enum Intent {
     FindSessions(String),
     MoreSessions {
         revision: u64,
+        cursor: String,
+    },
+    MoreTranscript {
+        revision: u64,
+        session_id: String,
         cursor: String,
     },
     MoreTeam {

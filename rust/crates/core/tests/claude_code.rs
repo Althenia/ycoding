@@ -602,6 +602,32 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
             .any(|model| model.provider_id == provider && model.id == "fixture-two".into())
     );
     std::fs::remove_file(second_directory.join("signed-out")).unwrap();
+    std::fs::write(
+        first_directory.join("context-model"),
+        "fixture-different-model",
+    )
+    .unwrap();
+    let mismatched = Catalog::compose_current(
+        &discovery,
+        &configuration,
+        &credentials,
+        &mut inventory,
+        102,
+        true,
+    )
+    .await
+    .unwrap();
+    let shared = mismatched
+        .catalog
+        .available(&saved)
+        .into_iter()
+        .find(|model| model.provider_id == provider && model.id == "fixture".into())
+        .unwrap();
+    assert_eq!(
+        routes(&shared),
+        BTreeMap::from([("Two".into(), (true, vec!["low".into()]))])
+    );
+    std::fs::remove_file(first_directory.join("context-model")).unwrap();
     let mut without_sdk = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
     without_sdk.claude = Some(profiles.store(&fixture.endpoint));
     let without_sdk = Catalog::compose_current(
@@ -609,7 +635,7 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
         &configuration,
         &credentials,
         &mut without_sdk,
-        102,
+        103,
         true,
     )
     .await
@@ -870,6 +896,13 @@ async fn cli_inventory_and_execution_stay_with_the_selected_profile() {
     std::fs::remove_file(profile.join("observed-version")).unwrap();
     assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
     std::fs::remove_file(profile.join("prompt")).unwrap();
+    std::fs::write(profile.join("context-model"), "fixture-different-model").unwrap();
+    let mismatch = select().await.unwrap_err();
+    assert!(format!("{mismatch:?}").contains("did not confirm the selected model or effort"));
+    assert_eq!(sessions.get(&session).unwrap().unwrap().model, prior);
+    assert!(generate("One", "high").await.is_err());
+    assert!(!profile.join("prompt").exists());
+    std::fs::remove_file(profile.join("context-model")).unwrap();
     select().await.unwrap();
     assert_eq!(
         sessions.get(&session).unwrap().unwrap().model,

@@ -1075,7 +1075,11 @@ async fn stashed_mention_picks_restore_into_the_prompt_with_their_offsets() {
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let file = directory.join("settings.json");
-    let text = "🙂 Ask @review about @src/main.rs";
+    let text = "🙂 Ask @review about @src/main.rs [Pasted ~3 lines]";
+    let pastes = [ycoding_desktop::paste::PastedText {
+        label: "[Pasted ~3 lines]".into(),
+        text: "first\nsecond\nthird".into(),
+    }];
     let picks = [
         MentionPick::File {
             display: "@src/main.rs".into(),
@@ -1086,11 +1090,12 @@ async fn stashed_mention_picks_restore_into_the_prompt_with_their_offsets() {
             name: "review".into(),
         },
     ];
-    let (saved, _) = stash::toggle(&[], text, &picks, None, "stash_a".into(), 1);
+    let (saved, _) = stash::toggle(&[], text, &picks, &pastes, None, "stash_a".into(), 1);
     settings::save_stashes(&file, &saved).unwrap();
     let (rest, restored) = stash::toggle(
         &settings::load_stashes(&file),
         "",
+        &[],
         &[],
         None,
         "stash_b".into(),
@@ -1099,6 +1104,8 @@ async fn stashed_mention_picks_restore_into_the_prompt_with_their_offsets() {
     assert!(rest.is_empty());
     let restored = restored.unwrap();
     assert_eq!(restored.picks, picks);
+    assert_eq!(restored.pastes, pastes);
+    assert_eq!(restored.text, text);
     let draft = Draft {
         revision: 1,
         session_id: SESSION.into(),

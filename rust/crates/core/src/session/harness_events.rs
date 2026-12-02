@@ -104,10 +104,13 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
             let reason = match reason.as_str() {
                 known @ ("disabled"
                 | "baseline-sufficient"
+                | "proposal-unavailable"
+                | "proposal-invalid"
                 | "no-candidates"
                 | "budget-exhausted"
                 | "no-probe-results"
                 | "no-improvement"
+                | "verification-failed"
                 | "no-change"
                 | "conflict"
                 | "canonical-approval-required"

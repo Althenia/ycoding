@@ -5,7 +5,8 @@ pub mod attachment_read;
 pub mod autonomy;
 pub mod cache_diagnostics;
 pub mod captured_changes;
-pub(crate) mod claude_binding;
+#[cfg(test)]
+mod claude_binding;
 pub mod cleanups;
 pub mod command;
 pub mod compaction;

@@ -152,7 +152,7 @@ struct Discovered {
     name: String,
     resolved: String,
     efforts: Vec<String>,
-    context: Option<i64>,
+    context: i64,
 }
 
 impl Sdk {
@@ -449,10 +449,8 @@ impl Sdk {
             let mut settings = ycoding_schema::JsonObject::new();
             settings.insert("claudeAgentSelector".into(), row.id.encode());
             info.settings = Some(provider::Settings(settings));
-            if let Some(context) = row.context {
-                info.limit.context = ycoding_schema::schema::Int::new(context)
-                    .map_err(|_| models_dev::Error::InvalidSource)?;
-            }
+            info.limit.context = ycoding_schema::schema::Int::new(row.context)
+                .map_err(|_| models_dev::Error::InvalidSource)?;
             info.capabilities.tools = true;
             info.capabilities.input.push("text".into());
             info.capabilities.output.push("text".into());

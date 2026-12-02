@@ -28,6 +28,7 @@ pub(super) fn write(
     phase: &str,
     baseline: &Execution,
     probes: Vec<(String, Result<Execution, &'static str>)>,
+    empty_reason: &'static str,
 ) -> io::Result<()> {
     let baseline = metrics(baseline);
     let mut pairs = Vec::new();
@@ -46,7 +47,7 @@ pub(super) fn write(
         }
     }
     if pairs.is_empty() && unpaired.is_empty() {
-        unpaired.push(json!({"reason": "no-candidate"}));
+        unpaired.push(json!({"reason": empty_reason}));
     }
     let report = json!({
         "source": "recorded",

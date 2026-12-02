@@ -15,6 +15,9 @@ use ycoding_protocol::{
     v5,
 };
 
+#[path = "transcript_paging.rs"]
+pub(crate) mod transcript_paging;
+
 pub type Revision = u64;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -123,6 +126,7 @@ pub struct Message {
 }
 
 pub(crate) struct Transcript {
+    pub page: transcript_paging::Page,
     pub messages: Vec<Message>,
     pub context_transcript: crate::companion::ContextTranscript,
     pub model_usage: Vec<(u64, ModelChoice)>,
@@ -731,19 +735,41 @@ impl Workspace {
         &self,
         id: &str,
     ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
+        self.transcript_page(id, None).await
+    }
+
+    pub(crate) async fn transcript_page(
+        &self,
+        id: &str,
+        before: Option<&str>,
+    ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
         validate_session(id)?;
         let lease = self.lease(None, false)?;
+        let mut query = json!({"limit":100});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        }
         let value = self
             .read(
                 &lease,
-                "session.messages",
+                "session.snapshot",
                 session_scope(id),
-                session_params(id),
+                json!({"params":{"sessionID":id},"query":query}),
             )
             .await?;
+        let page = transcript_paging::Page::parse(field(&value, "data")?, id)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: Self::project_transcript(page)?,
+        }))
+    }
+
+    pub(crate) fn project_transcript(
+        page: transcript_paging::Page,
+    ) -> Result<Transcript, WorkspaceError> {
         let mut messages = Vec::new();
         let mut model_usage = Vec::new();
-        let items = array(field(field(&value, "data")?, "data")?)?;
+        let items = &page.messages;
         let context = crate::companion::context_report(items);
         for message in items {
             let id = text(message, "id")?.to_owned();
@@ -858,18 +884,16 @@ impl Workspace {
                 parts,
             });
         }
-        Ok(lease.at(SessionData {
-            session_id: id.into(),
-            data: Transcript {
-                messages,
-                context_transcript: crate::companion::ContextTranscript {
-                    retained: crate::companion::retained_messages(items),
-                    cache: crate::companion::step_cache(items),
-                },
-                model_usage,
-                context,
+        Ok(Transcript {
+            messages,
+            context_transcript: crate::companion::ContextTranscript {
+                retained: crate::companion::retained_messages(items),
+                cache: crate::companion::step_cache(items),
             },
-        }))
+            model_usage,
+            context,
+            page,
+        })
     }
 
     pub(crate) async fn transcript_history(

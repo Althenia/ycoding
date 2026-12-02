@@ -7,8 +7,8 @@ use super::{
 use crate::{
     harness::{
         Applicability, Basis, Candidate, Change, Completion, Component, Composition, Contrast,
-        Edit, Execution, Experience, Observation, Op, Origin, Outcome, Pending, PriorEvidence,
-        Proposer, Strategy, Task, Version, rules,
+        Edit, Error, Execution, Experience, Observation, Op, Origin, Outcome, Pending,
+        PriorEvidence, Proposer, Strategy, Task, Version, rules,
     },
     resources::memory::format::sha256,
     tools::policy::helper::Role,
@@ -95,10 +95,13 @@ impl Proposer for Service {
                 ("baseline", execution(&baseline)),
                 ("prior", prior),
             ]);
-            let output = self.ask(&task, "harness-propose", PROPOSE, user).await;
-            Ok(output
-                .map(|output| candidates(&output, &task, &base, count))
-                .unwrap_or_default())
+            let output = self
+                .ask(&task, "harness-propose", PROPOSE, user)
+                .await
+                .ok_or_else(|| {
+                    Error::Unavailable("proposal helper returned no usable reply".into())
+                })?;
+            candidates(&output, &task, &base, count)
         })
     }
 
@@ -467,9 +470,16 @@ fn candidate(value: &JsonValue, base: &Version, origin: Origin) -> Option<Candid
     })
 }
 
-fn candidates(output: &str, task: &Task, base: &Version, count: usize) -> Vec<Candidate> {
-    let Some(parsed) = parse(output) else {
-        return Vec::new();
+fn candidates(
+    output: &str,
+    task: &Task,
+    base: &Version,
+    count: usize,
+) -> Result<Vec<Candidate>, Error> {
+    let invalid = || Error::Invalid("proposal reply requires a candidates array".into());
+    let parsed = parse(output).ok_or_else(invalid)?;
+    let Some(JsonValue::Array(proposed)) = member(&parsed, "candidates") else {
+        return Err(invalid());
     };
     let origin = if task.domains.is_empty() {
         Origin::General
@@ -477,7 +487,7 @@ fn candidates(output: &str, task: &Task, base: &Version, count: usize) -> Vec<Ca
         Origin::Domain
     };
     let mut seen = BTreeSet::new();
-    array(&parsed, "candidates")
+    Ok(proposed
         .iter()
         .filter_map(|item| {
             let scope = match text(item, "scope") {
@@ -490,7 +500,7 @@ fn candidates(output: &str, task: &Task, base: &Version, count: usize) -> Vec<Ca
         })
         .filter(|candidate| seen.insert(candidate.id.clone()))
         .take(count)
-        .collect()
+        .collect())
 }
 
 fn completed(probes: &[Execution], id: &str) -> bool {

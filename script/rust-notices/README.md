@@ -6,11 +6,13 @@ before the section is hand-maintained and is never modified.
 
 ## Commands
 
-Run from the repository root with the locked registry sources available offline:
+Run from the repository root. Fetch the complete locked dependency closure before the offline checks:
 
 ```sh
+cargo fetch --locked --manifest-path rust/Cargo.toml
 bun script/rust-notices.ts          # regenerate NOTICE
 bun script/rust-notices.ts --check  # exit 1 when NOTICE differs from the generated output
+CARGO_NET_OFFLINE=true python3 script/rust-workspace-check.py
 bun test --cwd script ./rust-notices.test.ts
 ```
 

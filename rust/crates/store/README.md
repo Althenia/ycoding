@@ -28,6 +28,11 @@ cached verification. Published backups without a sidecar are verified before
 completion; missing completed backups and mismatched artifacts fail closed.
 Disposable Stores have no disk gate. Backup work does not use the Store writer.
 
+When redb requires recovery at startup, Unix reclaims eligible abandoned recovery
+stages before reserving space for a new copy. Reclaim checks the recovery lease,
+database lock, age, and ownership marker. It leaves published backups in place;
+the staged copy must still pass validation before it can replace the database.
+
 `Client::reclaim()` runs redb compaction on the writer thread and skips budget
 admission, so it succeeds when usage is at or over the bound and returns the
 freed file bytes to the budget. Core awaits two passes with yields after

@@ -95,7 +95,12 @@ export function query({ prompt, options }) {
     accountInfo: async () => account,
     supportedModels: async () => models,
     setModel: async value => { activeModel = resolve(value); },
-    getContextUsage: async () => ({ model: activeModel, rawMaxTokens: 100000 }),
+    getContextUsage: async () => ({
+      rawMaxTokens: 100000,
+      model: existsSync(join(directory, "context-model"))
+        ? readFileSync(join(directory, "context-model"), "utf8")
+        : activeModel,
+    }),
     close() {},
     [Symbol.asyncIterator]: messages,
   };

@@ -1,0 +1,88 @@
+---
+type: Contract
+title: Native executor bridge
+description: Run executor operations against an authenticated local YCoding runtime.
+status: draft
+tags: [executor, native-client]
+verified: []
+generated: { by: ycoding, at: "2026-12-02T10:05:18Z" }
+sources:
+  - id: bridge
+    resource: repo:///rust/crates/client/src/executor.rs
+    title: Rust executor contract
+  - id: native
+    resource: repo:///rust/crates/client/src/executor/native.rs
+    title: Native request and event mapping
+  - id: codex
+    resource: https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol
+    title: Public Codex app-server protocol
+  - id: dot
+    resource: https://help.openai.com/en/articles/20001530-getting-started-with-your-dot
+    title: OpenAI Dot setup
+  - id: hosted-harness
+    resource: https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted
+    title: OpenAI Agents API self-hosted environments
+---
+
+# Native executor bridge
+
+`ycoding_client::executor::NativeExecutor` implements `Backend` and connects to an already running YCoding service using its local registration. The existing Rust client authenticates both health and the native MoQ connection and verifies the service identity. A contract digest mismatch is diagnostic; every request and response still goes through native wire validation. The bridge starts no runtime or subprocess, calls no model provider directly, and does not participate in account login, device enrollment, or registration with a remote service.[^bridge]
+
+Each connection has an opaque `Fence`. Pass the fence for the connection that produced an operation. Reconnecting retires the old client and issues a new fence even when the backend process stays the same. An old fence fails before sending. Native scoping uses the same identity in the wire target and required request fields. The bridge does not infer permission to act from a message or an event.[^native]
+
+## Operations
+
+A supported client calls `Backend::execute`, `Backend::replay`, or `Backend::transient` and consumes `EventStream`. It can render command correlation, output, exit status, and file patches from `EventDetail` without decoding native event names. Snapshot replies include a typed checkpoint. Replies and event payloads retain the native lossless values, including bytes where applicable. An observed result is a read. An acknowledged result confirms the native operation answered. An admitted prompt is a durable input receipt, not a started or completed turn.[^bridge]
+
+| Use | Native operation |
+| --- | --- |
+| Find known working directories | `project.inventory`. It reports recorded locations. `workspace.list` is not available to the local client role. |
+| List, create, open, and read session history | `session.list`, `session.create`, `session.snapshot`, `session.get`, and `session.messages`. Opening a snapshot never wakes execution. Keep the original placement, search and sort when following a session-list cursor. |
+| Read the model catalog and select a model | `model.list` at an explicit location and `session.switchModel` with an explicit provider/model reference. Native model switching may interrupt execution or compact history. |
+| Admit input, steer an unconsumed input, and interrupt a session | `session.prompt` with a caller-supplied input ID, `session.pending.steer`, and `session.interrupt`. A session interruption can be a no-op when idle. |
+| Read command output, changes, and attachments | `shell.output` uses a location, command ID and byte cursor; file changes come from `session.fileChange.list`, with completed structured file-tool receipts from `session.capturedInputs` as a fallback when the list is empty; `session.attachment.read` returns bytes and metadata for a managed attachment referenced by the session. |
+| Read and settle decisions | Use the native permission, guardrail, question, form, review and direct-child APIs with the exact owner and request ID. No implicit or blanket approval is issued. |
+| Read and control direct subagents | Native parent-scoped list, launch, message, answer, cancel and resume. Launch requires the existing parent assistant message and tool-call IDs. |
+
+## Events and recovery
+
+Open `replay` with a session ID and an optional `Checkpoint` containing the authenticated source, session ID and last delivered durable position. Without a checkpoint, replay returns retained history; with a checkpoint derived from a snapshot, it returns only newer items and the synchronization marker. Set `follow` to receive subsequent durable events. A different source or session requires a fresh snapshot. Gaps and interrupted streams return errors. Reconnect does not resubmit operations or automatically restart streams.[^bridge]
+
+Open `transient` for session-scoped live updates such as text deltas, command progress and active decision notifications. It consumes the authenticated `server.connected` event but discards durable records from the public feed: take those from `replay`. Transient updates have no cursor and cannot be recovered. On disconnect, re-read the canonical transcript and open decisions rather than treating the old transient view as current.[^native]
+
+`Unsent` and `StaleConnection` report an unsent request. `Unknown` and `DeadlineUnknown` mean the caller cannot determine whether the operation took effect. A server refusal retains its type and payload without printing the payload. Reconcile an unknown creation by its requested session ID, a prompt by its input ID in pending inputs and history, and a decision by the exact open request or review item. Never replay an uncertain mutation automatically.[^bridge]
+
+## Public Codex shapes
+
+`executor::codex` accepts the published app-server parameter and notification shapes for its mapped subset. It does not present an app-server transport or synthesize Codex thread or turn records. `thread/start` requires an explicit local `cwd`; a model override requires both `model` and `modelProvider`. `thread/list` translates a single directory filter to the native session inventory; ordering and archival visibility are native. Project and direct-parent filters belong to the native API. `thread/read` without turns and `thread/resume` with `excludeTurns: true` read native metadata. Use `Operation::ResumeSession` for a native snapshot. A resume that requests Codex turns is unsupported. Bind `model/list` to a local workspace with `decode_model_list`. `turn/start` maps one plain-text input with a stable `clientUserMessageId` to prompt admission. This does not construct a `TurnStartResponse`. The bridge cannot supply the public `initialize`, `ThreadStartResponse`, or `ThreadResumeResponse` contracts, which require Codex-specific state such as its home directory, approval policy, and sandbox. The adapter translates inputs and preserves real notification coordinates; its replies remain native.[^codex]
+
+Codex `turn/steer` and `turn/interrupt` require an exact active turn ID; native input steering and session interruption cannot provide that precondition and are explicitly unsupported through the Codex decoder. Codex turn/item history selectors, unsupported settings and request fields return `Unsupported`. The command approval decoder accepts only one-time accept or decline for a caller-supplied native permission ID. It does not map a Codex item ID to native approval authority. Incoming Codex notifications retain their real thread, turn and item coordinates; native events carry no fabricated Codex coordinates.[^codex]
+
+## Dot integration
+
+This bridge does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
+
+## Verification
+
+From `rust/`, run the focused contract and carrier tests:
+
+```sh
+cargo test --offline --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
+cargo test --offline --locked -p ycoding-client --lib executor::native::tests::retained_native_patch_projects_to_an_expandable_file_change -- --exact
+```
+
+To check a running backend, pass the local service registration path to the reference client. With only that argument, it verifies authentication and closes the connection. Supply a fresh empty directory that the runtime can record to create one isolated session and check its listing, history, workspace model catalog, live feed setup, replay and reconnect. The reference does not submit prompts, execute commands or delete the session. It checks native interruption only on that idle reference session. A repeated run reuses the matching reference session it finds in the directory.
+
+```sh
+cargo run --offline --locked -p ycoding-client --example executor_reference -- /path/to/service.json /path/to/empty-test-directory
+```
+
+Pass `--view SESSION_ID` to list numbered command and file-change records. Add `--expand ROW` to show the selected command's output and exit or the selected file's patch. The view reads that session without submitting input; it can display private content, so use only an authorized session in a private terminal.
+
+Pass `--audit SESSION_ID ...` instead of a directory to read only the given sessions. Audit mode prints aggregate event and item counts, including command records with correlated output and exit status where retained. The view prefers durable patch rows, then the native file-change list. If both are empty, it uses completed `edit`, `patch`, or `write` results with recorded unified hunks and omits duplicate file patches. It never reads the working tree or interprets a tool request as an applied change. The audit counts visible file-change rows without printing them. It prints no event bodies, paths, prompts, or command lines. Use it only for sessions whose history you are authorized to read.
+
+[^dot]: [OpenAI Dot setup](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
+[^hosted-harness]: [OpenAI Agents API self-hosted environments](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted)
+[^bridge]: [`executor.rs`](../rust/crates/client/src/executor.rs)
+[^native]: [`executor/native.rs`](../rust/crates/client/src/executor/native.rs)
+[^codex]: [Official Codex app-server protocol](https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol) and [`executor/codex.rs`](../rust/crates/client/src/executor/codex.rs)

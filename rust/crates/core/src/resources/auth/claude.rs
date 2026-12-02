@@ -964,7 +964,7 @@ impl Enrollment {
     }
     pub async fn wait(&mut self) -> Result<CliProfilePreflight, Error> {
         loop {
-            let result = self.receiver.borrow_and_update().clone();
+            let result = *self.receiver.borrow_and_update();
             if let Some(result) = result {
                 if let Some(task) = self.task.take() {
                     task.await.map_err(|_| Error::Rejected)?;

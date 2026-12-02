@@ -48,7 +48,7 @@ pub async fn prepare(hooks: &Hooks, task: Task) -> Option<Run> {
             tokens: 0,
         }),
         Err(error) => {
-            tracing::warn!(%error, "harness preparation failed; running with the current harness");
+            tracing::warn!(%error, "harness preparation failed; running without harness guidance");
             None
         }
     }

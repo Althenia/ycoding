@@ -5,6 +5,7 @@ pub mod editor;
 #[cfg(unix)]
 pub mod editor_socket;
 mod endpoint;
+pub mod executor;
 pub mod lifecycle;
 pub mod recall;
 pub mod terminal;

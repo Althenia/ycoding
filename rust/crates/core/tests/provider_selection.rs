@@ -1649,7 +1649,7 @@ async fn test_059_resumed_session_own_location_selection_no_admission_and_omitte
 
 #[tokio::test]
 async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft() {
-    for selection in ["profile", "model", "agent"] {
+    for selection in ["profile", "model", "agent", "agy"] {
         let root = Root::new("unavailable");
         let store = support::store();
         let service = Service::new(store.client());
@@ -1665,7 +1665,7 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
             .await
             .unwrap();
         let replay = Replay::start(Vec::new()).await;
-        let coordinator = Coordinator::new(Arc::new(support::local(
+        let local = Arc::new(support::local(
             &store,
             Arc::new(model::Resolver::new(support::catalog(
                 &replay.base,
@@ -1675,7 +1675,8 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
             &root,
             Arc::new(Executor::new(replay.client())),
             Arc::new(ClockControl::default()),
-        )));
+        ));
+        let coordinator = Coordinator::new(local.clone());
         support::select(
             &service,
             "ses_one",
@@ -1689,11 +1690,49 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
         )
         .await;
         if selection != "profile" {
-            service.publish(ycoding_store::session::NewEvent {
-            id: "evt_unavailable".into(), aggregate_id: "ses_one".into(), created: 12,
-            type_: if selection == "model" { "session.model.selected.1" } else { "session.agent.selected.1" }.into(),
-            data: if selection == "model" { parse_json(r#"{"sessionID":"ses_one","model":{"providerID":"openai","id":"missing","profile":"Work"}}"#).unwrap() } else { parse_json(r#"{"sessionID":"ses_one","agent":"missing"}"#).unwrap() },
-        }).await.unwrap();
+            let (type_, data) = match selection {
+                "model" => (
+                    "session.model.selected.1",
+                    r#"{"sessionID":"ses_one","model":{"providerID":"openai","id":"missing","profile":"Work"}}"#,
+                ),
+                "agy" => (
+                    "session.model.selected.1",
+                    r#"{"sessionID":"ses_one","model":{"providerID":"agy","id":"exact-model-high"}}"#,
+                ),
+                _ => (
+                    "session.agent.selected.1",
+                    r#"{"sessionID":"ses_one","agent":"missing"}"#,
+                ),
+            };
+            let data = parse_json(data).unwrap();
+            if selection == "agy" {
+                let id = session::Id::new("ses_one").unwrap();
+                let before = service.get(&id).unwrap().unwrap().model;
+                let target = ycoding_schema::ObjectDecoder::new(&data, &Default::default())
+                    .unwrap()
+                    .field("model")
+                    .unwrap();
+                let error = local
+                    .switch_model(&coordinator, &id, &target, None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Antigravity CLI executable is unavailable")
+                );
+                assert_eq!(service.get(&id).unwrap().unwrap().model, before);
+            }
+            service
+                .publish(ycoding_store::session::NewEvent {
+                    id: "evt_unavailable".into(),
+                    aggregate_id: "ses_one".into(),
+                    created: 12,
+                    type_: type_.into(),
+                    data,
+                })
+                .await
+                .unwrap();
         }
         assert!(
             service
@@ -1702,12 +1741,17 @@ async fn test_042_unavailable_saved_selection_blocks_without_consuming_the_draft
                 .is_empty()
         );
         support::admit(&service, "ses_one", 1, "Retain this draft").await;
-        assert!(
-            coordinator
-                .run(&session::Id::new("ses_one").unwrap())
-                .await
-                .is_err()
-        );
+        let error = coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap_err();
+        if selection == "agy" {
+            assert!(
+                error
+                    .to_string()
+                    .contains("Antigravity CLI executable is unavailable")
+            );
+        }
         assert_eq!(
             service
                 .pending_list(&session::Id::new("ses_one").unwrap())

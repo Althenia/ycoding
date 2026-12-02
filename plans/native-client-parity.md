@@ -1,5 +1,39 @@
 # Native client parity checks
 
+## Current evidence
+
+The checkout at `ed36b2f04` includes the native TUI and GPUI Desktop commits; the earlier native revision in the historical inventory below is not a description of the current implementation. TUI files are also being edited concurrently. Source presence and passing fixtures do not establish parity with Bun.
+
+The Bun inventory test was reported passing 6/6 for this checkout. It inventories the oracle, not the native clients. The following counts use one acceptance unit per named surface: a unit is verified only when the complete surface has comparable Bun and native input, output, and failure evidence. A partial fixture pass therefore does not increment the numerator.
+
+| Surface | Verified / total | Current evidence and gaps |
+| --- | --- | --- |
+| TUI routes and journeys | 0/1 | The route and panel inventory below names the oracle surfaces. Complete native navigation, session, project, workspace, usage, plugin and failure journeys remain unverified. |
+| TUI commands, keymap and pickers | 0/1 | The Bun inventory identifies 44 literal slash names, eight aliases and 201 bindings. Native end-to-end command, configured chord, picker and focus parity remains unverified. |
+| TUI composition and history | 0/1 | Actual `/undo`, history navigation, copy, paste and image handling have not been compared end to end with Bun. |
+| TUI visual and accessibility | 0/1 | Comparable terminal captures, keyboard/focus behavior, glyph rendering and constrained layouts have not been verified. |
+| Desktop routes and journeys | 0/1 | GPUI test-context activity navigation passed 3/3 cases on macOS; it is fixture evidence, not a real-window or complete journey comparison. |
+| Desktop commands and keymap | 0/1 | Portable shortcut tests passed 14/14 cases on macOS. Actual native menus, palette and command execution remain unverified. |
+| Desktop composition and history | 0/1 | Persisted stashes, image and clipboard flows, history and `/undo` require complete native-to-Bun journey proof. |
+| Desktop visual and accessibility | 0/1 | A synthetic streaming scene was captured in a native macOS GPUI window at 1440×900, but no Bun comparison or accessibility inspection is available. The capture records Metal content and is not proof of AppKit text-view rendering. The AppKit smoke command exited successfully without its expected success line, so it is not counted as native-composer proof. |
+
+The tests above used `cargo test --locked -p ycoding-desktop --test gpui_navigation -- --nocapture` and `cargo test --locked -p ycoding-desktop --test keyboard_shortcuts -- --nocapture`, both exit 0. The host reported macOS 26.6.2 on arm64. The native visual example `cargo run --offline --locked -p ycoding-desktop --features visual-fixture --example visual_scene -- streaming <output-directory> 1440x900` produced `stitch-streaming.png` and a geometry record. The AppKit example `cargo run --offline --locked -p ycoding-desktop --example appkit_smoke` exited 0 without confirming its completion condition. No installed application, live service, live inference, or production data was exercised.
+
+Desktop transcript loading now requests bounded `session.snapshot` pages. Fixture checks cover cursor propagation, overlapping messages, refresh, source changes, compaction, the load-older control, controller-state rejection of duplicate and stale results with failure retry, and an older request completing after its replacement. In an offline synthetic macOS GPUI window at 1440×900, the production load-older control kept a visible resident row at 132.00 points before and after the prepend, a 0.00-point delta. This window fixture supplies synthetic state; comparison with Bun remains unverified, so these partial checks do not establish journey parity.
+
+### Selected native and fixture checks
+
+| Capability | Verified / total | Evidence |
+| --- | --- | --- |
+| macOS TUI clipboard cases | 2/2 | `terminal_copy_and_paste_use_named_macos_pasteboard` exercised terminal selection and copy/paste on a named AppKit pasteboard; `macos_named_pasteboard_prefers_files_exact_png_converted_image_and_text` exercised named pasteboard files, images and text. These do not prove every terminal or general-pasteboard path. |
+| TUI prompt history and picker fixtures | 2/2 | `prompt_history_restores_an_unsent_draft_with_attachments` and `picker_search_and_profile_variant_steps_stay_visible` passed. These are deterministic component fixtures, not terminal-emulator comparisons. |
+| Desktop undo fixture | 1/1 | `session_tools::session_tools_undo_stages_only_the_reviewed_boundary` passed against a scripted client, including stale-boundary refusal. It does not prove an interactive `/undo` journey. |
+| Desktop paste fixtures | 2/2 | `image_paste_stages_unique_editable_markers_at_utf16_caret` and `staged_large_paste_sends_full_text_and_shifts_the_original_mentions` passed. They do not prove native pasteboard delivery. |
+
+These are counts of the named checks only, not counts of all product behaviors. Each ran with `cargo test --offline --locked` against its owning Rust test target and exited 0.
+
+The following inventory and checklist retain the oracle and historical observations for comparison; historical absence claims need rechecking against the current source and cannot be used as current gap counts.
+
 The Bun oracle is v0.13.8 at `2ab262c072a3e5fdcdbcefc4a9d9df0cd8e9308f` plus the candidate fixes through `234b8da6552210358c7d39f0249ccdcbc2071b5a`. The captured-child recovery change is `dfbc171f`. The native inventory below describes `1758e90a9a84ae4c996f2b1e8c9c6cd87f3daf0c`. Read Bun paths at the oracle revision with `git show 234b8da6:<path>`. The two supplied Library images document the earlier Rust appearance. Use actual Bun frames and input traces as expected output.
 
 ## Route and action inventory

@@ -127,10 +127,19 @@ impl Engine {
         phase: &str,
         baseline: &Execution,
         probes: Vec<(String, Result<Execution, &'static str>)>,
+        empty_reason: &'static str,
     ) {
         if let (Some(directory), Some(task)) = (&self.comparisons, &run.comparison_task)
-            && super::comparison::write(directory, task, run.round, phase, baseline, probes)
-                .is_err()
+            && super::comparison::write(
+                directory,
+                task,
+                run.round,
+                phase,
+                baseline,
+                probes,
+                empty_reason,
+            )
+            .is_err()
         {
             tracing::warn!("Harness comparison record could not be written");
         }
@@ -264,43 +273,41 @@ impl Engine {
                 }
                 Round::Kept(edits) => {
                     if edits.iter().any(|edit| edit.key.starts_with("canonical:")) {
-                        let reason = "canonical-unsupported";
+                        #[cfg(target_os = "linux")]
                         if adopted.is_empty()
                             && self.verify_composition
                             && let [edit] = edits.as_slice()
                             && edit.key == super::CANONICAL_AGENTS
                             && edit.component == Component::SystemPrompt
                             && let super::Op::Set(after) = &edit.op
+                            && let Some((roots, repository, before)) = &canonical
                         {
-                            #[cfg(target_os = "linux")]
-                            if let Some((roots, repository, before)) = &canonical {
-                                let result = super::resources::validate(
-                                    roots,
-                                    super::resources::Proposal {
-                                        repository,
-                                        scope: super::approvals::Scope::User,
-                                        path: "AGENTS.md",
-                                        before: before.as_bytes(),
-                                        after: after.as_bytes(),
-                                    },
-                                );
-                                let reason = match result {
-                                    Ok(()) => "canonical-awaiting-operator",
-                                    Err(Error::Denied(_)) => "canonical-approval-required",
-                                    Err(Error::Conflict(_)) => "canonical-conflict",
-                                    Err(_) => "canonical-unavailable",
-                                };
-                                let task = run.task.clone();
-                                let lessons = run.lessons.clone();
-                                return Ok(self.skipped(
-                                    Some(run),
-                                    &task,
-                                    Stage::Adopt,
-                                    reason,
-                                    origin,
-                                    &lessons,
-                                ));
-                            }
+                            let result = super::resources::validate(
+                                roots,
+                                super::resources::Proposal {
+                                    repository,
+                                    scope: super::approvals::Scope::User,
+                                    path: "AGENTS.md",
+                                    before: before.as_bytes(),
+                                    after: after.as_bytes(),
+                                },
+                            );
+                            let reason = match result {
+                                Ok(()) => "canonical-awaiting-operator",
+                                Err(Error::Denied(_)) => "canonical-approval-required",
+                                Err(Error::Conflict(_)) => "canonical-conflict",
+                                Err(_) => "canonical-unavailable",
+                            };
+                            let task = run.task.clone();
+                            let lessons = run.lessons.clone();
+                            return Ok(self.skipped(
+                                Some(run),
+                                &task,
+                                Stage::Adopt,
+                                reason,
+                                origin,
+                                &lessons,
+                            ));
                         }
                         let task = run.task.clone();
                         let lessons = run.lessons.clone();
@@ -308,7 +315,7 @@ impl Engine {
                             Some(run),
                             &task,
                             Stage::Adopt,
-                            reason,
+                            "canonical-unsupported",
                             origin,
                             &lessons,
                         ));
@@ -407,14 +414,30 @@ impl Engine {
         );
         run.baseline.get_or_insert_with(|| baseline.clone());
         if self.settings.mode == Mode::Adaptive && !insufficient {
-            self.record_comparison(run, "candidate", &baseline, vec![]);
+            self.record_comparison(run, "candidate", &baseline, vec![], "baseline-sufficient");
             return Ok(Round::Stopped(Stage::Baseline, "baseline-sufficient"));
         }
-        let proposed = self
+        let proposed = match self
             .parts
             .proposer
             .propose(&run.task, base, &baseline, run.prior(), self.settings.steps)
-            .await?;
+            .await
+        {
+            Ok(proposed) => proposed,
+            Err(error) => {
+                let reason = match error {
+                    Error::Invalid(_) => "proposal-invalid",
+                    _ => "proposal-unavailable",
+                };
+                self.record_comparison(run, "candidate", &baseline, vec![], reason);
+                self.emit(
+                    &run.task.session,
+                    Stage::Propose,
+                    Detail::Skipped(reason.into()),
+                );
+                return Err(error);
+            }
+        };
         let candidates = screen(proposed, base, &run.ceiling, self.settings.steps);
         self.emit(
             &run.task.session,
@@ -424,7 +447,7 @@ impl Engine {
             },
         );
         if candidates.is_empty() {
-            self.record_comparison(run, "candidate", &baseline, vec![]);
+            self.record_comparison(run, "candidate", &baseline, vec![], "no-candidate");
             return Ok(Round::Stopped(Stage::Propose, "no-candidates"));
         }
         let (probed, executions) = self
@@ -609,7 +632,7 @@ impl Engine {
             }
             run.spent.latency_ms = run.spent.latency_ms.saturating_add(slowest);
         }
-        self.record_comparison(run, phase, baseline, receipts);
+        self.record_comparison(run, phase, baseline, receipts, "no-candidate");
         (probed, executions)
     }
 

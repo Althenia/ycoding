@@ -42,6 +42,7 @@ jobs:
       native: ${{ steps.select.outputs.native }}
       clients: ${{ steps.select.outputs.clients }}
       appkit: ${{ steps.select.outputs.appkit }}
+      rust-audit: ${{ steps.select.outputs.rust-audit }}
     steps:
       - name: Checkout comparison history
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -137,6 +138,22 @@ jobs:
 
       - name: Verify production build selection
         run: bun test --cwd script ./ci-build-inputs.test.ts
+
+      - name: Setup Rust for dependency audit
+        if: needs.build-inputs.outputs.rust-audit != 'false'
+        uses: ./.github/actions/setup-rust
+
+      - name: Fetch locked Rust dependencies
+        if: needs.build-inputs.outputs.rust-audit != 'false'
+        run: cargo fetch --locked --manifest-path rust/Cargo.toml
+
+      - name: Verify locked Rust notices and workspace
+        if: needs.build-inputs.outputs.rust-audit != 'false'
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          bun script/rust-notices.ts --check
+          python3 script/rust-workspace-check.py
 
       - name: Verify web application and relay
         run: |

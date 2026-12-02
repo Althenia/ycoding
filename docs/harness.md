@@ -1,6 +1,6 @@
 # Recursive harness adaptation
 
-The harness module (`rust/crates/core/src/harness`) lets a session adapt its own configuration to the task in front of it. The harness is the set of editable items around the model: system prompt text, guardrails, memory entries, tool guidance, subagents, skills, scripts and plugins. The module probes small, reversible edits to those items against the session's own recent behavior, keeps the ones that measurably help, and records what it learned as experiences that later sessions recall.
+The harness module (`rust/crates/core/src/harness`) proposes and tests small changes to model guidance for the current task. Its eight components cover system prompts, guardrail guidance, memory, tool guidance, subagents, skills, scripts and plugins. It can publish a guidance revision after a dry-run comparison and record evidence-backed lessons for later Sessions. Publishing guidance does not edit configuration, change tool permissions, or activate scripts or plugins.
 
 ## Harness and versions
 
@@ -43,9 +43,11 @@ The `Ceiling` describes what a session may change; no edit can exceed it.
 - Guardrail items can be added. They can never be replaced or removed.
 - Removing an item that does not exist is invalid.
 
+Harness guardrail items are prompt text. The native tool policy reads `guardrails/*.md` separately and applies it with the standard guardrails and the Session's permission ceiling, with or without Harness². Standard denies and hard reviews remain part of native policy. Custom files are evaluated from the nearest applicable configuration directory to the global directory, in descending priority and then lexical file order within a directory. Neither generated guidance nor an operator grant for prompt bytes can edit or replace this policy.
+
 ### Operator approval records
 
-The native preparation path reads `$XDG_STATE_HOME/ycoding/harness/approvals.json`, using the normal YCoding state root when XDG state is unset. A missing file gives no grants. On Unix, the file and its `harness` parent must belong to the effective operator and permit writes by the owner only. The reader rejects a symlink at either entry, malformed records and files larger than 256 KiB. Invalid records stop harness preparation.
+The native preparation path reads `$XDG_STATE_HOME/ycoding/harness/approvals.json`, defaulting to `~/.local/state/ycoding/harness/approvals.json`. A missing file gives no grants. On Unix, the file and its `harness` parent must belong to the effective operator and permit writes by the owner only. The reader rejects a symlink at either entry, malformed records and files larger than 256 KiB. Invalid records stop harness preparation. The repository's versions, adoption journal, experiences and dry-run receipts instead live under `$XDG_DATA_HOME/ycoding/repositories/<repo_id>/harness/`, defaulting to `~/.local/share/ycoding` for the YCoding data directory. A repository's Task display name and the local `tasks/` scratch directory do not determine `<repo_id>`.
 
 The JSON object requires exactly `schemaVersion` (integer `1`), `resources` (array) and `plugins` (array). Supply empty arrays when no records exist. Every digest is a lowercase, 64-character SHA-256 hex string.
 
@@ -62,7 +64,7 @@ For a hand-authored candidate, prepare files containing the current and proposed
 
 The active built-in role files are `agents/<id>.md`. Shared and model-family templates are under `prompts/` in the same config root. A bound Git Location can also resolve those paths under `repos/<repo_id>/`. Use the [active resource layout](./repository-resources.md) when issuing an adoption approval. Markdown adoption preserves parsed frontmatter, including role and permission configuration, even when the approval matches the proposed bytes. Ambient `AGENTS.md` is plain instruction text. A rollback of an older committed transaction still uses the recorded hashes and requires exact reverse approval.
 
-On Linux, the task loop can propose and verify a replacement of user `AGENTS.md` when native instruction policy permits the file. The baseline and candidate dry runs use the corresponding bytes in the same instruction block. The task loop validates the proposal with the exact repository, scope, path and byte grant. A valid proposal records `canonical-awaiting-operator` and keeps the original file. Apply any supported canonical resource edit through the explicit native operator command. The task loop does not apply canonical files unattended.
+On Linux, if native instruction policy permits user `AGENTS.md` and the file fits both the instruction and Harness item size limits, the task loop can include it in a dry run and propose a replacement. Baseline and candidate dry runs put the corresponding bytes in the same instruction block. A verified replacement still needs the exact repository, scope, path and byte grant. A valid change records `canonical-awaiting-operator` and leaves the original file in place. This status does not export the proposal bytes. Canonical prompts and role files can use the explicit operator commands with reviewed payloads; the task loop does not propose replacements for them or apply any canonical file unattended.
 
 ## Experiences
 
@@ -138,7 +140,7 @@ Anthropic Messages sends initial system text as top-level `system` blocks. Assis
 }
 ```
 
-Prompt source precedence selects the contents before assembly. The extension host derives its registration order from configured position and uses that order for Session context callbacks. Probe concurrency and sequential rounds are controlled by the harness settings.
+Prompt source precedence selects the contents before assembly. For the built-in prompt catalog, an existing `<config>/repos/<repo_id>/` prompt or role file takes precedence over its global counterpart. The selected role's explicit system text takes precedence over a model-family fallback. Global and applicable project `AGENTS.md` are independent instruction sources; the runner renders them in the initial instruction snapshot, then records changes at Step boundaries without rewriting the earlier snapshot. The extension host derives its registration order from configured position and uses that order for Session context callbacks. Probe concurrency and sequential rounds are controlled by the harness settings.
 
 | Collection and position | Source | Cache stability |
 | --- | --- | --- |
@@ -155,7 +157,7 @@ The JSON key order has no cache semantics. Claude forms its cache prefix as `too
 
 When Harness hooks are installed, the native Session runner commits `session.harness.before.1` before preparation and records `session.harness.after.1` when the run settles. Both records carry `sessionID` and the same opaque `runID`, which is the before record's event ID. The after record also carries `outcome`: `succeeded`, `preparation-failed`, `failed` or `interrupted`. These records are internal to the durable log and do not appear in public Session logs or streams.
 
-`Events::emit` receives an `Event` for each stage: `Baseline` (signal count and whether the harness was judged insufficient), `Proposed`, `Probed` (candidate, outcome, tokens, latency), `Composed` (kept and dropped counts), `Adopted` (version and parent), `RolledBack` and `Reflected`. A `Skipped` detail carries the reason when a stage ends the run: `disabled`, `baseline-sufficient`, `no-candidates`, `no-probe-results`, `budget-exhausted`, `no-improvement`, `no-change` or `conflict: …`.
+`Events::emit` receives an `Event` for each stage: `Baseline` (signal count and whether the harness was judged insufficient), `Proposed`, `Probed` (candidate, outcome, tokens, latency), `Composed` (kept and dropped counts), `Adopted` (version and parent), `RolledBack` and `Reflected`. A `Skipped` detail carries the stage's reason, such as `baseline-sufficient`, `no-candidates` or `verification-failed`. If the proposal helper does not return usable text, the reason is `proposal-unavailable`; text without a JSON `candidates` array yields `proposal-invalid`. In either case the Session runs without Harness guidance, and a successful ordinary run records the paired after event as `preparation-failed`.
 
 
 ### Local paired reports
@@ -173,4 +175,4 @@ Run `ycoding-runtime harness report <paired-json-file>` to compare locally recor
 }
 ```
 
-The report returns the supplied outcomes and candidate-minus-baseline deltas for each pair. It labels synthetic input as a pipeline fixture and recorded input as observational pairs. Both return `improvementEstablished: false`. Use opaque task labels and comparable metrics from the same task and measurement method. The command takes an explicit file. New native dry runs write report-ready JSON under `<YCoding data directory>/repositories/<repo_id>/harness/comparisons/`. Each file covers one task round and either candidate probing or composition verification. It records an opaque task ID, scoped candidate digests, and the actual outcome, estimated token count and elapsed milliseconds for the same baseline and candidate dry runs. It keeps probe errors, mismatched results and unstarted probes as unpaired entries, with no deltas. It stores no prompt, summary, command, candidate label or failure text. Historical events without these metrics cannot be reconstructed as comparable pairs. These measurements describe dry-run behavior and do not establish task-quality improvement.
+The report returns the supplied outcomes and candidate-minus-baseline deltas for each pair. It labels synthetic input as a pipeline fixture and recorded input as observational pairs. Both return `improvementEstablished: false`. Use opaque task labels and comparable metrics from the same task and measurement method. The command takes an explicit file. Native dry runs write report-ready JSON under `<YCoding data directory>/repositories/<repo_id>/harness/comparisons/`. Each file covers one task round and either candidate probing or composition verification. It records an opaque task ID, scoped candidate digests, and the dry-run outcome, estimated token count and elapsed milliseconds for matched baseline and candidate runs. Probe errors, mismatched results and candidates skipped by the scheduler's budget have unpaired entries with no deltas. Unpaired entries also distinguish a sufficient adaptive baseline, an unavailable or malformed proposal reply, and a round with no admitted candidate. A stored `no-candidate` entry from a reporter without these distinctions does not identify the original cause. Reports contain no prompt, summary, command, candidate label or failure text. Historical events without paired metrics cannot establish a measured delta. Dry-run outcomes and resource counts do not establish task-quality improvement.

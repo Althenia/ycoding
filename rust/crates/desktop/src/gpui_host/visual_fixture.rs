@@ -8,6 +8,9 @@ pub use usage_journey::usage_journey;
 mod plugins;
 pub use plugins::plugins_recovery;
 
+mod paging;
+pub use paging::paging_journey;
+
 const REFERENCE: (u16, u16) = (1440, 900);
 
 type Geometry = BTreeMap<String, [f32; 4]>;

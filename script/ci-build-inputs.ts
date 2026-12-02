@@ -1,7 +1,7 @@
 import path from "node:path"
 
 const root = path.resolve(import.meta.dir, "..")
-const full = { desktop: true, web: true, native: true, clients: true, appkit: true }
+const full = { desktop: true, web: true, native: true, clients: true, appkit: true, "rust-audit": true }
 const sha = /^(?!0{40}$)[0-9a-f]{40}$/
 
 function git(...args: string[]) {
@@ -62,6 +62,11 @@ const appkit = [
 ]
 // The native TUI tests compare frames with oracle fixtures captured from the Bun TUI in the same job.
 const clients = [...appkit, "rust/crates/tui/", "packages/tui/", "script/tui-oracle-fixtures.sh"]
+const rustAudit = [
+  "rust/", "NOTICE", "script/rust-notices.ts", "script/rust-notices.test.ts", "script/rust-notices/", "script/rust-workspace-check.py",
+  "script/rust_test_layout.py", ".github/workflows/test.yml", ".github/workflows/release.yml",
+  ".github/actions/setup-rust/", "script/ci-build-inputs.ts", "script/ci-build-inputs.test.ts", "packages/cli/script/models-dev.snapshot.json",
+]
 const sourceTest = /^(?:apps\/web|packages\/[^/]+|infra\/cloudflare)\/src\/.*\.test(?:-helper)?\.[cm]?[jt]sx?$/
 
 async function desktopWebSources() {
@@ -107,7 +112,8 @@ async function selectBuilds() {
       throw new Error("The workspace manifest uses an unrecognized package layout")
     }
     const workspaceManifests = new Set(manifest.workspaces.packages.map((workspace) => `${workspace}/package.json`))
-    if (changed.some((file) => workspaceManifests.has(file) || matches(file, shared))) return full
+    const audit = changed.some((file) => matches(file, rustAudit))
+    if (changed.some((file) => workspaceManifests.has(file) || matches(file, shared))) return { ...full, "rust-audit": audit }
     const inputs = changed.filter((file) => !sourceTest.test(file))
     const needsDesktop = inputs.some((file) => matches(file, desktop))
     const rest = {
@@ -115,6 +121,7 @@ async function selectBuilds() {
       native: inputs.some((file) => matches(file, native)),
       clients: inputs.some((file) => matches(file, clients)),
       appkit: inputs.some((file) => matches(file, appkit)),
+      "rust-audit": audit,
     }
     if (needsDesktop || !inputs.some((file) => file.startsWith("apps/web/"))) return { desktop: needsDesktop, ...rest }
     const borrowed = await desktopWebSources()

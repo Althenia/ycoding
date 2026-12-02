@@ -311,6 +311,13 @@ enum Job {
         cursor: String,
         outcome: Result<ui::Team, WorkspaceError>,
     },
+    MoreTranscript {
+        revision: u64,
+        generation: u64,
+        session_id: String,
+        cursor: String,
+        outcome: Result<AtRevision<workspace::SessionData<workspace::Transcript>>, WorkspaceError>,
+    },
     Stop {
         revision: u64,
         session_id: String,
@@ -765,6 +772,17 @@ async fn run(
                         if workspace.revision() != Some(revision) || !allowed { continue; }
                         cursor = Some((revision,next));
                         pending_reads.rail = true;
+                    }
+                    Intent::MoreTranscript { revision, session_id, cursor } => {
+                        if workspace.revision() != Some(revision) { continue; }
+                        let mut state = lock(&snapshot);
+                        let Some(generation) = claim_transcript_page(Arc::make_mut(&mut state), revision, &session_id, &cursor) else { continue; };
+                        drop(state);
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.transcript_page(&session_id, Some(&cursor)).await;
+                            Job::MoreTranscript { revision, generation, session_id, cursor, outcome }
+                        });
                     }
                     Intent::MoreTeam { revision, master_id, cursor } => {
                         if workspace.revision() != Some(revision) { continue; }
@@ -1592,6 +1610,11 @@ async fn run(
                                     Err(error) => team.value.paging = ui::Read::Failed(error.to_string()),
                                 }
                             }
+                        });
+                    }
+                    Some(Ok(Job::MoreTranscript { revision, generation, session_id, cursor, outcome })) => {
+                        publish(&workspace, &snapshot, revision, |state| {
+                            settle_transcript_page(state, revision, generation, &session_id, &cursor, outcome);
                         });
                     }
                     Some(Ok(Job::Stop { revision, session_id, outcome })) => {
@@ -2991,6 +3014,30 @@ async fn refresh_with_usage(
                 state.chat.revert = ui::Read::Failed(error.to_string());
                 state.notice = Some(error.to_string());
             }
+            let transcript = transcript.and_then(|mut transcript| {
+                if transcript.revision != request.revision || transcript.value.session_id != id {
+                    return Err(INVALID_DATA);
+                }
+                let generation = state.connection.generation;
+                let resident = state.chat.transcript_pages.as_ref().filter(|history| {
+                    history.revision == request.revision && history.generation == generation
+                });
+                let prepend = resident.map_or(0, |history| history.prepend);
+                let page = workspace::transcript_paging::Page::refresh(
+                    resident.map(|history| &history.page),
+                    transcript.value.data.page,
+                )?;
+                transcript.value.data = Workspace::project_transcript(page.clone())?;
+                state.chat.transcript_pages = Some(ui::TranscriptPages {
+                    revision: request.revision,
+                    generation,
+                    page,
+                    loading: false,
+                    error: None,
+                    prepend,
+                });
+                Ok(transcript)
+            });
             state.chat.transcript = to_read(transcript, |transcript| {
                 let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
                     revision: request.revision,
@@ -3036,15 +3083,7 @@ async fn refresh_with_usage(
                     .data
                     .messages
                     .into_iter()
-                    .map(|message| ui::Message {
-                        id: message.id,
-                        created: message.created,
-                        streaming: message.streaming,
-                        author: message.author,
-                        text: message.text,
-                        from_user: message.from_user,
-                        parts: message.parts,
-                    })
+                    .map(ui_transcript_message)
                     .collect()
             });
             if let ui::Read::Failed(error) = &state.chat.transcript {
@@ -3282,6 +3321,83 @@ async fn refresh_with_usage(
     );
 }
 
+fn claim_transcript_page(
+    state: &mut ui::State,
+    revision: u64,
+    session_id: &str,
+    cursor: &str,
+) -> Option<u64> {
+    let generation = state.connection.generation;
+    if state.connection.revision() != Some(revision)
+        || state.chat.selected_session.as_deref() != Some(session_id)
+        || !matches!(&state.chat.transcript, ui::Read::Ready(transcript) if transcript.revision == revision)
+    {
+        return None;
+    }
+    let history = state.chat.transcript_pages.as_mut()?;
+    if history.revision != revision
+        || history.generation != generation
+        || history.page.before.as_deref() != Some(cursor)
+        || history.loading
+    {
+        return None;
+    }
+    history.loading = true;
+    history.error = None;
+    Some(generation)
+}
+
+fn settle_transcript_page(
+    state: &mut ui::State,
+    revision: u64,
+    generation: u64,
+    session_id: &str,
+    cursor: &str,
+    outcome: Result<AtRevision<workspace::SessionData<workspace::Transcript>>, WorkspaceError>,
+) {
+    let Some(history) = &mut state.chat.transcript_pages else {
+        return;
+    };
+    if state.connection.generation != generation
+        || state.chat.selected_session.as_deref() != Some(session_id)
+        || history.revision != revision
+        || history.generation != generation
+        || history.page.before.as_deref() != Some(cursor)
+        || !history.loading
+    {
+        return;
+    }
+    history.loading = false;
+    let result = outcome.and_then(|response| {
+        if response.revision != revision || response.value.session_id != session_id {
+            return Err(INVALID_DATA);
+        }
+        history
+            .page
+            .older(response.value.data.page)
+            .and_then(Workspace::project_transcript)
+    });
+    match result {
+        Ok(transcript) => {
+            history.page = transcript.page;
+            history.prepend = history.prepend.wrapping_add(1);
+            state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+                revision,
+                value: transcript
+                    .messages
+                    .into_iter()
+                    .map(ui_transcript_message)
+                    .collect(),
+            });
+            state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
+                revision,
+                value: transcript.context_transcript,
+            });
+        }
+        Err(error) => history.error = Some(error.to_string()),
+    }
+}
+
 fn publish(
     workspace: &Workspace,
     snapshot: &Snapshot,
@@ -3294,6 +3410,18 @@ fn publish(
                 action(state);
             }
         });
+    }
+}
+
+fn ui_transcript_message(message: workspace::Message) -> ui::Message {
+    ui::Message {
+        id: message.id,
+        created: message.created,
+        streaming: message.streaming,
+        author: message.author,
+        text: message.text,
+        from_user: message.from_user,
+        parts: message.parts,
     }
 }
 
@@ -7458,17 +7586,349 @@ mod workspace_page_tests {
         assert_eq!(client.calls().len(), 2);
     }
 
+    fn transcript_snapshot(messages: Value, before: Option<&str>) -> Value {
+        let mut data = json!({"sourceEpoch":"epoch", "session":{"id":"ses_example","projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}}, "watermark":{"type":"log.synced","aggregateID":"ses_example"}, "messages":messages});
+        if let Some(before) = before {
+            data["before"] = json!(before);
+        }
+        json!({"data":data})
+    }
+
+    #[test]
+    fn transcript_paging_rejects_duplicate_and_stale_results_and_allows_retry() {
+        let page = workspace::transcript_paging::Page::parse(
+            &transcript_snapshot(json!([]), Some("cursor"))["data"],
+            "ses_example",
+        )
+        .unwrap();
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_example".into());
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 1,
+            generation: state.connection.generation,
+            page,
+            loading: false,
+            error: None,
+            prepend: 0,
+        });
+        let generation = claim_transcript_page(&mut state, 1, "ses_example", "cursor").unwrap();
+        assert_eq!(
+            claim_transcript_page(&mut state, 1, "ses_example", "cursor"),
+            None
+        );
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation + 1,
+            "ses_example",
+            "cursor",
+            Err(INVALID_DATA),
+        );
+        assert!(state.chat.transcript_pages.as_ref().unwrap().loading);
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation,
+            "ses_example",
+            "old-cursor",
+            Err(INVALID_DATA),
+        );
+        assert!(state.chat.transcript_pages.as_ref().unwrap().loading);
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation,
+            "ses_example",
+            "cursor",
+            Err(INVALID_DATA),
+        );
+        let history = state.chat.transcript_pages.as_ref().unwrap();
+        assert!(!history.loading);
+        assert!(history.error.is_some());
+        assert_eq!(history.page.before.as_deref(), Some("cursor"));
+        assert_eq!(
+            claim_transcript_page(&mut state, 1, "ses_example", "cursor"),
+            Some(generation)
+        );
+        assert!(
+            state
+                .chat
+                .transcript_pages
+                .as_ref()
+                .unwrap()
+                .error
+                .is_none()
+        );
+        state.chat.selected_session = Some("ses_other".into());
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation,
+            "ses_example",
+            "cursor",
+            Err(INVALID_DATA),
+        );
+        assert!(state.chat.transcript_pages.as_ref().unwrap().loading);
+        state.chat.selected_session = Some("ses_example".into());
+        let older = workspace::transcript_paging::Page::parse(
+            &transcript_snapshot(
+                json!([{"id":"msg_old","type":"user","text":"old","time":{"created":1}}]),
+                None,
+            )["data"],
+            "ses_example",
+        )
+        .unwrap();
+        let response = AtRevision {
+            revision: 1,
+            value: workspace::SessionData {
+                session_id: "ses_example".into(),
+                data: Workspace::project_transcript(older).unwrap(),
+            },
+        };
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation,
+            "ses_example",
+            "cursor",
+            Ok(response),
+        );
+        let ui::Read::Ready(transcript) = &state.chat.transcript else {
+            panic!("transcript not ready")
+        };
+        assert_eq!(
+            transcript
+                .value
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        let history = state.chat.transcript_pages.as_ref().unwrap();
+        assert!(!history.loading);
+        assert!(history.page.before.is_none());
+        assert_eq!(history.prepend, 1);
+    }
+
+    #[tokio::test]
+    async fn transcript_paging_ignores_late_response_after_newer_page_completes() {
+        let starts = [
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ];
+        let releases = [
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ];
+        let sequence = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let client = workspace_support::Script::new({
+            let starts = starts.clone();
+            let releases = releases.clone();
+            move |request| {
+                let index = sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let start = starts[index].clone();
+                let release = releases[index].clone();
+                Box::pin(async move {
+                    assert_eq!(
+                        workspace_support::operation(&request).diagnostic_name,
+                        "session.snapshot"
+                    );
+                    start.notify_one();
+                    release.notified().await;
+                    let text = if index == 0 { "stale" } else { "current" };
+                    Ok(workspace_support::success(
+                        request,
+                        transcript_snapshot(
+                            json!([{"id":format!("msg_{text}"),"type":"user","text":text,"time":{"created":1}}]),
+                            None,
+                        ),
+                    ))
+                })
+            }
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "fixture".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_example".into());
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        let page = workspace::transcript_paging::Page::parse(
+            &transcript_snapshot(json!([]), Some("first"))["data"],
+            "ses_example",
+        )
+        .unwrap();
+        state.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 1,
+            generation: state.connection.generation,
+            page,
+            loading: false,
+            error: None,
+            prepend: 0,
+        });
+        let generation = claim_transcript_page(&mut state, 1, "ses_example", "first").unwrap();
+        let first_workspace = workspace.clone();
+        let first = tokio::spawn(async move {
+            first_workspace
+                .transcript_page("ses_example", Some("first"))
+                .await
+        });
+        starts[0].notified().await;
+        let history = state.chat.transcript_pages.as_mut().unwrap();
+        history.page.before = Some("second".into());
+        history.loading = false;
+        assert_eq!(
+            claim_transcript_page(&mut state, 1, "ses_example", "second"),
+            Some(generation)
+        );
+        let second_workspace = workspace.clone();
+        let second = tokio::spawn(async move {
+            second_workspace
+                .transcript_page("ses_example", Some("second"))
+                .await
+        });
+        starts[1].notified().await;
+        releases[1].notify_one();
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation,
+            "ses_example",
+            "second",
+            second.await.unwrap(),
+        );
+        releases[0].notify_one();
+        settle_transcript_page(
+            &mut state,
+            1,
+            generation,
+            "ses_example",
+            "first",
+            first.await.unwrap(),
+        );
+        let ui::Read::Ready(transcript) = &state.chat.transcript else {
+            panic!("transcript not ready")
+        };
+        assert_eq!(
+            transcript
+                .value
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["current"]
+        );
+        assert_eq!(state.chat.transcript_pages.as_ref().unwrap().prepend, 1);
+    }
+
+    #[tokio::test]
+    async fn transcript_reads_a_bounded_session_snapshot() {
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.snapshot"
+                );
+                Ok(workspace_support::success(
+                    request,
+                    transcript_snapshot(json!([]), Some("older")),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let transcript = workspace.transcript("ses_example").await.unwrap();
+        assert!(transcript.value.data.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transcript_older_page_sends_the_resident_cursor_and_keeps_newer_messages() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sequence = calls.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let step = sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(
+                    workspace_support::operation(&request).diagnostic_name,
+                    "session.snapshot"
+                );
+                if step == 1 {
+                    let payload = workspace_support::request_data(&request);
+                    assert_eq!(
+                        payload,
+                        workspace_support::json_domain(
+                            json!({"params":{"sessionID":"ses_example"},"query":{"limit":100,"before":"cursor-1"}})
+                        )
+                    );
+                }
+                let messages = if step == 0 {
+                    json!([{"id":"msg_new","type":"user","text":"new","time":{"created":2}}])
+                } else {
+                    json!([{"id":"msg_old","type":"user","text":"old","time":{"created":1}}, {"id":"msg_new","type":"user","text":"stale","time":{"created":2}}])
+                };
+                Ok(workspace_support::success(
+                    request,
+                    transcript_snapshot(messages, (step == 0).then_some("cursor-1")),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let current = workspace
+            .transcript("ses_example")
+            .await
+            .unwrap()
+            .value
+            .data
+            .page;
+        let earlier = workspace
+            .transcript_page("ses_example", current.before.as_deref())
+            .await
+            .unwrap()
+            .value
+            .data
+            .page;
+        let combined = Workspace::project_transcript(current.older(earlier).unwrap()).unwrap();
+        assert_eq!(
+            combined
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "new"]
+        );
+        assert!(combined.page.before.is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn transcript_keeps_reasoning_and_tool_only_messages() {
         let client = workspace_support::Script::new(|request| {
             Box::pin(async move {
                 assert_eq!(
                     workspace_support::operation(&request).diagnostic_name,
-                    "session.messages"
+                    "session.snapshot"
                 );
                 Ok(workspace_support::success(
                     request,
-                    json!({"data":{"data":[{"id":"msg_reasoning","type":"assistant","agent":"build","model":{"id":"model","providerID":"provider"},"content":[{"type":"reasoning","text":"Thought"},{"type":"tool","id":"call_1","name":"read","state":{"status":"completed","input":{},"content":[{"type":"text","text":"result"}],"structured":{}},"time":{"created":1}}],"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1}}]}}),
+                    transcript_snapshot(
+                        json!([{"id":"msg_reasoning","type":"assistant","agent":"build","model":{"id":"model","providerID":"provider"},"content":[{"type":"reasoning","text":"Thought"},{"type":"tool","id":"call_1","name":"read","state":{"status":"completed","input":{},"content":[{"type":"text","text":"result"}],"structured":{}},"time":{"created":1}}],"cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1}}]),
+                        None,
+                    ),
                 ))
             })
         });
@@ -7504,15 +7964,18 @@ mod workspace_page_tests {
             Box::pin(async move {
                 assert_eq!(
                     workspace_support::operation(&request).diagnostic_name,
-                    "session.messages"
+                    "session.snapshot"
                 );
                 Ok(workspace_support::success(
                     request,
-                    json!({"data":{"data":[{
-                        "id":"msg_reasoning", "type":"assistant", "agent":"build",
-                        "model":{"id":"model","providerID":"provider"}, "time":{"created":1},
-                        "content":content
-                    }]}}),
+                    transcript_snapshot(
+                        json!([{
+                            "id":"msg_reasoning", "type":"assistant", "agent":"build",
+                            "model":{"id":"model","providerID":"provider"}, "time":{"created":1},
+                            "content":content
+                        }]),
+                        None,
+                    ),
                 ))
             })
         });
@@ -7558,7 +8021,10 @@ mod workspace_page_tests {
             Box::pin(async move {
                 Ok(workspace_support::success(
                     request,
-                    json!({"data":{"data":[{"id":"msg_user","type":"user","text":"See file","files":[{"mime":"text/plain","name":"note.txt","content":{"type":"managed","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":2,"path":"attachments/sha256/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"time":{"created":1}}]}}),
+                    transcript_snapshot(
+                        json!([{"id":"msg_user","type":"user","text":"See file","files":[{"mime":"text/plain","name":"note.txt","content":{"type":"managed","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":2,"path":"attachments/sha256/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}],"time":{"created":1}}]),
+                        None,
+                    ),
                 ))
             })
         });

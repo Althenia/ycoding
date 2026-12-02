@@ -92,10 +92,11 @@ impl Fake {
             })
             .collect::<Vec<_>>()
             .join(",");
-        self.proposals
-            .lock()
-            .unwrap()
-            .push_back(format!(r#"{{"candidates":[{candidates}]}}"#));
+        self.proposal_reply(format!(r#"{{"candidates":[{candidates}]}}"#));
+    }
+
+    pub fn proposal_reply(&self, reply: impl Into<String>) {
+        self.proposals.lock().unwrap().push_back(reply.into());
     }
 
     pub fn verdict(&self, verdict: Verdict) {
@@ -384,7 +385,8 @@ impl Rig {
                 experiences: Arc::new(MemoryExperiences::new(memory.clone(), Scope::Repository)),
                 events: Arc::new(Emitter::spawn(sessions.clone(), Arc::new(WallClock))),
             },
-        );
+        )
+        .with_comparison_directory(scratch.0.join("comparisons"));
         let (endpoint, requests, server) = server(replies).await;
         let runner = local(&store, &endpoint, tools(&scratch.0, &client));
         assert!(runner.install_harness(Hooks {

@@ -100,7 +100,13 @@ fn compare(input: &JsonValue) -> Result<JsonValue, &'static str> {
             let reason = text(get(entry, "reason")?)?;
             if !matches!(
                 reason,
-                "no-candidate" | "mismatched-execution" | "probe-failed" | "not-probed-budget"
+                "no-candidate"
+                    | "baseline-sufficient"
+                    | "proposal-unavailable"
+                    | "proposal-invalid"
+                    | "mismatched-execution"
+                    | "probe-failed"
+                    | "not-probed-budget"
             ) {
                 return Err("unknown unpaired reason");
             }

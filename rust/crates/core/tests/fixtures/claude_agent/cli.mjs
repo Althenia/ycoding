@@ -108,7 +108,8 @@ if (args[0] === "--version") {
         if (message.request.subtype === "set_model") activeModel = resolve(message.request.model);
         send({ type: "control_response", response: {
           subtype: "success", request_id: message.request_id,
-          response: message.request.subtype === "get_context_usage" ? { model: activeModel, rawMaxTokens: 100000 } : {},
+          response: message.request.subtype === "get_context_usage"
+            ? { rawMaxTokens: 100000, model: localValue("context-model", activeModel) } : {},
         } });
         continue;
       }

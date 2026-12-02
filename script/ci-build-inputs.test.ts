@@ -16,7 +16,7 @@ const nativeOnly = selection(false, false, true)
 const nativeClients = selection(false, false, true, true, true)
 const nativeTui = selection(false, false, true, true)
 
-function withHistory(entries: string, verify: (run: (event: string, options?: Record<string, string>) => string) => void, depth?: number) {
+function withHistory(entries: string, verify: (run: (event: string, options?: Record<string, string>, raw?: boolean) => string) => void, depth?: number) {
   const cwd = mkdtempSync(path.join(tmpdir(), "ycoding-ci-inputs-"))
   const git = (args: string[], stdin?: string) => {
     const result = Bun.spawnSync(["git", ...args], { cwd, stdin: stdin === undefined ? "ignore" : Buffer.from(stdin) })
@@ -36,7 +36,7 @@ function withHistory(entries: string, verify: (run: (event: string, options?: Re
     ].join(""))
     const checkout = depth === undefined ? cwd : path.join(cwd, "checkout")
     if (depth !== undefined) git(["clone", "--quiet", "--no-local", "--depth", String(depth), cwd, checkout])
-    verify((event, options = {}) => {
+    verify((event, options = {}, raw = false) => {
       const result = Bun.spawnSync([process.execPath, path.join(root, "script/ci-build-inputs.ts")], {
         cwd: checkout,
         env: {
@@ -49,7 +49,8 @@ function withHistory(entries: string, verify: (run: (event: string, options?: Re
         },
       })
       expect(result.exitCode, result.stderr.toString()).toBe(0)
-      return result.stdout.toString()
+      const output = result.stdout.toString()
+      return raw ? output : output.replace(/^rust-audit=(?:true|false)\n/m, "")
     })
   } finally {
     rmSync(cwd, { recursive: true, force: true })
@@ -57,6 +58,32 @@ function withHistory(entries: string, verify: (run: (event: string, options?: Re
 }
 
 const added = (file: string) => `M 100644 inline "${file}"\ndata 1\nx\n`
+
+test("selects the locked Rust audit for relevant inputs and uncertain comparisons", () => {
+  for (const file of ["rust/Cargo.lock", "rust/crates/core/src/lib.rs", "rust/crates/core/tests/example.rs", "NOTICE", "script/rust-notices/sources.json", "script/rust-notices.ts", "script/rust-notices.test.ts", "script/rust-workspace-check.py", "script/rust_test_layout.py", "script/ci-build-inputs.test.ts", ".github/workflows/release.yml"]) {
+    withHistory(added(file), (run) => expect(run("pull_request", {}, true)).toContain("rust-audit=true\n"))
+  }
+  withHistory(added("docs/architecture.md"), (run) => {
+    expect(run("pull_request", {}, true)).toContain("rust-audit=false\n")
+    expect(run("pull_request", { CI_PR_BASE: "0".repeat(40) }, true)).toContain("rust-audit=true\n")
+    expect(run("workflow_dispatch", {}, true)).toContain("rust-audit=true\n")
+  })
+})
+
+test("fetches locked dependencies before the offline Rust audits", () => {
+  const jobs = workflowJobs("test")
+  expect(yamlFields(jobs["build-inputs"]?.outputs)["rust-audit"]).toBe("${{ steps.select.outputs.rust-audit }}")
+  const steps = jobs.source!.steps
+  const setup = steps.findIndex((step) => step.name === "Setup Rust for dependency audit")
+  const fetch = steps.findIndex((step) => step.run === "cargo fetch --locked --manifest-path rust/Cargo.toml")
+  const audit = steps.findIndex((step) => step.name === "Verify locked Rust notices and workspace")
+  expect(setup).toBeGreaterThanOrEqual(0)
+  expect(fetch).toBeGreaterThan(setup)
+  expect(audit).toBeGreaterThan(fetch)
+  for (const index of [setup, fetch, audit]) expect(steps[index]?.if).toBe("needs.build-inputs.outputs.rust-audit != 'false'")
+  expect(steps[audit]?.env).toEqual({ CARGO_NET_OFFLINE: "true" })
+  expect(steps[audit]?.run).toBe("bun script/rust-notices.ts --check\npython3 script/rust-workspace-check.py\n")
+})
 
 test.each([
   ["a Desktop renderer source", "packages/desktop/src/responsive-layer.tsx", desktopNative],
