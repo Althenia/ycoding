@@ -36,6 +36,8 @@ pub const EXIT_USAGE: u8 = 2;
 
 pub const USAGE: &str = "\
 Usage: ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service | --stdio] [--cors <origin>] [--meeting]
+       ycoding-runtime harness report <paired-json-file>
+       ycoding-runtime harness validate <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness adopt <user|repository> <resource> <before-file> <after-file>
        ycoding-runtime harness rollback <transaction-id> <before-file> <after-file>
        ycoding-runtime harness plugin-init <identity> <binary>
@@ -238,6 +240,7 @@ pub enum Parsed {
     Help,
     Version(String),
     Paths(String),
+    HarnessReport(PathBuf),
     HarnessPluginInit {
         roots: Box<config::Roots>,
         identity: String,
@@ -253,14 +256,26 @@ pub enum Parsed {
 
 #[derive(Debug)]
 pub enum HarnessOperation {
-    Adopt { scope: String, path: String },
-    Rollback { transaction: String },
+    Adopt {
+        scope: String,
+        path: String,
+        validate_only: bool,
+    },
+    Rollback {
+        transaction: String,
+    },
 }
 
 pub fn parse_launch(
     args: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Parsed, LaunchError> {
+    if let [group, action, file] = args
+        && group == "harness"
+        && action == "report"
+    {
+        return Ok(Parsed::HarnessReport(PathBuf::from(file)));
+    }
     let resolve_version = || {
         env("YCODING_VERSION")
             .filter(|value| !value.is_empty())
@@ -280,12 +295,14 @@ pub fn parse_launch(
     let adoption = if plugin_init.is_none() && args.first().is_some_and(|arg| arg == "harness") {
         match args {
             [_, action, scope, path, before, after]
-                if action == "adopt" && matches!(scope.as_str(), "user" | "repository") =>
+                if matches!(action.as_str(), "adopt" | "validate")
+                    && matches!(scope.as_str(), "user" | "repository") =>
             {
                 Some((
                     HarnessOperation::Adopt {
                         scope: scope.clone(),
                         path: path.clone(),
+                        validate_only: action == "validate",
                     },
                     before,
                     after,

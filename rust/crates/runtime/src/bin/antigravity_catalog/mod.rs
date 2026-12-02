@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use ycoding_core::{
-    tools::builtin::antigravity::ambient_models,
+    tools::builtin::antigravity::{Error, ambient_models},
     ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, stringify_json},
 };
 
@@ -30,16 +30,33 @@ fn status(value: &str) -> JsonValue {
     ObjectEncoder::new().field("status", value).finish()
 }
 
+fn unavailable(reason: &str) -> JsonValue {
+    ObjectEncoder::new()
+        .field("status", "unavailable")
+        .field("reason", reason)
+        .finish()
+}
+
 async fn discover(path: &OsStr, home: Option<&Path>) -> JsonValue {
     let Some(executable) = executable(path) else {
         return status("missing");
     };
     let Some(home) = home.filter(|home| home.is_absolute()) else {
-        return status("unavailable");
+        return unavailable("home_directory");
     };
     let catalog = match ambient_models(&executable, home).await {
         Ok(catalog) => catalog,
-        Err(_) => return status("unavailable"),
+        Err(error) => {
+            return unavailable(match error {
+                Error::InvalidCatalogLocation => "home_directory",
+                Error::TimedOut => "timeout",
+                Error::OutputLimit => "output_limit",
+                Error::InvalidCatalog => "invalid_listing",
+                Error::ExecutionFailed => "process_error",
+                Error::CatalogUnavailable => "cli_failure",
+                _ => "unknown",
+            });
+        }
     };
     let models = catalog
         .models

@@ -3718,7 +3718,7 @@ mod tests {
             assert!(!frame.contains("Add profile") && !frame.contains("API key"));
             use crate::connect::{
                 Response::Antigravity,
-                catalog::{Model, Result},
+                catalog::{Failure, Model, Result, decode},
             };
             settle(
                 &mut app,
@@ -3751,7 +3751,10 @@ mod tests {
             };
             settle(
                 &mut app,
-                Response::Connect(Antigravity(ticket.clone(), Result::Unavailable)),
+                Response::Connect(Antigravity(
+                    ticket.clone(),
+                    Result::Unavailable(Failure::Unknown),
+                )),
             );
             assert!(render(&app, size).contains("Loading local models"));
             settle(
@@ -3761,22 +3764,41 @@ mod tests {
             assert!(render(&app, size).contains("agy was not found"));
             assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
             assert!(render(&app, size).contains("Connect a service"));
-            let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
-                panic!("expected another local lookup");
-            };
-            let [Request::Connect(crate::connect::Request::Antigravity(current))] = &requests[..]
-            else {
-                panic!("expected catalog lookup");
-            };
-            settle(
-                &mut app,
-                Response::Connect(Antigravity(current.clone(), Result::Unavailable)),
-            );
-            let frame = render(&app, size);
-            assert!(
-                frame.contains("usable model list") && frame.contains("Local CLI configuration"),
-                "{frame}"
-            );
+            for (wire, visible) in [
+                (
+                    json!({"status": "unavailable", "reason": "timeout"}),
+                    "timed out",
+                ),
+                (
+                    json!({"status": "unavailable", "reason": "invalid_listing"}),
+                    "unrecognized",
+                ),
+                (
+                    json!({"status": "unavailable", "reason": "fixture-sensitive-diagnostic"}),
+                    "usable model list",
+                ),
+                (json!({"status": "unavailable"}), "usable model list"),
+            ] {
+                let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
+                    panic!("expected another local lookup");
+                };
+                let [Request::Connect(crate::connect::Request::Antigravity(current))] =
+                    &requests[..]
+                else {
+                    panic!("expected catalog lookup");
+                };
+                settle(
+                    &mut app,
+                    Response::Connect(Antigravity(current.clone(), decode(wire).unwrap())),
+                );
+                let frame = render(&app, size);
+                assert!(
+                    frame.contains(visible) && frame.contains("Local CLI configuration"),
+                    "{frame}"
+                );
+                assert!(!frame.contains("fixture-sensitive-diagnostic"));
+                assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+            }
         }
     }
 

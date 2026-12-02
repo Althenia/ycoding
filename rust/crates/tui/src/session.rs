@@ -213,7 +213,7 @@ pub(crate) enum Modal {
     Chrome(usize),
     Projects(Box<crate::projects::Projects>),
     Board(crate::board::Board),
-    Workspaces(crate::workspaces::Workspaces),
+    Workspaces(Box<crate::workspaces::Workspaces>),
     Usage(Box<crate::usage::Usage>),
     Service(Box<crate::services::Dialog>),
 }
@@ -4171,7 +4171,7 @@ impl App {
             }
             Command::Workspaces => {
                 let (state, load) = crate::workspaces::Workspaces::new();
-                self.modal = Modal::Workspaces(state);
+                self.modal = Modal::Workspaces(Box::new(state));
                 Action::Workspaces(load)
             }
             Command::Share
