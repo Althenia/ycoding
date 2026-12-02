@@ -524,6 +524,12 @@ export class BinarySocket extends EventTarget {
     this.transfers.push({ start, data, offset: 0, index: 0 })
     this.flush()
   }
+  endEvents(sessionID: string) {
+    const subscriptionId = this.subscriptions.get(sessionID)
+    if (!subscriptionId) throw new Error("Fixture has no live subscription")
+    this.subscriptions.delete(sessionID)
+    this.body({ case: "streamEnd", value: { $typeName: "ycoding.v5.StreamEnd", subscriptionId } })
+  }
   events(sessionID: string, events: readonly unknown[]) {
     const subscriptionID = this.subscriptions.get(sessionID)
     if (!subscriptionID) return

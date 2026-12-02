@@ -87,6 +87,7 @@ export type RelayDouble = {
   readonly readHttp: (url: string) => Response
   readonly diagnostics: () => Promise<Readonly<Record<string, unknown>>>
   setMe: (value: unknown, status?: number) => void
+  endEvents: (sessionID: string) => void
   pushEvent: (sessionID: string, event: unknown) => void
   /** Resolves once every event pushed so far has been flushed to its socket. */
   delivered: () => Promise<void>
@@ -666,6 +667,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
       me = value
       meStatus = status
     },
+    endEvents: (sessionID) => { for (const socket of sockets) socket.endEvents(sessionID) },
     pushEvent: (sessionID, event) => {
       const value = typeof event === "object" && event !== null ? (event as Record<string, unknown>) : {}
       const data = typeof value.data === "object" && value.data !== null ? (value.data as Record<string, unknown>) : {}

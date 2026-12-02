@@ -4200,6 +4200,79 @@ describe("remote store integration", () => {
     }
   })
 
+  test("an unexpected live StreamEnd resumes the selected Session and reconciles the authoritative final text", async () => {
+    const sessionID = "ses_a"
+    const test = await harness({ messages: { [sessionID]: [
+      { id: "msg_user", type: "user", text: "Earlier prompt", time: { created: 1 } },
+      { id: "msg_live", type: "assistant", time: { created: 2 }, content: [{ type: "text", text: "" }] },
+    ] } })
+    const text = () => {
+      const assistant = test.store.state().view?.messages.find(row => row.id === "msg_live")
+      const part = assistant?.kind === "assistant" ? assistant.parts[0] : undefined
+      return part?.kind === "text" ? part.text : undefined
+    }
+    const requests = (op: string) => test.relay.requests.filter(r => r.operation === op).map(r => r.sessionID)
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession(sessionID)
+      test.store.setDraft(sessionID, "Unsent draft")
+      const part = { assistantMessageID: "msg_live", ordinal: 0 }
+      test.relay.pushEvent(sessionID, { type: "session.text.delta", data: { ...part, delta: "first" } })
+      await test.runUntil(() => text() === "first")
+      const connections = test.relay.connections
+      test.relay.endEvents(sessionID)
+      await test.runUntil(() => requests("session.snapshot").length === 2)
+      expect(test.store.state().notice).toContain("interrupted")
+      expect(text()).toBe("first")
+      test.relay.pushEvent(sessionID, { type: "session.text.delta", data: { ...part, delta: "last" } })
+      await test.runUntil(() => text() === "firstlast")
+      test.relay.pushEvent(sessionID, { type: "session.text.ended", data: { ...part, text: "first MISSING last" } })
+      await test.runUntil(() => text() === "first MISSING last")
+      expect(test.store.state().view?.messages.map(row => row.id)).toEqual(["msg_user", "msg_live"])
+      expect(test.store.state().drafts[sessionID]).toBe("Unsent draft")
+      expect(requests("event.subscribe")).toEqual([sessionID, sessionID])
+      expect(requests("event.unsubscribe")).toEqual([])
+      expect(requests("session.prompt")).toEqual([])
+      expect(test.relay.connections).toBe(connections)
+      expect(test.relay.closeEvents).toEqual([])
+    } finally { await test.stop() }
+  })
+
+  test.each(["denied", "switch"])("an interrupted stream fences its recovery on %s", async (action) => {
+    const gate = Promise.withResolvers<void>()
+    let admissions = 0
+    const test = await harness({ handler: async request => {
+      if (request.operation === "event.subscribe" && request.sessionID === "ses_a" && ++admissions === 2) {
+        await gate.promise
+        if (action === "denied") return { ok: false, code: "forbidden", message: "Session access revoked" }
+      }
+      return "default"
+    } })
+    const requests = (op: string) => test.relay.requests.filter(r => r.operation === op && r.sessionID === "ses_a")
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      const before = requests("session.snapshot").length
+      test.relay.endEvents("ses_a")
+      await test.runUntil(() => admissions === 2)
+      if (action === "switch") await test.store.selectSession("ses_b")
+      gate.resolve()
+      if (action === "denied") {
+        await test.runUntil(() => test.store.state().notice?.includes("could not be reopened") === true)
+        expect(requests("event.unsubscribe")).toHaveLength(0)
+      } else {
+        await test.runUntil(() => requests("event.unsubscribe").length === 1)
+        expect(requests("event.unsubscribe")[0]!.input?.subscription_id).toBe("sub-" + requests("event.subscribe")[1]!.id)
+        expect(test.store.state().view?.id).toBe("ses_b")
+        expect(test.store.state().notice).toBeUndefined()
+      }
+      expect(requests("session.snapshot")).toHaveLength(before)
+      expect(test.store.state().transport.kind).toBe("open")
+    } finally { gate.resolve(); await test.stop() }
+  })
+
   test("reloads history read-only after a reconnect and leaves the caller's draft untouched", async () => {
     const test = await harness({
       messages: {

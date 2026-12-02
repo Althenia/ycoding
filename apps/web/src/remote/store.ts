@@ -1546,6 +1546,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       })
     }
     if (opened) {
+      ownedSubscriptions.set(owner, new Map())
       cancelStatusReload?.()
       cancelStatusReload = undefined
       statusReloadLocal = false
@@ -1564,6 +1565,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
     if (status.kind === "closed") {
+      ownedSubscriptions.delete(owner)
       subscribedSessionID = undefined
       reviewRead = undefined
       cancelFamilyRefresh?.()
@@ -3546,6 +3548,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         },
         onStatus: (status) => handleStatus(created, status),
         onSessionStatus: (status) => applyStatusFrame(created, status),
+        onSubscriptionLost: (sessionID, id) => {
+          const owned = ownedSubscriptions.get(created)
+          if (!owned || !isCurrentConnection(created) || container.state.activeSessionID !== sessionID) return
+          const token = selectionToken
+          const resume = () => {
+            if (!isCurrentConnection(created) || selectionToken !== token || container.state.activeSessionID !== sessionID ||
+              ownedSubscriptions.get(created) !== owned || owned.get(sessionID) !== id) return
+            owned.delete(sessionID)
+            subscribedSessionID = undefined
+            syncInteraction()
+            cancelBatch?.()
+            flush()
+            setState({ notice: "Live updates were interrupted. Reconnecting to this session. Some streamed text may be missing." })
+            void resumeSession(created, sessionID, true)
+          }
+          // A co-delivered admission can still be settling through the async request API.
+          if (owned.get(sessionID) === id) resume()
+          else schedule(resume, 0)
+        },
         onResync: (sessionID, messageID) => {
           if (!isCurrentConnection(created) || container.state.activeSessionID !== sessionID) return
           const token = selectionToken
@@ -4654,7 +4675,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   return api
 
   async function reloadAfterReconnect(owner: RemoteTransport) {
-    const token = selectionToken
     // A device switch during the reload leaves a different connection owning the
     // store, so this one must not resubscribe, reload, or report again.
     if (!isCurrentConnection(owner)) return
@@ -4669,31 +4689,50 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ notice: "Reconnected." })
       return
     }
+    await resumeSession(owner, sessionID, false)
+  }
+
+  async function resumeSession(owner: RemoteTransport, sessionID: string, interrupted: boolean) {
+    const token = selectionToken
+    const socketSubscriptions = ownedSubscriptions.get(owner)
+    if (!socketSubscriptions) return
+    const ownsSocket = () => isCurrentConnection(owner) && ownedSubscriptions.get(owner) === socketSubscriptions
+    const ownsSelection = () => ownsSocket() && token === selectionToken && container.state.activeSessionID === sessionID
     const resubscribed = await owner.request("event.subscribe", { sessionID })
     const id = subscriptionID(resubscribed)
-    if (!isCurrentConnection(owner) || token !== selectionToken || container.state.activeSessionID !== sessionID) {
+    if (!ownsSelection()) {
       // A superseded reload registered a subscription this store no longer shows, so
       // release exactly what this connection just registered.
-      if (id) void owner.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
+      if (id && ownsSocket()) void owner.request("event.unsubscribe", { sessionID, input: { subscription_id: id } })
       return
     }
-    // A new socket starts unsubscribed, so ownership follows this response and only
-    // while the same selection still owns the view.
-    if (id) registerSubscription(owner, sessionID, id)
-    subscribedSessionID = id ? sessionID : undefined
-    interactionToken = subscribedSessionID === sessionID ? token : undefined
+    if (!id) {
+      subscribedSessionID = undefined
+      syncInteraction()
+      setState({ notice: "Live updates were interrupted. This session could not be reopened." })
+      return
+    }
+    // The fresh admission belongs to this socket and selection.
+    registerSubscription(owner, sessionID, id)
+    subscribedSessionID = sessionID
+    interactionToken = token
     syncInteraction()
     compactionAttemptedToken = undefined
     const missedAfter = container.state.view?.id === sessionID ? container.state.view.watermark : undefined
+    const ownsStream = () => ownsSelection() && socketSubscriptions.get(sessionID) === id
     const reloaded = await reloadSnapshot(sessionID, token)
-    if (!isCurrentConnection(owner)) return
+    if (!ownsStream()) return
     await Promise.all([loadSessionReads(sessionID, token), loadPendingInputs(owner, sessionID, token),
       ...(missedAfter === undefined ? [] : [reconcileLogAfter(owner, sessionID, token, missedAfter)])])
-    if (isCurrentConnection(owner)) {
-      void loadCapturedChanges(owner, sessionID, token)
-      void loadReview(owner, sessionID, token)
+    if (!ownsStream()) return
+    void loadCapturedChanges(owner, sessionID, token)
+    void loadReview(owner, sessionID, token)
+    if (interrupted) {
+      setState({ notice: reloaded === "applied"
+        ? "Live updates were interrupted and have resumed. Streamed text may be incomplete until the final output arrives."
+        : "Live updates have resumed after an interruption. Session history could not be refreshed." })
+      return
     }
-    if (!isCurrentConnection(owner)) return
     if (reloaded === "applied") {
       setState({ notice: "Reconnected. Session history reloaded read-only." })
       return

@@ -77,6 +77,7 @@ export type RemoteRequestTiming = {
   readonly totalMs: number
 }
 export type RemoteTransportHandlers = {
+  readonly onSubscriptionLost?: (sessionID: string, subscriptionID: string) => void
   readonly onResync?: (sessionID: string, messageID?: string) => void
   readonly onStatus?: (status: RemoteTransportStatus) => void
   readonly onSessions?: () => void
@@ -161,7 +162,15 @@ type Pending = {
   sent: boolean
   transmit: () => void
 }
-type EventSubscription = { readonly id: string; readonly requestID: string; hydration: "active" | "idle" | "invalidated" }
+type EventSubscription = {
+  readonly sessionID: string
+  readonly id: string
+  readonly requestID: string
+  hydration: "active" | "idle" | "invalidated"
+  withdrawals: number
+  ended: boolean
+  retired: boolean
+}
 type Owner = {
   readonly socket: WebSocket
   readonly connection: Connection
@@ -169,6 +178,8 @@ type Owner = {
   readonly logs: Map<string, { readonly requestID: string; readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
   readonly snapshots: Map<string, string>
   readonly sessionEpochs: Map<string, string>
+  // Multiple live IDs can share a Session. Its latest admission owns snapshot hydration.
+  readonly liveByID: Map<string, EventSubscription>
   readonly subscriptions: Map<string, EventSubscription>
   readonly sentAt: number[]
   readonly assets: ReservationBudget
@@ -286,6 +297,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     value.logs.clear()
     value.snapshots.clear()
     value.subscriptions.clear()
+    value.liveByID.clear()
     value.connection.close(FailureCategory.EPOCH)
     if (owner !== value) return
     owner = undefined
@@ -356,7 +368,16 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       }
       if (decision.type === "streamEnded") {
         const log = value.logs.get(decision.subscriptionID)
-        if (!log) continue
+        if (!log) {
+          const subscription = value.liveByID.get(decision.subscriptionID)
+          if (!subscription) continue
+          const { sessionID, id } = subscription
+          value.liveByID.delete(id)
+          if (value.subscriptions.get(sessionID) === subscription) value.subscriptions.delete(sessionID)
+          subscription.ended = true
+          if (!subscription.withdrawals && !subscription.retired) handlers.onSubscriptionLost?.(sessionID, id)
+          continue
+        }
         value.logs.delete(decision.subscriptionID)
         log.entry.cancel()
         log.entry.resolve(log.synced
@@ -527,7 +548,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
               entry.resolve({ status: "ok", value: result })
               continue
             }
-            const subscription: EventSubscription = { id: fields.subscription_id, requestID: decision.requestID, hydration: "active" }
+            const subscription: EventSubscription = {
+              sessionID: entry.scope.target.value, id: fields.subscription_id, requestID: decision.requestID,
+              hydration: "active", withdrawals: 0, ended: false, retired: false,
+            }
+            value.liveByID.set(subscription.id, subscription)
             value.subscriptions.set(entry.scope.target.value, subscription)
             const epoch = value.snapshots.get(decision.requestID)
             if (epoch !== undefined) {
@@ -698,6 +723,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       snapshots: new Map(),
       sessionEpochs: new Map(),
       subscriptions: new Map(),
+      liveByID: new Map(),
       sentAt: [],
       assets: new ReservationBudget(32 * 1024 * 1024),
       started: false,
@@ -835,6 +861,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (bulk) value.connection.expectHttpBulk(id)
     const started = now()
     return new Promise((resolve) => {
+      const sessionID = prepared.scope.target.case === "session" ? prepared.scope.target.value : undefined
+      // StreamEnd may arrive before the unsubscribe settles, including during cancellation.
+      const targetID = input.input?.subscription_id
+      const candidate = operation === "event.unsubscribe" && typeof targetID === "string" ? value.liveByID.get(targetID) : undefined
+      const withdrawal = candidate && candidate.sessionID === sessionID ? candidate : undefined
+      if (withdrawal) withdrawal.withdrawals++
       let transmitted: number | undefined
       let settled = false
       const abort = () => {
@@ -877,11 +909,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           bulk?.controller.abort()
           // The peer can already have handed off events or StreamEnd before it reads our unsubscribe.
           // Its successful reply fences those deliveries on this ordered socket.
-          if (operation === "event.unsubscribe" && outcome.status === "ok" && typeof input.input?.subscription_id === "string") {
-            const subscriptionID = input.input.subscription_id
-            process(value, value.connection.releaseSubscription(subscriptionID, now()))
-            for (const [sessionID, subscription] of value.subscriptions)
-              if (subscription.id === subscriptionID) value.subscriptions.delete(sessionID)
+          if (operation === "event.unsubscribe" && outcome.status === "ok" && typeof targetID === "string" &&
+            (!withdrawal || value.liveByID.get(targetID) === withdrawal)) {
+            process(value, value.connection.releaseSubscription(targetID, now()))
+            value.liveByID.delete(targetID)
+            if (withdrawal && value.subscriptions.get(withdrawal.sessionID) === withdrawal) value.subscriptions.delete(withdrawal.sessionID)
+          }
+          if (withdrawal) {
+            withdrawal.withdrawals--
+            if (outcome.status === "ok" || outcome.status === "unknown") withdrawal.retired = true
+            if (withdrawal.ended && !withdrawal.withdrawals && !withdrawal.retired && !value.liveByID.has(withdrawal.id) && currentOwner(value))
+              handlers.onSubscriptionLost?.(withdrawal.sessionID, withdrawal.id)
           }
           if (operation === "event.subscribe" && outcome.status !== "ok") value.snapshots.delete(id)
           input.signal?.removeEventListener("abort", abort)
