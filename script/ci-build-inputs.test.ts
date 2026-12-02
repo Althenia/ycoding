@@ -183,10 +183,17 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
     const check = jobs[job]!
     expect(check.needs).toBe("build-inputs")
     expect(check.if).toBe(job === "native-desktop-macos"
-      ? "${{ !cancelled() }}"
-      : "${{ !cancelled() && !inputs.macos_only }}")
+      ? "${{ !cancelled() && !inputs.legacy_upgrade_only }}"
+      : "${{ !cancelled() && !inputs.macos_only && !inputs.legacy_upgrade_only }}")
     for (const command of commands) {
       const build = check.steps.find((step) => step.run === command)
+      if (job === "native-desktop-macos") {
+        expect(check.steps.find((step) => step.id === "gpui-rust")?.if).toBe("needs.build-inputs.outputs.appkit != 'false'")
+        expect(build?.if).toBe("steps.desktop-compile.outcome == 'success'")
+        expect(check.steps.find((step) => step.id === "desktop-compile")?.if).toBe("steps.gpui-rust.outcome == 'success'")
+        expect(build).not.toHaveProperty("continue-on-error")
+        continue
+      }
       expect(build?.if).toMatch(new RegExp(`^(?:always\\(\\) && )?needs\\.build-inputs\\.outputs\\.${target} != 'false'$`))
       expect(build).not.toHaveProperty("continue-on-error")
     }
@@ -207,12 +214,13 @@ test("keeps the normal source and Desktop checks successful on a skip and expose
   const source = jobs.source!.steps
   for (const step of source.filter((step) => typeof step.run === "string" && /bun test|check:generated/.test(step.run))) expect(step.if).toBeUndefined()
   const mac = jobs["native-desktop-macos"]!.steps
-  expect(mac.find((step) => step.name === "Test native TUI clipboard and PTY redraw")?.run)
+  expect(mac.find((step) => step.name === "Test native TUI clipboard, PTY redraw and exit")?.run)
     .toContain("macos_named_pasteboard terminal_copy_and_paste_use_named_macos_pasteboard image_ratatui_crossterm_draw_reaches_a_pty image_clipboard_diagnostic_redraw_preserves_the_draft")
   expect(mac.find((step) => step.name === "Exercise the main-thread AppKit GPUI window")?.run)
     .toBe("cargo run --locked --manifest-path rust/Cargo.toml -p ycoding-desktop --example appkit_smoke")
   const capture = mac.find((step) => step.name === "Capture synthetic AppKit Desktop scenes")
-  expect(capture?.run).toContain("cargo build --locked")
+  expect(mac.find((step) => step.id === "desktop-visual-build")?.run).toContain("cargo build --locked")
+  expect(capture?.if).toContain("steps.desktop-visual-build.outcome == 'success'")
   expect(capture?.run).not.toContain("cargo run")
   const upload = mac.find((step) => step.name === "Upload synthetic Desktop scene captures")
   expect(yamlFields(upload?.with)["if-no-files-found"]).toBe("error")
