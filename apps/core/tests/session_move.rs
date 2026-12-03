@@ -208,6 +208,28 @@ async fn no_op_and_same_project_moves_keep_agent_and_publish_only_the_move() {
 }
 
 #[tokio::test]
+async fn move_waits_for_an_exclusive_session_transition_before_changing_placement() {
+    let fixture = Fixture::new().await;
+    let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));
+    let id = sid();
+    let held = coordinator.transition(&id).await.unwrap();
+    let target = destination("prj_one", "/project/new");
+    let mut moving = std::pin::pin!(fixture.runner.move_to(&coordinator, &id, &target));
+    let started =
+        std::future::poll_fn(|context| std::task::Poll::Ready(moving.as_mut().poll(context))).await;
+    fixture.db.submit(|_| Ok(())).unwrap().await.unwrap();
+    assert!(
+        fixture.events().is_empty(),
+        "Move changed placement during an exclusive Session transition"
+    );
+    assert!(started.is_pending());
+    drop(held);
+    moving.await.unwrap();
+    assert_eq!(fixture.events()[0].type_.as_str(), Some("session.moved.1"));
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn move_subpath_is_lexically_relative_even_when_the_project_has_another_path_prefix() {
     let fixture = Fixture::new().await;
     let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));

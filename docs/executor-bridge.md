@@ -76,6 +76,14 @@ Single-answer Questions and managed-child questions with an exact live turn use 
 
 On attach, the app-server reads open decisions from the owning Session and processes live updates already queued before publishing cards. An exact settlement in that batch suppresses the unpublished card; a later settlement resolves the published card. Retained history can close a matching card but does not populate the bounded live settlement cache.
 
+`mcpServerStatus/list` and `mcpServer/tool/call` operate on an attached, bound Session. Both require `threadId`. The server checks the recorded Location and project; `cwd` and `environmentId` cannot select an MCP authority. For a tool call, either spelling of `_meta.thread_id` or `_meta.threadId` must agree with `threadId` if present. The app-server does not forward renderer metadata to the upstream MCP server.
+
+Discovery accepts `serverName`, `connectorId`, `detail` (`full` or `toolsAndAuthOnly`), an opaque `cursor`, and a `limit` from 1 to 100. `connectorId` filters tool metadata and leaves server rows in place even when none of their tools match. The result contains `data` and `nextCursor`; each server includes `tools`, `resources`, `resourceTemplates`, and authentication and runtime status. The HTTP origin excludes user information, path, query, and fragment. Discovery returns neither configured headers nor credentials. `toolsAndAuthOnly` does not read resource inventories. `tools` contains only configured MCP registrations visible to the Session's selected agent, capabilities, and effective permissions. Built-ins and plugin-defined non-MCP tools do not appear in this catalog. Discovery neither asks for permission nor runs a tool.
+
+A direct call accepts the exact `server` and `tool` names and validates `arguments` against the tool's advertised input schema before policy review. Like direct turn input, it requires an idle root Session with no staged revert. A child Session can list its catalog but cannot make direct calls. A call and a Session move cannot change placement or dispatch a tool concurrently. The Session's permission and guardrail policies apply. The caller can answer a pending review on the same connection. A direct invocation has no assistant message or turn. The result carries MCP `content`, and `structuredContent`, `isError`, or `_meta` when the upstream result includes them. A declined review, unavailable tool, or transport failure returns an error, not an empty result.
+
+To cancel a pending direct request, send `$/cancelRequest` with its JSON-RPC `id`. Unsubscribing, archiving from the app-server, or closing the connection also cancels its pending calls. Cancellation can stop a pending review, but it cannot undo an upstream operation that already started. The adapter does not retry an uncertain call.
+
 The server rejects unsupported operations and settings rather than silently ignoring a requested sandbox or approval policy. It supplies no ChatGPT account or cloud enrollment. A working local protocol connection does not establish that a cloud Dot thread or a particular desktop build has selected that connection.
 
 ## Client-side Codex decoder
@@ -97,6 +105,7 @@ Run these from the repository root. The app-server checks use synthetic Sessions
 ```sh
 cargo test --offline --locked -p native-executor --test transport --test process --test lifecycle --test projection --test decisions
 cargo test --offline --locked -p native-executor --test native_app_server -- --exact reconnect_attaches_a_thread_and_rehydrates_all_structured_conversation_pages
+cargo test --offline --locked -p native-executor --test native_app_server direct_mcp
 cargo test --offline --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
 cargo test --offline --locked -p ycoding-client --lib executor::native::tests::retained_native_patch_projects_to_an_expandable_file_change -- --exact
 ```

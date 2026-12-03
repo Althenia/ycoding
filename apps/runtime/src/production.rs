@@ -3763,9 +3763,17 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
 
 impl Composed {
     pub(crate) async fn native_mcp_ready(&self) -> Result<(), Failure> {
-        let mut ready = self.mcp_tools.lock().await.as_ref()
-            .ok_or_else(|| unavailable("MCP registry"))?.readiness();
-        ready.wait_for(|ready| *ready).await.map_err(|_| unavailable("MCP registry"))?;
+        let mut ready = self
+            .mcp_tools
+            .lock()
+            .await
+            .as_ref()
+            .ok_or_else(|| unavailable("MCP registry"))?
+            .readiness();
+        ready
+            .wait_for(|ready| *ready)
+            .await
+            .map_err(|_| unavailable("MCP registry"))?;
         Ok(())
     }
     async fn stop_tasks(&self) -> Result<(), Failure> {

@@ -1158,6 +1158,7 @@ impl Local {
         id: &session::Id,
         destination: &location::Info,
     ) -> Result<(), IngressError> {
+        let _transition = coordinator.transition(id).await?;
         let current = self.require_session(id)?;
         let target = location::Ref {
             directory: destination.directory.clone(),

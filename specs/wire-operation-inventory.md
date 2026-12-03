@@ -10,6 +10,15 @@ Keep changes within a revision additive. Preserve operation IDs, names and types
 
 Ignore well-formed unknown optional fields without relaxing validation of known fields or authorization. A Remote request for an unknown operation or with an unrecognized request variant returns a `Result` for the original request ID and operation ID with `COMPLETED` and `Connector_Error` code `unknown_operation`. Do not dispatch the request or close the connection. Add variants only where older readers can reject the individual request or where the sender can establish support; an older peer cannot interpret a new mandatory control or result shape.
 
+## Local native app-server operations
+
+| Descriptor | ID | Role | Scope | Mutation |
+| --- | ---: | --- | --- | --- |
+| `native.mcp.list` | 4116 | `LOCAL_CLIENT` | `SESSION` | Read |
+| `native.mcp.call` | 4117 | `LOCAL_CLIENT` | `SESSION` | Cancellable mutation |
+
+These operations use [the bound Session's registered MCP services](../docs/executor-bridge.md#local-app-server). The request's Session must match the outer scope. Stored placement determines the Location; the submitted directory and project are expected values for that placement, not routing inputs. Neither operation is a public HTTP endpoint or a connector/relay capability.
+
 ## API Spec: Complete Local Endpoint Inventory
 
 | Protocol source under `packages/protocol/src/groups/` | Count | Complete endpoint IDs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |

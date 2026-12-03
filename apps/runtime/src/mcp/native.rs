@@ -59,10 +59,24 @@ impl Target {
         Ok(info)
     }
 
+    fn input_session(&self, invocation: &Invocation) -> Result<session::Info, Failure> {
+        let session = self.current(invocation)?;
+        if session.parent_id.is_some() {
+            return Err(Failure::Invalid(
+                "Direct MCP input requires a root Session".into(),
+            ));
+        }
+        Ok(session)
+    }
+
     async fn location(&self, invocation: &Invocation) -> Result<Arc<LocationServices>, Failure> {
         self.current(invocation)?;
         let core = invocation.core()?;
-        let (_, location) = tokio::task::block_in_place(|| core.locations.session(&self.id))?;
+        let locations = core.locations.clone();
+        let id = self.id.clone();
+        let (_, location) = tokio::task::spawn_blocking(move || locations.session(&id))
+            .await
+            .map_err(|_| unavailable())??;
         if location.info.directory.as_lossless() != &self.directory
             || location.info.workspace_id.is_some()
             || location.info.project.id.as_lossless() != &self.project
@@ -76,6 +90,20 @@ impl Target {
             .native_mcp_ready()
             .await?;
         Ok(location)
+    }
+
+    fn same_generation(&self, invocation: &Invocation, generation: u64) -> bool {
+        invocation
+            .core()
+            .ok()
+            .and_then(|core| core.locations.loaded_location(&self.directory, None).ok())
+            .and_then(|location| {
+                location
+                    .production
+                    .as_ref()
+                    .map(|composed| composed.generation)
+            })
+            == Some(generation)
     }
 }
 
@@ -116,7 +144,7 @@ pub async fn list(
     let location = target.location(&invocation).await?;
     let composed = location.production.as_ref().ok_or_else(unavailable)?;
     let session = target.current(&invocation)?;
-    let (_, entries) = composed
+    let visible = composed
         .runner
         .native_mcp_tools(&session)
         .map_err(|_| unavailable())?;
@@ -150,21 +178,34 @@ pub async fn list(
             Status::Failed(_) => "failed",
             Status::NeedsAuth | Status::NeedsClientRegistration(_) => "authenticationRequired",
         };
-        let auth = composed
+        let details = composed
             .mcp
-            .native_auth_status(&info)
+            .native_server_status(&info)
             .await
             .map_err(|_| unavailable())?;
-        let tools = entries
-            .values()
-            .filter_map(|entry| {
-                let tool = entry.tool.mcp().filter(|tool| tool.server() == info.name)?;
-                Some(
-                    raw_json(&tool.mcp_definition().to_string())
-                        .map(|definition| (tool.name().into(), definition)),
+        let mut tools = JsonObject::new();
+        for entry in visible.entries.values() {
+            let Some(tool) = entry.tool.mcp().filter(|tool| tool.server() == info.name) else {
+                continue;
+            };
+            let action = entry.tool.permission().ok_or_else(unavailable)?;
+            let effect = location
+                .permissions
+                .evaluate_effective(
+                    &target.id,
+                    Some(&visible.agent),
+                    &action.into(),
+                    &"*".into(),
                 )
-            })
-            .collect::<Result<JsonObject, _>>()?;
+                .map_err(|_| unavailable())?;
+            if effect == ycoding_core::tools::policy::Effect::Deny {
+                continue;
+            }
+            tools.insert(
+                tool.name().into(),
+                raw_json(&tool.mcp_definition().to_string())?,
+            );
+        }
         let (resources, templates) =
             if request.tools_only != Some(true) && info.status == Status::Connected {
                 composed
@@ -184,22 +225,37 @@ pub async fn list(
             .map(|item| raw_json(&item.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         end = Some(format!("{cursor_prefix}{}", info.name));
-        let mut row = ObjectEncoder::new()
-            .field("name", info.name.as_str())
-            .field("tools", &tools)
-            .field("resources", &resources)
-            .field("resourceTemplates", &templates)
-            .field("authStatus", auth)
-            .field("runtimeStatus", status);
-        if status == "failed" {
-            row = row.field(
-                "toolsError",
-                "MCP server initialization or discovery failed",
-            );
-        }
-        data.push(row.finish());
+        data.push(
+            ObjectEncoder::new()
+                .field("name", info.name.as_str())
+                .field("environmentId", &JsonValue::Null)
+                .field("pluginId", &JsonValue::Null)
+                .field("httpOrigin", &nullable_text(details.http_origin.as_deref()))
+                .field("serverInfo", &raw_json(&details.server_info.to_string())?)
+                .field(
+                    "serverCapabilities",
+                    &raw_json(&details.capabilities.to_string())?,
+                )
+                .field(
+                    "toolListMeta",
+                    &raw_json(&details.tool_list_meta.to_string())?,
+                )
+                .field("tools", &tools)
+                .field("toolsError", &nullable_text(details.tools_error))
+                .field("resources", &resources)
+                .field("resourceTemplates", &templates)
+                .field("authStatus", details.auth)
+                .field("runtimeStatus", status)
+                .finish(),
+        );
     }
-    target.current(&invocation)?;
+    let current = target.current(&invocation)?;
+    if current.agent != session.agent
+        || current.permission_ceiling != session.permission_ceiling
+        || !target.same_generation(&invocation, composed.generation)
+    {
+        return Err(Failure::Invalid("Session MCP catalog changed".into()));
+    }
     let cursor = servers
         .peek()
         .and(end)
@@ -226,7 +282,7 @@ pub async fn call(
     let arguments = client::native_arguments(&stringify_json(&arguments))
         .ok_or_else(|| Failure::Invalid("Invalid MCP arguments".into()))?;
     let core = invocation.core()?;
-    target.current(&invocation)?;
+    target.input_session(&invocation)?;
     let _transition = core
         .execution
         .transition(&target.id)
@@ -239,12 +295,12 @@ pub async fn call(
     }
     let location = target.location(&invocation).await?;
     let composed = location.production.as_ref().ok_or_else(unavailable)?;
-    let session = target.current(&invocation)?;
-    let (agent, entries) = composed
+    let session = target.input_session(&invocation)?;
+    let visible = composed
         .runner
         .native_mcp_tools(&session)
         .map_err(|_| unavailable())?;
-    let entry = select(&entries, &server, &tool)
+    let entry = select(&visible.entries, &server, &tool)
         .ok_or_else(|| Failure::Invalid("MCP tool is not available to this Session".into()))?;
     let call = entry.tool.mcp().ok_or_else(unavailable)?;
     if !call.accepts_native(&arguments) {
@@ -254,26 +310,27 @@ pub async fn call(
     }
     let context = DirectLeaf {
         session_id: target.id.clone(),
-        agent: agent.clone(),
+        agent: visible.agent.clone(),
         invocation_id: ids::prefixed("mcp_").map_err(|_| unavailable())?,
         cancellation: Default::default(),
     };
     let output = call
         .call_native(arguments, context, || {
-            let Ok(current) = target.current(&invocation) else {
+            let Ok(current) = target.input_session(&invocation) else {
                 return false;
             };
             if core.execution.is_active(&target.id)
                 || current.agent != session.agent
                 || current.permission_ceiling != session.permission_ceiling
+                || !target.same_generation(&invocation, composed.generation)
             {
                 return false;
             }
-            let Ok((current_agent, entries)) = composed.runner.native_mcp_tools(&current) else {
+            let Ok(tools) = composed.runner.native_mcp_tools(&current) else {
                 return false;
             };
-            current_agent == agent
-                && select(&entries, &server, &tool)
+            tools.agent == visible.agent
+                && select(&tools.entries, &server, &tool)
                     .is_some_and(|current| Arc::ptr_eq(&entry.tool, &current.tool))
         })
         .await
@@ -304,6 +361,12 @@ fn select<'a>(entries: &'a BTreeMap<String, Entry>, server: &str, tool: &str) ->
 
 fn raw_json(raw: &str) -> Result<JsonValue, Failure> {
     parse_json(raw).map_err(|_| unavailable())
+}
+
+fn nullable_text(value: Option<&str>) -> JsonValue {
+    value
+        .map(|value| JsonValue::String(value.into()))
+        .unwrap_or(JsonValue::Null)
 }
 
 fn name(raw: &v5::LosslessString) -> Result<String, Failure> {

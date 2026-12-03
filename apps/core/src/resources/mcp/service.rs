@@ -34,6 +34,15 @@ pub struct ServerInfo {
     pub integration_id: Option<LosslessString>,
     pub connection: Option<connection::Info>,
 }
+
+pub struct NativeServerStatus {
+    pub auth: &'static str,
+    pub http_origin: Option<String>,
+    pub server_info: Value,
+    pub capabilities: Value,
+    pub tool_list_meta: Value,
+    pub tools_error: Option<&'static str>,
+}
 #[derive(Clone, Debug)]
 pub struct Tool {
     pub server: String,
@@ -54,6 +63,8 @@ struct View {
     tools: Vec<Tool>,
     prompts: Vec<Value>,
     instructions: Option<String>,
+    tool_list_meta: Option<Value>,
+    tools_discovery_failed: bool,
 }
 struct State {
     config: ServerConfig,
@@ -426,9 +437,14 @@ impl Service {
         let connection = {
             let state = slot.state.lock().await;
             let view = slot.view.borrow();
-            let mut matches = view.tools.iter().filter(|tool| tool.definition["name"] == name);
+            let mut matches = view
+                .tools
+                .iter()
+                .filter(|tool| tool.definition["name"] == name);
             if state.removed
-                || !matches.next().is_some_and(|tool| tool.definition == *definition)
+                || !matches
+                    .next()
+                    .is_some_and(|tool| tool.definition == *definition)
                 || matches.next().is_some()
             {
                 return Err(Error::NotFound(name.into()));
@@ -440,39 +456,73 @@ impl Service {
         }
         let result = connection.call_tool_response(name, arguments, None).await?;
         super::client::tool_result(&result)?;
-        if result.get("isError").is_some_and(|value| !value.is_boolean()) {
+        if result
+            .get("isError")
+            .is_some_and(|value| !value.is_null() && !value.is_boolean())
+        {
             return Err(Error::InvalidResult("isError"));
         }
-        Ok(Value::Object(["content", "isError", "structuredContent", "_meta"].into_iter()
-            .filter_map(|key| Some((key.to_owned(), result.get(key)?.clone())))
-            .collect()))
+        Ok(Value::Object(
+            ["content", "isError", "structuredContent", "_meta"]
+                .into_iter()
+                .filter_map(|key| Some((key.to_owned(), result.get(key).filter(|value| !value.is_null())?.clone())))
+                .collect(),
+        ))
     }
 
-    pub async fn native_server_resources(&self, name: &str) -> Result<(Vec<Value>, Vec<Value>), Error> {
+    pub async fn native_server_resources(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<Value>, Vec<Value>), Error> {
         let Some(connection) = self.client(name).await? else {
             return Ok((vec![], vec![]));
         };
-        tokio::try_join!(connection.resources(), connection.resource_templates())
+        connection.native_resources().await
     }
 
-    pub async fn native_auth_status(&self, server: &ServerInfo) -> Result<&'static str, Error> {
+    pub async fn native_server_status(&self, server: &ServerInfo) -> Result<NativeServerStatus, Error> {
         use ycoding_schema::connection::{CredentialKind, CredentialStatus};
         let slot = self.require(&server.name)?;
         let state = slot.state.lock().await;
-        let ServerConfig::Remote(config) = &state.config else { return Ok("unsupported"); };
-        Ok(match (&server.status, &server.connection) {
-            (Status::NeedsAuth | Status::NeedsClientRegistration(_), _) => "notLoggedIn",
-            (_, Some(connection::Info::Credential(credential))) if credential.status == Some(CredentialStatus::Connected) => match credential.kind {
-                Some(CredentialKind::Oauth) => "oAuth",
-                Some(CredentialKind::Key) => "bearerToken",
-                None => "unknown",
-            },
-            (_, _) if config.headers.as_ref().is_some_and(|headers| headers.iter().any(|(name, value)| {
-                name.to_utf8().is_ok_and(|name| name.eq_ignore_ascii_case("authorization"))
-                    && matches!(value, ycoding_schema::JsonValue::String(value) if value.as_str().is_some_and(|value| value.starts_with("Bearer ")))
-            })) && server.status == Status::Connected => "bearerToken",
-            (_, _) if matches!(&config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)) => "unsupported",
-            _ => "unknown",
+        let view = slot.view.borrow();
+        if state.removed || view.status != server.status {
+            return Err(Error::NotFound(server.name.clone()));
+        }
+        let live = state.client.as_ref().filter(|client| !client.is_closed());
+        let (auth, http_origin) = match &state.config {
+            ServerConfig::Local(_) => ("unsupported", None),
+            ServerConfig::Remote(config) => {
+                let origin = config.url.to_utf8().ok().and_then(|url| url::Url::parse(&url).ok())
+                    .filter(|url| matches!(url.scheme(), "http" | "https"))
+                    .map(|url| url.origin().ascii_serialization());
+                let explicit_auth = config.headers.as_ref().and_then(|headers| headers.iter().find_map(|(name, value)| {
+                    if !name.to_utf8().is_ok_and(|name| name.eq_ignore_ascii_case("authorization")) {
+                        return None;
+                    }
+                    let ycoding_schema::JsonValue::String(value) = value else { return None; };
+                    value.to_utf8().ok().map(|header| header.split_once(' ').is_some_and(|(scheme, credential)| {
+                        scheme.eq_ignore_ascii_case("bearer") && !credential.trim().is_empty()
+                    }))
+                }));
+                let auth = match (&view.status, &server.connection, explicit_auth) {
+                    (Status::NeedsAuth | Status::NeedsClientRegistration(_), _, _) => "notLoggedIn",
+                    (_, Some(connection::Info::Credential(credential)), _) if live.is_some()
+                        && credential.status == Some(CredentialStatus::Connected)
+                        && credential.kind == Some(CredentialKind::Oauth) => "oAuth",
+                    (_, _, Some(true)) if live.is_some() => "bearerToken",
+                    (_, _, None) if matches!(&config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)) => "unsupported",
+                    _ => "unknown",
+                };
+                (auth, origin)
+            }
+        };
+        Ok(NativeServerStatus {
+            auth,
+            http_origin,
+            server_info: live.map(|client| client.server_info()).transpose()?.flatten().unwrap_or(Value::Null),
+            capabilities: live.map(|client| client.server_capabilities().clone()).unwrap_or(Value::Null),
+            tool_list_meta: view.tool_list_meta.clone().unwrap_or(Value::Null),
+            tools_error: view.tools_discovery_failed.then_some("MCP tool discovery failed"),
         })
     }
     pub(crate) fn begin_app_call(&self, context: &Context) -> Option<Ticket> {
@@ -843,6 +893,8 @@ fn empty_view(status: Status) -> View {
         tools: Vec::new(),
         prompts: Vec::new(),
         instructions: None,
+        tool_list_meta: None,
+        tools_discovery_failed: false,
     }
 }
 fn disabled(config: &ServerConfig) -> bool {
@@ -901,6 +953,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
         slot,
         finished: false,
     };
+    let mut tools_discovery_failed = false;
     let result = async {
         let connection = Connection::connect(
             name,
@@ -911,9 +964,10 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
             inner.hooks.clone(),
         )
         .await?;
-        let tools = match connection.tools().await {
+        let tools = match connection.tool_catalog().await {
             Ok(tools) => tools,
             Err(error) => {
+                tools_discovery_failed = true;
                 connection.close().await?;
                 return Err(error);
             }
@@ -929,7 +983,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
             };
             slot.view.send_replace(View {
                 status: Status::Connected,
-                tools: tools
+                tools: tools.items
                     .into_iter()
                     .map(|definition| Tool {
                         server: name.into(),
@@ -939,6 +993,8 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                     .collect(),
                 prompts: Vec::new(),
                 instructions: connection.instructions.clone(),
+                tool_list_meta: tools.first_page_meta,
+                tools_discovery_failed: false,
             });
             state.client = Some(connection.clone());
             let mut notifications = connection.subscribe();
@@ -1006,9 +1062,10 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                             if connection.list_changed("tools")
                                 || notification.method == "catalog/resync" =>
                         {
-                            if let Ok(tools) = connection.tools().await {
+                            if let Ok(tools) = connection.tool_catalog().await {
                                 slot.view.send_modify(|view| {
-                                    view.tools = tools
+                                    view.tool_list_meta = tools.first_page_meta;
+                                    view.tools = tools.items
                                         .into_iter()
                                         .map(|definition| Tool {
                                             server: name.clone(),
@@ -1056,12 +1113,13 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
             }
         }
         Err(error) => {
-            slot.view
-                .send_replace(empty_view(if matches!(error, Error::NeedsAuth(_)) {
+            let mut view = empty_view(if matches!(error, Error::NeedsAuth(_)) {
                     Status::NeedsAuth
                 } else {
                     Status::Failed(error.to_string().into())
-                }));
+                });
+            view.tools_discovery_failed = tools_discovery_failed;
+            slot.view.send_replace(view);
             inner.publish(Event::StatusChanged(name.into()));
         }
     }
