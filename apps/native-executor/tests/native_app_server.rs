@@ -539,7 +539,7 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
     assert_eq!(
         status,
         json!({"data":[{"name":"fixture","environmentId":null,"runtimeStatus":"connected",
-        "pluginId":null,"httpOrigin":null,"serverInfo":{"name":"table","version":"1.0.0"},
+        "pluginId":null,"httpOrigin":null,"serverInfo":{"name":"table","version":"1.0.0","title":null,"description":null,"icons":null,"websiteUrl":null},
         "serverCapabilities":{"tools":{},"resources":{}},"toolListMeta":{"page":1},
         "tools":{"echo":echo,"ping":ping},"toolsError":null,"resources":[],"resourceTemplates":[],
         "authStatus":"unsupported"}],"nextCursor":null})
