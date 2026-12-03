@@ -91,6 +91,26 @@ fn append_in_one_transaction(client: &Client, events: Vec<NewEvent>) {
 }
 
 #[test]
+fn permission_cancellation_reaches_only_the_owning_session_feed() {
+    let store = support::store();
+    let feed = Feed::attach(&store.client());
+    let owner = live(&feed, Scope::Session(id("ses_one")));
+    let other = live(&feed, Scope::Session(id("ses_two")));
+    let payload = parse_json(r#"{"sessionID":"ses_one","requestID":"per_cancelled"}"#).unwrap();
+    let cancellation = ycoding_core::event_feed::Data::decode("permission.cancelled", &payload);
+    assert!(cancellation.is_ok(), "{cancellation:?}");
+    feed.emit(cancellation.unwrap(), None).unwrap();
+    let items = drain(&owner);
+    assert_eq!(items.len(), 1);
+    let Payload::Ephemeral(event) = &items[0].payload else {
+        panic!("expected a live cancellation");
+    };
+    assert_eq!(event.session.as_ref(), Some(&id("ses_one")));
+    assert_eq!(event.data.name(), "permission.cancelled");
+    assert!(drain(&other).is_empty());
+}
+
+#[test]
 fn event_source_retains_one_feed_and_location_and_rejects_reassignment() {
     let store = support::store();
     let feed = Feed::attach(&store.client());

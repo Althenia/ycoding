@@ -380,23 +380,20 @@ const additional: Record<string, Record<string, unknown>> = {
     id: "frm_fixture", sessionID,
     assessment: { mode: "yolo", sourceSessionID: "ses_judge", fields: [{ key: "ok", status: "not_assessed", reason: "skipped" }] },
   },
+  "permission.cancelled": { sessionID, requestID: "per_fixture" },
 }
 for (const [type, sample] of Object.entries(additional)) {
   add(type, "absent", sample)
   add(type, "present", sample, true)
 }
-add("permission.cancelled", "absent", { sessionID, requestID: "per_fixture" })
-const protocolOnly = cases.splice(-1)
-add("permission.cancelled", "present", { sessionID, requestID: "per_fixture" }, true)
-protocolOnly.push(...cases.splice(-1))
-const variants = [...Object.keys(samples), ...Object.keys(additional), "permission.cancelled"].sort()
-const generated = JSON.stringify({ variants, cases, protocolOnly }, null, 2) + "\n"
+const variants = [...Object.keys(samples), ...Object.keys(additional)].sort()
+const generated = JSON.stringify({ variants, cases }, null, 2) + "\n"
 const canonical = await Bun.file(new URL("expectations.json", import.meta.url)).text()
-for (const item of [...cases, ...protocolOnly]) decodeStrict(PublicEventSchema, Buffer.from(item.hex, "hex"))
+for (const item of cases) decodeStrict(PublicEventSchema, Buffer.from(item.hex, "hex"))
 const validation = Bun.spawnSync({
   cmd: ["cargo", "run", "--locked", "--offline", "-q", "-p", "ycoding-schema", "--example", "event_fixture_contract", "--", "--permission"],
   cwd: new URL("../../../..", import.meta.url).pathname,
-  stdin: Buffer.from(JSON.stringify(protocolOnly.map((item) => item.event))),
+  stdin: Buffer.from(JSON.stringify(cases.filter((item) => item.type === "permission.cancelled").map((item) => item.event))),
   stdout: "pipe",
   stderr: "pipe",
 })

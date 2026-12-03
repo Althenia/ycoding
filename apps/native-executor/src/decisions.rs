@@ -1,9 +1,11 @@
 mod elicitation;
 mod native;
+mod settlement;
 
 use crate::{Fault, Runtime, projection::Projection};
 use native::{Candidate, Kind, Owner};
 use serde_json::{Value, json};
+use settlement::Settlements;
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
@@ -15,6 +17,7 @@ static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Default)]
 pub struct Decisions {
     threads: BTreeMap<String, Thread>,
+    settlements: Settlements,
 }
 
 struct Thread {
@@ -37,6 +40,24 @@ enum RequestState {
 }
 
 impl Decisions {
+    pub fn observe_settlement(&mut self, event: &Value) -> Result<Vec<Value>, Fault> {
+        let mut frames = Vec::new();
+        for target in self.settlements.record(event)? {
+            for (thread_id, thread) in &mut self.threads {
+                thread.requests.retain(|id, request| {
+                    if request.candidate.target() != target {
+                        return true;
+                    }
+                    if request.visible() {
+                        frames.push(resolved(thread_id, id));
+                    }
+                    false
+                });
+            }
+        }
+        Ok(frames)
+    }
+
     pub async fn refresh(
         &mut self,
         runtime: &impl Runtime,
@@ -60,7 +81,7 @@ impl Decisions {
                 requests: BTreeMap::new(),
                 live_input: false,
             })
-            .reconcile(thread_id, candidates)
+            .reconcile(thread_id, candidates, &self.settlements)
     }
 
     pub async fn reply(
@@ -99,7 +120,7 @@ impl Decisions {
         )
         .await?;
         if !current.contains(&request.candidate) {
-            return thread.reconcile(thread_id, current);
+            return thread.reconcile(thread_id, current, &self.settlements);
         }
         request.state = RequestState::Dispatched;
         match runtime.call(call.operation, call.scope, call.body).await {
@@ -198,6 +219,10 @@ impl Decisions {
 }
 
 impl Request {
+    fn visible(&self) -> bool {
+        matches!(self.state, RequestState::Pending | RequestState::Dispatched)
+    }
+
     fn blocks_reissue(&self) -> bool {
         matches!(
             self.state,
@@ -207,7 +232,13 @@ impl Request {
 }
 
 impl Thread {
-    fn reconcile(&mut self, thread: &str, candidates: Vec<Candidate>) -> Result<Vec<Value>, Fault> {
+    fn reconcile(
+        &mut self,
+        thread: &str,
+        mut candidates: Vec<Candidate>,
+        settlements: &Settlements,
+    ) -> Result<Vec<Value>, Fault> {
+        candidates.retain(|candidate| !settlements.contains(candidate.target()));
         self.live_input = candidates
             .iter()
             .any(|candidate| matches!(candidate.kind, Kind::Question | Kind::Child));
@@ -218,12 +249,7 @@ impl Thread {
                     && candidates
                         .iter()
                         .any(|candidate| candidate.same_target(&request.candidate)));
-            if !keep
-                && matches!(
-                    request.state,
-                    RequestState::Pending | RequestState::Dispatched
-                )
-            {
+            if !keep && request.visible() {
                 frames.push(resolved(thread, id));
             }
             keep

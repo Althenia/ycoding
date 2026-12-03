@@ -839,15 +839,15 @@ mod tests {
         let path = Default::default();
         let fixture = ObjectDecoder::new(&fixture, &path).unwrap();
         let variants = fixture.field::<Vec<LosslessString>>("variants").unwrap();
-        assert_eq!(variants.len(), 58);
         let cases = fixture.field::<Vec<JsonValue>>("cases").unwrap();
-        assert_eq!(cases.len(), 133);
+        let mut covered = std::collections::BTreeSet::new();
         for case in cases {
             let case = ObjectDecoder::new(&case, &path).unwrap();
             let name = case.field::<LosslessString>("name").unwrap();
             let event = case.field::<JsonValue>("event").unwrap();
             let event = ObjectDecoder::new(&event, &path).unwrap();
             let kind = case.field::<LosslessString>("type").unwrap();
+            covered.insert(kind.clone());
             let data = Data::decode(
                 kind.as_str().unwrap(),
                 &event.field::<JsonValue>("data").unwrap(),
@@ -879,6 +879,7 @@ mod tests {
             let decoded = v5::PublicEvent::decode(record.event.payload.as_slice()).unwrap();
             assert!(decoded.kind.is_some(), "{name:?}");
         }
+        assert_eq!(covered.into_iter().collect::<Vec<_>>(), variants);
     }
 
     #[test]

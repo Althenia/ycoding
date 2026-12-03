@@ -1,4 +1,4 @@
-use super::text;
+use super::{settlement::Target, text};
 use crate::{Fault, Runtime, projection::Projection};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,7 +56,15 @@ impl Candidate {
     }
 
     pub fn same_target(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.id == other.id && self.owner.id == other.owner.id
+        self.target() == other.target()
+    }
+
+    pub fn target(&self) -> Target<'_> {
+        Target {
+            owner: &self.owner.id,
+            kind: self.kind,
+            id: &self.id,
+        }
     }
 
     fn delivery(&self, projection: &Projection, thread: &str) -> Option<Delivery> {

@@ -122,44 +122,259 @@ fn resolved(id: &Value) -> Value {
     json!({"method":"serverRequest/resolved","params":{"threadId": THREAD, "requestId":id}})
 }
 
-async fn observe_native_event(decisions: &mut Decisions, native: &Native, _: &Value) -> Vec<Value> {
-    decisions
-        .refresh(native, &Projection::default(), THREAD, SESSION)
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn exact_terminal_event_resolves_each_stream_once_despite_a_stale_inventory() {
     let native = Native::default();
     let request = "per_fixture";
-    native.read(PERMISSION, json!([{"id":request,"sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]));
+    native.read(
+        PERMISSION,
+        json!([{"id":request,"sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]),
+    );
     let projection = Projection::default();
     let mut first = Decisions::default();
     let mut second = Decisions::default();
-    let first_id = &first.refresh(&native, &projection, THREAD, SESSION).await.unwrap()[0]["id"];
-    let second_id = &second.refresh(&native, &projection, THREAD, SESSION).await.unwrap()[0]["id"];
-    let event = |kind: &str, session: &str, id: &str| {
-        json!({"type":kind,"data":{"sessionID":session,"requestID":id,"reply":"once"}})
-    };
+    let first_id = &first
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap()[0]["id"];
+    let second_id = &second
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap()[0]["id"];
+    let event = |kind: &str, session: &str, id: &str| json!({"type":kind,"data":{"sessionID":session,"rootSessionID":session,"requestID":id,"reply":"once"}});
     for unrelated in [
         event("guardrail.replied", SESSION, request),
         event("permission.replied", "ses_other", request),
         event("permission.replied", SESSION, "per_other"),
         json!({"type":"permission.asked","data":{"sessionID":SESSION,"id":request,"action":"edit","resources":["/fixture/a"]}}),
     ] {
-        assert!(observe_native_event(&mut first, &native, &unrelated).await.is_empty());
+        assert!(first.observe_settlement(&unrelated).unwrap().is_empty());
     }
     let terminal = event("permission.replied", SESSION, request);
     for (stream, id) in [(&mut first, first_id), (&mut second, second_id)] {
-        assert_eq!(observe_native_event(stream, &native, &terminal).await, vec![resolved(id)]);
-        assert!(observe_native_event(stream, &native, &terminal).await.is_empty());
-        assert!(stream.refresh(&native, &projection, THREAD, SESSION).await.unwrap().is_empty());
-        assert!(stream.reply(&native, &projection, id, &response(id, json!({"choice":"once"}))).await.is_err());
+        assert_eq!(
+            stream.observe_settlement(&terminal).unwrap(),
+            vec![resolved(id)]
+        );
+        assert!(stream.observe_settlement(&terminal).unwrap().is_empty());
+        assert!(
+            stream
+                .refresh(&native, &projection, THREAD, SESSION)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            stream
+                .reply(
+                    &native,
+                    &projection,
+                    id,
+                    &response(id, json!({"choice":"once"}))
+                )
+                .await
+                .is_err()
+        );
     }
     let mut unseen = Decisions::default();
-    assert!(observe_native_event(&mut unseen, &native, &terminal).await.is_empty());
-    assert!(unseen.refresh(&native, &projection, THREAD, SESSION).await.unwrap().is_empty());
+    assert!(unseen.observe_settlement(&terminal).unwrap().is_empty());
+    assert!(
+        unseen
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    native.checked();
+}
+
+#[tokio::test]
+async fn confirmed_absences_do_not_fill_the_live_fence_or_evict_a_stale_request() {
+    let native = Native::default();
+    let projection = Projection::default();
+    let mut decisions = Decisions::default();
+    native.read(
+        PERMISSION,
+        json!([{"id":"per_stale","sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]),
+    );
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    let id = &frames[0]["id"];
+    let terminal = |request: &str| json!({"type":"permission.replied","data":{"sessionID":SESSION,"requestID":request,"reply":"once"}});
+    assert_eq!(
+        decisions
+            .observe_settlement(&terminal("per_stale"))
+            .unwrap(),
+        vec![resolved(id)]
+    );
+    for seq in 0..4097 {
+        assert!(
+            decisions
+                .observe_settlement(&terminal(&format!("per_closed_{seq}")))
+                .is_ok(),
+            "an owner read confirmed absence before settlement {seq}"
+        );
+        assert!(
+            decisions
+                .refresh(&native, &projection, THREAD, SESSION)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(
+        decisions
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"choice":"once"}))
+            )
+            .await
+            .is_err()
+    );
+    native.checked();
+}
+
+#[tokio::test]
+async fn retained_history_resolves_open_cards_without_fencing_unseen_items() {
+    let native = Native::default();
+    let projection = Projection::default();
+    let mut decisions = Decisions::default();
+    native.read(REVIEW, json!([{"sessionID":SESSION,"rootSessionID":SESSION,"itemID":"rev_current","kind":"recovery","payload":{"type":"recovery","tools":[]}}]));
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    let id = &frames[0]["id"];
+    let terminal = |item: &str| json!({"type":"session.review.decided","durable":{"aggregateID":SESSION},"data":{"sessionID":SESSION,"itemID":item,"decision":{"kind":"recovery","choice":"stop"}}});
+    for seq in 0..4097 {
+        let result = decisions.observe_settlement(&terminal(&format!("rev_historical_{seq}")));
+        assert!(
+            matches!(result, Ok(ref frames) if frames.is_empty()),
+            "replay of unseen item {seq} must not create a pending confirmation"
+        );
+    }
+    assert_eq!(
+        decisions
+            .observe_settlement(&terminal("rev_current"))
+            .unwrap(),
+        vec![resolved(id)]
+    );
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    native.checked();
+}
+
+#[tokio::test]
+async fn terminal_form_and_child_events_resolve_only_their_exact_native_ids() {
+    let native = Native::default();
+    native.read(FORM, json!([{"id":"form_fixture","sessionID":SESSION,"title":"Data","fields":[{"key":"enable","type":"boolean"}]}]));
+    native.read(CHILD, json!({"data":[{"parentID":SESSION,"sessionID":"ses_child","state":"waiting","question":{"id":"q_child","text":"What now?","time":1}}],"cursor":{}}));
+    let mut projection = Projection::default();
+    start_question(&mut projection);
+    let mut decisions = Decisions::default();
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    let [form, child] = frames.as_slice() else {
+        panic!("expected form and child cards: {frames:?}")
+    };
+    let form_id = &form["id"];
+    let child_id = &child["id"];
+    for unrelated in [
+        json!({"type":"form.deferred","data":{"sessionID":SESSION,"requestID":"form_fixture","itemID":"rev_form"}}),
+        json!({"type":"session.task.updated","durable":{"aggregateID":"ses_other"},"data":{"sessionID":"ses_child","change":{"type":"question_answered","answer":{"questionID":"q_child","text":"Keep going"}}}}),
+        json!({"type":"session.task.updated","durable":{"aggregateID":"ses_child"},"data":{"sessionID":"ses_child","change":{"type":"question_answered","answer":{"questionID":"q_prior","text":"Keep going"}}}}),
+    ] {
+        assert!(decisions.observe_settlement(&unrelated).unwrap().is_empty());
+    }
+    let form_deferred = json!({"type":"form.deferred","data":{"sessionID":SESSION,"id":"form_fixture","itemID":"rev_form"}});
+    assert_eq!(
+        decisions.observe_settlement(&form_deferred).unwrap(),
+        vec![resolved(form_id)]
+    );
+    native.read(REVIEW, json!([{"sessionID":SESSION,"rootSessionID":SESSION,"itemID":"rev_form","kind":"question","payload":{"type":"form","title":"Data","fields":[{"key":"enable","type":"boolean"}]}}]));
+    let mut frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let review_id = frames.remove(0)["id"].clone();
+    let child_answered = json!({"type":"session.task.updated","durable":{"aggregateID":"ses_child"},"data":{"sessionID":"ses_child","change":{"type":"question_answered","answer":{"questionID":"q_child","text":"Keep going"}}}});
+    assert_eq!(
+        decisions.observe_settlement(&child_answered).unwrap(),
+        vec![resolved(child_id)]
+    );
+    let review_withdrawn = json!({"type":"session.review.withdrawn","durable":{"aggregateID":SESSION},"data":{"sessionID":SESSION,"itemID":"rev_form","reason":"reverted"}});
+    assert_eq!(
+        decisions.observe_settlement(&review_withdrawn).unwrap(),
+        vec![resolved(&review_id)]
+    );
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    native.checked();
+}
+
+#[tokio::test]
+async fn recovery_stop_resolves_the_review_but_continue_settles_the_same_id_recovery() {
+    let native = Native::default();
+    let projection = Projection::default();
+    let mut decisions = Decisions::default();
+    native.read(REVIEW, json!([{"rootSessionID":SESSION,"sessionID":"ses_child","itemID":"rev_fixture","kind":"recovery","payload":{"type":"recovery","tools":[]}}]));
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let review_id = &frames[0]["id"];
+    let event = |choice: &str| json!({"type":"session.review.decided","durable":{"aggregateID":"ses_child"},"data":{"sessionID":"ses_child","itemID":"rev_fixture","decision":{"kind":"recovery","choice":choice}}});
+    assert_eq!(
+        decisions.observe_settlement(&event("stop")).unwrap(),
+        vec![resolved(review_id)]
+    );
+    native.read(CHILD, json!({"data":[{"parentID":SESSION,"sessionID":"ses_child","state":"failed","stoppedRecovery":{"itemID":"rev_fixture"}}],"cursor":{}}));
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    let stopped = &frames[0];
+    assert_ne!(stopped["id"], *review_id);
+    assert_eq!(
+        stopped["params"]["requestedSchema"]["properties"]["choice"]["enum"],
+        json!(["continue"])
+    );
+    assert!(
+        decisions
+            .observe_settlement(&event("stop"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        decisions.observe_settlement(&event("continue")).unwrap(),
+        vec![resolved(&stopped["id"])]
+    );
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     native.checked();
 }
 
