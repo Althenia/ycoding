@@ -9420,10 +9420,20 @@ mod tests {
             size,
         );
         assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id=="ses_child"));
+        let (close_row, close_col) = overlay
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.text
+                    .find("esc")
+                    .map(|col| (row, line.text[..col].chars().count()))
+            })
+            .expect("board shows its close control");
         app.edit(
             Key::Click {
-                row: y,
-                col: x + width - 6,
+                row: close_row,
+                col: close_col,
             },
             size,
         );
@@ -9467,6 +9477,9 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.transcript.messages.push(json!({
+            "id": "prompt", "type": "user", "text": "Review the guide", "time": { "created": 0 }
+        }));
         let event = json!({"id":"evt_recall","type":"session.recall.recorded","created":1000,"data":{"sessionID":"ses_test","key":"key","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":25,"injectedTokens":35}});
         assert!(apply_event(&mut app, &event, &mut false));
         let frame = view::frame(&app, (100, 30));
@@ -9505,6 +9518,9 @@ mod tests {
             },
             Selection::Exact("ses_test".into()),
         );
+        app.transcript.messages.push(json!({
+            "id": "prompt", "type": "user", "text": "Review the guide", "time": { "created": 0 }
+        }));
         for (id, name, created) in [("first", "alpha", 1), ("second", "beta", 2)] {
             app.recall.event(&json!({"id":id,"type":"session.recall.recorded","created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":name,"stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
         }

@@ -5172,7 +5172,7 @@ mod tests {
             .iter()
             .find(|line| line.text.contains("project_audit"))
             .unwrap();
-        assert!(row.text.starts_with("   ..⠹    project_audit"));
+        assert!(row.text.starts_with("   ..⠦    project_audit"));
         assert!(row.text.trim_end().ends_with("running · 2h 30m"));
     }
 

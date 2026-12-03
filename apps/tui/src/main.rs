@@ -2,6 +2,7 @@
 mod actions;
 #[cfg(unix)]
 mod api;
+#[cfg(unix)]
 mod attachment;
 #[cfg(unix)]
 mod attention;
@@ -89,6 +90,7 @@ mod review_dialog;
 mod services;
 #[cfg(unix)]
 mod session;
+#[cfg(unix)]
 mod session_memory;
 #[cfg(unix)]
 mod settings;
@@ -104,8 +106,10 @@ mod switcher;
 mod system;
 #[cfg(unix)]
 mod target;
+#[cfg(unix)]
 mod terminal;
-#[cfg(test)]
+mod terminal_text;
+#[cfg(all(test, unix))]
 mod testing;
 #[cfg(unix)]
 mod text_selection;
@@ -211,7 +215,7 @@ fn main() -> ExitCode {
         }
     };
     if let Err(error) = run(options) {
-        eprintln!("ycoding-tui: {}", terminal::safe(&error.to_string()));
+        eprintln!("ycoding-tui: {}", terminal_text::safe(&error.to_string()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

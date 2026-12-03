@@ -3276,14 +3276,26 @@ mod tests {
             assert_eq!(legacy_dialog_geometry(&app, size), Some(expected));
             let (x, y, width, _) = expected;
             let dialog = approval_dialog(&app, 0, size);
-            assert_eq!(dialog.panel.lines[2].text.find("Autonomous"), Some(3));
+            let display_row = |label: &str| {
+                dialog
+                    .panel
+                    .lines
+                    .iter()
+                    .position(|line| line.text.contains(label))
+                    .unwrap()
+            };
+            let heading = display_row("Autonomous");
+            let permissions = display_row("Permissions");
+            let guardrails = display_row("Guardrails");
+            let answers = display_row("Answers");
+            assert_eq!(dialog.panel.lines[heading].text.find("Autonomous"), Some(3));
             assert!(
-                dialog.panel.lines[3]
+                dialog.panel.lines[permissions]
                     .text
                     .starts_with("   ●  Permissions Default: Manual")
             );
             assert_eq!(
-                dialog.panel.lines[3]
+                dialog.panel.lines[permissions]
                     .text
                     .trim_end()
                     .strip_suffix("Auto")
@@ -3291,15 +3303,33 @@ mod tests {
                     .trim_end(),
                 "   ●  Permissions Default: Manual"
             );
-            assert!(dialog.panel.lines[4].text.trim_end().ends_with("Manual"));
-            assert!(dialog.panel.lines[5].text.trim_end().ends_with("YOLO"));
-            let band = terminal::cells(&dialog.panel.lines[3], width);
+            assert!(
+                dialog.panel.lines[guardrails]
+                    .text
+                    .trim_end()
+                    .ends_with("Manual")
+            );
+            assert!(
+                dialog.panel.lines[answers]
+                    .text
+                    .trim_end()
+                    .ends_with("YOLO")
+            );
+            let band = terminal::cells(&dialog.panel.lines[permissions], width);
             assert!(
                 band.iter()
                     .all(|(style, _)| style.background_color == Some(crate::dialog::FOCUSED))
             );
-            assert!(legacy_dialog_close_hit(&app, size, y + 2, x + width - 7));
-            assert_eq!(legacy_dialog_index(&app, size, y + 4, x + 6), Some(1));
+            assert!(legacy_dialog_close_hit(
+                &app,
+                size,
+                y + heading,
+                x + width - 7
+            ));
+            assert_eq!(
+                legacy_dialog_index(&app, size, y + guardrails, x + 6),
+                Some(1)
+            );
             assert!(
                 dialog
                     .panel
@@ -3834,19 +3864,22 @@ mod tests {
             target: "recall".into(),
         });
         let before = frame(&app, size);
-        let expected = Anchor {
-            id: "evt_recall".into(),
-            line: 3,
-        };
         let (width, rows) = chat_geometry(&app, size);
-        let lines = transcript(&app, width);
-        let recall_start = lines
+        let layout = transcript(&app, width);
+        let recall_block = layout
             .blocks
             .iter()
-            .find(|block| block.id == expected.id)
-            .unwrap()
-            .start;
-        let step = transcript_start(&app, &lines, rows) - (recall_start + expected.line);
+            .find(|block| block.id == "evt_recall")
+            .unwrap();
+        let expected = Anchor {
+            id: "evt_recall".into(),
+            line: recall_block
+                .lines
+                .iter()
+                .position(|line| line.text.contains("trigger prompt"))
+                .unwrap(),
+        };
+        let step = transcript_start(&app, &layout, rows) - (recall_block.start + expected.line);
         app.settings
             .update(&["scroll", "speed"], json!(step))
             .unwrap();

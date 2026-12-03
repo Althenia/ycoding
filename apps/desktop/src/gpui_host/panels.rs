@@ -2190,12 +2190,18 @@ mod appearance_tests {
 
         let (sender, mut actions) = mpsc::unbounded_channel();
         let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
-        cx.update(|window, cx| window.focus_next(cx));
-        cx.simulate_keystrokes("enter");
-        assert!(matches!(
-            actions.try_recv(),
-            Ok(Action::Presentation(PresentationChange::Thinking(true)))
-        ));
+        for expected in [
+            PresentationChange::CompactPaste(true),
+            PresentationChange::CompactPaste(false),
+            PresentationChange::Thinking(true),
+        ] {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.simulate_keystrokes("enter");
+            let Ok(Action::Presentation(change)) = actions.try_recv() else {
+                panic!("focused choice did not emit a display change");
+            };
+            assert_eq!(change, expected);
+        }
 
         for (id, expected) in [
             (
