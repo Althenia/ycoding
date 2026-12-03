@@ -1,0 +1,18 @@
+|
+|                                  ██        ██
+|                                  ██        ██
+|                                  ██▄▄▄   ▄▄██
+|                                  ██▀▀▀   ▀▀██
+|                                  ██        ██
+|                                       ██
+|
+|
+|                             What should we build?
+|
+|
+|           Describe a goal, paste an error, or press ^p for commands.
+|
+|
+|────────────────────────────────────────────────────────────────────────────────
+|
+|   Message YCoding…

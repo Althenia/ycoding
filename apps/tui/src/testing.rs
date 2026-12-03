@@ -134,9 +134,7 @@ pub(crate) fn fixture_names(prefix: &str, suffix: &str) -> Vec<String> {
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 fn missing(path: &str, error: impl std::fmt::Display) -> ! {
-    panic!(
-        "{path}: {error}. Run script/tui-oracle-fixtures.sh to generate the Bun oracle fixtures."
-    )
+    panic!("required native TUI test fixture {path}: {error}")
 }
 
 pub(crate) fn localize(frame: &mut Frame) {
