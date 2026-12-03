@@ -2186,11 +2186,10 @@ impl Local {
                 })
                 .collect::<Vec<_>>();
             let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
-            let materialized = Arc::new(
-                services
-                    .tools
-                    .materialize_for_provider(&permissions, uses_acp),
-            );
+            let materialized = Arc::new(services.tools.materialize_for_provider(
+                &permissions,
+                prepared.model.route.protocol.uses_mcp_tools(),
+            ));
             prepared.http.headers.extend(
                 helper::cursor_session_headers(
                     &session.id,

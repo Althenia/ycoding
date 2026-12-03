@@ -1102,6 +1102,10 @@ mod recovery_tests;
 struct AgentProtocol;
 
 impl Protocol for AgentProtocol {
+    fn uses_mcp_tools(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &'static str {
         "claude-agent"
     }

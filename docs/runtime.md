@@ -188,6 +188,12 @@ Connecting changes the provider's default profile, not the Session's explicit pr
 
 Custom-provider dialogs own their deferred input focus. A newer focus request replaces the previous one, and closing the dialog cancels pending focus without accessing destroyed inputs.
 
+### Tools for downstream agents
+
+When the resolved model route receives tools through MCP, YCoding offers the Session's eligible built-ins, plugin tools, and tools from configured MCP servers on the private `ycoding` server. Antigravity and both Claude Code adapters use this catalog. Eligible Code Mode tools have individual MCP definitions and remain available through `execute`. The same Session policy controls discovery and invocation: Project and managed-child tools remain scoped to their roles, and permissions, capabilities, approvals, and guardrails still apply. Provider limits can affect which listed tools the downstream agent presents to its model.
+
+Recall runs inside the Session, and the filesystem watcher runs inside the Location. Neither is a separate registered tool. The MCP server publishes Session tools, not the machine's Session, CLI, or administrative APIs.
+
 ### Provider profile selection
 
 An optional `Model.Ref.profile` selects a named credential within that provider's integration. Sessions can select different profiles for the same provider and model concurrently. Selection does not change the provider's default profile. Public catalogs expose eligible profile names, default flags, and account-specific Daybreak programs; they expose no credential identities or secrets. `GET /api/model/default` returns its complete selected reference in `data.selection`, including variant and profile.

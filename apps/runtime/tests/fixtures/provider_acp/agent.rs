@@ -472,31 +472,38 @@ fn exercise_mcp(
         })
         .collect::<std::collections::BTreeMap<_, _>>();
     assert!(
-        ["memory", "skill", "subagent"]
+        ["goal", "memory", "skill", "subagent", "subagent_control"]
             .iter()
             .all(|name| names.contains_key(name))
     );
-    assert!(!names.contains_key("write"));
+    for name in ["project", "subagent_report", "write"] {
+        assert!(!names.contains_key(name), "unauthorized tool: {name}");
+    }
     let inventory = std::env::temp_dir().join("tool-inventory");
     let listed = names.keys().copied().collect::<Vec<_>>().join("\n");
     if delegate {
         if claude {
             sdk_init(out);
-            assert!(!names.contains_key("fixture_inspect"));
-        } else if let Some(tool) = names.get("fixture_inspect") {
-            let arguments = r#"{"value":"violet"}"#;
-            agy_allow(out, lines, 8, tool, arguments);
-            let result = request(
-                &mut input,
-                8,
-                "tools/call",
-                &format!(r#"{{"name":"{tool}","arguments":{arguments}}}"#),
-            );
-            assert!(
-                stringify_json(&result).contains("provider-inspected-violet"),
-                "{result:?}"
-            );
         }
+        let tool = names["fixture_inspect"];
+        let arguments = r#"{"value":"violet"}"#;
+        let meta = if claude {
+            sdk_tool(out, 8, tool, arguments, "toolu_inspect");
+            r#", "_meta":{"claudecode/toolUseId":"toolu_inspect"}"#
+        } else {
+            agy_allow(out, lines, 8, tool, arguments);
+            ""
+        };
+        let result = request(
+            &mut input,
+            8,
+            "tools/call",
+            &format!(r#"{{"name":"{tool}","arguments":{arguments}{meta}}}"#),
+        );
+        assert!(
+            stringify_json(&result).contains("provider-inspected-violet"),
+            "{result:?}"
+        );
         let tool = names["subagent"];
         for id in 3..8 {
             let arguments = format!(
