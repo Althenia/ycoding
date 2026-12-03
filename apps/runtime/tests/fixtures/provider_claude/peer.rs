@@ -269,7 +269,25 @@ fn acp_peer() {
                     );
                     continue;
                 }
-                if scenario == "invalid_request" {
+                let empty = scenario == "empty_response"
+                    && match File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(temp.join("claude-empty-response"))
+                    {
+                        Ok(_) => true,
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                        Err(error) => panic!("could not record the fixture response: {error}"),
+                    };
+                if empty {
+                    sdk(
+                        &mut out,
+                        &id,
+                        &format!(
+                            r#"{{"type":"assistant","message":{{"id":"{message}","model":"{model}","stop_reason":"end_turn","content":[]}}}}"#
+                        ),
+                    );
+                } else if scenario == "invalid_request" {
                     sdk(
                         &mut out,
                         &id,

@@ -3508,6 +3508,16 @@ impl Local {
                 Ok(()) => return Ok(AttemptEnd::Finished),
                 Err(AttemptError::Local(error)) => return Err(error),
                 Err(AttemptError::Provider { failure, stream }) => {
+                    if stream && failure.is_missing_terminal() {
+                        if publisher.settlement.is_none()
+                            && publisher.tool_boundary().is_some_and(|calls| {
+                                calls.is_empty() || publisher.continuation
+                            })
+                        {
+                            return Ok(AttemptEnd::Finished);
+                        }
+                        return Err(error("provider.invalid-output", &failure.message));
+                    }
                     observed_output |= publisher.evidence;
                     if work.continuation_used
                         && !observed_output

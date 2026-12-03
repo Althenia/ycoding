@@ -90,11 +90,11 @@ The Dots computer executor does not publish a Session’s YCoding tools as an MC
 
 ## Verification
 
-Run these from the repository root. The app-server checks use synthetic Sessions; the runtime integration test connects the adapter to a local test runtime.
+Run these from the repository root. The app-server checks use synthetic Sessions; the native app-server integration target connects the adapter to a local test runtime.
 
 ```sh
 cargo test --offline --locked -p native-executor --test transport --test process --test lifecycle --test projection --test decisions
-cargo test --offline --locked -p ycoding-runtime --test native_app_server
+cargo test --offline --locked -p native-executor --test native_app_server -- --exact reconnect_attaches_a_thread_and_rehydrates_all_structured_conversation_pages
 cargo test --offline --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
 cargo test --offline --locked -p ycoding-client --lib executor::native::tests::retained_native_patch_projects_to_an_expandable_file_change -- --exact
 ```

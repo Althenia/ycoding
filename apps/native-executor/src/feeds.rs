@@ -16,7 +16,8 @@ pub struct Update {
 }
 struct Watch {
     generation: u64,
-    cursor: Option<u64>,
+    watermark: Option<u64>,
+    live_cursor: Option<u64>,
     roots: BTreeSet<String>,
     parent: Option<String>,
     task: JoinHandle<()>,
@@ -170,7 +171,7 @@ impl Feeds {
                         .as_str()
                         .is_some_and(|thread| thread != id && self.opened.contains(thread))
                 }));
-                frames.extend(self.decisions.observe_settlement(&event)?);
+                frames.extend(self.decisions.observe_replay_settlement(&event)?);
             }
         }
         if !synced {
@@ -207,7 +208,8 @@ impl Feeds {
             id.into(),
             Watch {
                 generation,
-                cursor: after,
+                watermark: after,
+                live_cursor: None,
                 roots,
                 parent: snapshot["session"]["parentID"].as_str().map(str::to_owned),
                 task,
@@ -231,29 +233,40 @@ impl Feeds {
         if kind == "server.connected" {
             return Ok(Vec::new());
         }
-        if !event["durable"].is_null() {
+        let sequence = if event["durable"].is_null() {
+            None
+        } else {
             let seq = event["durable"]["seq"]
                 .as_u64()
                 .ok_or_else(|| Fault::internal("Missing durable event sequence"))?;
             if event["durable"]["aggregateID"] != id {
                 return Err(Fault::internal("Event owner mismatch"));
             }
-            if Some(seq) <= watch.cursor {
-                return Ok(Vec::new());
-            }
-            watch.cursor = Some(seq);
+            Some(seq)
+        };
+        let repeated = sequence.is_some_and(|seq| Some(seq) <= watch.live_cursor);
+        let covered = sequence.is_some_and(|seq| Some(seq) <= watch.watermark);
+        if !repeated && sequence.is_some() {
+            watch.live_cursor = sequence;
         }
         let roots = watch.roots.clone();
         let parent = watch.parent.clone();
-        if matches!(
-            kind,
-            "session.moved" | "session.location.changed" | "session.updated"
-        ) {
+        if !covered
+            && !repeated
+            && matches!(
+                kind,
+                "session.moved" | "session.location.changed" | "session.updated"
+            )
+        {
             native.authorize(&id).await?;
         }
         let mut frames = self.projection.event(&id, &event)?;
+        if repeated {
+            return Ok(Vec::new());
+        }
         frames.extend(self.decisions.observe_settlement(&event)?);
-        if kind == "session.tool.success" {
+        let receipt = kind == "session.dots.decision.settled";
+        if !covered && kind == "session.tool.success" {
             for child in children(native, &id).await? {
                 if !self.watches.contains_key(&child)
                     && native.workspace_session(&child).await?.is_some()
@@ -262,24 +275,26 @@ impl Feeds {
                 }
             }
         }
-        if [
-            "session.task.",
-            "session.permission.",
-            "permission.",
-            "session.guardrail.",
-            "guardrail.",
-            "session.question.",
-            "question.",
-            "session.form.",
-            "form.",
-            "session.review.",
-        ]
-        .iter()
-        .any(|p| kind.starts_with(p))
+        if receipt
+            || (!covered
+                && [
+                    "session.task.",
+                    "session.permission.",
+                    "permission.",
+                    "session.guardrail.",
+                    "guardrail.",
+                    "session.question.",
+                    "question.",
+                    "session.form.",
+                    "form.",
+                    "session.review.",
+                ]
+                .iter()
+                .any(|p| kind.starts_with(p)))
         {
             let mut owners = roots;
             owners.insert(id.clone());
-            if kind.starts_with("session.task.")
+            if (receipt || kind.starts_with("session.task."))
                 && let Some(parent) = parent
                 && self.watches.contains_key(&parent)
             {
@@ -288,7 +303,8 @@ impl Feeds {
             for owner in owners {
                 frames.extend(self.refresh_decisions(native, &owner).await?);
             }
-        } else if self.decisions.has_live_input(&id)
+        } else if !covered
+            && self.decisions.has_live_input(&id)
             && matches!(
                 kind,
                 "session.execution.started"
@@ -315,6 +331,40 @@ impl Feeds {
         Ok(frames)
     }
 
+    pub(super) async fn before_publish(
+        &mut self,
+        native: &Native,
+        mut frames: Vec<Value>,
+    ) -> Result<Vec<Value>, Fault> {
+        if !frames.iter().any(|frame| request_key(frame).is_some()) {
+            return Ok(frames);
+        }
+        for _ in 0..self.receive.len() {
+            let Ok(update) = self.receive.try_recv() else {
+                break;
+            };
+            frames.extend(self.update(native, update).await?);
+        }
+        let mut requests = BTreeMap::new();
+        let mut suppressed = BTreeSet::new();
+        for (index, frame) in frames.iter().enumerate() {
+            if let Some(key) = request_key(frame) {
+                requests.insert(key, index);
+            } else if frame["method"] == "serverRequest/resolved"
+                && let Some(thread) = frame["params"]["threadId"].as_str()
+                && let Some(id) = frame["params"]["requestId"].as_str()
+                && let Some(request) = requests.remove(&(thread, id))
+            {
+                suppressed.extend([request, index]);
+            }
+        }
+        Ok(frames
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, frame)| (!suppressed.contains(&index)).then_some(frame))
+            .collect())
+    }
+
     async fn refresh_decisions(
         &mut self,
         native: &Native,
@@ -324,6 +374,11 @@ impl Feeds {
             .refresh(native, &self.projection, thread, thread)
             .await
     }
+}
+
+fn request_key(frame: &Value) -> Option<(&str, &str)> {
+    frame["method"].as_str()?;
+    Some((frame["params"]["threadId"].as_str()?, frame["id"].as_str()?))
 }
 
 async fn children(native: &Native, id: &str) -> Result<Vec<String>, Fault> {
@@ -402,10 +457,10 @@ mod tests {
                 "session.get" => {
                     json!({"id":SESSION,"projectID":"proj_attach","time":{},"location":{"directory":"/fixture"}})
                 }
-                "session.permission.list" => {
-                    json!([{"id":"per_attach","sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}])
+                "session.guardrail.request.list" => {
+                    json!([{"id":"gr_attach","sessionID":SESSION,"rootSessionID":SESSION,"action":"shell","resources":["fixture"],"reason":"Test operation","hardReview":true}])
                 }
-                "session.guardrail.request.list"
+                "session.permission.list"
                 | "session.question.list"
                 | "session.form.list"
                 | "session.review.list" => json!([]),
@@ -414,15 +469,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn live_settlement_covered_by_attach_snapshot_closes_the_exact_request_once() {
+    async fn ready_attach() -> (Feeds, Native, Vec<Value>) {
         let mut feeds = Feeds::default();
         feeds.projection.prime(SESSION, &json!({"session":{"id":SESSION},"sourceEpoch":"fixture","watermark":{"aggregateID":SESSION,"type":"log.synced","seq":7},"messages":[]})).unwrap();
         feeds.watches.insert(
             SESSION.into(),
             Watch {
                 generation: 1,
-                cursor: Some(7),
+                watermark: Some(7),
+                live_cursor: None,
                 roots: BTreeSet::from([SESSION.into()]),
                 parent: None,
                 task: tokio::spawn(std::future::pending()),
@@ -433,41 +488,72 @@ mod tests {
             .refresh(&PendingInventory, &feeds.projection, SESSION, SESSION)
             .await
             .unwrap();
-        let id = &requests[0]["id"];
-        let native = Native::new("unused-registration".into(), "/fixture".into());
-        let update = |generation, epoch| Update {
+        (
+            feeds,
+            Native::new("unused-registration".into(), "/fixture".into()),
+            requests,
+        )
+    }
+
+    fn terminal_update(generation: u64, epoch: &str) -> Update {
+        Update {
             thread: SESSION.into(),
             generation,
             event: Ok(
-                json!({"id":"evt_attach","type":"session.dots.decision.settled","created":7,"sourceEpoch":epoch,"durable":{"aggregateID":SESSION,"seq":7},"data":{"sessionID":SESSION,"target":{"kind":"permission","requestID":"per_attach"}}}),
+                json!({"id":"evt_attach","type":"session.guardrail.decided","created":7,"sourceEpoch":epoch,"durable":{"aggregateID":SESSION,"seq":7},"data":{"sessionID":SESSION,"reviewSessionID":SESSION,"requestID":"gr_attach","reply":"reject"}}),
             ),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn live_settlement_covered_by_attach_snapshot_closes_the_exact_request_once() {
+        let (mut feeds, native, requests) = ready_attach().await;
+        let id = &requests[0]["id"];
         assert!(
             feeds
-                .update(&native, update(0, "fixture"))
+                .update(&native, terminal_update(0, "fixture"))
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            feeds.update(&native, update(1, "fixture")).await.unwrap(),
+            feeds
+                .update(&native, terminal_update(1, "fixture"))
+                .await
+                .unwrap(),
             vec![
                 json!({"method":"serverRequest/resolved","params":{"threadId":SESSION,"requestId":id}})
             ]
         );
         assert!(
             feeds
-                .update(&native, update(1, "fixture"))
+                .update(&native, terminal_update(1, "fixture"))
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
             feeds
-                .update(&native, update(1, "wrong-epoch"))
+                .update(&native, terminal_update(1, "wrong-epoch"))
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn queued_terminal_settlement_hides_only_the_unpublished_matching_request() {
+        let (mut feeds, native, mut notices) = ready_attach().await;
+        let other = json!({"id":notices[0]["id"],"method":"mcpServer/elicitation/request","params":{"threadId":"ses_other"}});
+        let published = json!({"method":"serverRequest/resolved","params":{"threadId":SESSION,"requestId":"previously-published"}});
+        notices.insert(0, published.clone());
+        notices.push(other.clone());
+        assert!(feeds.send.try_send(terminal_update(0, "fixture")).is_ok());
+        assert!(feeds.send.try_send(terminal_update(1, "fixture")).is_ok());
+        assert_eq!(
+            feeds.before_publish(&native, notices).await.unwrap(),
+            vec![published, other]
+        );
+        assert!(feeds.receive.is_empty());
     }
 
     #[tokio::test]
@@ -478,7 +564,8 @@ mod tests {
             "child".into(),
             Watch {
                 generation: 1,
-                cursor: None,
+                watermark: None,
+                live_cursor: None,
                 roots: BTreeSet::from(["parent".into()]),
                 parent: Some("parent".into()),
                 task: tokio::spawn(std::future::pending()),

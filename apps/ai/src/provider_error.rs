@@ -48,6 +48,7 @@ pub struct Error {
     pub context_overflow: bool,
     pub authentication_kind: Option<AuthenticationKind>,
     pub transport_kind: Option<&'static str>,
+    pub(crate) missing_terminal: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthenticationKind {
@@ -69,6 +70,7 @@ impl Error {
             context_overflow: false,
             authentication_kind: None,
             transport_kind: None,
+            missing_terminal: false,
         }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -84,10 +86,16 @@ impl Error {
         }
     }
     pub fn missing_terminal() -> Self {
-        Self::transport(
-            "Provider stream ended without a terminal finish event",
-            "read",
-        )
+        Self {
+            missing_terminal: true,
+            ..Self::transport(
+                "Provider stream ended without a terminal finish event",
+                "read",
+            )
+        }
+    }
+    pub fn is_missing_terminal(&self) -> bool {
+        self.missing_terminal
     }
     pub fn interrupted() -> Self {
         Self::new(Reason::Interrupted, "Provider attempt interrupted")
@@ -479,6 +487,7 @@ pub fn classify(input: Failure) -> Error {
             None
         },
         transport_kind: None,
+        missing_terminal: false,
     }
 }
 pub fn retry_after_ms(headers: &BTreeMap<String, String>, now_ms: i64) -> Option<f64> {

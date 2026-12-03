@@ -3,7 +3,7 @@ mod native;
 mod settlement;
 
 use crate::{Fault, Runtime, projection::Projection};
-use native::{Candidate, Kind, Owner};
+use native::{Candidate, Inventory, Kind, Owner};
 use serde_json::{Value, json};
 use settlement::Settlements;
 use std::{
@@ -37,22 +37,38 @@ enum RequestState {
     Dispatched,
     ClosedAfterDispatch,
     Resolved,
+    Settled,
 }
 
 impl Decisions {
     pub fn observe_settlement(&mut self, event: &Value) -> Result<Vec<Value>, Fault> {
+        self.settlements
+            .record(settlement::targets(event).map(|target| {
+                let scope = self
+                    .threads
+                    .values()
+                    .flat_map(|thread| thread.requests.values())
+                    .find(|request| request.candidate.target() == target)
+                    .and_then(|request| request.candidate.inventory_scope());
+                (target, scope)
+            }))?;
+        self.observe_replay_settlement(event)
+    }
+
+    pub fn observe_replay_settlement(&mut self, event: &Value) -> Result<Vec<Value>, Fault> {
         let mut frames = Vec::new();
-        for target in self.settlements.record(event)? {
+        for target in settlement::targets(event) {
             for (thread_id, thread) in &mut self.threads {
-                thread.requests.retain(|id, request| {
-                    if request.candidate.target() != target {
-                        return true;
-                    }
+                for (id, request) in thread
+                    .requests
+                    .iter_mut()
+                    .filter(|(_, request)| request.candidate.target() == target)
+                {
                     if request.visible() {
                         frames.push(resolved(thread_id, id));
                     }
-                    false
-                });
+                    request.state = RequestState::Settled;
+                }
             }
         }
         Ok(frames)
@@ -72,8 +88,9 @@ impl Decisions {
         if previous.is_some_and(|owner| owner.id != session_id) {
             return Err(Fault::invalid("Thread is already bound to another Session"));
         }
-        let (owner, candidates) =
+        let (owner, inventory) =
             native::pending(runtime, projection, thread_id, session_id, previous).await?;
+        self.settlements.confirm_absences(session_id, &inventory);
         self.threads
             .entry(thread_id.into())
             .or_insert_with(|| Thread {
@@ -81,7 +98,7 @@ impl Decisions {
                 requests: BTreeMap::new(),
                 live_input: false,
             })
-            .reconcile(thread_id, candidates, &self.settlements)
+            .reconcile(thread_id, inventory, &self.settlements)
     }
 
     pub async fn reply(
@@ -119,7 +136,9 @@ impl Decisions {
             Some(&thread.owner),
         )
         .await?;
-        if !current.contains(&request.candidate) {
+        self.settlements
+            .confirm_absences(&thread.owner.id, &current);
+        if !current.candidates.contains(&request.candidate) {
             return thread.reconcile(thread_id, current, &self.settlements);
         }
         request.state = RequestState::Dispatched;
@@ -226,7 +245,7 @@ impl Request {
     fn blocks_reissue(&self) -> bool {
         matches!(
             self.state,
-            RequestState::Dispatched | RequestState::ClosedAfterDispatch
+            RequestState::Dispatched | RequestState::ClosedAfterDispatch | RequestState::Settled
         )
     }
 }
@@ -235,27 +254,33 @@ impl Thread {
     fn reconcile(
         &mut self,
         thread: &str,
-        mut candidates: Vec<Candidate>,
+        inventory: Inventory,
         settlements: &Settlements,
     ) -> Result<Vec<Value>, Fault> {
-        candidates.retain(|candidate| !settlements.contains(candidate.target()));
-        self.live_input = candidates
-            .iter()
-            .any(|candidate| matches!(candidate.kind, Kind::Question | Kind::Child));
+        let available = || {
+            inventory
+                .candidates
+                .iter()
+                .filter(|candidate| !settlements.contains(candidate.target()))
+        };
+        self.live_input =
+            available().any(|candidate| matches!(candidate.kind, Kind::Question | Kind::Child));
         let mut frames = Vec::new();
         self.requests.retain(|id, request| {
-            let keep = candidates.contains(&request.candidate)
+            if request.state == RequestState::Settled {
+                return !inventory.complete() || inventory.contains(request.candidate.target());
+            }
+            let keep = available().any(|candidate| *candidate == request.candidate)
                 || (request.blocks_reissue()
-                    && candidates
-                        .iter()
-                        .any(|candidate| candidate.same_target(&request.candidate)));
+                    && available().any(|candidate| candidate.same_target(&request.candidate)));
             if !keep && request.visible() {
                 frames.push(resolved(thread, id));
             }
             keep
         });
-        for candidate in candidates {
-            if candidate.delivery.is_none()
+        for candidate in inventory.candidates {
+            if settlements.contains(candidate.target())
+                || candidate.delivery.is_none()
                 || self.requests.values().any(|request| {
                     request.candidate == candidate
                         || (request.blocks_reissue() && request.candidate.same_target(&candidate))

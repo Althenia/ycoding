@@ -1,6 +1,6 @@
 use ycoding_ai::{
-    Error,
     framing::{AwsEventStream, Sse},
+    provider_error::Reason,
 };
 use ycoding_schema::parse_json;
 
@@ -44,7 +44,10 @@ fn sse_truncated_final_frame_is_retryable() {
             ["{\"text\":\"first\"}"]
         );
         assert!(parser.push(fragment).is_empty());
-        assert_eq!(parser.finish(), Err(Error::missing_terminal()));
+        let failure = parser.finish().unwrap_err();
+        assert_eq!(failure.reason, Reason::Transport);
+        assert_eq!(failure.transport_kind, Some("read"));
+        assert!(!failure.is_missing_terminal());
     }
 }
 
@@ -119,6 +122,9 @@ fn aws_truncated_final_frame_is_retryable() {
         let mut parser = AwsEventStream::default();
         assert_eq!(parser.push(&bytes).unwrap().len(), 1);
         assert!(parser.push(&bytes[..cut]).unwrap().is_empty());
-        assert_eq!(parser.finish(), Err(Error::missing_terminal()));
+        let failure = parser.finish().unwrap_err();
+        assert_eq!(failure.reason, Reason::Transport);
+        assert_eq!(failure.transport_kind, Some("read"));
+        assert!(!failure.is_missing_terminal());
     }
 }

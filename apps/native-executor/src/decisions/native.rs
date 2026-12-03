@@ -32,6 +32,13 @@ pub(super) struct Candidate {
     pub delivery: Option<Delivery>,
 }
 
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub candidates: Vec<Candidate>,
+    children: Option<BTreeSet<String>>,
+    hidden: Vec<(String, Kind, String)>,
+}
+
 #[derive(PartialEq)]
 pub(super) enum Delivery {
     Elicitation { turn: Option<String> },
@@ -64,6 +71,14 @@ impl Candidate {
             owner: &self.owner.id,
             kind: self.kind,
             id: &self.id,
+        }
+    }
+
+    pub fn inventory_scope(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Child | Kind::StoppedRecovery => self.owner.parent.as_str(),
+            Kind::Review => text(&self.row, "rootSessionID"),
+            _ => None,
         }
     }
 
@@ -151,23 +166,52 @@ impl Candidate {
     }
 }
 
+impl Inventory {
+    pub fn complete(&self) -> bool {
+        self.children.is_some()
+    }
+
+    pub fn confirms_absence(&self, session: &str, target: Target<'_>, scope: Option<&str>) -> bool {
+        let Some(children) = &self.children else {
+            return false;
+        };
+        let covered = match target.kind {
+            Kind::Child | Kind::StoppedRecovery => {
+                scope == Some(session) || children.contains(target.owner)
+            }
+            Kind::Review => target.owner == session || scope == Some(session),
+            _ => target.owner == session,
+        };
+        covered && !self.contains(target)
+    }
+
+    pub fn contains(&self, target: Target<'_>) -> bool {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.target() == target)
+            || self.hidden.iter().any(|(owner, kind, id)| {
+                owner == target.owner && *kind == target.kind && id == target.id
+            })
+    }
+}
+
 pub(super) async fn pending(
     runtime: &impl Runtime,
     projection: &Projection,
     thread: &str,
     session: &str,
     previous: Option<&Owner>,
-) -> Result<(Owner, Vec<Candidate>), Fault> {
+) -> Result<(Owner, Inventory), Fault> {
     let (owner, active) = match session_owner(runtime, session).await {
         Ok(found) => found,
         Err(error) if error.code == -32602 => match previous {
-            Some(owner) => return Ok((owner.clone(), Vec::new())),
+            Some(owner) => return Ok((owner.clone(), Inventory::default())),
             None => return Err(error),
         },
         Err(error) => return Err(error),
     };
     if !active || previous.is_some_and(|previous| previous != &owner) {
-        return Ok((owner, Vec::new()));
+        return Ok((owner, Inventory::default()));
     }
     let params = || json!({"params":{"sessionID":session}});
     let scope = || Scope::Session(session.into());
@@ -181,7 +225,14 @@ pub(super) async fn pending(
     )?;
     let invalid = || Fault::internal("Native decisions are not representable");
     let mut candidates = Vec::new();
+    let mut hidden = Vec::new();
     let mut other_owners = BTreeMap::new();
+    let child_owners = children
+        .iter()
+        .filter(|row| text(row, "parentID") == Some(session))
+        .filter_map(|row| text(row, "sessionID"))
+        .map(str::to_owned)
+        .collect();
     for (kind, rows) in [
         (Kind::Permission, permission),
         (Kind::Guardrail, guardrail),
@@ -213,6 +264,21 @@ pub(super) async fn pending(
             } else {
                 kind
             };
+            let decision = match kind {
+                Kind::Child => &row["question"],
+                Kind::StoppedRecovery => &row["stoppedRecovery"],
+                _ => &row,
+            };
+            let id = text(
+                decision,
+                if matches!(kind, Kind::Review | Kind::StoppedRecovery) {
+                    "itemID"
+                } else {
+                    "id"
+                },
+            )
+            .ok_or_else(invalid)?
+            .to_owned();
             let target_owner = if target == session {
                 owner.clone()
             } else {
@@ -225,6 +291,7 @@ pub(super) async fn pending(
                     other_owners.insert(target.to_owned(), resolved);
                 }
                 let Some(Some((other, active))) = other_owners.get(target) else {
+                    hidden.push((target.to_owned(), kind, id));
                     continue;
                 };
                 if !active
@@ -233,6 +300,7 @@ pub(super) async fn pending(
                     || (matches!(kind, Kind::Child | Kind::StoppedRecovery)
                         && other.parent != session)
                 {
+                    hidden.push((target.to_owned(), kind, id));
                     continue;
                 }
                 other.clone()
@@ -242,16 +310,6 @@ pub(super) async fn pending(
             } else if kind == Kind::StoppedRecovery {
                 row = row["stoppedRecovery"].take();
             }
-            let id = text(
-                &row,
-                if matches!(kind, Kind::Review | Kind::StoppedRecovery) {
-                    "itemID"
-                } else {
-                    "id"
-                },
-            )
-            .ok_or_else(invalid)?
-            .to_owned();
             let mut candidate = Candidate {
                 kind,
                 id,
@@ -270,7 +328,14 @@ pub(super) async fn pending(
             candidates.push(candidate);
         }
     }
-    Ok((owner, candidates))
+    Ok((
+        owner,
+        Inventory {
+            candidates,
+            children: Some(child_owners),
+            hidden,
+        },
+    ))
 }
 
 async fn session_owner(runtime: &impl Runtime, session: &str) -> Result<(Owner, bool), Fault> {

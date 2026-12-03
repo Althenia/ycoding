@@ -21,6 +21,58 @@ const CLAUDE: &str =
     r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"ACP fixture","variant":"low"}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_acp_recovers_an_answerless_output_limit() {
+    let directory = launcher::Directory::new();
+    let (mut runtime, _, client, location_scope, _) = start(&directory, None, false).await;
+    let location = quoted(directory.0.join("project").to_str().unwrap());
+    let created = call(
+        &client,
+        "session.create",
+        location_scope,
+        &format!(
+            r#"{{"payload":{{"title":"Output limit","location":{{"directory":{location}}}}}}}"#
+        ),
+    )
+    .await;
+    let session = launcher::string(field(&created, "data"), "id");
+    switch_fixture_model(&client, &session, MODEL, "Antigravity").await;
+    let mut events = subscribe(&client, &session).await;
+    prompt(
+        &client,
+        &session,
+        "msg_acp_limit",
+        "recover fixture output limit",
+    )
+    .await;
+    next(&mut events, "session.execution.succeeded", None, true).await;
+    let history = log(&client, &session, None).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| kind(event) == Some("session.step.started"))
+            .count(),
+        2
+    );
+    assert!(
+        history
+            .iter()
+            .any(|event| kind(event) == Some("session.text.ended")
+                && optional(field(event, "data"), "text").and_then(string)
+                    == Some("recovered fixture answer"))
+    );
+    let requests = std::fs::read_to_string(directory.0.join("tmp/antigravity-prompts")).unwrap();
+    assert_eq!(requests.lines().count(), 2);
+    assert!(
+        requests
+            .lines()
+            .all(|line| line.contains("recover fixture output limit"))
+    );
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_acp_turn_gates_tools_and_replays_after_client_reattach() {
     let phase = Cell::new("starting the fixture");
     let directory = launcher::Directory::new();

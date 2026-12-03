@@ -235,9 +235,7 @@ impl Stream {
         let Some(message) = self.message.take() else {
             return Ok(());
         };
-        if message.blocks.is_empty()
-            || (message.streamed && message.blocks.values().any(|block| !block.closed))
-        {
+        if message.streamed && message.blocks.values().any(|block| !block.closed) {
             return Err(invalid());
         }
         for (_, mut block) in message.blocks {
