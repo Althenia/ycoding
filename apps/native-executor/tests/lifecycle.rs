@@ -454,6 +454,7 @@ async fn lists_only_managed_children_and_descendants_in_created_order() {
                     "ses_child",
                     json!([{"parentID":"ses_child","sessionID":NESTED,"agent":"build"}]),
                 ),
+                child_sessions("ses_unmanaged", json!([])),
                 child_sessions(NESTED, json!([])),
             ]);
         }
@@ -497,6 +498,85 @@ async fn lists_only_managed_children_and_descendants_in_created_order() {
             assert_eq!(next["nextCursor"], Value::Null);
         }
     }
+}
+
+#[tokio::test]
+async fn ancestor_inventory_finds_managed_descendants_through_ordinary_sessions() {
+    const ORDINARY: &str = "ses_ordinary";
+    const LEAF: &str = "ses_leaf";
+    let root = info();
+    let mut ordinary = root.clone();
+    ordinary["id"] = json!(ORDINARY);
+    ordinary["parentID"] = json!(ID);
+    let mut foreign = ordinary.clone();
+    foreign["id"] = json!("ses_foreign");
+    foreign["location"]["directory"] = json!("/outside");
+    let mut leaf = ordinary.clone();
+    leaf["id"] = json!(LEAF);
+    leaf["parentID"] = json!(ORDINARY);
+    let tasks = || {
+        child_tasks(
+            ORDINARY,
+            json!([{"parentID":ORDINARY,"sessionID":LEAF,"agent":"explore"}]),
+        )
+    };
+    let active = || ("session.active", Scope::Machine, json!({}), Ok(json!({})));
+    let list = Script::new(vec![
+        session("session.get", root.clone()),
+        child_sessions(ID, json!([ordinary, foreign])),
+        child_tasks(ID, json!([])),
+        child_sessions(ORDINARY, json!([leaf])),
+        tasks(),
+        child_sessions(LEAF, json!([])),
+        active(),
+    ]);
+    let result = handle(
+        &list,
+        Path::new(CWD),
+        "thread/list",
+        &json!({"ancestorThreadId":ID}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["data"].as_array().unwrap().len(), 1);
+    assert!(list.0.lock().unwrap().is_empty());
+
+    let direct = Script::new(vec![
+        read_session(LEAF, "session.get", leaf),
+        read_session(ORDINARY, "session.get", ordinary),
+        session("session.get", root),
+        active(),
+        tasks(),
+    ])
+    .run("thread/read", json!({"threadId":LEAF}))
+    .await
+    .unwrap();
+    assert_eq!(direct["thread"], result["data"][0]);
+    assert_eq!(direct["thread"]["parentThreadId"], ORDINARY);
+    assert_eq!(
+        direct["thread"]["source"]["subAgent"]["thread_spawn"]["agent_path"],
+        "/root/ses_ordinary/ses_leaf"
+    );
+}
+
+#[tokio::test]
+async fn ordinary_child_thread_is_not_classified_as_a_subagent() {
+    let root = info();
+    let mut child = root.clone();
+    child["id"] = json!("ses_ordinary");
+    child["parentID"] = json!(ID);
+    let result = Script::new(vec![
+        read_session("ses_ordinary", "session.get", child),
+        session("session.get", root),
+        ("session.active", Scope::Machine, json!({}), Ok(json!({}))),
+        child_tasks(ID, json!([])),
+    ])
+    .run("thread/read", json!({"threadId":"ses_ordinary"}))
+    .await
+    .unwrap();
+    assert_eq!(result["thread"]["source"], "appServer");
+    assert_eq!(result["thread"]["threadSource"], Value::Null);
+    assert_eq!(result["thread"]["parentThreadId"], Value::Null);
 }
 
 #[tokio::test]

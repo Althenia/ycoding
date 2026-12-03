@@ -46,6 +46,7 @@ impl Ancestry {
         let nickname = native_string(info, "title")?;
         let path = self.path();
         thread["sessionId"] = json!(self.root);
+        thread["parentThreadId"] = json!(native_string(info, "parentID")?);
         thread["threadSource"] = json!("subagent");
         thread["agentNickname"] = json!(nickname);
         thread["agentRole"] = json!(role);
@@ -61,17 +62,12 @@ impl Ancestry {
     }
 }
 
-pub(crate) async fn authorized_subagent_path<R: Runtime>(
+pub(crate) async fn authorized_activity_path<R: Runtime>(
     runtime: &R,
     directory: &str,
-    id: &str,
-) -> Result<Option<String>, Fault> {
-    let info = session_read(runtime, "session.get", id).await?;
-    if info["id"] != id {
-        return Err(Fault::internal("Runtime returned the wrong Session"));
-    }
-    let ancestry = ancestry(runtime, directory, &info).await?;
-    Ok(ancestry.role(runtime).await?.map(|_| ancestry.path()))
+    info: &Value,
+) -> Result<String, Fault> {
+    Ok(ancestry(runtime, directory, info).await?.path())
 }
 
 pub(super) async fn ancestry<R: Runtime>(

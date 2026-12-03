@@ -2,7 +2,7 @@ mod catalog;
 mod inventory;
 mod lineage;
 
-pub(crate) use lineage::authorized_subagent_path;
+pub(crate) use lineage::authorized_activity_path;
 
 use crate::{Fault, Runtime, projection};
 use serde_json::{Value, json};
@@ -420,7 +420,7 @@ fn thread(
     }
     Ok(json!({
         "id":id,"sessionId":id,"cwd":directory,"name":native_string(info,"title")?,
-        "parentThreadId":info["parentID"],
+        "parentThreadId":null,
         "projectId":native_string(info,"projectID")?,"forkedFromId":info["fork"]["sessionID"],
         "model":native_string(model,"id")?,"modelProvider":native_string(model,"providerID")?,
         "reasoningEffort":model["variant"],"createdAt":seconds(&time["created"])?,

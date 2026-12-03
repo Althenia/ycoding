@@ -122,6 +122,47 @@ fn resolved(id: &Value) -> Value {
     json!({"method":"serverRequest/resolved","params":{"threadId": THREAD, "requestId":id}})
 }
 
+async fn observe_native_event(decisions: &mut Decisions, native: &Native, _: &Value) -> Vec<Value> {
+    decisions
+        .refresh(native, &Projection::default(), THREAD, SESSION)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn exact_terminal_event_resolves_each_stream_once_despite_a_stale_inventory() {
+    let native = Native::default();
+    let request = "per_fixture";
+    native.read(PERMISSION, json!([{"id":request,"sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]));
+    let projection = Projection::default();
+    let mut first = Decisions::default();
+    let mut second = Decisions::default();
+    let first_id = &first.refresh(&native, &projection, THREAD, SESSION).await.unwrap()[0]["id"];
+    let second_id = &second.refresh(&native, &projection, THREAD, SESSION).await.unwrap()[0]["id"];
+    let event = |kind: &str, session: &str, id: &str| {
+        json!({"type":kind,"data":{"sessionID":session,"requestID":id,"reply":"once"}})
+    };
+    for unrelated in [
+        event("guardrail.replied", SESSION, request),
+        event("permission.replied", "ses_other", request),
+        event("permission.replied", SESSION, "per_other"),
+        json!({"type":"permission.asked","data":{"sessionID":SESSION,"id":request,"action":"edit","resources":["/fixture/a"]}}),
+    ] {
+        assert!(observe_native_event(&mut first, &native, &unrelated).await.is_empty());
+    }
+    let terminal = event("permission.replied", SESSION, request);
+    for (stream, id) in [(&mut first, first_id), (&mut second, second_id)] {
+        assert_eq!(observe_native_event(stream, &native, &terminal).await, vec![resolved(id)]);
+        assert!(observe_native_event(stream, &native, &terminal).await.is_empty());
+        assert!(stream.refresh(&native, &projection, THREAD, SESSION).await.unwrap().is_empty());
+        assert!(stream.reply(&native, &projection, id, &response(id, json!({"choice":"once"}))).await.is_err());
+    }
+    let mut unseen = Decisions::default();
+    assert!(observe_native_event(&mut unseen, &native, &terminal).await.is_empty());
+    assert!(unseen.refresh(&native, &projection, THREAD, SESSION).await.unwrap().is_empty());
+    native.checked();
+}
+
 fn event(projection: &mut Projection, seq: u64, name: &str, mut data: Value) -> Vec<Value> {
     data["sessionID"] = json!(THREAD);
     projection.event(THREAD, &json!({"id":format!("evt_{seq}"),"type":name,"created":seq,"sourceEpoch":"fixture","durable":{"aggregateID":THREAD,"seq":seq},"data":data})).unwrap()

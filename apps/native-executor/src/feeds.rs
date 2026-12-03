@@ -120,7 +120,8 @@ impl Feeds {
         let directory = info["location"]["directory"]
             .as_str()
             .ok_or_else(|| Fault::internal("Native thread has no workspace directory"))?;
-        let agent_path = crate::lifecycle::authorized_subagent_path(native, directory, id).await?;
+        let agent_path =
+            crate::lifecycle::authorized_activity_path(native, directory, &info).await?;
         let mut live = native.stream(id, false).await?;
         let snapshot = crate::lifecycle::snapshot(native, id).await?;
         let watermark = &snapshot["watermark"];
@@ -141,9 +142,7 @@ impl Feeds {
             ),
         };
         let mut log = native.stream(id, true).await?;
-        if let Some(path) = agent_path {
-            self.projection.set_agent_path(id, path);
-        }
+        self.projection.set_agent_path(id, agent_path);
         let mut frames = Vec::new();
         let mut synced = false;
         while let Some(row) = log.next().await.map_err(native::fault)? {

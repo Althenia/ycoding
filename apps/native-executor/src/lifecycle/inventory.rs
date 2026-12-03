@@ -326,36 +326,45 @@ async fn descendants<R: Runtime>(
     let mut pending = VecDeque::from([(id.to_owned(), ancestry.children)]);
     let mut entries = Vec::new();
     while let Some((parent, path)) = pending.pop_front() {
-        let mut sessions = child_sessions(runtime, directory, &parent).await?;
+        let sessions = child_sessions(runtime, directory, &parent).await?;
         if sessions.is_empty() {
             continue;
         }
         let mut pages = TaskPages::default();
+        let mut roles = BTreeMap::new();
         while let Some(tasks) = pages.next(runtime, &parent).await? {
             for task in tasks {
                 let id = native_string(&task, "sessionID")?;
-                let Some(info) = sessions.remove(id) else {
-                    continue;
-                };
-                if !seen.insert(id.to_owned()) {
-                    return Err(Fault::internal("Session ancestry contains a cycle"));
+                if sessions.contains_key(id) {
+                    roles.insert(id.to_owned(), native_string(&task, "agent")?.to_owned());
                 }
-                let mut children = path.clone();
-                children.push(id.to_owned());
-                if recursive {
-                    pending.push_back((id.to_owned(), children.clone()));
-                }
+            }
+            if roles.len() == sessions.len() {
+                break;
+            }
+        }
+        for (id, info) in sessions {
+            let role = roles.remove(&id);
+            if !recursive && role.is_none() {
+                continue;
+            }
+            if !seen.insert(id.clone()) {
+                return Err(Fault::internal("Session ancestry contains a cycle"));
+            }
+            let mut children = path.clone();
+            children.push(id.clone());
+            if recursive {
+                pending.push_back((id, children.clone()));
+            }
+            if let Some(role) = role {
                 entries.push(Descendant {
                     info,
                     ancestry: Ancestry {
                         root: root.clone(),
                         children,
                     },
-                    role: native_string(&task, "agent")?.to_owned(),
+                    role,
                 });
-            }
-            if sessions.is_empty() {
-                break;
             }
         }
     }

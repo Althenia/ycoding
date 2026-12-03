@@ -22,6 +22,9 @@ sources:
   - id: hosted-harness
     resource: https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted
     title: OpenAI Agents API self-hosted environments
+  - id: cca
+    resource: repo:///specs/dots-cca-executor.md
+    title: Dots computer executor and RPC scoping
 ---
 
 # Native executor bridge
@@ -83,6 +86,8 @@ Codex `turn/steer` and `turn/interrupt` require an exact active turn ID; native 
 
 To grant a ChatGPT Dot access to this computer, use **Allow access** in YCoding Desktop or `/dots`. This attaches YCoding’s Dots computer executor, not the local thread-and-turn app-server. The bridge itself does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
 
+The Dots computer executor does not publish a Session’s YCoding tools as an MCP server. Its environment configuration read carries a working directory and selected configuration keys, not a thread identity. The HTTP call also lacks thread attribution. A working directory or executor connection can serve more than one thread, so neither identifies the Session whose tool catalog or authority applies.[^cca]
+
 ## Verification
 
 Run these from the repository root. The app-server checks use synthetic Sessions; the runtime integration test connects the adapter to a local test runtime.
@@ -106,6 +111,7 @@ Pass `--audit SESSION_ID ...` instead of a directory to read only the given sess
 
 [^dot]: [OpenAI Dot setup](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
 [^hosted-harness]: [OpenAI Agents API self-hosted environments](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted)
+[^cca]: [CCA executor contract](../specs/dots-cca-executor.md), [`wire_env.rs`](../apps/runtime/src/dots/carrier/executor_rpc/wire_env.rs), and [`wire_http.rs`](../apps/runtime/src/dots/carrier/executor_rpc/wire_http.rs)
 [^bridge]: [`executor.rs`](../apps/client/src/executor.rs)
 [^native]: [`executor/native.rs`](../apps/client/src/executor/native.rs)
 [^codex]: [Official Codex app-server protocol](https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol) and [`executor/codex.rs`](../apps/client/src/executor/codex.rs)
