@@ -2656,6 +2656,12 @@ impl App {
         {
             return Action::None;
         }
+        let dock = matches!(
+            key,
+            Key::MouseDown { .. } | Key::MouseDrag { .. } | Key::Click { .. }
+        )
+        .then(|| view::decision_dock(self, dimensions))
+        .flatten();
         match key {
             Key::Focus(focused) => {
                 self.terminal_focused = focused;
@@ -2669,6 +2675,18 @@ impl App {
                 return Action::None;
             }
             Key::MouseDown { row, col } => {
+                if let Some(dock) = dock {
+                    self.text_selection = (dock.selection_end(row, col) == (row, col)).then(|| {
+                        crate::text_selection::Selection::within(
+                            view::frame(self, dimensions),
+                            row,
+                            col,
+                            true,
+                            0..dock.width,
+                        )
+                    });
+                    return Action::None;
+                }
                 let dialog = !matches!(self.modal, Modal::None)
                     || crate::actions::engaged(self)
                     || crate::drafting::engaged(self)
@@ -2697,6 +2715,7 @@ impl App {
                 return Action::None;
             }
             Key::MouseDrag { row, col } => {
+                let (row, col) = dock.map_or((row, col), |dock| dock.selection_end(row, col));
                 let last = 3 + view::chat_rows(self, dimensions).saturating_sub(1);
                 if let Some(selection) = &mut self.text_selection {
                     selection.update(
@@ -2712,6 +2731,7 @@ impl App {
             }
             Key::Click { row, col } => {
                 if let Some(mut selection) = self.text_selection.take() {
+                    let (row, col) = dock.map_or((row, col), |dock| dock.selection_end(row, col));
                     let last = 3 + view::chat_rows(self, dimensions).saturating_sub(1);
                     selection.update(
                         if selection.dialog {
@@ -2818,10 +2838,11 @@ impl App {
                 }
             }
             (Some((x, y, width, height)), Key::Click { row, col }) => {
-                if !(x..x + width).contains(&col)
-                    || !(y..y + height).contains(&row)
-                    || view::legacy_dialog_close_hit(self, dimensions, row, col)
-                {
+                let outside = !(x..x + width).contains(&col) || !(y..y + height).contains(&row);
+                if outside && dock.is_some() {
+                    return Action::None;
+                }
+                if outside || view::legacy_dialog_close_hit(self, dimensions, row, col) {
                     Key::Escape
                 } else if let Some(index) = view::legacy_dialog_index(self, dimensions, row, col) {
                     match &mut self.modal {

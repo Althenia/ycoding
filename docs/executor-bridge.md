@@ -22,6 +22,9 @@ sources:
   - id: hosted-harness
     resource: https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted
     title: OpenAI Agents API self-hosted environments
+  - id: cca
+    resource: repo:///specs/dots-cca-executor.md
+    title: Dots computer executor and RPC scoping
 ---
 
 # Native executor bridge
@@ -65,9 +68,11 @@ cargo run --offline --locked -p native-executor -- \
 
 On Unix, use `--listen "unix://$PRIVATE_DIR/ycoding.sock"` to serve multiple local connections. Choose an existing directory owned by your account with mode `0700`, and a socket name that does not exist. The server checks the peer UID. A client that supports Unix app-server connections can attach to that path; `codex app-server proxy --sock "$PRIVATE_DIR/ycoding.sock"` carries the same protocol on standard input and output. No network listener is exposed.
 
-Use `thread/start` to create a Session, `thread/resume` to subscribe to an existing one, and `turn/start` for text input. `turn/steer` and `turn/interrupt` require the exact current turn ID. Closing the connection or unsubscribing drops delivery, not the Session. Resume reconstructs the view from retained native events and the projected transcript without resending a prompt. Subagent activity comes from the child’s actual task records. Decisions use `mcpServer/elicitation/request`; the response identifies one pending decision and cannot grant broader authority. `ycoding/artifact/read` accepts only a subscribed `threadId` and a referenced managed attachment `digest`.
+Use `thread/start` to create a Session, `thread/resume` to subscribe to an existing one, and `turn/start` for text input. `turn/steer` and `turn/interrupt` require the exact current turn ID. Closing the connection or unsubscribing drops delivery, not the Session. Resume reconstructs the view from retained native events and the projected transcript without resending a prompt. `ycoding/artifact/read` accepts only a subscribed `threadId` and a referenced managed attachment `digest`.
 
-The thread view identifies its source as `appServer`. Its `cliVersion` is the YCoding adapter version, not a historical Codex version. It uses the Session’s selected provider or the workspace default; without either it cannot return the required provider field. The app-server exposes only provider-designated reasoning summaries, not private reasoning text or encrypted state.
+Subagent activity comes from durable task records. Clients can list managed children with `sourceKinds: ["subAgentThreadSpawn"]` and `parentThreadId` or `ancestorThreadId`, then open the exact child thread. The child view reports its parent, agent, and durable title. The app-server identifies ordinary roots as `appServer`. Its `cliVersion` is the YCoding adapter version. It uses the Session’s selected provider or the workspace default; without either it cannot return the required provider field. It exposes only provider-designated reasoning summaries.
+
+Single-answer Questions and managed-child questions with an exact live turn use `item/tool/requestUserInput`. A reply settles only the still-current decision on that turn. Closing the card does not answer it. Closed multiple-choice Questions and other typed decisions use `mcpServer/elicitation/request` where the form can represent the response. If a Question needs unrestricted multiple answers or has no exact live turn for a required card, it stays pending for a client that can present it.
 
 The server rejects unsupported operations and settings rather than silently ignoring a requested sandbox or approval policy. It supplies no ChatGPT account or cloud enrollment. A working local protocol connection does not establish that a cloud Dot thread or a particular desktop build has selected that connection.
 
@@ -80,6 +85,8 @@ Codex `turn/steer` and `turn/interrupt` require an exact active turn ID; native 
 ## Dot integration
 
 To grant a ChatGPT Dot access to this computer, use **Allow access** in YCoding Desktop or `/dots`. This attaches YCoding’s Dots computer executor, not the local thread-and-turn app-server. The bridge itself does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
+
+The Dots computer executor does not publish a Session’s YCoding tools as an MCP server. Its environment configuration read carries a working directory and selected configuration keys, not a thread identity. The HTTP call also lacks thread attribution. A working directory or executor connection can serve more than one thread, so neither identifies the Session whose tool catalog or authority applies.[^cca]
 
 ## Verification
 
@@ -104,6 +111,7 @@ Pass `--audit SESSION_ID ...` instead of a directory to read only the given sess
 
 [^dot]: [OpenAI Dot setup](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot)
 [^hosted-harness]: [OpenAI Agents API self-hosted environments](https://developers.openai.com/api/docs/guides/agents-api/environments/self-hosted)
+[^cca]: [CCA executor contract](../specs/dots-cca-executor.md), [`wire_env.rs`](../apps/runtime/src/dots/carrier/executor_rpc/wire_env.rs), and [`wire_http.rs`](../apps/runtime/src/dots/carrier/executor_rpc/wire_http.rs)
 [^bridge]: [`executor.rs`](../apps/client/src/executor.rs)
 [^native]: [`executor/native.rs`](../apps/client/src/executor/native.rs)
 [^codex]: [Official Codex app-server protocol](https://github.com/openai/codex/tree/d62166e0c83029d2be914c8debbaa9b9a2b37833/codex-rs/app-server-protocol/src/protocol) and [`executor/codex.rs`](../apps/client/src/executor/codex.rs)

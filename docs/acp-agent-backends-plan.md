@@ -6,16 +6,6 @@ YCoding selects the model and account, assembles each request, decides which cap
 
 A tool callback is a narrower contract: the downstream program suspends a tool call, YCoding executes or rejects it, and YCoding's runner decides whether to return the result. Once it receives the result, the program can run its own inference loop. Do not offer that route as an inference-only provider. Tool previews, plans, terminal updates and nested transcripts are not YCoding tool executions or child Sessions.
 
-## Claude Agent SDK bridge contract
-
-The approved Claude subscription integration accepts the OpenCode-style gated continuation boundary. Rust owns native tool dispatch, permissions and guardrails. It releases the exact result to the matching suspended tool call on the next YCoding Step. The SDK then issues the next inference inside the existing query; this is not a standalone caller-controlled Messages or Responses API. Anthropic approval for the Claude.ai integration has been confirmed by the product owner.
-
-The bridge package is `apps/claude-agent-bridge` and requires Agent SDK 0.3.335 or later. Build it with `bun run --cwd apps/claude-agent-bridge build`; the executable is `apps/claude-agent-bridge/dist/ycoding-claude-agent-bridge`. The runtime must locate it through the absolute executable path in `YCODING_CLAUDE_AGENT_BRIDGE`, or `ycoding-claude-agent-bridge` on `PATH`. `YCODING_CLAUDE_EXECUTABLE` continues to select the installed Claude Code executable, and Claude Code 2.1.328 or later remains required.
-
-Each named account uses its isolated `CLAUDE_CONFIG_DIR` and an isolated working directory. A missing or invalid profile fails closed: the bridge must not fall back to the ambient Claude profile or an API key. Supply the Session system prompt verbatim through the SDK's supported system-prompt option. Exclude filesystem settings, native tools and skills with SDK isolation controls; organization-managed policy still applies. YCoding's projected history remains authoritative; SDK conversation state is not a replacement for it.
-
-The SDK can report usage events, but it does not establish full account quota APIs. Expose cache and usage values only when the provider reports them and the user opts in; do not estimate missing values or infer cache hits from query reuse. Do not promise provider resume, fork, cache persistence or account capabilities without a verified provider contract. The separate Anthropic API-key Messages route remains unchanged.
-
 ## Available interfaces
 
 | Interface | Who controls execution? | Account boundary |

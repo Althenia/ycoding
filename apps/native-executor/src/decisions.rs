@@ -1,8 +1,8 @@
 mod elicitation;
 mod native;
 
-use crate::{Fault, Runtime};
-use native::{Candidate, Owner};
+use crate::{Fault, Runtime, projection::Projection};
+use native::{Candidate, Kind, Owner};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -20,6 +20,7 @@ pub struct Decisions {
 struct Thread {
     owner: Owner,
     requests: BTreeMap<String, Request>,
+    live_input: bool,
 }
 
 struct Request {
@@ -39,6 +40,7 @@ impl Decisions {
     pub async fn refresh(
         &mut self,
         runtime: &impl Runtime,
+        projection: &Projection,
         thread_id: &str,
         session_id: &str,
     ) -> Result<Vec<Value>, Fault> {
@@ -49,12 +51,14 @@ impl Decisions {
         if previous.is_some_and(|owner| owner.id != session_id) {
             return Err(Fault::invalid("Thread is already bound to another Session"));
         }
-        let (owner, candidates) = native::pending(runtime, session_id, previous).await?;
+        let (owner, candidates) =
+            native::pending(runtime, projection, thread_id, session_id, previous).await?;
         self.threads
             .entry(thread_id.into())
             .or_insert_with(|| Thread {
                 owner,
                 requests: BTreeMap::new(),
+                live_input: false,
             })
             .reconcile(thread_id, candidates)
     }
@@ -62,6 +66,7 @@ impl Decisions {
     pub async fn reply(
         &mut self,
         runtime: &impl Runtime,
+        projection: &Projection,
         id: &Value,
         response: &Value,
     ) -> Result<Vec<Value>, Fault> {
@@ -85,7 +90,14 @@ impl Decisions {
             request.state = RequestState::Resolved;
             return Ok(vec![resolved(thread_id, key)]);
         };
-        let (_, current) = native::pending(runtime, &thread.owner.id, Some(&thread.owner)).await?;
+        let (_, current) = native::pending(
+            runtime,
+            projection,
+            thread_id,
+            &thread.owner.id,
+            Some(&thread.owner),
+        )
+        .await?;
         if !current.contains(&request.candidate) {
             return thread.reconcile(thread_id, current);
         }
@@ -102,6 +114,12 @@ impl Decisions {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn has_live_input(&self, thread_id: &str) -> bool {
+        self.threads
+            .get(thread_id)
+            .is_some_and(|thread| thread.live_input)
     }
 
     pub fn close(&mut self, thread_id: &str) {
@@ -190,6 +208,9 @@ impl Request {
 
 impl Thread {
     fn reconcile(&mut self, thread: &str, candidates: Vec<Candidate>) -> Result<Vec<Value>, Fault> {
+        self.live_input = candidates
+            .iter()
+            .any(|candidate| matches!(candidate.kind, Kind::Question | Kind::Child));
         let mut frames = Vec::new();
         self.requests.retain(|id, request| {
             let keep = candidates.contains(&request.candidate)
@@ -208,10 +229,12 @@ impl Thread {
             keep
         });
         for candidate in candidates {
-            if self.requests.values().any(|request| {
-                request.candidate == candidate
-                    || (request.blocks_reissue() && request.candidate.same_target(&candidate))
-            }) {
+            if candidate.delivery.is_none()
+                || self.requests.values().any(|request| {
+                    request.candidate == candidate
+                        || (request.blocks_reissue() && request.candidate.same_target(&candidate))
+                })
+            {
                 continue;
             }
             let id = REQUEST_ID

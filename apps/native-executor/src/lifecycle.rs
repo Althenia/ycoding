@@ -1,5 +1,8 @@
 mod catalog;
 mod inventory;
+mod lineage;
+
+pub(crate) use lineage::authorized_activity_path;
 
 use crate::{Fault, Runtime, projection};
 use serde_json::{Value, json};
@@ -7,6 +10,30 @@ use std::{collections::BTreeSet, path::Path};
 use ycoding_client::{Location, Scope};
 
 const THREAD_SOURCE: &str = "appServer";
+
+pub(crate) fn subagent_path<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    use std::fmt::Write;
+
+    let mut path = String::from("/root");
+    for id in ids {
+        path.push('/');
+        if !id.is_empty()
+            && id != "root"
+            && !id.starts_with("id_")
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            path.push_str(id);
+        } else {
+            path.push_str("id_");
+            for byte in id.bytes() {
+                let _ = write!(path, "{byte:02x}");
+            }
+        }
+    }
+    path
+}
 
 pub async fn handle<R: Runtime>(
     runtime: &R,
@@ -62,7 +89,7 @@ pub async fn handle<R: Runtime>(
             if info["id"] != id {
                 return Err(Fault::internal("Runtime returned the wrong Session"));
             }
-            let root = family_root(runtime, directory, &info).await?;
+            let ancestry = lineage::ancestry(runtime, directory, &info).await?;
             populate_model(runtime, directory, &mut info).await?;
             if resume
                 && (optional(params, "model")?.is_some_and(|model| info["model"]["id"] != model)
@@ -76,8 +103,9 @@ pub async fn handle<R: Runtime>(
             let active = runtime
                 .call("session.active", Scope::Machine, json!({}))
                 .await?;
-            let mut thread = thread(&info, directory, &active, turns)?;
-            thread["sessionId"] = json!(root);
+            let thread = ancestry
+                .project(runtime, &info, thread(&info, directory, &active, turns)?)
+                .await?;
             if !resume {
                 return Ok(json!({"thread":thread}));
             }
@@ -112,7 +140,7 @@ pub async fn handle<R: Runtime>(
             if info["id"] != id {
                 return Err(Fault::internal("Runtime returned the wrong Session"));
             }
-            let root = family_root(runtime, directory, &info).await?;
+            let ancestry = lineage::ancestry(runtime, directory, &info).await?;
             let pinned_model = !info["model"].is_null();
             populate_model(runtime, directory, &mut info).await?;
             runtime
@@ -132,8 +160,13 @@ pub async fn handle<R: Runtime>(
             let active = runtime
                 .call("session.active", Scope::Machine, json!({}))
                 .await?;
-            let mut thread = thread(&refreshed, directory, &active, Vec::new())?;
-            thread["sessionId"] = json!(root);
+            let thread = ancestry
+                .project(
+                    runtime,
+                    &refreshed,
+                    thread(&refreshed, directory, &active, Vec::new())?,
+                )
+                .await?;
             Ok(json!({"thread":thread}))
         }
         "turn/start" | "turn/steer" | "turn/interrupt" => {
@@ -341,30 +374,6 @@ async fn session_read<R: Runtime>(
         .await
 }
 
-async fn family_root<R: Runtime>(
-    runtime: &R,
-    directory: &str,
-    info: &Value,
-) -> Result<String, Fault> {
-    check_workspace(info, directory)?;
-    let mut root = native_string(info, "id")?.to_owned();
-    let mut parent = info["parentID"].as_str().map(str::to_owned);
-    let mut seen = BTreeSet::from([root.clone()]);
-    while let Some(id) = parent {
-        if !seen.insert(id.clone()) {
-            return Err(Fault::internal("Session ancestry contains a cycle"));
-        }
-        let info = session_read(runtime, "session.get", &id).await?;
-        if info["id"] != id {
-            return Err(Fault::internal("Runtime returned the wrong parent Session"));
-        }
-        check_workspace(&info, directory)?;
-        root = id;
-        parent = info["parentID"].as_str().map(str::to_owned);
-    }
-    Ok(root)
-}
-
 fn check_workspace(info: &Value, directory: &str) -> Result<(), Fault> {
     if info["location"]["directory"] != directory
         || !info["location"]["workspaceID"].is_null()
@@ -411,7 +420,7 @@ fn thread(
     }
     Ok(json!({
         "id":id,"sessionId":id,"cwd":directory,"name":native_string(info,"title")?,
-        "parentThreadId":info["parentID"],
+        "parentThreadId":null,
         "projectId":native_string(info,"projectID")?,"forkedFromId":info["fork"]["sessionID"],
         "model":native_string(model,"id")?,"modelProvider":native_string(model,"providerID")?,
         "reasoningEffort":model["variant"],"createdAt":seconds(&time["created"])?,

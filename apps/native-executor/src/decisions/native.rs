@@ -1,5 +1,5 @@
 use super::text;
-use crate::{Fault, Runtime};
+use crate::{Fault, Runtime, projection::Projection};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use ycoding_client::Scope;
@@ -29,6 +29,13 @@ pub(super) struct Candidate {
     id: String,
     owner: Owner,
     pub row: Value,
+    pub delivery: Option<Delivery>,
+}
+
+#[derive(PartialEq)]
+pub(super) enum Delivery {
+    Elicitation { turn: Option<String> },
+    UserInput { turn: String, item: String },
 }
 
 pub(super) struct Call {
@@ -50,6 +57,58 @@ impl Candidate {
 
     pub fn same_target(&self, other: &Self) -> bool {
         self.kind == other.kind && self.id == other.id && self.owner.id == other.owner.id
+    }
+
+    fn delivery(&self, projection: &Projection, thread: &str) -> Option<Delivery> {
+        let elicitation = |turn| Some(Delivery::Elicitation { turn });
+        if self.kind == Kind::Child {
+            let (turn, _) = projection.live_decision_turn(thread, None)?;
+            return Some(Delivery::UserInput {
+                turn: turn.into(),
+                item: self.id.clone(),
+            });
+        }
+        let questions = if self.kind == Kind::Question {
+            &self.row["questions"]
+        } else if self.kind == Kind::Review && self.row["payload"]["type"] == "question" {
+            &self.row["payload"]["questions"]
+        } else {
+            return elicitation(None);
+        };
+        let questions = questions.as_array()?;
+        if questions
+            .iter()
+            .any(|question| question["multiple"] == true && question["custom"] != false)
+        {
+            return None;
+        }
+        if self.kind == Kind::Review {
+            return elicitation(None);
+        }
+        let tool = &self.row["tool"];
+        let (turn, item) = projection.live_decision_turn(
+            thread,
+            Some((text(tool, "messageID")?, text(tool, "callID")?)),
+        )?;
+        if questions
+            .iter()
+            .any(|question| question["multiple"] == true)
+        {
+            return elicitation(Some(turn.into()));
+        }
+        if questions.iter().any(|question| {
+            question["options"].as_array().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| text(option, "label").is_some_and(|label| label.trim() != label))
+            })
+        }) {
+            return None;
+        }
+        Some(Delivery::UserInput {
+            turn: turn.into(),
+            item: item?,
+        })
     }
 
     pub fn call(&self, parent: &str, operation: &'static str, payload: Option<Value>) -> Call {
@@ -86,6 +145,8 @@ impl Candidate {
 
 pub(super) async fn pending(
     runtime: &impl Runtime,
+    projection: &Projection,
+    thread: &str,
     session: &str,
     previous: Option<&Owner>,
 ) -> Result<(Owner, Vec<Candidate>), Fault> {
@@ -183,13 +244,15 @@ pub(super) async fn pending(
             )
             .ok_or_else(invalid)?
             .to_owned();
-            let candidate = Candidate {
+            let mut candidate = Candidate {
                 kind,
                 id,
                 owner: target_owner,
                 row,
+                delivery: None,
             };
             candidate.check()?;
+            candidate.delivery = candidate.delivery(projection, thread);
             if candidates
                 .iter()
                 .any(|existing| candidate.same_target(existing))

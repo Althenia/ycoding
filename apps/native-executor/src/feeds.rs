@@ -18,6 +18,7 @@ struct Watch {
     generation: u64,
     cursor: Option<u64>,
     roots: BTreeSet<String>,
+    parent: Option<String>,
     task: JoinHandle<()>,
 }
 impl Drop for Watch {
@@ -104,7 +105,7 @@ impl Feeds {
                 }
                 frames.extend(self.attach(native, &thread, roots.clone()).await?);
             }
-            frames.extend(self.decisions.refresh(native, &thread, &thread).await?);
+            frames.extend(self.refresh_decisions(native, &thread).await?);
             queue.extend(children(native, &thread).await?);
         }
         Ok(frames)
@@ -115,7 +116,12 @@ impl Feeds {
         id: &str,
         roots: BTreeSet<String>,
     ) -> Result<Vec<Value>, Fault> {
-        native.authorize(id).await?;
+        let info = native.authorize(id).await?;
+        let directory = info["location"]["directory"]
+            .as_str()
+            .ok_or_else(|| Fault::internal("Native thread has no workspace directory"))?;
+        let agent_path =
+            crate::lifecycle::authorized_activity_path(native, directory, &info).await?;
         let mut live = native.stream(id, false).await?;
         let snapshot = crate::lifecycle::snapshot(native, id).await?;
         let watermark = &snapshot["watermark"];
@@ -136,6 +142,7 @@ impl Feeds {
             ),
         };
         let mut log = native.stream(id, true).await?;
+        self.projection.set_agent_path(id, agent_path);
         let mut frames = Vec::new();
         let mut synced = false;
         while let Some(row) = log.next().await.map_err(native::fault)? {
@@ -194,6 +201,7 @@ impl Feeds {
                 generation,
                 cursor: after,
                 roots,
+                parent: snapshot["session"]["parentID"].as_str().map(str::to_owned),
                 task,
             },
         );
@@ -228,6 +236,7 @@ impl Feeds {
             watch.cursor = Some(seq);
         }
         let roots = watch.roots.clone();
+        let parent = watch.parent.clone();
         if matches!(
             kind,
             "session.moved" | "session.location.changed" | "session.updated"
@@ -261,9 +270,33 @@ impl Feeds {
         {
             let mut owners = roots;
             owners.insert(id.clone());
-            for owner in owners {
-                frames.extend(self.decisions.refresh(native, &owner, &owner).await?);
+            if kind.starts_with("session.task.")
+                && let Some(parent) = parent
+                && self.watches.contains_key(&parent)
+            {
+                owners.insert(parent);
             }
+            for owner in owners {
+                frames.extend(self.refresh_decisions(native, &owner).await?);
+            }
+        } else if self.decisions.has_live_input(&id)
+            && matches!(
+                kind,
+                "session.execution.started"
+                    | "session.execution.succeeded"
+                    | "session.execution.failed"
+                    | "session.execution.interrupted"
+                    | "session.input.promoted"
+                    | "session.input.consumed"
+                    | "session.step.started"
+                    | "session.step.ended"
+                    | "session.step.failed"
+                    | "session.tool.called"
+                    | "session.tool.success"
+                    | "session.tool.failed"
+            )
+        {
+            frames.extend(self.refresh_decisions(native, &id).await?);
         }
         frames.retain(|f| {
             f["params"]["threadId"]
@@ -271,6 +304,16 @@ impl Feeds {
                 .is_some_and(|id| self.watches.contains_key(id))
         });
         Ok(frames)
+    }
+
+    async fn refresh_decisions(
+        &mut self,
+        native: &Native,
+        thread: &str,
+    ) -> Result<Vec<Value>, Fault> {
+        self.decisions
+            .refresh(native, &self.projection, thread, thread)
+            .await
     }
 }
 
@@ -328,6 +371,7 @@ mod tests {
                 generation: 1,
                 cursor: None,
                 roots: BTreeSet::from(["parent".into()]),
+                parent: Some("parent".into()),
                 task: tokio::spawn(std::future::pending()),
             },
         );

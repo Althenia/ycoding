@@ -188,6 +188,12 @@ Connecting changes the provider's default profile, not the Session's explicit pr
 
 Custom-provider dialogs own their deferred input focus. A newer focus request replaces the previous one, and closing the dialog cancels pending focus without accessing destroyed inputs.
 
+### Tools for downstream agents
+
+When the resolved model route receives tools through MCP, YCoding offers the Session's eligible built-ins, plugin tools, and tools from configured MCP servers on the private `ycoding` server. Antigravity and Claude Code ACP adapters use this catalog. Eligible Code Mode tools have individual MCP definitions and remain available through `execute`. The same Session policy controls discovery and invocation: Project and managed-child tools remain scoped to their roles, and permissions, capabilities, approvals, and guardrails still apply. Provider limits can affect which listed tools the downstream agent presents to its model.
+
+Recall runs inside the Session, and the filesystem watcher runs inside the Location. Neither is a separate registered tool. The MCP server publishes Session tools, not the machine's Session, CLI, or administrative APIs.
+
 ### Provider profile selection
 
 An optional `Model.Ref.profile` selects a named credential within that provider's integration. Sessions can select different profiles for the same provider and model concurrently. Selection does not change the provider's default profile. Public catalogs expose eligible profile names, default flags, and account-specific Daybreak programs; they expose no credential identities or secrets. `GET /api/model/default` returns its complete selected reference in `data.selection`, including variant and profile.
@@ -1259,7 +1265,7 @@ The built-in TUI attention lifecycle keeps routine child completion and settleme
 
 Permission and guardrail choices keep their labels on fixed terminal rows during keyboard navigation and mouse hover. Selection changes the highlight without moving labels or surrounding content; approval and rejection semantics are unchanged.
 
-Long permission and guardrail details scroll within a viewport-bounded review panel. The title, allowed decisions, and footer stay outside the scrolling details; short terminals compact spacing to keep decisions reachable. Page Up, Page Down, and the mouse wheel scroll details without approving or rejecting the request. Choose a decision explicitly before confirming it. Escape closes the terminal decision editor without submitting; a deferred request returns to Team Review. A new request begins at the top of its details with no decision selected. Hard reviews retain only one-time approval and rejection.
+The terminal docks open question, permission, and guardrail decisions above the Session footer, in place of the composer. The 14-row panel shrinks to fit shorter Sessions and preserves the composer draft. Long details scroll inside the panel while the title, answer editor, and decision controls stay in place. Page Up, Page Down, and the mouse wheel scroll details without approving or rejecting the request. Choose a decision explicitly before confirming it. Escape closes the terminal decision editor without submitting; a deferred request returns to Team Review. A new request begins at the top of its details with no decision selected. Hard reviews retain only one-time approval and rejection.
 
 A Session view surfaces the pending permission and form prompts of its own Session and that Session's descendants. A root view therefore covers the whole family, while a subagent chat still shows prompts raised by the subagent and its own children instead of blocking invisibly behind them.
 

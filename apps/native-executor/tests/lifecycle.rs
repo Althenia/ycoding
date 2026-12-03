@@ -44,11 +44,33 @@ impl Runtime for Script {
 }
 
 fn session(operation: &'static str, response: Value) -> Call {
+    read_session(ID, operation, response)
+}
+
+fn read_session(id: &str, operation: &'static str, response: Value) -> Call {
     (
         operation,
-        Scope::Session(ID.into()),
-        json!({"params":{"sessionID":ID}}),
+        Scope::Session(id.into()),
+        json!({"params":{"sessionID":id}}),
         Ok(response),
+    )
+}
+
+fn child_tasks(parent: &str, tasks: Value) -> Call {
+    (
+        "session.subagent.list",
+        Scope::Session(parent.into()),
+        json!({"params":{"parentID":parent},"query":{"limit":10}}),
+        Ok(json!({"data":tasks,"cursor":{}})),
+    )
+}
+
+fn child_sessions(parent: &str, sessions: Value) -> Call {
+    (
+        "session.list",
+        Scope::Machine,
+        json!({"query":{"directory":CWD,"parentID":parent,"background":"exclude","order":"desc","limit":50}}),
+        Ok(json!({"data":sessions,"cursor":{}})),
     )
 }
 
@@ -362,25 +384,239 @@ async fn model_discovery_reports_only_native_supported_reasoning_effort() {
 async fn read_same_workspace_child_preserves_tree_identity() {
     let mut child = info();
     child["parentID"] = json!("ses_parent");
+    child["title"] = json!("Inspect local files");
+    child["agent"] = json!("reviewer");
     let mut root = info();
     root["id"] = json!("ses_parent");
     let runtime = Script::new(vec![
         session("session.get", child),
-        (
-            "session.get",
-            Scope::Session("ses_parent".into()),
-            json!({"params":{"sessionID":"ses_parent"}}),
-            Ok(root),
-        ),
+        read_session("ses_parent", "session.get", root),
         ("session.active", Scope::Machine, json!({}), Ok(json!({}))),
+        child_tasks(
+            "ses_parent",
+            json!([{"parentID":"ses_parent","sessionID":ID,"agent":"explore"}]),
+        ),
     ]);
-    let result = runtime
-        .run("thread/read", json!({"threadId":ID}))
-        .await
-        .unwrap();
+    let result = handle(
+        &runtime,
+        Path::new(CWD),
+        "thread/read",
+        &json!({"threadId":ID}),
+    )
+    .await
+    .unwrap();
     assert_eq!(result["thread"]["id"], ID);
     assert_eq!(result["thread"]["parentThreadId"], "ses_parent");
     assert_eq!(result["thread"]["sessionId"], "ses_parent");
+    assert_eq!(result["thread"]["agentNickname"], "Inspect local files");
+    assert_eq!(result["thread"]["agentRole"], "explore");
+    assert_eq!(result["thread"]["threadSource"], "subagent");
+    assert_eq!(
+        result["thread"]["source"],
+        json!({"subAgent":{"thread_spawn":{
+            "parent_thread_id":"ses_parent","depth":1,"agent_path":"/root/ses_example",
+            "agent_nickname":"Inspect local files","agent_role":"explore"
+        }}})
+    );
+    assert!(runtime.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn lists_only_managed_children_and_descendants_in_created_order() {
+    const NESTED: &str = "ses_Nested";
+    let mut child = info();
+    child["id"] = json!("ses_child");
+    child["parentID"] = json!(ID);
+    child["title"] = json!("First task");
+    let mut nested = child.clone();
+    nested["id"] = json!(NESTED);
+    nested["parentID"] = json!("ses_child");
+    nested["title"] = json!("Nested task");
+    nested["time"]["created"] = json!(1700000001200.0);
+    nested["time"]["updated"] = json!(1700000035000.0);
+    let mut unmanaged = child.clone();
+    unmanaged["id"] = json!("ses_unmanaged");
+    let root_tasks = json!([{"parentID":ID,"sessionID":"ses_child","agent":"explore"},
+        {"parentID":ID,"sessionID":"ses_outside","agent":"explore"}]);
+    let root_sessions = json!([child, unmanaged]);
+    let active = || ("session.active", Scope::Machine, json!({}), Ok(json!({})));
+    for relation in ["parentThreadId", "ancestorThreadId"] {
+        let tree = relation == "ancestorThreadId";
+        let mut calls = vec![
+            session("session.get", info()),
+            child_sessions(ID, root_sessions.clone()),
+            child_tasks(ID, root_tasks.clone()),
+        ];
+        if tree {
+            calls.extend([
+                child_sessions("ses_child", json!([nested])),
+                child_tasks(
+                    "ses_child",
+                    json!([{"parentID":"ses_child","sessionID":NESTED,"agent":"build"}]),
+                ),
+                child_sessions("ses_unmanaged", json!([])),
+                child_sessions(NESTED, json!([])),
+            ]);
+        }
+        calls.push(active());
+        let runtime = Script::new(calls.clone());
+        let params = json!({
+            (relation):ID,"sourceKinds":["subAgentThreadSpawn"],"sortKey":"created_at","useStateDbOnly":true
+        });
+        let outcome = handle(&runtime, Path::new(CWD), "thread/list", &params).await;
+        assert!(outcome.is_ok(), "expected scoped lineage, got {outcome:?}");
+        let value = outcome.unwrap();
+        assert!(runtime.0.lock().unwrap().is_empty());
+        let entries = value["data"].as_array().unwrap();
+        assert_eq!(entries.len(), if tree { 2 } else { 1 });
+        if tree {
+            assert_eq!(entries[0]["id"], NESTED);
+            assert_eq!(entries[0]["parentThreadId"], "ses_child");
+            assert_eq!(entries[0]["source"]["subAgent"]["thread_spawn"]["depth"], 2);
+            assert_eq!(
+                entries[0]["source"]["subAgent"]["thread_spawn"]["agent_path"],
+                "/root/ses_child/id_7365735f4e6573746564"
+            );
+        }
+        let direct = entries.last().unwrap();
+        assert_eq!(direct["id"], "ses_child");
+        assert_eq!(direct["agentNickname"], "First task");
+        assert_eq!(direct["agentRole"], "explore");
+        assert_eq!(direct["sessionId"], ID);
+        if tree {
+            let mut first = params;
+            first["limit"] = json!(1);
+            let page = Script::new(calls.clone())
+                .run("thread/list", first.clone())
+                .await
+                .unwrap();
+            assert_eq!(page["data"][0]["id"], NESTED);
+            assert!(page["nextCursor"].is_string());
+            first["cursor"] = page["nextCursor"].clone();
+            let next = Script::new(calls).run("thread/list", first).await.unwrap();
+            assert_eq!(next["data"][0]["id"], "ses_child");
+            assert_eq!(next["nextCursor"], Value::Null);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ancestor_inventory_finds_managed_descendants_through_ordinary_sessions() {
+    const ORDINARY: &str = "ses_ordinary";
+    const LEAF: &str = "ses_leaf";
+    let root = info();
+    let mut ordinary = root.clone();
+    ordinary["id"] = json!(ORDINARY);
+    ordinary["parentID"] = json!(ID);
+    let mut foreign = ordinary.clone();
+    foreign["id"] = json!("ses_foreign");
+    foreign["location"]["directory"] = json!("/outside");
+    let mut leaf = ordinary.clone();
+    leaf["id"] = json!(LEAF);
+    leaf["parentID"] = json!(ORDINARY);
+    let tasks = || {
+        child_tasks(
+            ORDINARY,
+            json!([{"parentID":ORDINARY,"sessionID":LEAF,"agent":"explore"}]),
+        )
+    };
+    let active = || ("session.active", Scope::Machine, json!({}), Ok(json!({})));
+    let list = Script::new(vec![
+        session("session.get", root.clone()),
+        child_sessions(ID, json!([ordinary, foreign])),
+        child_tasks(ID, json!([])),
+        child_sessions(ORDINARY, json!([leaf])),
+        tasks(),
+        child_sessions(LEAF, json!([])),
+        active(),
+    ]);
+    let result = handle(
+        &list,
+        Path::new(CWD),
+        "thread/list",
+        &json!({"ancestorThreadId":ID}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["data"].as_array().unwrap().len(), 1);
+    assert!(list.0.lock().unwrap().is_empty());
+
+    let direct = Script::new(vec![
+        read_session(LEAF, "session.get", leaf),
+        read_session(ORDINARY, "session.get", ordinary),
+        session("session.get", root),
+        active(),
+        tasks(),
+    ])
+    .run("thread/read", json!({"threadId":LEAF}))
+    .await
+    .unwrap();
+    assert_eq!(direct["thread"], result["data"][0]);
+    assert_eq!(direct["thread"]["parentThreadId"], ORDINARY);
+    assert_eq!(
+        direct["thread"]["source"]["subAgent"]["thread_spawn"]["agent_path"],
+        "/root/ses_ordinary/ses_leaf"
+    );
+}
+
+#[tokio::test]
+async fn ordinary_child_thread_is_not_classified_as_a_subagent() {
+    let root = info();
+    let mut child = root.clone();
+    child["id"] = json!("ses_ordinary");
+    child["parentID"] = json!(ID);
+    let result = Script::new(vec![
+        read_session("ses_ordinary", "session.get", child),
+        session("session.get", root),
+        ("session.active", Scope::Machine, json!({}), Ok(json!({}))),
+        child_tasks(ID, json!([])),
+    ])
+    .run("thread/read", json!({"threadId":"ses_ordinary"}))
+    .await
+    .unwrap();
+    assert_eq!(result["thread"]["source"], "appServer");
+    assert_eq!(result["thread"]["threadSource"], Value::Null);
+    assert_eq!(result["thread"]["parentThreadId"], Value::Null);
+}
+
+#[tokio::test]
+async fn descendant_queries_reject_conflicting_filters_and_an_outside_root() {
+    let conflict = Script::new(Vec::new())
+        .run(
+            "thread/list",
+            json!({"parentThreadId":ID,"ancestorThreadId":ID}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        conflict,
+        Fault::invalid("parentThreadId and ancestorThreadId are mutually exclusive")
+    );
+    let mut outside = info();
+    outside["location"]["directory"] = json!("/outside");
+    let result = Script::new(vec![session("session.get", outside)])
+        .run("thread/list", json!({"ancestorThreadId":ID}))
+        .await;
+    assert_eq!(
+        result,
+        Err(Fault::invalid("Thread does not belong to this workspace"))
+    );
+
+    let mut child = info();
+    child["parentID"] = json!("ses_parent");
+    let mut parent = info();
+    parent["id"] = json!("ses_parent");
+    parent["location"]["directory"] = json!("/outside");
+    let result = Script::new(vec![
+        session("session.get", child),
+        read_session("ses_parent", "session.get", parent),
+    ])
+    .run("thread/read", json!({"threadId":ID}))
+    .await;
+    assert_eq!(
+        result,
+        Err(Fault::invalid("Thread does not belong to this workspace"))
+    );
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
 # Native computer use
 
-These operations describe the legacy `computer` tool and its macOS helper. The built-in model tool is `interaction`, which uses the YCoding Interaction helper described in the next section. The legacy operation names and configuration below do not apply to `interaction`.
+Use the built-in `computer` tool for routine macOS desktop work. It does not request an Interaction window grant or show the Interaction Stop panel. YCoding permissions still apply independently of the macOS Accessibility grant.
+
+Use `interaction` on macOS when the user explicitly requests a native window grant. This route requires local approval for the exact window and keeps the Stop panel visible while the grant is active.
 
 ## YCoding Interaction helper on macOS
 

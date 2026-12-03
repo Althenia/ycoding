@@ -16,136 +16,6 @@ const PROFILE: &str = "Claude fixture primary";
 const SELECTION: &str = r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"Claude fixture primary","variant":"low"}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_bridge_discovers_model_and_streams_text_and_usage() {
-    let mut fixture = Fixture::native().await;
-    fixture.enroll(PROFILE, "fixture-primary").await;
-    let models = fixture
-        .call(
-            "model.list",
-            Scope::Location(fixture.location.clone()),
-            r#"{"query":{}}"#,
-        )
-        .await;
-    assert!(
-        array(data(&models))
-            .iter()
-            .any(|model| text(field(model, "providerID")) == "anthropic"
-                && text(field(model, "id")) == ANTHROPIC)
-    );
-    let session = fixture.create().await;
-    fixture.select_initial(&session).await;
-    let mut events = fixture.events(&session).await;
-    fixture.prompt(&session, "msg_bridge_stream", ".").await;
-    let outcome = collect(&mut events, "session.execution.succeeded").await;
-    assert_answer(&outcome, "first answer", "stop", true);
-    let deltas = outcome
-        .iter()
-        .filter(|event| event_type(event) == "session.text.delta")
-        .map(|event| text(field(data(event), "delta")))
-        .collect::<Vec<_>>();
-    assert_eq!(deltas, ["first ", "answer"]);
-    let trace = fixture.trace();
-    let prompts = trace
-        .iter()
-        .filter(|row| optional(field(row, "wire"), "type").map(text) == Some("prompt"))
-        .collect::<Vec<_>>();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(text(field(field(prompts[0], "wire"), "text")), ".");
-    let open = trace
-        .iter()
-        .find(|row| {
-            connection(row) == connection(prompts[0])
-                && optional(field(row, "wire"), "type").map(text) == Some("open")
-        })
-        .unwrap();
-    let wire = field(open, "wire");
-    assert_eq!(text(field(wire, "model")), ANTHROPIC);
-    assert_eq!(text(field(wire, "effort")), "low");
-    assert_eq!(text(field(wire, "outputTokens")), "1234");
-    assert!(text(field(wire, "system")).contains("CLAUDE_SYNTHETIC_SYSTEM"));
-    assert_eq!(field(wire, "tools"), &json("[]"));
-    fixture.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_bridge_rejects_unmatched_tool_callback_without_fallback() {
-    let mut fixture = Fixture::native().await;
-    fixture.enroll(PROFILE, "fixture-primary").await;
-    let session = fixture.create().await;
-    fixture.select_initial(&session).await;
-    fixture.scenario("unmatched_tool");
-    let mut events = fixture.events(&session).await;
-    fixture.prompt(&session, "msg_bridge_unmatched", ".").await;
-    let outcome = collect(&mut events, "session.execution.failed").await;
-    assert_eq!(
-        text(field(field(data(outcome.last().unwrap()), "error"), "type")),
-        "provider.invalid-output"
-    );
-    for kind in [
-        "session.tool.input.started",
-        "session.step.rerouted",
-        "session.execution.succeeded",
-    ] {
-        assert!(
-            outcome.iter().all(|event| event_type(event) != kind),
-            "{kind}"
-        );
-    }
-    let trace = fixture.trace();
-    assert_eq!(
-        trace
-            .iter()
-            .filter(|row| text(field(row, "scenario")) == "unmatched_tool"
-                && optional(field(row, "wire"), "type").map(text) == Some("prompt"))
-            .count(),
-        1
-    );
-    assert!(
-        trace
-            .iter()
-            .all(|row| optional(field(row, "wire"), "type").map(text) != Some("tool_result"))
-    );
-    fixture.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_bridge_rejects_foreign_stream_identity_and_model() {
-    let mut fixture = Fixture::native().await;
-    fixture.enroll(PROFILE, "fixture-primary").await;
-    for scenario in [
-        "different_stream_identity",
-        "different_stream_model",
-        "different_stream_mode",
-        "unexpected_native_tool",
-    ] {
-        fixture.scenario("normal");
-        let session = fixture.create().await;
-        fixture.select_initial(&session).await;
-        fixture.scenario(scenario);
-        let mut events = fixture.events(&session).await;
-        fixture
-            .prompt(&session, &format!("msg_bridge_{scenario}"), ".")
-            .await;
-        let outcome = collect(&mut events, "session.execution.failed").await;
-        assert_eq!(
-            text(field(field(data(outcome.last().unwrap()), "error"), "type")),
-            "provider.invalid-output",
-            "{scenario}"
-        );
-        assert!(
-            outcome.iter().all(|event| !matches!(
-                event_type(event),
-                "session.step.rerouted"
-                    | "session.tool.input.started"
-                    | "session.execution.succeeded"
-            )),
-            "{scenario}"
-        );
-    }
-    fixture.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_acp_keeps_adapter_slash_commands_in_model_text() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -318,8 +188,12 @@ async fn claude_acp_preserves_current_text_through_followups_and_reopen() {
             })
             .unwrap();
         let params = field(field(opened, "wire"), "params");
-        let content = array(field(field(params, "systemPrompt"), "content"));
-        assert!(text(field(&content[0], "text")).contains("CLAUDE_SYNTHETIC_SYSTEM"));
+        assert!(optional(params, "systemPrompt").is_none());
+        let system = field(field(params, "_meta"), "systemPrompt");
+        assert_eq!(text(field(system, "type")), "preset");
+        assert_eq!(text(field(system, "preset")), "claude_code");
+        assert_eq!(field(system, "snapshot"), &JsonValue::Bool(false));
+        assert!(text(field(system, "append")).contains("CLAUDE_SYNTHETIC_SYSTEM"));
     }
     let old = trace
         .iter()
@@ -570,14 +444,6 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
-        Self::start_with(false).await
-    }
-
-    async fn native() -> Self {
-        Self::start_with(true).await
-    }
-
-    async fn start_with(native: bool) -> Self {
         let directory = launcher::Directory::new();
         let project = directory.0.join("project");
         let config = directory.0.join("config/ycoding");
@@ -592,9 +458,8 @@ impl Fixture {
         script(
             &adapter,
             &format!(
-                "#!/bin/sh\nexec '{}' --ignored --exact peer::{} --nocapture 3>&1 >/dev/null\n",
+                "#!/bin/sh\nexec '{}' --ignored --exact peer::acp_peer --nocapture 3>&1 >/dev/null\n",
                 executable.display(),
-                if native { "bridge_peer" } else { "acp_peer" }
             ),
         );
         script(
@@ -626,7 +491,7 @@ exec '{}' --ignored --exact peer::cli_peer --nocapture 3>&1 >/dev/null
         command.current_dir(&project)
             .env("PATH", "/usr/bin:/bin")
             .env("YCODING_CLAUDE_EXECUTABLE", &cli)
-            .env(if native { "YCODING_CLAUDE_AGENT_BRIDGE" } else { "YCODING_CLAUDE_AGENT_ACP" }, &adapter)
+            .env("YCODING_CLAUDE_AGENT_ACP", &adapter)
             .env("YCODING_MODELS_PATH", &catalog)
             .env("YCODING_PASSWORD", PASSWORD)
             .env("YCODING_CONFIG_CONTENT", r#"{"capabilities":{"tools":{"enabled":false},"mcp":{"enabled":false},"plugins":{"enabled":false},"skills":{"enabled":false},"builtin_instructions":{"enabled":false},"home_roots":false},"efficiency":{"title":"off","goal_synthesis":"local"},"agents":{"god":{"request":{"body":{"max_tokens":1234}}}},"permissions":[{"action":"shell","resource":"*","effect":"allow"}]}"#);
@@ -793,21 +658,25 @@ fn assert_setup(trace: &[JsonValue]) {
         .iter()
         .filter(|row| method(row) == Some("session/new"))
         .collect::<Vec<_>>();
-    assert!(
-        new.iter()
-            .any(|row| optional(field(field(row, "wire"), "params"), "systemPrompt").is_none())
-    );
+    assert!(new.iter().any(|row| {
+        let params = field(field(row, "wire"), "params");
+        let options = field(field(field(params, "_meta"), "claudeCode"), "options");
+        optional(options, "model").is_none()
+    }));
     let selected = new
         .iter()
-        .filter(|row| optional(field(field(row, "wire"), "params"), "systemPrompt").is_some())
+        .filter(|row| {
+            let params = field(field(row, "wire"), "params");
+            let options = field(field(field(params, "_meta"), "claudeCode"), "options");
+            optional(options, "model").is_some()
+        })
         .collect::<Vec<_>>();
     assert_eq!(selected.len(), 1);
     let row = selected[0];
     assert_eq!(text(field(row, "profile")), "fixture-primary");
     let params = field(field(row, "wire"), "params");
     assert_eq!(field(params, "mcpServers"), &json("[]"));
-    let system = field(params, "systemPrompt");
-    assert_eq!(text(field(system, "mode")), "override");
+    assert!(optional(params, "systemPrompt").is_none());
     let records = trace
         .iter()
         .filter(|candidate| connection(candidate) == connection(row))
@@ -848,20 +717,14 @@ fn assert_setup(trace: &[JsonValue]) {
         ("strictMcpConfig", "true"),
         ("promptSuggestions", "false"),
         ("allowDangerouslySkipPermissions", "false"),
+        ("thinking", r#"{"type":"adaptive","display":"summarized"}"#),
     ] {
         assert_eq!(field(opts, key), &json(expected));
     }
     let settings = field(opts, "settings");
-    assert_eq!(
-        field(settings, "availableModels"),
-        &json(r#"["claude-haiku-5-5"]"#)
-    );
-    assert_eq!(field(settings, "fallbackModel"), &json("[]"));
     assert_eq!(field(settings, "disableAllHooks"), &JsonValue::Bool(true));
-    assert_eq!(
-        field(settings, "disableClaudeAiConnectors"),
-        &JsonValue::Bool(true)
-    );
+    assert!(optional(settings, "availableModels").is_none());
+    assert!(optional(settings, "fallbackModel").is_none());
 }
 
 fn assert_answer(events: &[JsonValue], expected: &str, finish: &str, usage: bool) {

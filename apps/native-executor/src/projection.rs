@@ -16,6 +16,7 @@ pub struct Projection {
 
 #[derive(Default)]
 struct Thread {
+    agent_path: Option<String>,
     epoch: Option<String>,
     sequence: Option<u64>,
     recent: VecDeque<String>,
@@ -69,16 +70,60 @@ struct Emit<'a> {
 }
 
 impl Projection {
+    pub fn set_agent_path(&mut self, thread: &str, path: String) {
+        self.threads
+            .entry(thread.to_owned())
+            .or_default()
+            .agent_path = Some(path);
+    }
+
     pub fn forget(&mut self, id: &str) {
         self.threads.remove(id);
-        self.children
-            .retain(|child, link| child != id && link.parent() != id);
+        self.children.remove(id);
+        for child in self.children.values_mut() {
+            child.forget_parent(id);
+        }
     }
 
     pub fn turns(&self, thread_id: &str) -> Vec<Value> {
         self.threads
             .get(thread_id)
             .map_or_else(Vec::new, Thread::turns)
+    }
+
+    pub fn live_decision_turn(
+        &self,
+        thread_id: &str,
+        tool: Option<(&str, &str)>,
+    ) -> Option<(&str, Option<String>)> {
+        let thread = self.threads.get(thread_id)?;
+        let execution = thread.execution.as_ref()?;
+        let linked = |assistant: &str| {
+            let turn = thread.steps.get(assistant)?.turn.as_deref()?;
+            (turn != assistant || execution.app_turn.as_deref() == Some(turn)).then_some(turn)
+        };
+        let (turn, item) = if let Some((assistant, call)) = tool {
+            if thread.current_step.as_deref() != Some(assistant) {
+                return None;
+            }
+            let tracked = thread.steps.get(assistant)?.tools.get(call)?;
+            if tracked.ran.is_none() || tracked.completed.is_some() {
+                return None;
+            }
+            (linked(assistant)?, Some(items::tool_id(assistant, call)))
+        } else {
+            let turn = execution
+                .app_turn
+                .as_deref()
+                .or_else(|| linked(execution.last_step.as_deref()?))?;
+            (turn, None)
+        };
+        thread
+            .turns
+            .get(turn)?
+            .terminal
+            .is_none()
+            .then_some((turn, item))
     }
 
     pub fn event(&mut self, thread_id: &str, event: &Value) -> Result<Vec<Value>, Fault> {
@@ -595,7 +640,9 @@ impl Turn {
         let id = &value["id"];
         let existing = self.items.iter_mut().find(|item| &item.value["id"] == id);
         if let Some(item) = existing {
-            if item.completed || item.value == value && !completed {
+            if item.completed && value["type"] != "collabAgentToolCall"
+                || item.value == value && item.completed == completed
+            {
                 return;
             }
             item.value = value.clone();

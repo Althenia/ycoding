@@ -1,14 +1,15 @@
 use super::{Emit, Thread, items, string};
 use crate::Fault;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Child {
     parent: String,
     assistant: String,
     call: String,
     model: String,
-    pending: VecDeque<Update>,
+    updates: Vec<Update>,
+    projected: usize,
 }
 
 struct Update {
@@ -21,8 +22,10 @@ struct Update {
 }
 
 impl Child {
-    pub(super) fn parent(&self) -> &str {
-        &self.parent
+    pub(super) fn forget_parent(&mut self, parent: &str) {
+        if self.parent == parent {
+            self.projected = 0;
+        }
     }
 }
 
@@ -43,15 +46,16 @@ pub(super) fn update(
             parent: parent.to_owned(),
             assistant: string(change, "parentAssistantMessageID")?.to_owned(),
             call: string(change, "toolCallID")?.to_owned(),
-            model: string(&change["model"], "modelID")?.to_owned(),
-            pending: VecDeque::from([Update {
+            model: string(&change["model"], "id")?.to_owned(),
+            updates: vec![Update {
                 id: event.into(),
                 time,
                 activity: Some("started"),
                 state: "pendingInit",
                 result: None,
                 message: None,
-            }]),
+            }],
+            projected: 0,
         };
         children.entry(id.into()).or_insert(child);
         return Ok(());
@@ -95,22 +99,27 @@ pub(super) fn update(
         ),
         _ => return Ok(()),
     };
-    if activity.is_none()
-        && child
-            .pending
-            .back()
-            .is_some_and(|previous| previous.activity.is_none())
-    {
-        child.pending.pop_back();
-    }
-    child.pending.push_back(Update {
+    let update = Update {
         id: event.into(),
         time,
         state,
         result,
         activity,
         message: message.map(str::to_owned),
-    });
+    };
+    if activity.is_none()
+        && let Some(previous) = child
+            .updates
+            .last_mut()
+            .filter(|last| last.activity.is_none())
+    {
+        if previous.state != update.state || previous.message != update.message {
+            *previous = update;
+            child.projected = child.projected.min(child.updates.len() - 1);
+        }
+    } else {
+        child.updates.push(update);
+    }
     Ok(())
 }
 
@@ -123,12 +132,21 @@ pub(super) fn flush(
     let mut ready = children
         .iter()
         .filter(|(id, child)| {
-            !child.pending.is_empty() && (*id == changed || child.parent == changed)
+            child.projected < child.updates.len() && (*id == changed || child.parent == changed)
         })
         .filter_map(|(id, child)| {
             let thread = threads.get(&child.parent)?;
-            let turn = thread.steps.get(&child.assistant)?.turn.as_ref()?;
-            let path = path(children, id)?;
+            let turn = thread
+                .steps
+                .get(&child.assistant)
+                .and_then(|step| step.turn.as_ref())
+                .or_else(|| {
+                    thread
+                        .work_links
+                        .get(&child.assistant)
+                        .and_then(|input| thread.inputs.get(input))
+                })?;
+            let path = path(threads, children, id)?;
             Some((id.clone(), turn.clone(), path))
         })
         .collect::<Vec<_>>();
@@ -144,7 +162,7 @@ pub(super) fn flush(
             continue;
         };
         let call = items::tool_id(&child.assistant, &child.call);
-        while let Some(update) = child.pending.pop_front() {
+        for update in &child.updates[child.projected..] {
             let out = &mut Emit {
                 thread: &child.parent,
                 time: update.time,
@@ -159,20 +177,35 @@ pub(super) fn flush(
                     "kind":kind,"model":(kind == "started").then_some(&child.model)}), true, out);
             }
         }
+        child.projected = child.updates.len();
     }
 }
 
-fn path(children: &HashMap<String, Child>, id: &str) -> Option<String> {
-    let mut ancestors = vec![id];
+fn path(
+    threads: &HashMap<String, Thread>,
+    children: &HashMap<String, Child>,
+    id: &str,
+) -> Option<String> {
+    let mut ancestors = Vec::new();
     let mut visited = HashSet::from([id]);
     let mut cursor = id;
-    while let Some(child) = children.get(cursor) {
+    let base = loop {
+        if let Some(path) = threads
+            .get(cursor)
+            .and_then(|thread| thread.agent_path.as_deref())
+        {
+            break path;
+        }
+        let Some(child) = children.get(cursor) else {
+            break "/root";
+        };
+        ancestors.push(cursor);
         cursor = &child.parent;
         if !visited.insert(cursor) {
             return None;
         }
-        ancestors.push(cursor);
-    }
+    };
     ancestors.reverse();
-    Some(format!("/{}", ancestors.join("/")))
+    let suffix = crate::lifecycle::subagent_path(ancestors);
+    Some(format!("{base}{}", suffix.strip_prefix("/root")?))
 }

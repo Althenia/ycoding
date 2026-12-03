@@ -32,6 +32,9 @@ pub trait StreamParser: Send {
     }
 }
 pub trait Protocol: Send + Sync {
+    fn uses_mcp_tools(&self) -> bool {
+        false
+    }
     fn response_formats(&self) -> &'static [&'static str] {
         &[]
     }

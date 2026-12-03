@@ -51,21 +51,12 @@ pub(super) struct Stream {
     stop: Option<String>,
     initialized: bool,
     result: bool,
-    sdk: bool,
 }
 
 impl Stream {
     pub fn new(initialized: bool) -> Self {
         Self {
             initialized,
-            ..Self::default()
-        }
-    }
-
-    pub fn native(initialized: bool) -> Self {
-        Self {
-            initialized,
-            sdk: true,
             ..Self::default()
         }
     }
@@ -94,7 +85,7 @@ impl Stream {
                             "Claude Code did not use the selected subscription",
                         ));
                     }
-                    if frame["permissionMode"] != if self.sdk { "dontAsk" } else { "default" } {
+                    if frame["permissionMode"] != "default" {
                         return Err(Error::output(
                             "Claude Code changed its tool permission mode",
                         ));
@@ -117,11 +108,6 @@ impl Stream {
                     | "model_changed",
                 ) => {
                     return Err(Error::output("Claude Code changed the selected model"));
-                }
-                Some("compact_boundary") if self.sdk => {
-                    return Err(Error::output(
-                        "Claude Code compacted the YCoding transcript",
-                    ));
                 }
                 _ => {}
             },
@@ -353,25 +339,6 @@ impl Stream {
         self.calls.get(id).is_some_and(|call| call.confirmed)
     }
 
-    pub fn has_pending_calls(&self) -> bool {
-        !self.calls.is_empty()
-    }
-
-    pub fn prepare_callback(
-        &mut self,
-        tools: &BTreeMap<String, String>,
-    ) -> Result<Vec<Value>, Error> {
-        let mut output = Vec::new();
-        if self
-            .message
-            .as_ref()
-            .is_some_and(|message| !message.streamed)
-        {
-            self.settle(tools, &mut output)?;
-        }
-        Ok(output)
-    }
-
     pub fn admit(
         &mut self,
         id: &str,
@@ -497,15 +464,25 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
     let status = status.filter(|status| (100..=599).contains(status));
     let field = rejected_field(message, status);
     let reason = match field {
-        Some("thinking.budget_tokens" | "thinking.enabled.budget_tokens") => {
-            "The Claude service rejected the thinking token budget"
+        Some("thinking.budget_tokens" | "thinking.enabled.budget_tokens" | "thinking") => {
+            "The Claude service rejected the thinking configuration"
         }
         Some("max_tokens") => "The Claude service rejected the output token budget",
         Some("model") => "The Claude service rejected the request's model field",
         Some("metadata") => "The Claude service rejected the request metadata",
         Some("system") => "The Claude service rejected the system prompt field",
+        Some("output_config") => "The Claude service rejected the output configuration",
+        Some("messages") => "The Claude service rejected the request messages",
+        Some("anthropic-beta") => "The Claude service rejected the beta header",
         Some("tools[].custom.input_schema") => "The Claude service rejected a tool input schema",
         _ => "The Claude service rejected the request as invalid",
+    };
+    // Preserve legacy phrasing for thinking.enabled.budget_tokens/thinking.budget_tokens callers.
+    let reason = match field {
+        Some("thinking.budget_tokens" | "thinking.enabled.budget_tokens") => {
+            "The Claude service rejected the thinking token budget"
+        }
+        _ => reason,
     };
     let upstream_type = message["api_error_type"]
         .as_str()
@@ -539,8 +516,28 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
     ))
 }
 
+fn strip_api_error_prefix(raw: &str, status: Option<u64>) -> Option<&str> {
+    let status = status.filter(|status| (400..=499).contains(status))?;
+    let (code, text) = raw.strip_prefix("API Error: ")?.split_once(' ')?;
+    if code.len() != 3 || code.parse::<u64>().ok() != Some(status) {
+        return None;
+    }
+    Some(text)
+}
+
+fn unwrap_upstream_message(text: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && let Some(inner) = parsed["error"]["message"].as_str()
+    {
+        return std::borrow::Cow::Owned(inner.to_owned());
+    }
+    std::borrow::Cow::Borrowed(text)
+}
+
 fn rejected_field(message: &Value, status: Option<u64>) -> Option<&'static str> {
-    let text = match message["type"].as_str()? {
+    let raw = match message["type"].as_str()? {
         "error"
             if matches!(
                 message["error"]["type"].as_str(),
@@ -550,29 +547,34 @@ fn rejected_field(message: &Value, status: Option<u64>) -> Option<&'static str> 
             message["error"]["message"].as_str()?
         }
         "assistant" if message["is_api_error_message"] == true => {
-            let status = status.filter(|status| (400..=499).contains(status))?;
             let part = &message["message"]["content"][0];
             if part["type"] != "text" {
                 return None;
             }
-            let (code, text) = part["text"]
-                .as_str()?
-                .strip_prefix("API Error: ")?
-                .split_once(' ')?;
-            if code.len() != 3 || code.parse::<u64>().ok() != Some(status) {
-                return None;
-            }
-            text
+            strip_api_error_prefix(part["text"].as_str()?, status)?
+        }
+        "result" if message["is_error"] == true => {
+            strip_api_error_prefix(message["result"].as_str()?, status)?
         }
         _ => return None,
     };
-    match text.split_once(':')?.0 {
+    let text = unwrap_upstream_message(raw);
+    let prefix = match text.split_once(':') {
+        Some((field, _)) => field,
+        None if text.contains("anthropic-beta") => return Some("anthropic-beta"),
+        None => return None,
+    };
+    match prefix {
         "thinking.budget_tokens" => Some("thinking.budget_tokens"),
         "thinking.enabled.budget_tokens" => Some("thinking.enabled.budget_tokens"),
+        "thinking" | "thinking.adaptive" | "thinking.display" | "thinking.type" => Some("thinking"),
         "max_tokens" => Some("max_tokens"),
         "model" => Some("model"),
         "metadata" => Some("metadata"),
         "system" => Some("system"),
+        "output_config" | "output_config.effort" => Some("output_config"),
+        "anthropic-beta" | "betas" => Some("anthropic-beta"),
+        field if field == "messages" || field.starts_with("messages.") => Some("messages"),
         field
             if field.len() <= 192
                 && field

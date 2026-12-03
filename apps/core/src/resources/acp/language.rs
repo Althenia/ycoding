@@ -95,6 +95,10 @@ enum PromptOutcome {
 struct AcpProtocol;
 
 impl Protocol for AcpProtocol {
+    fn uses_mcp_tools(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &'static str {
         ycoding_ai::ai_sdk::Protocol.id()
     }

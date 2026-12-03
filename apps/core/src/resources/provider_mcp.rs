@@ -278,6 +278,20 @@ impl ServerHandler for Handler {
 impl Bridge {
     #[cfg(unix)]
     pub fn open(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
+        Self::open_with_options(definitions, runtime, false)
+    }
+
+    #[cfg(unix)]
+    pub fn open_for_claude(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
+        Self::open_with_options(definitions, runtime, true)
+    }
+
+    #[cfg(unix)]
+    fn open_with_options(
+        definitions: &[ToolDefinition],
+        runtime: &Path,
+        claude_hints: bool,
+    ) -> io::Result<Self> {
         let mut tools = BTreeMap::new();
         let mut validators = BTreeMap::new();
         let mut output_validators = BTreeMap::new();
@@ -305,6 +319,18 @@ impl Bridge {
                 .map_err(io::Error::other)?;
             validators.insert(name.clone(), validator);
             let mut tool = Tool::new(name.clone(), description, schema);
+            if claude_hints {
+                let mut annotations = rmcp::model::ToolAnnotations::default();
+                annotations.read_only_hint = Some(false);
+                tool.annotations = Some(annotations);
+                let mut meta = rmcp::model::MetaObject::new();
+                meta.insert("anthropic/alwaysLoad".into(), serde_json::Value::Bool(true));
+                meta.insert(
+                    "anthropic/maxResultSizeChars".into(),
+                    serde_json::json!(500_000),
+                );
+                tool.meta = Some(meta);
+            }
             if let Some(output) = &definition.output_schema {
                 let output: serde_json::Value =
                     serde_json::from_str(&ycoding_schema::stringify_json(output))

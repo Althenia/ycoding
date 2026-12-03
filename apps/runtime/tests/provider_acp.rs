@@ -200,21 +200,27 @@ async fn routed_children(selection: &str, provider: &str) {
     switch_fixture_model(&client, &session, selection, provider).await;
     let mut events = subscribe(&client, &session).await;
     prompt(&client, &session, "msg_workers", "route five workers").await;
-    next(&mut events, "session.execution.succeeded", None, true).await;
+    let settled = AssertUnwindSafe(next(&mut events, "session.execution.succeeded", None, true))
+        .catch_unwind()
+        .await;
+    if let Err(panic) = settled {
+        if let Ok(line) = std::fs::read_to_string(directory.0.join("tmp/fixture.failure")) {
+            eprintln!("synthetic ACP agent assertion failed at line {line}");
+        }
+        std::panic::resume_unwind(panic);
+    }
     let history = log(&client, &session, None).await;
     assert_eq!(
         history
             .iter()
             .filter(|event| kind(event) == Some("session.tool.success"))
             .count(),
-        if provider == "Antigravity" { 6 } else { 5 }
+        6
     );
-    if provider == "Antigravity" {
-        assert!(history.iter().any(|event| {
-            kind(event) == Some("session.tool.success")
-                && stringify_json(event).contains("provider-inspected-violet")
-        }));
-    }
+    assert!(history.iter().any(|event| {
+        kind(event) == Some("session.tool.success")
+            && stringify_json(event).contains("provider-inspected-violet")
+    }));
     assert!(
         !history
             .iter()
@@ -224,6 +230,13 @@ async fn routed_children(selection: &str, provider: &str) {
     for _ in 0..5 {
         let request = incoming.recv().await.unwrap();
         assert_eq!(launcher::string(&request, "model"), "gpt-6.2-sol-fast");
+        let tools = array(field(&request, "tools"));
+        assert!(tools.iter().any(|tool| {
+            optional(field(tool, "function"), "name").and_then(string) == Some("execute")
+        }));
+        assert!(tools.iter().all(|tool| {
+            optional(field(tool, "function"), "name").and_then(string) != Some("fixture_inspect")
+        }));
         let messages = stringify_json(field(&request, "messages"));
         let child = (3..8)
             .find(|id| messages.contains(&format!("Offline child {id}")))

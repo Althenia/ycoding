@@ -1,4 +1,4 @@
-use native_executor::{Fault, Runtime, decisions::Decisions};
+use native_executor::{Fault, Runtime, decisions::Decisions, projection::Projection};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Mutex};
 use ycoding_client::Scope;
@@ -122,12 +122,85 @@ fn resolved(id: &Value) -> Value {
     json!({"method":"serverRequest/resolved","params":{"threadId": THREAD, "requestId":id}})
 }
 
+async fn observe_native_event(decisions: &mut Decisions, native: &Native, _: &Value) -> Vec<Value> {
+    decisions
+        .refresh(native, &Projection::default(), THREAD, SESSION)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn exact_terminal_event_resolves_each_stream_once_despite_a_stale_inventory() {
+    let native = Native::default();
+    let request = "per_fixture";
+    native.read(PERMISSION, json!([{"id":request,"sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]));
+    let projection = Projection::default();
+    let mut first = Decisions::default();
+    let mut second = Decisions::default();
+    let first_id = &first.refresh(&native, &projection, THREAD, SESSION).await.unwrap()[0]["id"];
+    let second_id = &second.refresh(&native, &projection, THREAD, SESSION).await.unwrap()[0]["id"];
+    let event = |kind: &str, session: &str, id: &str| {
+        json!({"type":kind,"data":{"sessionID":session,"requestID":id,"reply":"once"}})
+    };
+    for unrelated in [
+        event("guardrail.replied", SESSION, request),
+        event("permission.replied", "ses_other", request),
+        event("permission.replied", SESSION, "per_other"),
+        json!({"type":"permission.asked","data":{"sessionID":SESSION,"id":request,"action":"edit","resources":["/fixture/a"]}}),
+    ] {
+        assert!(observe_native_event(&mut first, &native, &unrelated).await.is_empty());
+    }
+    let terminal = event("permission.replied", SESSION, request);
+    for (stream, id) in [(&mut first, first_id), (&mut second, second_id)] {
+        assert_eq!(observe_native_event(stream, &native, &terminal).await, vec![resolved(id)]);
+        assert!(observe_native_event(stream, &native, &terminal).await.is_empty());
+        assert!(stream.refresh(&native, &projection, THREAD, SESSION).await.unwrap().is_empty());
+        assert!(stream.reply(&native, &projection, id, &response(id, json!({"choice":"once"}))).await.is_err());
+    }
+    let mut unseen = Decisions::default();
+    assert!(observe_native_event(&mut unseen, &native, &terminal).await.is_empty());
+    assert!(unseen.refresh(&native, &projection, THREAD, SESSION).await.unwrap().is_empty());
+    native.checked();
+}
+
+fn event(projection: &mut Projection, seq: u64, name: &str, mut data: Value) -> Vec<Value> {
+    data["sessionID"] = json!(THREAD);
+    projection.event(THREAD, &json!({"id":format!("evt_{seq}"),"type":name,"created":seq,"sourceEpoch":"fixture","durable":{"aggregateID":THREAD,"seq":seq},"data":data})).unwrap()
+}
+
+fn start_question(projection: &mut Projection) -> Value {
+    event(
+        projection,
+        1,
+        "session.execution.started",
+        json!({"appServerTurnID":"msg_prompt"}),
+    );
+    event(
+        projection,
+        2,
+        "session.step.started",
+        json!({"assistantMessageID":"msg_step"}),
+    );
+    let tool =
+        json!({"assistantMessageID":"msg_step","callID":"tool_call","name":"question","input":{}});
+    event(projection, 3, "session.tool.input.started", tool.clone());
+    event(projection, 4, "session.tool.called", tool)
+        .into_iter()
+        .find(|frame| frame["method"] == "item/started")
+        .unwrap()["params"]["item"]["id"]
+        .clone()
+}
+
 #[tokio::test]
 async fn permission_replies_are_bound_to_the_emitted_id_and_cannot_widen_scope() {
     let native = Native::default();
+    let projection = Projection::default();
     native.read(PERMISSION, json!([{"id":"per_fixture","sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]));
     let mut decisions = Decisions::default();
-    let frames = decisions.refresh(&native, THREAD, SESSION).await.unwrap();
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
     assert_eq!(frames.len(), 1);
     let frame = &frames[0];
     assert_eq!(frame["method"], "mcpServer/elicitation/request");
@@ -148,46 +221,66 @@ async fn permission_replies_are_bound_to_the_emitted_id_and_cannot_widen_scope()
     let id = &frame["id"];
     assert!(
         decisions
-            .refresh(&native, THREAD, SESSION)
+            .refresh(&native, &projection, THREAD, SESSION)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
         decisions
-            .reply(&native, id, &response(id, json!({"choice":"always"})))
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"choice":"always"}))
+            )
             .await
             .is_err()
     );
     let mut unrelated_client = Decisions::default();
     assert!(
         unrelated_client
-            .reply(&native, id, &response(id, json!({"choice":"once"})))
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"choice":"once"}))
+            )
             .await
             .is_err()
     );
     let other_id = &unrelated_client
-        .refresh(&native, THREAD, SESSION)
+        .refresh(&native, &projection, THREAD, SESSION)
         .await
         .unwrap()[0]["id"];
     assert_ne!(id, other_id);
     native.expect("session.permission.reply", Scope::Session(SESSION.into()), json!({"params":{"sessionID":SESSION,"requestID":"per_fixture"},"payload":{"reply":"once"}}), Ok(json!({})));
     assert_eq!(
         decisions
-            .reply(&native, id, &response(id, json!({"choice":"once"})))
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"choice":"once"}))
+            )
             .await
             .unwrap(),
         vec![resolved(id)]
     );
     assert!(
         decisions
-            .reply(&native, id, &response(id, json!({"choice":"once"})))
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"choice":"once"}))
+            )
             .await
             .is_err()
     );
     assert!(
         decisions
-            .refresh(&native, THREAD, SESSION)
+            .refresh(&native, &projection, THREAD, SESSION)
             .await
             .unwrap()
             .is_empty()
@@ -198,10 +291,14 @@ async fn permission_replies_are_bound_to_the_emitted_id_and_cannot_widen_scope()
 #[tokio::test]
 async fn changed_or_archived_native_request_cannot_be_settled_with_an_old_display() {
     let native = Native::default();
+    let projection = Projection::default();
     let pending = |reason: &str| json!([{"id":"gr_fixture","sessionID":SESSION,"rootSessionID":SESSION,"action":"shell","resources":["fixture"],"reason":reason,"hardReview":true}]);
     native.read(GUARDRAIL, pending("first"));
     let mut decisions = Decisions::default();
-    let frames = decisions.refresh(&native, THREAD, SESSION).await.unwrap();
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
     assert_eq!(frames.len(), 1);
     let frame = &frames[0];
     assert_eq!(
@@ -212,6 +309,7 @@ async fn changed_or_archived_native_request_cannot_be_settled_with_an_old_displa
     let frames = decisions
         .reply(
             &native,
+            &projection,
             &frame["id"],
             &response(&frame["id"], json!({"choice":"once"})),
         )
@@ -228,6 +326,7 @@ async fn changed_or_archived_native_request_cannot_be_settled_with_an_old_displa
         decisions
             .reply(
                 &native,
+                &projection,
                 &next["id"],
                 &response(&next["id"], json!({"choice":"once"}))
             )
@@ -239,15 +338,239 @@ async fn changed_or_archived_native_request_cannot_be_settled_with_an_old_displa
 }
 
 #[tokio::test]
-async fn typed_input_child_and_recovery_dispatch_only_their_native_operations() {
+async fn native_question_cards_offer_exact_typed_question_and_child_answers() {
     let native = Native::default();
-    native.read(QUESTION, json!([{"id":"qu_fixture","sessionID":SESSION,"questions":[{"header":"Setup","question":"Choose one","options":[{"label":"A","description":"First"}],"custom":false}]}]));
+    native.read(QUESTION, json!([{"id":"que_fixture","sessionID":SESSION,"tool":{"messageID":"msg_step","callID":"tool_call"},"questions":[{"header":"Setup","question":"Choose one","options":[{"label":"A","description":"First"}],"custom":false},{"header":"Notes","question":"What else?","options":[]}]}]));
+    native.read(CHILD, json!({"data":[{"parentID":SESSION,"sessionID":"ses_child","state":"waiting","question":{"id":"q_child","text":"What now?","time":1,"data":{"context":"private-fixture"}}}],"cursor":{}}));
+    let mut decisions = Decisions::default();
+    let mut projection = Projection::default();
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let tool_item = start_question(&mut projection);
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    let question = &frames[0];
+    let child = &frames[1];
+    assert_eq!(question["method"], "item/tool/requestUserInput");
+    assert_eq!(child["method"], "item/tool/requestUserInput");
+    assert_eq!(
+        question["params"],
+        json!({
+            "threadId": THREAD, "turnId":"msg_prompt", "itemId":tool_item, "isBlocking":true,"autoResolutionMs":null,
+            "questions":[{"id":"q1","header":"Setup","question":"Choose one","isOther":false,"isSecret":false,"options":[{"label":"A","description":"First"}]},{"id":"q2","header":"Notes","question":"What else?","isOther":true,"isSecret":false,"options":null}]
+        })
+    );
+    assert_eq!(child["params"]["threadId"], THREAD);
+    assert_eq!(child["params"]["turnId"], "msg_prompt");
+    assert_eq!(child["params"]["itemId"], "q_child");
+    assert_eq!(child["params"]["questions"][0]["question"], "What now?");
+    assert!(!child.to_string().contains("private-fixture"));
+    let answer = |id: &Value, answers: Value| json!({"id":id,"result":{"answers":answers}});
+    let question_id = &question["id"];
+    let child_id = &child["id"];
+    let valid = json!({"q1":{"answers":["A"]},"q2":{"answers":["Details"]}});
+    for invalid in [
+        response(question_id, json!({"q1":"A","q2":"Details"})),
+        answer(
+            question_id,
+            json!({"q1":{"answers":["B"]},"q2":{"answers":["Details"]}}),
+        ),
+        answer(question_id, json!({"q1":{"answers":["A"]}})),
+        answer(
+            question_id,
+            json!({"q1":{"answers":["A"]},"q2":{"answers":[" "]}}),
+        ),
+        answer(
+            question_id,
+            json!({"q1":{"answers":["A"]},"q2":{"answers":["a","b"]}}),
+        ),
+        answer(
+            question_id,
+            json!({"q1":{"answers":["A"]},"q2":{"answers":["Details"]},"extra":{"answers":["Extra"]}}),
+        ),
+    ] {
+        assert!(
+            decisions
+                .reply(&native, &projection, question_id, &invalid)
+                .await
+                .is_err()
+        );
+    }
+    native.expect("session.question.reply", Scope::Session(SESSION.into()), json!({"params":{"sessionID":SESSION,"requestID":"que_fixture"},"payload":{"answers":[["A"],["Details"]]}}), Ok(json!({})));
+    let frame = answer(question_id, valid);
+    assert_eq!(
+        decisions
+            .reply(&native, &projection, question_id, &frame)
+            .await
+            .unwrap(),
+        vec![resolved(question_id)]
+    );
+    assert!(
+        decisions
+            .reply(&native, &projection, question_id, &frame)
+            .await
+            .is_err()
+    );
+    assert!(
+        decisions
+            .reply(
+                &native,
+                &projection,
+                child_id,
+                &answer(child_id, json!({"data":{"answers":["not JSON"]}}))
+            )
+            .await
+            .is_err()
+    );
+    let structured = json!({"budget":2});
+    let frame = answer(
+        child_id,
+        json!({"text":{"answers":["Continue"]},"data":{"answers":[structured.to_string()]}}),
+    );
+    native.expect("session.subagent.answer", Scope::Session(SESSION.into()), json!({"params":{"parentID":SESSION,"childID":"ses_child","questionID":"q_child"},"payload":{"text":"Continue","data":structured}}), Ok(json!({})));
+    assert_eq!(
+        decisions
+            .reply(&native, &projection, child_id, &frame)
+            .await
+            .unwrap(),
+        vec![resolved(child_id)]
+    );
+    native.checked();
+}
+
+#[tokio::test]
+async fn only_representable_questions_are_offered_and_expired_turn_replies_do_not_dispatch() {
+    let native = Native::default();
+    let row = |id: &str, call: &str, multiple: bool, custom: bool| {
+        json!({"id":id,"sessionID":SESSION,"tool":{"messageID":"msg_step","callID":call},"questions":[
+            {"header":"Setup","question":"Choose","options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}],"multiple":multiple,"custom":custom}
+        ]})
+    };
+    let closed_multi = row("que_closed", "tool_call", true, false);
+    native.read(
+        QUESTION,
+        json!([
+            closed_multi,
+            row("que_custom", "tool_call", true, true),
+            row("que_other_call", "not_running", false, false)
+        ]),
+    );
+    let mut projection = Projection::default();
+    start_question(&mut projection);
+    let mut decisions = Decisions::default();
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    let [multi] = frames.as_slice() else {
+        panic!("only the exact closed multi-select is representable: {frames:?}");
+    };
+    assert_eq!(multi["method"], "mcpServer/elicitation/request");
+    assert_eq!(multi["params"]["turnId"], "msg_prompt");
+    assert_eq!(
+        multi["params"]["requestedSchema"]["properties"]["q1"],
+        json!({
+            "type":"array", "title":"Setup", "minItems":1,
+            "items":{"anyOf":[{"const":"A","title":"A"},{"const":"B","title":"B"}]}
+        })
+    );
+    let id = &multi["id"];
+    for invalid in [json!({"q1":["A","A"]}), json!({"q1":"[\"A\",\"B\"]"})] {
+        assert!(
+            decisions
+                .reply(&native, &projection, id, &response(id, invalid))
+                .await
+                .is_err()
+        );
+    }
+    native.expect("session.question.reply", Scope::Session(SESSION.into()), json!({"params":{"sessionID":SESSION,"requestID":"que_closed"},"payload":{"answers":[["B","A"]]}}), Ok(json!({})));
+    assert_eq!(
+        decisions
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"q1":["B","A"]}))
+            )
+            .await
+            .unwrap(),
+        vec![resolved(id)]
+    );
+
+    native.read(
+        QUESTION,
+        json!([row("que_single", "tool_call", false, false)]),
+    );
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    let id = &frames[0]["id"];
+    let cleared = json!({"id":id,"result":{"answers":{}}});
+    assert_eq!(
+        decisions
+            .reply(&native, &projection, id, &cleared)
+            .await
+            .unwrap(),
+        vec![resolved(id)]
+    );
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    decisions.close(THREAD);
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    let id = &frames[0]["id"];
+    event(
+        &mut projection,
+        5,
+        "session.execution.succeeded",
+        json!({"appServerTurnID":"msg_prompt"}),
+    );
+    let late = json!({"id":id,"result":{"answers":{"q1":{"answers":["A"]}}}});
+    assert_eq!(
+        decisions
+            .reply(&native, &projection, id, &late)
+            .await
+            .unwrap(),
+        vec![resolved(id)]
+    );
+    assert!(
+        decisions
+            .reply(&native, &projection, id, &late)
+            .await
+            .is_err()
+    );
+    native.checked();
+}
+
+#[tokio::test]
+async fn form_and_recovery_dispatch_only_their_native_operations() {
+    let native = Native::default();
+    let projection = Projection::default();
     native.read(FORM, json!([{"id":"form_fixture","sessionID":SESSION,"title":"Data","fields":[{"key":"enable","type":"boolean"}]}]));
-    native.read(CHILD, json!({"data":[{"parentID":SESSION,"sessionID":"ses_child","state":"waiting","question":{"id":"q_child","text":"What now?","time":1}},{"parentID":SESSION,"sessionID":"ses_deferred","state":"waiting","question":{"id":"q_deferred","text":"Wait","time":1,"deferred":true}}],"cursor":{}}));
+    native.read(CHILD, json!({"data":[{"parentID":SESSION,"sessionID":"ses_deferred","state":"waiting","question":{"id":"q_deferred","text":"Wait","time":1,"deferred":true}}],"cursor":{}}));
     native.read(REVIEW, json!([{"rootSessionID":SESSION,"sessionID":"ses_child","itemID":"rev_fixture","kind":"recovery","payload":{"type":"recovery","tools":[]}},{"rootSessionID":SESSION,"sessionID":"ses_other","itemID":"rev_outside","kind":"permission","payload":{"type":"permission","action":"edit","resources":["/outside"]}}]));
     let mut decisions = Decisions::default();
-    let frames = decisions.refresh(&native, THREAD, SESSION).await.unwrap();
-    assert_eq!(frames.len(), 4);
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 2);
     let find = |prompt: &str| {
         &frames
             .iter()
@@ -259,35 +582,13 @@ async fn typed_input_child_and_recovery_dispatch_only_their_native_operations() 
             })
             .unwrap()["id"]
     };
-    let session = || Scope::Session(SESSION.into());
-    let question = find("YCoding Question");
-    assert!(
-        decisions
-            .reply(&native, question, &response(question, json!({"q1":"B"})))
-            .await
-            .is_err()
-    );
     let inputs = [
-        (
-            question,
-            json!({"q1":"A"}),
-            "session.question.reply",
-            session(),
-            json!({"params":{"sessionID":SESSION,"requestID":"qu_fixture"},"payload":{"answers":[["A"]]}}),
-        ),
         (
             find("YCoding Form"),
             json!({"fields":"{\"enable\":true}"}),
             "session.form.reply",
             Scope::Form(SESSION.into()),
             json!({"params":{"sessionID":SESSION,"formID":"form_fixture"},"payload":{"answer":{"enable":true}}}),
-        ),
-        (
-            find("YCoding child question"),
-            json!({"text":"Continue", "data":"{\"budget\":2}"}),
-            "session.subagent.answer",
-            session(),
-            json!({"params":{"parentID":SESSION,"childID":"ses_child","questionID":"q_child"},"payload":{"text":"Continue", "data":{"budget":2}}}),
         ),
         (
             find("YCoding recovery"),
@@ -301,7 +602,7 @@ async fn typed_input_child_and_recovery_dispatch_only_their_native_operations() 
         native.expect(operation, scope, body, Ok(json!({})));
         assert_eq!(
             decisions
-                .reply(&native, id, &response(id, result))
+                .reply(&native, &projection, id, &response(id, result))
                 .await
                 .unwrap(),
             vec![resolved(id)]
@@ -370,9 +671,13 @@ async fn artifact_reads_only_a_native_managed_digest_and_never_spoofs_resource_r
 #[tokio::test]
 async fn validation_can_be_corrected_but_an_uncertain_dispatch_is_never_replayed() {
     let native = Native::default();
+    let projection = Projection::default();
     native.read(FORM, json!([{"id":"form_fixture","sessionID":SESSION,"title":"Fixture","fields":[{"key":"required","type":"boolean","required":true}]}]));
     let mut decisions = Decisions::default();
-    let frames = decisions.refresh(&native, THREAD, SESSION).await.unwrap();
+    let frames = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
     assert_eq!(frames.len(), 1);
     let id = &frames[0]["id"];
     let request = |answer: Value| json!({"params":{"sessionID":SESSION,"formID":"form_fixture"},"payload":{"answer":answer}});
@@ -385,7 +690,12 @@ async fn validation_can_be_corrected_but_an_uncertain_dispatch_is_never_replayed
     );
     assert_eq!(
         decisions
-            .reply(&native, id, &response(id, json!({"fields":"{}"})))
+            .reply(
+                &native,
+                &projection,
+                id,
+                &response(id, json!({"fields":"{}"}))
+            )
             .await,
         Err(invalid)
     );
@@ -397,37 +707,58 @@ async fn validation_can_be_corrected_but_an_uncertain_dispatch_is_never_replayed
         Err(unknown.clone()),
     );
     let result = response(id, json!({"fields":"{\"required\":true}"}));
-    assert_eq!(decisions.reply(&native, id, &result).await, Err(unknown));
-    assert!(decisions.reply(&native, id, &result).await.is_err());
+    assert_eq!(
+        decisions.reply(&native, &projection, id, &result).await,
+        Err(unknown)
+    );
     assert!(
         decisions
-            .refresh(&native, THREAD, SESSION)
+            .reply(&native, &projection, id, &result)
+            .await
+            .is_err()
+    );
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
             .await
             .unwrap()
             .is_empty()
     );
     native.read(FORM, json!([]));
     assert_eq!(
-        decisions.refresh(&native, THREAD, SESSION).await.unwrap(),
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap(),
         vec![resolved(id)]
     );
     decisions.close(THREAD);
-    assert!(decisions.reply(&native, id, &result).await.is_err());
+    assert!(
+        decisions
+            .reply(&native, &projection, id, &result)
+            .await
+            .is_err()
+    );
     native.checked();
 }
 
 #[tokio::test]
 async fn explicit_client_cancel_and_error_never_reject_the_native_request() {
     let native = Native::default();
+    let projection = Projection::default();
     native.read(PERMISSION,json!([{"id":"per_fixture","sessionID":SESSION,"action":"edit","resources":["/fixture/a"]}]));
     let mut decisions = Decisions::default();
-    let first = decisions.refresh(&native, THREAD, SESSION).await.unwrap();
+    let first = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
     assert_eq!(first.len(), 1);
     let id = &first[0]["id"];
     assert_eq!(
         decisions
             .reply(
                 &native,
+                &projection,
                 id,
                 &json!({"id":id,"error":{"code":-32603,"message":"Disconnected"}})
             )
@@ -437,13 +768,16 @@ async fn explicit_client_cancel_and_error_never_reject_the_native_request() {
     );
     assert!(
         decisions
-            .refresh(&native, THREAD, SESSION)
+            .refresh(&native, &projection, THREAD, SESSION)
             .await
             .unwrap()
             .is_empty()
     );
     decisions.close(THREAD);
-    let reopened = decisions.refresh(&native, THREAD, SESSION).await.unwrap();
+    let reopened = decisions
+        .refresh(&native, &projection, THREAD, SESSION)
+        .await
+        .unwrap();
     assert_eq!(reopened.len(), 1);
     let reopened_id = &reopened[0]["id"];
     assert_ne!(id, reopened_id);
@@ -451,6 +785,7 @@ async fn explicit_client_cancel_and_error_never_reject_the_native_request() {
         decisions
             .reply(
                 &native,
+                &projection,
                 reopened_id,
                 &json!({"id":reopened_id,"result":{"action":"cancel"}})
             )
