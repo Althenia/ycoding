@@ -169,7 +169,7 @@ its comment markers removed. Texts are normalized to LF line endings without lea
 lines or trailing whitespace. When a crate offers a choice of licenses, every text it ships
 is included.
 
-Closure: 695 crates from the union of `cargo tree -p <package> -e normal` for:
+Closure: 698 crates from the union of `cargo tree -p <package> -e normal` for:
   ycoding-runtime: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin), linux-x64 (x86_64-unknown-linux-gnu), windows-x64 (x86_64-pc-windows-msvc)
   ycoding-tui: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin), linux-x64 (x86_64-unknown-linux-gnu), windows-x64 (x86_64-pc-windows-msvc)
   ycoding-desktop: darwin-arm64 (aarch64-apple-darwin), darwin-x64 (x86_64-apple-darwin)
@@ -1834,6 +1834,7 @@ Applies to:
   target-features 0.1.6 (LICENSE-APACHE)
   tinyvec 1.13.3 (LICENSE-APACHE.md)
   tokenizers 0.23.2 (LICENSE)
+  tui-markdown 0.3.13 (LICENSE-APACHE @ https://github.com/joshka/tui-markdown 9c4fcaa6888b)
   utf16_iter 1.0.5 (LICENSE-APACHE)
   utf8_iter 1.0.4 (LICENSE-APACHE)
   web-transport-proto 0.6.4 (LICENSE-APACHE @ https://github.com/moq-dev/web-transport c878557faabd)
@@ -1846,6 +1847,7 @@ Applies to:
   zune-jpeg 0.5.15 (LICENSE-APACHE)
 Source:
   https://raw.githubusercontent.com/duckdb/duckdb/069cc9f9b5be802405797faecc284961b07c70ef/third_party/tdigest/LICENSE
+  https://raw.githubusercontent.com/joshka/tui-markdown/9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f/LICENSE-APACHE
   https://raw.githubusercontent.com/moq-dev/moq/b2f26b920f617c033ef7a393bcc894f0bb9b350b/LICENSE-APACHE
   https://raw.githubusercontent.com/moq-dev/web-transport/3625c961cccaf24e48b8fd252f44a1e9e1d9df90/LICENSE-APACHE
   https://raw.githubusercontent.com/moq-dev/web-transport/9e79dd65aa133cf3b6ab87692197934ec3252bbc/LICENSE-APACHE
@@ -9455,6 +9457,7 @@ Applies to:
   fs4 0.13.1 (LICENSE-APACHE)
   futures-lite 2.6.1 (LICENSE-APACHE)
   gethostname 1.1.0 (LICENSE)
+  getopts 0.2.24 (LICENSE-APACHE)
   gif 0.13.3 (LICENSE-APACHE)
   gif 0.14.2 (LICENSE-APACHE)
   gimli 0.34.0 (LICENSE-APACHE)
@@ -12345,6 +12348,7 @@ Applies to:
   bitflags 1.3.2 (LICENSE-MIT)
   bitflags 2.13.2 (LICENSE-MIT)
   fraction 0.17.0 (LICENSE-MIT)
+  getopts 0.2.24 (LICENSE-MIT)
   log 0.4.34 (LICENSE-MIT)
   num 0.4.3 (LICENSE-MIT)
   num-bigint 0.4.8 (LICENSE-MIT)
@@ -24274,6 +24278,9 @@ Applies to:
 --------------------------------------------------------------------------------
 Applies to:
   line-clipping 0.3.8 (LICENSE-MIT)
+  tui-markdown 0.3.13 (LICENSE-MIT @ https://github.com/joshka/tui-markdown 9c4fcaa6888b)
+Source:
+  https://raw.githubusercontent.com/joshka/tui-markdown/9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f/LICENSE-MIT
 
 MIT License
 
@@ -29986,7 +29993,8 @@ SOFTWARE.
 
 --------------------------------------------------------------------------------
 Applies to:
-  pulldown-cmark 0.13.0 (LICENSE)
+  pulldown-cmark 0.13.5 (LICENSE)
+  pulldown-cmark-escape 0.11.0 (LICENSE)
 
 The MIT License
 

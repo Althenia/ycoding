@@ -366,9 +366,9 @@ impl AttentionOutput {
                     return;
                 }
                 let bytes: &[u8] = match sound {
-                    attention::Sound::Permission => include_bytes!(
-                        "../../tui/assets/audio/staplebops-06.mp3"
-                    ),
+                    attention::Sound::Permission => {
+                        include_bytes!("../../tui/assets/audio/staplebops-06.mp3")
+                    }
                     attention::Sound::Question => {
                         include_bytes!("../../tui/assets/audio/bip-bop-03.mp3")
                     }
