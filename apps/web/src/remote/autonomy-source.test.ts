@@ -40,6 +40,12 @@ test("every retired symbol, control and command remains rejected beside a real a
   }
 })
 
+test("a typed reply attribution can describe auto-answer without enabling an independent control", () => {
+  expect(removedAutonomyLines('type Reply = { via?: "auto-answer" | "goal" }')).toEqual([])
+  expect(removedAutonomyLines('type Control = { mode?: "auto-answer" | "goal" }')).toEqual([1])
+  expect(removedAutonomyLines('type Reply = { via?: "auto-permission" | "goal" }')).toEqual([1])
+})
+
 test("comments, displayed comparisons and other literal uses do not earn an attribution exception", () => {
   for (const source of [
     '// source.via === "auto-answer"',
@@ -99,6 +105,13 @@ function removedAutonomyLines(source: string, fileName = "fixture.tsx") {
       const literal = operands.find(expression => ts.isStringLiteral(expression) && expression.text === "auto-answer")
       if (literal && operands.some(expression => ts.isPropertyAccessExpression(expression) && expression.name.text === "via")) {
         attribution.set(literal.getStart(file), literal.end)
+      }
+    }
+    if (ts.isPropertySignature(node) && ts.isIdentifier(node.name) && node.name.text === "via" && node.type) {
+      for (const type of ts.isUnionTypeNode(node.type) ? node.type.types : [node.type]) {
+        if (ts.isLiteralTypeNode(type) && ts.isStringLiteral(type.literal) && type.literal.text === "auto-answer") {
+          attribution.set(type.literal.getStart(file), type.literal.end)
+        }
       }
     }
     ts.forEachChild(node, visit)

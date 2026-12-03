@@ -178,7 +178,9 @@ fn session_prompt_with_an_unavailable_model_is_not_sent() {
 }
 
 fn listed(app: &mut App) {
-    let now = epoch_millis();
+    // Match the historical fixture clock for both relative dates and activity frames.
+    let now = 1_800_000_000_000;
+    app.transcript.clock = Some(now);
     let minute = 60_000;
     app.list = [
         (SESSION, "Palette keyboard", 5 * minute),

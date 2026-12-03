@@ -1,0 +1,32 @@
+/agents	Switch agent
+/always-ask	Set approval mode to Always Ask
+/auto	Set approval mode to Auto
+/btw	Open BTW side chat
+/connect	Connect integration
+/daybreak	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)
+/debug	View debug info
+/defer	Toggle deferred reviews
+/diff	Open diff viewer
+/docs	Open the YCoding documentation in your browser
+/dots	Dots connection
+/editor	Open editor
+/exit	Exit the app
+/goal	Set autonomous goal
+/help	Help
+/keep-awake	Keep machine awake
+/mcps	MCP servers
+/models	Switch model
+/move	Move to another project dir
+/new	New session
+/pair	Pair device
+/projects	Projects
+/prompt	Draft a prompt from a rough intent
+/sessions	Switch session
+/settings	Open settings
+/skills	Skills
+/status	View status
+/suggest	Suggest next message
+/themes	Switch theme
+/variants	Switch model variant
+/workspaces	Manage workspaces
+/yolo	Set approval mode to YOLO
