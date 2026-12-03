@@ -3386,10 +3386,14 @@ mod tests {
         for (data, guidance, disabled) in cases {
             let is_paused = data["state"] == "paused";
             settle(&mut app, browser_read_result(origin, json!({"data": data})));
-            let screen = render(&app, size)
-                .lines()
-                .filter_map(|line| line.strip_prefix('|'))
-                .flat_map(str::split_whitespace)
+            let Modal::Service(dialog) = &app.modal else {
+                panic!("isolated browser panel closed");
+            };
+            let panel = panel(&app, dialog, size);
+            let screen = panel
+                .lines
+                .iter()
+                .flat_map(|line| line.text.split_whitespace())
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(screen.contains(guidance), "{screen}");

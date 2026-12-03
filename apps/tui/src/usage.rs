@@ -82,7 +82,7 @@ const VIEWS: [&str; 13] = [
     "tasks",
     "incidents",
 ];
-const LEGEND: &str = "Configured request-date analytics retention · STEPS model calls · OUTPUT visible text · REASON reasoning · CACHE prompt-cache tokens · ≥ lower bound where not every cache read was reported";
+const LEGEND: &str = "Configured request-date analytics retention · STEPS model calls · OUTPUT excludes reported reasoning · REASON reported reasoning · CACHE prompt-cache tokens · ≥ lower bound where not every cache read was reported";
 const PARTIAL: &str = " partial";
 const EVENTS: [&str; 6] = [
     "server.connected",
@@ -2219,7 +2219,7 @@ impl Usage {
                 (Sort::Key, "MODEL", name + 1),
                 (Sort::Steps, "STEPS", 7),
                 (Sort::Input, "INPUT", 11),
-                (Sort::Output, "VISIBLE OUTPUT", 14),
+                (Sort::Output, "OUTPUT", 14),
                 (Sort::Reasoning, "REASONING", 10),
                 (Sort::CacheRead, "CACHE R/W", 17),
                 (Sort::Cost, "COST", 16),
@@ -3765,14 +3765,17 @@ fn details_lines(row: &Value, group: &str) -> Vec<(String, Color)> {
         ),
         (
             format!(
-                "Input {} · Visible output {}",
+                "Input {} · Output (excluding reported reasoning) {}",
                 format_number(number(&tokens["input"])),
                 format_number(number(&tokens["output"]))
             ),
             PLAIN,
         ),
         (
-            format!("Reasoning {}", format_number(number(&tokens["reasoning"]))),
+            format!(
+                "Reported reasoning {}",
+                format_number(number(&tokens["reasoning"]))
+            ),
             PLAIN,
         ),
         (
@@ -5147,8 +5150,15 @@ mod tests {
 
     #[test]
     fn usage_details_exclude_only_reported_reasoning_from_output() {
-        let lines = details_lines(&json!({"tokens":{"input":1,"output":18,"reasoning":2,"cache":{"read":0,"write":0}}}), "model");
-        assert!(lines.iter().any(|(line, _)| line.contains("Output (excluding reported reasoning) 18")));
+        let lines = details_lines(
+            &json!({"tokens":{"input":1,"output":18,"reasoning":2,"cache":{"read":0,"write":0}}}),
+            "model",
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(line, _)| line.contains("Output (excluding reported reasoning) 18"))
+        );
         assert!(lines.iter().any(|(line, _)| line == "Reported reasoning 2"));
     }
 

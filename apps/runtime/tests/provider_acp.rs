@@ -141,10 +141,11 @@ async fn routed_children(selection: &str, provider: &str) {
         assert!(children.insert(id.clone()));
         assert_eq!(launcher::string(task, "parentID"), session);
         assert_eq!(launcher::string(task, "agent"), "worker");
-        assert_eq!(
-            field(task, "model"),
-            &parse_json(r#"{"providerID":"openai","id":"gpt-6.2-sol-fast"}"#).unwrap()
-        );
+        let model = field(task, "model");
+        assert_eq!(launcher::string(model, "providerID"), "openai");
+        assert_eq!(launcher::string(model, "id"), "gpt-6.2-sol-fast");
+        assert!(optional(model, "profile").is_none());
+        assert!(optional(model, "variant").is_none());
         terminal.push(subscribe(&client, &id).await);
     }
     release.send(true).unwrap();

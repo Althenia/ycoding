@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use ycoding_core::{
@@ -40,20 +40,20 @@ mod filesystem_fixture;
 #[path = "session_support/mod.rs"]
 mod support;
 
-#[tokio::test]
-async fn interrupting_a_parked_acp_prompt_cancels_only_its_own_session() {
-    parked_acp_prompt(ParkedInput::None).await;
+#[test]
+fn interrupting_a_parked_acp_prompt_cancels_only_its_own_session() {
+    parked_acp_prompt(ParkedInput::None);
 }
 
-#[tokio::test]
-async fn a_new_steer_cancels_parked_acp_before_delivering_the_tool_result() {
-    parked_acp_prompt(ParkedInput::Steer).await;
+#[test]
+fn a_new_steer_cancels_parked_acp_before_delivering_the_tool_result() {
+    parked_acp_prompt(ParkedInput::Steer);
 }
 
-#[tokio::test]
-async fn parked_acp_delivers_tool_results_and_carries_context_into_the_next_user_prompt() {
+#[test]
+fn parked_acp_delivers_tool_results_and_carries_context_into_the_next_user_prompt() {
     for source in ["team-view", "session-state"] {
-        parked_acp_prompt(ParkedInput::Observation(source)).await;
+        parked_acp_prompt(ParkedInput::Observation(source));
     }
 }
 
@@ -63,7 +63,17 @@ enum ParkedInput {
     Observation(&'static str),
 }
 
-async fn parked_acp_prompt(input: ParkedInput) {
+fn parked_acp_prompt(input: ParkedInput) {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    RUNTIME.block_on(exercise_parked_acp_prompt(input));
+}
+
+async fn exercise_parked_acp_prompt(input: ParkedInput) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let fixture = filesystem_fixture::Fixture::new();
         let executable = fixture.write("agent", format!("#!/bin/sh\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nexec '{}' --ignored --exact acp_wire_agent --nocapture 1>&2\n", std::env::current_exe().unwrap().display()));
