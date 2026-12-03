@@ -1262,6 +1262,7 @@ mod tests {
             }
             _ => {}
         }
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
         encode(&frame, (0, 0, size.0, size.1))
     }
 

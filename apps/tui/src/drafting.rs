@@ -2898,6 +2898,7 @@ mod tests {
         let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
         actions::overlay(app, &mut frame, size);
         overlay(app, &mut frame, size);
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
         encode(&frame, area.unwrap_or((0, 0, size.0, size.1)))
     }
 
