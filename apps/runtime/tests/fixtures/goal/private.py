@@ -3,6 +3,7 @@
 Build ycoding-tui and its sibling ycoding-runtime, then run
 python3 apps/runtime/tests/fixtures/goal/private.py target/debug/ycoding-tui
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from tui import run
@@ -62,10 +64,23 @@ def verify(binary, root):
         def log_message(self, *args):
             pass
 
-    def api(operation, *args, check=True):
+    def api(operation, *args, check=True, after_shutdown=False):
+        deadline = time.monotonic() + 30
+        if after_shutdown:
+            # The PTY can exit before its private runtime finishes closing the store.
+            lease, = (root / "data" / "ycoding").glob("runtime*.lock")
+            with lease.open("rb") as handle:
+                while True:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("The previous private runtime still owns the store")
+                        time.sleep(0.05)
         completed = subprocess.run(
             [binary, "api", "--standalone", operation, *args],
-            env=env, cwd=project, capture_output=True, text=True, timeout=30,
+            env=env, cwd=project, capture_output=True, text=True, timeout=max(0, deadline - time.monotonic()),
         )
         if check and completed.returncode:
             raise AssertionError(f"{operation} failed: {completed.stdout} {completed.stderr}")
@@ -92,7 +107,7 @@ def verify(binary, root):
             created = json.loads(api("session.create", "-d", json.dumps(payload)).stdout)["data"]
             assert (created["scope"], created["location"]["directory"]) == ("bound", str(project)), created
             run(binary, ["--standalone"], str(project), "Goal accepted", env, wait_for_turn)
-            state = json.loads(api("session.autonomy.get", *session).stdout)["data"]
+            state = json.loads(api("session.autonomy.get", *session, after_shutdown=True).stdout)["data"]
             request = state["goalRequest"]
             assert (request["generation"], request["status"], state["goal"]["text"]) == (1, "active", objective), state
             intent = {"goal": "Verify the parser", "generation": request["generation"]}
