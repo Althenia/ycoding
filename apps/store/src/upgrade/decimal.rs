@@ -25,7 +25,7 @@ const TABLES: [&str; 5] = [
 ];
 const MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Budget(usize);
 
 impl Budget {
@@ -799,18 +799,17 @@ pub(super) fn prepare(
     Ok(Some(plan))
 }
 
-pub(super) fn verify(
+pub(super) fn verify_transform(
     original: &ReadTransaction,
     upgraded: &ReadTransaction,
     catalog: Catalog,
-    budget: &mut Budget,
-) -> Result<(), Error> {
-    let before = budget.0;
-    if let Some(plan) = prepare(original, catalog, budget)? {
-        plan.verify(upgraded)?;
-    }
-    budget.0 = before;
-    Ok(())
+    mut budget: Budget,
+) -> Result<bool, Error> {
+    let Some(plan) = prepare(original, catalog, &mut budget)? else {
+        return Ok(false);
+    };
+    plan.verify(upgraded)?;
+    Ok(true)
 }
 
 #[cfg(test)]

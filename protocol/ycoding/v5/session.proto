@@ -2492,6 +2492,8 @@ message session_autonomy_get_Result {
 }
 
 message SessionAutonomyView {
+  optional GoalRequest goalRequest = 13;
+  optional uint64 revision = 14;
   required SessionAutonomyMode mode = 1;
   required SessionAutonomy_DecisionMode permissions = 10;
   required SessionAutonomy_DecisionMode guardrails = 11;
@@ -2585,6 +2587,8 @@ message SessionAutonomySet {
 }
 
 message SessionAutonomySetValue1 {
+  optional uint64 expectedRevision = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 generation = 5 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
   required SessionAutonomySetValue1_goal goal = 2;
   optional uint64 maxNoProgress = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
   reserved 1, 4;
@@ -2592,7 +2596,7 @@ message SessionAutonomySetValue1 {
 
 message SessionAutonomySetValue1_goal {
   oneof kind {
-    LosslessString value_1 = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+    LosslessString value_1 = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
     bool value_2 = 2 [(ycoding.v5.domain_literal) = "true"];
     Empty clear = 3;
   }
@@ -6063,6 +6067,7 @@ message session_wait_Result {
 message SessionLogItem {
   oneof kind {
     SessionLogItemValue1 value_1 = 1;
+    SessionLogItemValue86 value_86 = 86;
     SessionLogItemValue67 value_67 = 67;
     SessionLogItemValue2 value_2 = 2;
     SessionLogItemValue3 value_3 = 3;
@@ -9656,6 +9661,7 @@ message SessionLogItemValue52 {
 }
 
 message SessionAutonomyState {
+  optional GoalRequest goalRequest = 12;
   required SessionAutonomyMode mode = 1;
   required SessionAutonomy_DecisionMode permissions = 9;
   required SessionAutonomy_DecisionMode guardrails = 10;
@@ -11511,4 +11517,63 @@ service server_interaction {
       sensitivity: PRIVATE
     };
   }
+}
+
+enum SessionLogItemValue86_type {
+  SESSIONLOGITEMVALUE86_TYPE_SESSION_AUTONOMY_UPDATED = 1 [(ycoding.v5.domain_label) = "session.autonomy.updated"];
+}
+
+enum GoalRequestStatus {
+  GOALREQUESTSTATUS_ACCEPTED = 1 [(ycoding.v5.domain_label) = "accepted"];
+  GOALREQUESTSTATUS_GENERATING = 2 [(ycoding.v5.domain_label) = "generating"];
+  GOALREQUESTSTATUS_ACTIVE = 3 [(ycoding.v5.domain_label) = "active"];
+  GOALREQUESTSTATUS_FAILED = 4 [(ycoding.v5.domain_label) = "failed"];
+}
+
+enum GoalRequestFailure {
+  GOALREQUESTFAILURE_MODEL_UNAVAILABLE = 1 [(ycoding.v5.domain_label) = "model_unavailable"];
+  GOALREQUESTFAILURE_CALCULATION_FAILED = 2 [(ycoding.v5.domain_label) = "calculation_failed"];
+  GOALREQUESTFAILURE_INTERRUPTED = 3 [(ycoding.v5.domain_label) = "interrupted"];
+  GOALREQUESTFAILURE_SUPERSEDED = 4 [(ycoding.v5.domain_label) = "superseded"];
+}
+
+message GoalRequest {
+  required uint64 generation = 1;
+  required LosslessString text = 2;
+  required GoalRequestStatus status = 3;
+  optional GoalRequestFailure failure = 4;
+  required uint64 maxNoProgress = 5;
+}
+
+message SessionLogItemValue86 {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
+  optional SessionLogItemValue86_metadata metadata = 3;
+  required LosslessString sourceEpoch = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+  required SessionLogItemValue86_type type = 5;
+  required SessionLogItemValue86_durable durable = 6;
+  optional Location_Ref location = 7;
+  required SessionLogItemValue86_data data = 8;
+}
+
+message SessionLogItemValue86_metadata {
+  repeated SessionLogItemValue86_metadataEntry entries = 1;
+}
+
+message SessionLogItemValue86_metadataEntry {
+  required LosslessString key = 1;
+  required Value value = 2;
+}
+
+message SessionLogItemValue86_durable {
+  required LosslessString aggregateID = 1;
+  required uint64 seq = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  required int64 version = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message SessionLogItemValue86_data {
+  optional bool effectiveChanged = 4;
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required SessionAutonomyState state = 2;
+  required uint64 revision = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
 }

@@ -324,3 +324,9 @@ The backend-owned configuration and enrollment operations retain IDs 2060, 2061,
 ## Complete Application Event Inventory
 
 `EventManifest.ServerDefinitions` owns the public event inventory. The frozen PublicEvent tags retain invocation settlement at 130, Dots access, bindings, delegations and decision settlement at 131–136, and permission/guardrail cancellation at 137–138. SessionLogItem retains invocation settlement and the six Dots branches at 66–72. The durable `session.input.deleted` event uses PublicEvent tag 142 and SessionLogItem tag 75. Recorded telemetry pages preserve closed historical operation labels; batch ingestion accepts only current operations.
+
+### Goal acceptance and observation
+
+`session.autonomy.set` (4012) accepts text with optional positive `generation` and `maxNoProgress`. The first generation is 1. The receipt includes `goalRequest` and `revision`. A matching generation and normalized input can be replayed. Other non-successor generations or conflicting inputs return `ConflictError`. Blank text returns `InvalidRequestError`. Generation applies only to a text request. Stop and resume take null and true respectively. Optional `expectedRevision` on these controls rejects a stale observed revision with `ConflictError`.
+
+The durable `session.autonomy.updated.1` event (PublicEvent tag 154, SessionLogItem tag 86) carries the existing session envelope, the complete local autonomy state, its revision and optional `effectiveChanged` invalidation. Request states are accepted, generating, active and failed. A failed request includes model_unavailable, calculation_failed, interrupted or superseded. The current view and the existing Session log support reconnect and retained history. Concurrent client writes use the same generation fence irrespective of transport.

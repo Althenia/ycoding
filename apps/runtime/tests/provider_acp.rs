@@ -787,7 +787,6 @@ fn string(value: &JsonValue) -> Option<&str> {
     value.as_str()
 }
 
-#[cfg(target_os = "macos")]
 fn array(value: &JsonValue) -> &[JsonValue] {
     let JsonValue::Array(items) = value else {
         panic!("expected array");

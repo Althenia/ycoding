@@ -464,6 +464,7 @@
       "catalog.updated",
       "agent.updated",
       "session.created",
+      "session.autonomy.updated",
       "session.dots.access.changed",
       "session.agent.selected",
       "session.model.selected",
@@ -626,6 +627,7 @@
       "catalog.updated",
       "agent.updated",
       "session.created",
+      "session.autonomy.updated",
       "session.dots.access.changed",
       "session.agent.selected",
       "session.model.selected",
@@ -772,6 +774,7 @@
     ],
     "durable": [
       "session.created.2",
+      "session.autonomy.updated.1",
       "session.dots.access.changed.1",
       "session.agent.selected.1",
       "session.model.selected.1",

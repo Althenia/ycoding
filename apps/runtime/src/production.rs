@@ -35,7 +35,7 @@ use ycoding_core::{
         generate, mcp, memory, model, reference, skill,
     },
     session::{
-        autonomy, compaction_policy, execution, goal, history_pruning, instruction_sources,
+        autonomy, compaction_policy, execution, history_pruning, instruction_sources,
         orchestration, retention,
         run_coordinator::{self, DrainRequest, RunFuture},
         runner,
@@ -500,25 +500,9 @@ impl Core {
         factory.globals.composition.wake().notify();
         let goal_locations = locations.clone();
         let steer = factory.steer.clone().unwrap_or_else(|| {
-            Arc::new(goal::Service::new(
+            Arc::new(crate::session_autonomy::goals(
                 sessions.clone(),
-                Arc::new(move |reference| {
-                    let services = goal_locations
-                        .location(
-                            reference.directory.as_lossless(),
-                            reference
-                                .workspace_id
-                                .as_ref()
-                                .map(|workspace| workspace.as_lossless()),
-                        )
-                        .ok()?;
-                    let composed = services.production.as_ref()?;
-                    Some(goal::Environment {
-                        location: reference.clone(),
-                        agents: services.agents.clone(),
-                        generate: Arc::new(composed.runner.clone()),
-                    })
-                }),
+                goal_locations,
             ))
         });
         let execution = execution::Execution::install(
@@ -1012,6 +996,7 @@ impl Core {
             reviews,
             incidents,
             maintenance: Some(maintenance),
+            goal_workers: Default::default(),
             shutdown: Arc::new(Shutdown::with_parent(context.parent_owner())),
             lifetime: None,
         };
@@ -1042,6 +1027,7 @@ impl Core {
     }
 
     async fn shutdown_owned(&self) -> Result<(), Failure> {
+        self.goal_workers.shutdown().await;
         if let Some(parent) = &self.shutdown.parent {
             parent.retire();
         }

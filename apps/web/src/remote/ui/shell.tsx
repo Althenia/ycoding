@@ -1687,7 +1687,7 @@ function SessionsPage(props: {
               </For>
             </div>
             <p class="panel__note">Showing {sessions().length} loaded · {sessions().filter((session) => session.pinnedAt !== undefined).length} pinned</p>
-            <Show when={remote.state().sessionHasNext}><button type="button" class="button button--secondary button--small" disabled={remote.state().sessionPaginationLoading} onClick={() => void remote.store.nextSessionsPage()}>Load older Sessions</button></Show>
+            <Show when={remote.state().sessionHasNext}><button type="button" class="button button--secondary button--small" disabled={remote.state().sessionPaginationLoading || remote.state().sessionListStatus !== "ready"} onClick={() => void remote.store.nextSessionsPage()}>Load older Sessions</button></Show>
             <Show when={remote.state().sessionListNotice}>{(notice) => <p class="panel__note" role="status" aria-label="Session list status">{notice()}</p>}</Show>
             <Show when={sessions().length > 0} fallback={
               <Show when={remote.state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>

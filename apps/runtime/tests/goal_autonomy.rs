@@ -14,6 +14,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+use ycoding_core::session::autonomy::{RequestFailure, RequestStatus};
 use ycoding_core::{
     resources::{catalog::models_dev, config},
     session::autonomy::GoalStatus,
@@ -28,6 +29,10 @@ const STEER: &str = "data: {\"id\":\"steer\",\"choices\":[{\"index\":0,\"delta\"
 const UNSETTLED: &str = "data: {\"id\":\"interrupted\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial objective\"},\"finish_reason\":null}]}\n\n";
 
 fn change(text: &str) -> Vec<u8> {
+    versioned(text, None)
+}
+
+fn versioned(text: &str, generation: Option<u64>) -> Vec<u8> {
     v5::SessionAutonomySetRequest {
         params: v5::SessionAutonomySetRequestParams {
             session_id: support::text("ses_goal"),
@@ -35,6 +40,8 @@ fn change(text: &str) -> Vec<u8> {
         payload: v5::SessionAutonomySet {
             kind: Some(v5::session_autonomy_set::Kind::Value1(
                 v5::SessionAutonomySetValue1 {
+                    expected_revision: None,
+                    generation,
                     goal: v5::SessionAutonomySetValue1Goal {
                         kind: Some(v5::session_autonomy_set_value1_goal::Kind::Value1(
                             support::text(text),
@@ -151,48 +158,175 @@ async fn assert_goal_observations(core: &Core, client: &mut support::Client, id:
     assert!(goal.failure.is_none());
 }
 
+async fn wait_status(core: &Core, id: &session::Id, generation: u64, status: RequestStatus) {
+    let mut changes = core.autonomy.changes();
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if core
+                .autonomy
+                .snapshot(id)
+                .unwrap()
+                .state
+                .goal_request
+                .is_some_and(|r| r.generation == generation && r.status == status)
+            {
+                break;
+            }
+            changes.next().await.expect("autonomy observer");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "waiting for generation {generation} {status:?}: {:?}",
+            core.autonomy.snapshot(id)
+        )
+    });
+}
+
+async fn receipt(
+    client: &mut support::Client,
+    text: &str,
+    generation: Option<u64>,
+) -> v5::SessionAutonomySetResult {
+    support::success(
+        client
+            .call(
+                "session.autonomy.set",
+                support::session_scope("ses_goal"),
+                versioned(text, generation),
+            )
+            .await,
+    )
+}
+
+async fn subscribe(client: &mut support::Client, follow: bool) {
+    let scope = support::session_scope("ses_goal");
+    let request = client
+        .send(
+            "session.log",
+            scope.clone(),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: support::text("ses_goal"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(follow),
+                },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    client.subscribe_log(&request, scope).await;
+}
+
+async fn replay(client: &mut support::Client, generation: u64) -> Vec<i32> {
+    subscribe(client, false).await;
+    observed(client, generation).await
+}
+
+async fn observed(client: &mut support::Client, generation: u64) -> Vec<i32> {
+    client.run_for(Duration::from_millis(300)).await;
+    client
+        .batches
+        .iter()
+        .flat_map(|b| &b.events)
+        .filter_map(|record| {
+            let bytes = record.event.payload.as_slice();
+            let item = if record.event.type_name == v5::PublicEvent::full_name() {
+                let Some(v5::public_event::Kind::SessionAutonomyUpdated(item)) =
+                    v5::PublicEvent::decode(bytes).unwrap().kind
+                else {
+                    return None;
+                };
+                item
+            } else if record.event.type_name == v5::SessionLogItem::full_name() {
+                let Some(v5::session_log_item::Kind::Value86(item)) =
+                    v5::SessionLogItem::decode(bytes).unwrap().kind
+                else {
+                    return None;
+                };
+                item
+            } else {
+                return None;
+            };
+            if support::units(&item.data.session_id) != "ses_goal" {
+                return None;
+            }
+            item.data
+                .state
+                .goal_request
+                .filter(|r| r.generation == generation)
+                .map(|r| r.status)
+        })
+        .collect()
+}
+
 async fn flow(host: &production_owner::Host) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let replies = Arc::new(Mutex::new(VecDeque::from([(200, SYNTHESIS), (200, STEER)])));
+    let standalone = std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() == Ok("standalone");
+    let continuation = std::env::var_os("YCODING_TEST_GOAL_CONTINUE").is_some();
+    let first_turn = Arc::new(std::sync::atomic::AtomicBool::new(
+        continuation || standalone,
+    ));
+    if continuation {
+        replies.lock().unwrap().push_back((200, STEER));
+    }
     let scripted = replies.clone();
     let (requests, mut received) = mpsc::unbounded_channel();
     let hold = Arc::new(tokio::sync::Mutex::new(None::<oneshot::Receiver<()>>));
     let held = hold.clone();
     let (stop_provider, stopped_provider) = tokio::sync::watch::channel(false);
     let stopped_requests = stopped_provider.clone();
-    let router = axum::Router::new().route(
-        "/chat/completions",
-        axum::routing::post(move |body: axum::body::Bytes| {
-            let scripted = scripted.clone();
-            let requests = requests.clone();
-            let held = held.clone();
-            let mut stopped = stopped_requests.clone();
-            async move {
-                let body =
-                    ycoding_core::ycoding_schema::parse_json(std::str::from_utf8(&body).unwrap())
-                        .unwrap();
-                let helper = stringify_json(&body).contains("Recent conversation context:");
-                if helper {
-                    requests.send(body).unwrap();
-                    if let Some(gate) = held.lock().await.take() {
-                        let _ = gate.await;
-                    }
+    let handler = axum::routing::post(move |body: axum::body::Bytes| {
+        let scripted = scripted.clone();
+        let first_turn = first_turn.clone();
+        let requests = requests.clone();
+        let held = held.clone();
+        let mut stopped = stopped_requests.clone();
+        async move {
+            let body =
+                ycoding_core::ycoding_schema::parse_json(std::str::from_utf8(&body).unwrap())
+                    .unwrap();
+            let helper = stringify_json(&body).contains("Recent conversation context:");
+            if helper {
+                requests.send(body).unwrap();
+                if let Some(gate) = held.lock().await.take() {
+                    let _ = gate.await;
                 }
-                let (status, reply) = if !helper {
+            }
+            let (status, reply) = if !helper {
+                if !first_turn.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     let _ = stopped.wait_for(|stopped| *stopped).await;
-                    (200, STEER)
-                } else {
-                    scripted.lock().unwrap().pop_front().unwrap()
-                };
-                axum::http::Response::builder()
+                }
+                (200, STEER)
+            } else {
+                let scripted_reply = scripted.lock().unwrap().pop_front();
+                match scripted_reply {
+                    Some(reply) => reply,
+                    None if continuation => {
+                        // Park any subsequent steer while the test reconnects and reads the first iteration.
+                        let _ = stopped.wait_for(|stopped| *stopped).await;
+                        (200, STEER)
+                    }
+                    None => (500, "unexpected helper request"),
+                }
+            };
+            axum::http::Response::builder()
                     .status(status)
                     .header("content-type", "text/event-stream")
-                    .body(axum::body::Body::from(reply))
+                    .body(axum::body::Body::from(if standalone {
+                        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"item\",\"delta\":\"Check the parser fixtures.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n"
+                    } else { reply }))
                     .unwrap()
-            }
-        }),
-    );
+        }
+    });
+    let router = axum::Router::new()
+        .route("/chat/completions", handler.clone())
+        .route("/responses", handler);
     let provider = tokio::spawn(async move {
         let mut stopped = stopped_provider;
         axum::serve(listener, router)
@@ -215,6 +349,9 @@ async fn flow(host: &production_owner::Host) {
     let directory = root.join("project");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model"}},"efficiency":{{"helper_models":{{"goal":{{"providerID":"openai","model":"goal-role"}}}}}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
+    if standalone {
+        std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model","profile":"fixture"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai","settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
+    }
     let catalog = roots.cache.join("models.json");
     std::fs::write(&catalog, r#"{"openai":{"id":"openai","name":"Fixture","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai-compatible","models":{"session-model":{"id":"session-model","name":"Session","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":128000,"output":8192},"cost":{"input":1,"output":2}},"goal-role":{"id":"goal-role","name":"Goal","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":false,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":128000,"output":8192},"cost":{"input":1,"output":2}}}}}"#).unwrap();
     let store = host.retain(
@@ -227,7 +364,7 @@ async fn flow(host: &production_owner::Host) {
             Metadata::new([4; 16], 1),
         )
         .unwrap(),
-        None,
+        Some(&root),
     );
     let path = directory.to_str().unwrap().to_owned();
     store
@@ -256,6 +393,52 @@ async fn flow(host: &production_owner::Host) {
                 .unwrap()
                 .as_millis() as i64;
             row.time_updated = row.time_created;
+            match std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() {
+                Ok("standalone") => {
+                    use ycoding_core::session::autonomy::{Goal, GoalRequest, State};
+                    row.scope = "standalone".into();
+                    row.model = Some(ycoding_core::ycoding_store::session::Document::new(
+                        ycoding_core::ycoding_schema::parse_json(
+                            r#"{"providerID":"openai","id":"session-model","profile":"fixture"}"#,
+                        )
+                        .unwrap(),
+                    )?);
+                    row.autonomy_revision = 3;
+                    row.autonomy = Some(
+                        State {
+                            goal: Some(Goal::new("Check the parser fixtures", None, Some(5))),
+                            goal_request: Some(GoalRequest {
+                                generation: 1,
+                                text: "Check the parser fixtures".into(),
+                                max_no_progress: 5,
+                                status: RequestStatus::Active,
+                            }),
+                            ..State::default()
+                        }
+                        .encode(),
+                    );
+                }
+                Ok("project") => {
+                    let mut master = row.clone();
+                    master.id = "ses_goal_master".into();
+                    SessionTable::insert(tx, &master)?;
+                }
+                Ok("child" | "managed") => {
+                    let mut parent = row.clone();
+                    parent.id = "ses_goal_parent".into();
+                    SessionTable::insert(tx, &parent)?;
+                    row.parent_id = Some(parent.id);
+                    row.agent = Some(
+                        if std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() == Ok("managed") {
+                            "occam"
+                        } else {
+                            "btw"
+                        }
+                        .into(),
+                    );
+                }
+                _ => {}
+            }
             SessionTable::insert(tx, &row)
         })
         .unwrap()
@@ -290,12 +473,274 @@ async fn flow(host: &production_owner::Host) {
     )
     .await
     .unwrap();
-    let mut services = support::services(LocalAuth::disabled(), false);
+    let owner = [("authorization", support::basic("goal-fixture-owner"))];
+    let auth = if standalone {
+        LocalAuth::with_password("goal-fixture-owner")
+    } else {
+        LocalAuth::disabled()
+    };
+    let mut services = support::services(auth, false);
     services.core = Some(core.clone());
     let server = support::start(services, ycoding_runtime::standard().unwrap()).await;
-    let mut client = support::Client::open(server.address(), &[]).await.unwrap();
+    let mut client = support::Client::open(server.address(), if standalone { &owner } else { &[] })
+        .await
+        .unwrap();
     let id = session::Id::new("ses_goal").unwrap();
 
+    match std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() {
+        Ok("project") => {
+            core.coordination
+                .create(ycoding_core::ycoding_schema::coordination::CreateInput {
+                    name: "Synthetic goal project".into(),
+                    master_session_id: session::Id::new("ses_goal_master").unwrap(),
+                    member_session_ids: vec![id.clone()],
+                })
+                .await
+                .unwrap();
+            assert!(core.coordination.member_of(&id).unwrap().is_some());
+        }
+        Ok("managed") => {
+            use ycoding_core::ycoding_store::session::{Document, Task, TaskTable};
+            store
+                .submit(|tx| {
+                    TaskTable::insert(
+                        tx,
+                        &Task {
+                            session_id: "ses_goal".into(),
+                            parent_id: "ses_goal_parent".into(),
+                            parent_assistant_message_id: "msg_parent".into(),
+                            tool_call_id: "call_goal".into(),
+                            input_id: "msg_input_goal".into(),
+                            description: "Check the parser".into(),
+                            agent: "occam".into(),
+                            model: Document::new(
+                                ycoding_core::ycoding_schema::parse_json(
+                                    r#"{"providerID":"openai","id":"session-model"}"#,
+                                )
+                                .unwrap(),
+                            )?,
+                            prompt_digest: "0".repeat(64).into(),
+                            background: 1,
+                            delivery: "steer".into(),
+                            state: "running".into(),
+                            progress: None,
+                            progress_time: None,
+                            question_id: None,
+                            question: None,
+                            question_data: None,
+                            question_time: None,
+                            attempt_started: 0,
+                            owner_pid: None,
+                            owner_started: None,
+                            revision: 1,
+                            time_created: 1,
+                            time_updated: 1,
+                            usage_anchor: None,
+                        },
+                    )
+                })
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        _ => {}
+    }
+
+    if standalone {
+        use ycoding_core::{
+            session::pending,
+            ycoding_schema::{self as schema, DomainDecode},
+        };
+        // Standalone records can carry a previously accepted goal. Keep their
+        // public write restriction and exercise recovery at the real execution owner.
+        let other = [("authorization", support::basic("unrelated-fixture-peer"))];
+        assert!(matches!(
+            support::Client::open(server.address(), &other).await,
+            Err(401)
+        ));
+        let snapshot = core.autonomy.snapshot(&id).unwrap();
+        let claim = v5::SessionCreateRequest {
+            payload: v5::SessionCreateRequestPayload {
+                id: Some(support::text("ses_goal")),
+                ..Default::default()
+            },
+        };
+        let placement = support::rejected(
+            client
+                .call(
+                    "session.create",
+                    support::wire::location_scope(root.join("project").to_str().unwrap()),
+                    claim.encode_to_vec(),
+                )
+                .await,
+        );
+        assert_eq!(placement.type_name, v5::ConflictError::full_name());
+        let read = v5::SessionAutonomyGetRequest {
+            params: v5::SessionAutonomyGetRequestParams {
+                session_id: support::text("ses_goal"),
+            },
+        };
+        let log = v5::SessionLogRequest {
+            params: v5::SessionLogRequestParams {
+                session_id: support::text("ses_goal"),
+            },
+            query: v5::SessionLogRequestQuery {
+                after: None,
+                follow: Some(false),
+            },
+        };
+        for (operation, payload) in [
+            ("session.autonomy.set", change("replace")),
+            ("session.autonomy.get", read.encode_to_vec()),
+            ("session.log", log.encode_to_vec()),
+        ] {
+            let denied = support::rejected(
+                client
+                    .call(operation, support::session_scope("ses_goal"), payload)
+                    .await,
+            );
+            assert_eq!(
+                denied.type_name,
+                v5::InvalidRequestError::full_name(),
+                "{operation}"
+            );
+            let error = v5::InvalidRequestError::decode(denied.payload.as_slice()).unwrap();
+            assert_eq!(
+                support::units(&error.message),
+                "Standalone Session operation is unavailable",
+                "{operation}"
+            );
+        }
+        assert_eq!(core.autonomy.snapshot(&id).unwrap(), snapshot);
+        core.credentials
+            .create(
+                "crd_fixture".into(),
+                "openai".into(),
+                Some("fixture".into()),
+                ycoding_core::ycoding_store::resources::Secret::new(
+                    schema::parse_json(r#"{"type":"key","key":"synthetic-key"}"#).unwrap(),
+                )
+                .unwrap(),
+                1,
+            )
+            .await
+            .unwrap();
+        core.sessions
+            .ensure_compaction_revision(&id, 1)
+            .await
+            .unwrap();
+        let mut changes = core.autonomy.changes();
+        core.sessions.admit_input(pending::Request {
+            session_id: id.clone(), id: schema::session_message::Id::new("msg_fixture_recovered").unwrap(),
+            event_id: schema::event::Id::new("evt_fixture_recovered").unwrap(), created: 1,
+            input: schema::session_pending::Message::decode(&schema::parse_json(r#"{"type":"synthetic","data":{"text":"Check the parser fixtures","description":"Goal · steer"},"delivery":"steer"}"#).unwrap()).unwrap()
+        }).await.unwrap();
+        core.execution.wake(&id).unwrap();
+        timeout(Duration::from_secs(12), async {
+            while !core
+                .autonomy
+                .get(&id)
+                .unwrap()
+                .goal
+                .is_some_and(|g| g.iteration == 1)
+            {
+                changes.next().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "standalone continuation: {:?}; journal: {:?}",
+                core.autonomy.get(&id),
+                core.sessions.log(&id, None, 100)
+            )
+        });
+        drop(client);
+        let mut observer = support::Client::open(server.address(), &owner)
+            .await
+            .unwrap();
+        let session_get = observer
+            .call(
+                "session.get",
+                support::session_scope("ses_goal"),
+                v5::SessionGetRequest {
+                    params: v5::SessionGetRequestParams {
+                        session_id: support::text("ses_goal"),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await;
+        let session_state: v5::SessionGetResult = support::success(session_get);
+        assert_eq!(support::units(&session_state.data.id), "ses_goal");
+        let journal = core.sessions.log(&id, None, 100).unwrap();
+        assert!(
+            journal
+                .events
+                .iter()
+                .any(|entry| entry.event.0.event_type.as_str() == Some("session.autonomy.updated"))
+        );
+        core.autonomy.stop(&id).await.unwrap();
+        core.execution.interrupt(&id).await.unwrap();
+        stop_provider.send(true).unwrap();
+        server.shutdown().await.unwrap();
+        core.shutdown().await.unwrap();
+        provider.await.unwrap();
+        return;
+    }
+
+    if let Some(tui) = std::env::var_os("YCODING_TEST_GOAL_TUI") {
+        let (release, gate) = oneshot::channel();
+        *hold.lock().await = Some(gate);
+        let expected =
+            std::env::var("YCODING_TEST_GOAL_EXPECT").unwrap_or_else(|_| "Goal accepted".into());
+        let mut terminal = tokio::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/goal/tui.py"
+            ))
+            .arg(tui)
+            .arg(format!("http://{}", server.address()))
+            .arg(root.join("project"))
+            .arg(&expected)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let status = terminal.wait().await.unwrap();
+        assert!(status.success());
+        timeout(Duration::from_secs(4), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Ok(ms) = std::env::var("YCODING_TEST_GOAL_HOLD_MS") {
+            tokio::time::sleep(Duration::from_millis(ms.parse().expect("hold duration"))).await;
+        }
+        release.send(()).unwrap();
+        wait_status(&core, &id, 1, RequestStatus::Active).await;
+        core.autonomy.stop(&id).await.unwrap();
+        core.execution.interrupt(&id).await.unwrap();
+        stop_provider.send(true).unwrap();
+        server.shutdown().await.unwrap();
+        core.shutdown().await.unwrap();
+        provider.await.unwrap();
+        return;
+    }
+
+    let mut live = support::Client::open(server.address(), &[]).await.unwrap();
+    let global = v5::Scope {
+        target: Some(v5::scope::Target::Global(v5::Empty {})),
+    };
+    let subscription = live
+        .send(
+            "event.subscribe",
+            global.clone(),
+            v5::EventSubscribeRequest {
+                scope: global.clone(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    live.subscribe_events(&subscription, global).await;
     let result: v5::SessionAutonomySetResult = support::success(
         client
             .call(
@@ -305,17 +750,20 @@ async fn flow(host: &production_owner::Host) {
             )
             .await,
     );
-    assert_eq!(
-        support::units(&result.data.goal.unwrap().text),
-        "Repair the migration and verify the suite."
-    );
+    let accepted = result.data.goal_request.unwrap();
+    assert_eq!((accepted.status, accepted.generation), (1, 1));
+    wait_status(&core, &id, 1, RequestStatus::Active).await;
+    assert!(observed(&mut live, 1).await.starts_with(&[1, 2, 3]));
+    drop(live);
     let state = core.autonomy.get(&id).unwrap();
     let goal = state.goal.unwrap();
-    assert_eq!(goal.raw_text.unwrap().as_str(), Some("Fix the migration"));
     assert_eq!(
-        (goal.iteration, goal.no_progress, goal.max_no_progress),
-        (0, 0, 5)
+        goal.text.as_str(),
+        Some("Repair the migration and verify the suite.")
     );
+    assert_eq!(goal.raw_text.unwrap().as_str(), Some("Fix the migration"));
+    assert_eq!((goal.no_progress, goal.max_no_progress), (0, 5));
+    assert!(goal.iteration <= if continuation { 1 } else { 0 });
     let synthesis = received.recv().await.unwrap();
     assert_eq!(
         field(&synthesis, "model"),
@@ -338,6 +786,32 @@ async fn flow(host: &production_owner::Host) {
     let steer = stringify_json(&received.recv().await.unwrap());
     assert!(steer.contains("Phase: start") && steer.contains("Current iteration: 0"));
     assert!(steer.contains("Active goal: Repair the migration and verify the suite."));
+    if continuation {
+        let mut changes = core.autonomy.changes();
+        timeout(Duration::from_secs(15), async {
+            while !core
+                .autonomy
+                .get(&id)
+                .unwrap()
+                .goal
+                .is_some_and(|g| g.iteration == 1)
+            {
+                changes.next().await.unwrap();
+            }
+        })
+        .await
+        .expect("the real runner admitted its first continuation");
+        drop(client);
+        let mut observer = support::Client::open(server.address(), &[]).await.unwrap();
+        assert!(replay(&mut observer, 1).await.starts_with(&[1, 2, 3]));
+        core.autonomy.stop(&id).await.unwrap();
+        core.execution.interrupt(&id).await.unwrap();
+        stop_provider.send(true).unwrap();
+        server.shutdown().await.unwrap();
+        core.shutdown().await.unwrap();
+        provider.await.unwrap();
+        return;
+    }
     let records = ycoding_core::ycoding_store::resources::requests(
         &store.clone().snapshot().unwrap(),
         id.as_lossless(),
@@ -374,35 +848,13 @@ async fn flow(host: &production_owner::Host) {
     let before = core.autonomy.snapshot(&id).unwrap();
     let history_before = core.sessions.context(&id).unwrap();
     let pending_before = core.sessions.pending_list(&id).unwrap();
-    let mut empty = support::Client::open(server.address(), &[]).await.unwrap();
-    empty
-        .socket
-        .send_binary(
-            &v5::Frame {
-                revision: 5,
-                connection_epoch: Some(empty.epoch.clone()),
-                ledger: Some(v5::LedgerClass::Normal as i32),
-                delivery_ordinal: Some(1),
-                body: Some(v5::frame::Body::Request(v5::Request {
-                    request_id: "empty-goal".into(),
-                    operation_id: support::operation("session.autonomy.set").operation_id,
-                    scope: support::session_scope("ses_goal"),
-                    payload: change(""),
-                })),
-                ..Default::default()
-            }
-            .encode_to_vec(),
-        )
-        .await;
-    assert_eq!(empty.socket.expect_end().await.unwrap().0, 1002);
-    assert_eq!(core.autonomy.snapshot(&id).unwrap(), before);
-    {
+    for invalid in ["", " \n\t\u{feff}\u{a0}"] {
         let error = support::rejected(
             client
                 .call(
                     "session.autonomy.set",
                     support::session_scope("ses_goal"),
-                    change(" \n\t\u{feff}\u{a0}"),
+                    change(invalid),
                 )
                 .await,
         );
@@ -419,26 +871,23 @@ async fn flow(host: &production_owner::Host) {
     ] {
         let count = responses.len();
         replies.lock().unwrap().extend(responses);
-        let error = support::rejected(
-            client
-                .call(
-                    "session.autonomy.set",
-                    support::session_scope("ses_goal"),
-                    change("Another goal"),
-                )
-                .await,
-        );
-        assert_eq!(error.type_name, v5::UnknownError::full_name());
-        let error = v5::UnknownError::decode(error.payload.as_slice()).unwrap();
-        assert_eq!(
-            support::units(&error.message),
-            "Goal calculation failed. The existing goal was not replaced; retry when the provider is available."
-        );
-        assert!(support::units(error.r#ref.as_ref().unwrap()).starts_with("err_"));
+        let result = receipt(&mut client, "Another goal", None).await;
+        let request = result.data.goal_request.unwrap();
+        assert_eq!(request.status, 1);
+        wait_status(
+            &core,
+            &id,
+            request.generation,
+            RequestStatus::Failed(RequestFailure::CalculationFailed),
+        )
+        .await;
         for _ in 0..count {
             received.recv().await.unwrap();
         }
-        assert_eq!(core.autonomy.snapshot(&id).unwrap(), before);
+        assert_eq!(
+            core.autonomy.snapshot(&id).unwrap().state.goal,
+            before.state.goal
+        );
         assert_eq!(core.sessions.context(&id).unwrap(), history_before);
         assert_eq!(core.sessions.pending_list(&id).unwrap(), pending_before);
     }
@@ -456,23 +905,128 @@ async fn flow(host: &production_owner::Host) {
             change("Interrupted by a stop"),
         )
         .await;
+    let accepted: v5::SessionAutonomySetResult = support::success(client.settle(&request).await);
+    let generation = accepted.data.goal_request.unwrap().generation;
     received.recv().await.unwrap();
-    core.autonomy.stop(&id).await.unwrap();
-    let stopped = core.autonomy.snapshot(&id).unwrap();
-    release.send(()).unwrap();
-    let error = support::rejected(client.settle(&request).await);
-    assert_eq!(error.type_name, v5::ConflictError::full_name());
-    let error = v5::ConflictError::decode(error.payload.as_slice()).unwrap();
-    assert_eq!(support::units(error.resource.as_ref().unwrap()), "ses_goal");
+    drop(client);
+    let mut client = support::Client::open(server.address(), &[]).await.unwrap();
+    let duplicate = receipt(&mut client, "Interrupted by a stop", Some(generation)).await;
+    assert_eq!(duplicate.data.goal_request.unwrap().status, 2);
+    for stale in [generation, generation - 1, generation + 2] {
+        let conflict = support::rejected(
+            client
+                .call(
+                    "session.autonomy.set",
+                    support::session_scope("ses_goal"),
+                    versioned("different input", Some(stale)),
+                )
+                .await,
+        );
+        assert_eq!(conflict.type_name, v5::ConflictError::full_name());
+    }
+    let revision = duplicate.data.revision.unwrap();
+    let stop = |expected_revision| {
+        v5::SessionAutonomySetRequest {
+            params: v5::SessionAutonomySetRequestParams {
+                session_id: support::text("ses_goal"),
+            },
+            payload: v5::SessionAutonomySet {
+                kind: Some(v5::session_autonomy_set::Kind::Value1(
+                    v5::SessionAutonomySetValue1 {
+                        generation: None,
+                        expected_revision: Some(expected_revision),
+                        max_no_progress: None,
+                        goal: v5::SessionAutonomySetValue1Goal {
+                            kind: Some(v5::session_autonomy_set_value1_goal::Kind::Clear(
+                                v5::Empty {},
+                            )),
+                        },
+                    },
+                )),
+            },
+        }
+        .encode_to_vec()
+    };
+    let stale_stop = client
+        .call(
+            "session.autonomy.set",
+            support::session_scope("ses_goal"),
+            stop(revision - 1),
+        )
+        .await;
     assert_eq!(
-        support::units(&error.message),
-        "Goal changed while calculation was running. Review the current goal before retrying."
+        support::rejected(stale_stop).type_name,
+        v5::ConflictError::full_name()
     );
-    assert_eq!(core.autonomy.snapshot(&id).unwrap(), stopped);
-    assert_eq!(stopped.state.goal.unwrap().status, GoalStatus::Stopped);
+    let stopped: v5::SessionAutonomySetResult = support::success(
+        client
+            .call(
+                "session.autonomy.set",
+                support::session_scope("ses_goal"),
+                stop(revision),
+            )
+            .await,
+    );
+    assert_eq!(stopped.data.goal_request.unwrap().status, 4);
+    let _ = release.send(());
+    wait_status(
+        &core,
+        &id,
+        generation,
+        RequestStatus::Failed(RequestFailure::Superseded),
+    )
+    .await;
+    assert_eq!(
+        core.autonomy
+            .snapshot(&id)
+            .unwrap()
+            .state
+            .goal
+            .unwrap()
+            .status,
+        GoalStatus::Stopped
+    );
+    assert_eq!(replay(&mut client, generation).await, [1, 2, 4]);
     assert_goal_observations(&core, &mut client, &id).await;
+    let (release, gate) = oneshot::channel();
+    *hold.lock().await = Some(gate);
+    replies.lock().unwrap().push_back((200, SYNTHESIS));
+    let mut peer = support::Client::open(server.address(), &[]).await.unwrap();
+    let generation = generation + 1;
+    let (first, second) = tokio::join!(
+        client.call(
+            "session.autonomy.set",
+            support::session_scope("ses_goal"),
+            versioned("First", Some(generation))
+        ),
+        peer.call(
+            "session.autonomy.set",
+            support::session_scope("ses_goal"),
+            versioned("Second", Some(generation))
+        )
+    );
+    let (accepted, refused) = if matches!(
+        &first,
+        ycoding_protocol::connection::Outcome::Success { .. }
+    ) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let accepted: v5::SessionAutonomySetResult = support::success(accepted);
+    assert_eq!(accepted.data.goal_request.unwrap().generation, generation);
+    assert_eq!(
+        support::rejected(refused).type_name,
+        v5::ConflictError::full_name()
+    );
+    received.recv().await.unwrap();
     server.shutdown().await.unwrap();
     core.shutdown().await.unwrap();
+    assert_eq!(
+        core.autonomy.get(&id).unwrap().goal_request.unwrap().status,
+        RequestStatus::Failed(RequestFailure::Interrupted)
+    );
+    let _ = release.send(());
     stop_provider.send(true).unwrap();
     provider.await.unwrap();
 }

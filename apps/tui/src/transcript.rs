@@ -406,7 +406,7 @@ impl Transcript {
                 }
             }
             "session.renamed" => self.info["title"] = data["title"].clone(),
-            "session.cue.detected" | "session.recall.recorded" => {}
+            "session.cue.detected" | "session.recall.recorded" | "session.autonomy.updated" => {}
             "session.synthetic" => {
                 let Some(message) = dots_write_notice(session, event) else {
                     return Event::Resnapshot;
@@ -434,8 +434,7 @@ impl Transcript {
             | "session.skill.activated"
             | "session.model.selected"
             | "session.agent.selected"
-            | "session.revert.committed"
-            | "session.autonomy.updated" => return Event::Resnapshot,
+            | "session.revert.committed" => return Event::Resnapshot,
             kind if kind.starts_with("permission.")
                 || kind.starts_with("guardrail.")
                 || kind.starts_with("question.")

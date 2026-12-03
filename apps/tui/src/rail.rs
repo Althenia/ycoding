@@ -561,10 +561,30 @@ fn subagent_tasks(
 
 fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool) {
     let goal = &autonomy["goal"];
-    if field(goal, "status") != Some("active") {
+    let request = &autonomy["goalRequest"];
+    let progress = field(request, "status")
+        .filter(|status| matches!(*status, "accepted" | "generating" | "failed"));
+    let active = field(goal, "status") == Some("active");
+    if !active && progress.is_none() {
         return;
     }
-    builder.header(Section::Goal, "GOAL", Some("active"), expanded);
+    builder.header(Section::Goal, "GOAL", progress.or(Some("active")), expanded);
+    if expanded && let Some(status) = progress {
+        builder.text(
+            field(request, "text").unwrap_or_default(),
+            TEXT,
+            false,
+            builder.cols.saturating_sub(6),
+        );
+        builder.row(
+            "Request",
+            field(request, "failure").unwrap_or(status),
+            if status == "failed" { ERROR } else { INFO },
+        );
+    }
+    if !active {
+        return;
+    }
     if !expanded {
         return;
     }

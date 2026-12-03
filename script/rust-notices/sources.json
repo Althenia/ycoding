@@ -259,6 +259,24 @@
   ],
   "supplements": [
     {
+      "source": "https://github.com/joshka/tui-markdown",
+      "revision": "9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f",
+      "path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/joshka/tui-markdown/9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f/LICENSE-APACHE",
+      "file": "texts/tui-markdown-LICENSE-APACHE.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "crates": ["tui-markdown 0.3.13"]
+    },
+    {
+      "source": "https://github.com/joshka/tui-markdown",
+      "revision": "9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f",
+      "path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/joshka/tui-markdown/9c4fcaa6888ba32f03ce3a54fd21991e820b3c7f/LICENSE-MIT",
+      "file": "texts/tui-markdown-LICENSE-MIT.txt",
+      "sha256": "520a93f9b172b4c8d2a7ab6f0da1f5f987eba7270ab64a02972095cd87df7fc4",
+      "crates": ["tui-markdown 0.3.13"]
+    },
+    {
       "source": "https://github.com/agentclientprotocol/rust-sdk",
       "revision": "4656755a625c6747ecde84b3358a0a9e8af9f9b0",
       "path": "LICENSE",

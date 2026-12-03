@@ -968,12 +968,17 @@ async fn reconnect_without_replay(close_code: Option<u16>) {
     tokio::time::timeout(connector_support::WAIT, started.notified())
         .await
         .unwrap();
+    let disconnected = std::time::Instant::now();
     if let Some(code) = close_code {
         first.commands.send(Command::Close(code)).await.unwrap();
     }
     drop(first);
     let second = relay.opening().await;
     wait_state(&control, State::On).await;
+    eprintln!(
+        "reconnect_on_us={} close_code={close_code:?}",
+        disconnected.elapsed().as_micros()
+    );
     let new_id = second
         .request(
             operation("workspace.list").operation_id,

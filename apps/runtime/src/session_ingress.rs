@@ -741,7 +741,7 @@ async fn move_session(
             "Destination resolver returned another Location".into(),
         ));
     }
-    if core.execution.active().contains(&id) {
+    if core.execution.is_active(&id) {
         core.execution
             .interrupt(&id)
             .await

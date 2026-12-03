@@ -242,7 +242,14 @@ On a new installation, `curl -fsSL https://ycoding.althenia.app/install.sh | sh`
 
 `ycoding` opens the interactive terminal interface. `ycoding --model <[profile#]provider/model[#variant]> "prompt"` executes a direct non-interactive run instead. `ycoding run --help` lists the explicit run command's options; `--config <file>` and `--isolated` give one run its own configuration document and data directory (see [per-run configuration and isolated runs](#per-run-configuration-and-isolated-runs)). These paths share the existing durable Session execution and permission handling.
 
-The installed executable includes `ycoding service start`, `restart`, `status`, `stop`, `get`, `set`, and `unset` for the managed background server. `ycoding service --help` lists these controls. `status` reports the running endpoint or `stopped` without starting a server. `restart` interrupts executing Sessions; let their work finish before restarting to apply an update.
+The native macOS and Linux CLI supports `ycoding service <start|stop|restart|status>`. These commands use the installed sibling runtime, the compiled channel and the current user's YCoding state directory. Run `ycoding service --help` for usage.
+
+- `start` waits for authenticated readiness and reuses an already-running owner, including one from another version.
+- `status` reports the running endpoint and PID, a stopped service, or a startup or ownership error.
+- `stop` asks the verified local owner to shut down gracefully. Repeated stops succeed. A valid registration pointing to a refused connection counts as stopped once the service lease is free.
+- `restart` starts a stopped service, or stops the verified owner before launching its replacement against the same store. Stopping the service interrupts executing Sessions and disconnects clients sharing that service. Let active work finish first.
+
+The CLI verifies the authenticated instance ID, version, PID and local service lease. On Linux it checks the owner's open files through procfs. On macOS it uses the system `lsof`. A malformed registration, conflicting owner, authentication failure or unconfirmed shutdown produces an error. Commands return 0 on success, 1 for runtime failures and 2 for invalid usage.
 
 Managed and private servers run the native runtime payload, not an in-process JavaScript backend. A private server reports readiness only after native initialization and remains scoped to its caller's stdin lease. Closing that lease stops the private server; disconnecting a client from a shared or explicitly selected server does not stop that server.
 
@@ -253,6 +260,8 @@ Packaged frontends validate and extract their embedded runtime payload. Source e
 Rust uses `core.redb` in the stable runtime data directory, `ycoding.redb` in the beta data directory, and `ycoding-<channel>.redb` in other channels. Creating the Rust store does not import Sessions from `ycoding.db` or change Bun's database or its sidecars. `YCODING_DISABLE_CHANNEL_DB=1` or `true` selects the stable store name for a named channel; beta keeps its own slot. `YCODING_DB` selects an explicit native store path (relative paths resolve from the runtime data directory) or `:memory:`. An existing SQLite file at an explicitly selected path is rejected without migration.
 
 Native Store commits save redb's allocator state so recovery can reopen the last committed state without rebuilding the allocator. Startup recovers an unclean store in a private staging directory beside the original. On macOS, it uses a copy-on-write clone when the volume supports it and copies the file otherwise. If the saved allocator state is unavailable, redb performs a full repair on the staged copy. Startup replaces the original only after recovery and validation succeed. On Unix, startup removes up to 64 private, marked recovery stages older than seven days after validating the selected store and acquiring both the recovery lease and the database lock. Unmarked stages, active recovery work, and published backups are retained. A current-format pre-prune backup with a matching completion marker and store identity does not require a pre-upgrade copy. When a pre-upgrade copy is present, startup also verifies the backup against that copy. Startup and live pruning retries verify an unsealed first pre-prune backup against the current store rows before recording its completion. A mismatch preserves both files and blocks pruning.
+
+If the primary file is missing while a native backup or recovery stage remains, startup refuses to initialize an empty store. Check the configured database path and preserve the complete file family. An interruption during a pre-prune backup upgrade can leave that backup requiring redb repair. Startup repairs a private copy, verifies its identity and every migrated row against the retained pre-upgrade snapshot, and then publishes and reseals it. Missing evidence, incompatible catalogs and a storage budget too small for staging require operator attention. The diagnostic distinguishes these failures from a competing store owner and a full filesystem.
 
 `ycoding decision list [--json]` lists [pending decisions](#pending-decisions) and their decide commands.
 
@@ -350,7 +359,7 @@ After `ycoding update` installs a release, it applies the release to the running
 
 The background update check resolves the newest release from the same GitHub Releases source and only announces its availability with the explicit `ycoding update` command. It never downloads release assets, installs an update, replaces executables, or restarts the application. An omitted `autoupdate`, `true`, and `"notify"` all enable notice-only checks for patch, minor, and major releases; `false` disables the check. Installation requires the user to run `ycoding update`.
 
-After the managed service accepts a stop, `ycoding service stop` and `ycoding service restart` wait up to two minutes for the process to exit. The HTTP listener can close before the service finishes writing and releases the store. If the process is still running at the deadline, the command fails without killing it or starting a replacement.
+After the managed service accepts a stop, `ycoding service stop` and `ycoding service restart` wait up to two minutes for registration removal and release of the service election lock after store shutdown. If cleanup times out or another owner appears, the command fails.
 
 ### Desktop client transport
 
@@ -1887,7 +1896,7 @@ This prevents branch builds of YCoding from colliding with another product proce
 
 The terminal and the desktop app in shared mode reuse a healthy local service from the channel's registration, including when the client and server versions differ. They start a managed service when one is needed. The managed service prefers the configured or default port. If another process occupies it, startup gives any concurrent YCoding launch time to register, then asks the operating system for a free port if needed. The actual address is published in the service registration. `ycoding serve --service --port <port>` requires the specified port when starting a new service. `ycoding --standalone` starts a private server.
 
-One managed service owns each registration. The service acquires an OS process lock at `<registration>.service.lock` before binding a port. File-backed databases also use a lock at `<database>.service.lock` before database recovery and application startup. The `latest`, `beta`, and `prod` channels share `ycoding.db`, so only one of their managed services runs at once. The locks are released when the owning process exits.
+One managed service owns each registration. The native service acquires an OS process lock at `<registration>.lock` before binding a port. File-backed databases also use a lock at `<database>.service.lock` before database recovery and application startup. The `latest`, `beta`, and `prod` channels share `ycoding.db`, so only one of their managed services runs at once. The locks are released when the owning process exits.
 
 Database initialization adds a partial index for Session IDs whose autonomy goal status is `active`. Its migration preserves existing Session, message, and event records and does not change the database format.
 

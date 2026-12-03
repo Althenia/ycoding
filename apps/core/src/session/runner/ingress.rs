@@ -461,7 +461,7 @@ impl Local {
                 if let Some(admission) = &admission {
                     admission.validate(&self.0.services.store, Some(id))?;
                 }
-                if coordinator.active().contains(id) {
+                if coordinator.is_active(id) {
                     coordinator.interrupt(id, InterruptReason::User).await?;
                     coordinator.await_idle(id).await;
                 }
@@ -1166,7 +1166,7 @@ impl Local {
         if current.location == target {
             return Ok(());
         }
-        if coordinator.active().contains(id) {
+        if coordinator.is_active(id) {
             coordinator.interrupt(id, InterruptReason::User).await?;
             coordinator.await_idle(id).await;
         }

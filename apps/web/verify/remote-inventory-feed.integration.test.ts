@@ -31,6 +31,21 @@ afterAll(async () => {
   if (server) await server.exited
 })
 
+type InventoryPage = Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>
+
+async function openInventory(page: InventoryPage, url: string) {
+  await page.navigate(url)
+  await page.evaluate(`new Promise((resolve, reject) => {
+    const until = performance.now() + 15000
+    const check = () => {
+      if (window.remoteInventoryReport && document.querySelector('.workspace__scroll')) resolve(true)
+      else if (performance.now() >= until) reject(new Error('Inventory fixture did not mount'))
+      else requestAnimationFrame(check)
+    }
+    check()
+  })`)
+}
+
 async function orderedRelay() {
   const sessions = Array.from({ length: 100 }, (_, index) => ({ id: `ses_ordered_${index}`, title: `Ordered Session ${index}`, projectID: "prj_ordered",
     location: { directory: "/workspace/ordered" }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
@@ -53,7 +68,7 @@ describe("remote inventory feed", () => {
       const page = await browser!.openPage()
       try {
         await page.setViewport(width, 900)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(fixture.relay.wsURL("dev_studio"))}`)
+        await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(fixture.relay.wsURL("dev_studio"))}`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.providerAuthState?.().sessions.length === 25 && window.providerAuthState().carouselStatus === 'ready'`); attempt++) await Bun.sleep(25)
         for (const count of [50, 75]) {
           await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.scrollTop = root.scrollHeight; root.dispatchEvent(new WheelEvent('wheel', { deltaY: 250, bubbles: true })); })()`)
@@ -82,7 +97,7 @@ describe("remote inventory feed", () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(fixture.relay.wsURL("dev_studio"))}`)
+      await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(fixture.relay.wsURL("dev_studio"))}`)
       for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.providerAuthState?.().sessions.length === 25 && window.providerAuthState().carouselStatus === 'ready'`); attempt++) await Bun.sleep(25)
       await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.scrollTop = 700; root.dispatchEvent(new Event('scroll')); })()`)
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
@@ -100,7 +115,7 @@ describe("remote inventory feed", () => {
       const page = await browser!.openPage()
       try {
         await page.setViewport(width, 900)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&inventoryCount=240&sessionListDelay=100`)
+        await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&inventoryCount=240&sessionListDelay=100`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.remoteInventoryReport?.().rows === 25 && document.querySelectorAll('.running-sessions__item').length === 10`); attempt++) await Bun.sleep(25)
         await page.evaluate(`const root = document.querySelector('.workspace__scroll'); root.tabIndex = 0; root.focus()`)
         for (let index = 0; index < 3; index++) {
@@ -132,7 +147,7 @@ describe("remote inventory feed", () => {
         await page.setViewport(width!, height!)
         await page.setColorScheme(theme)
         await page.setReducedMotion(reduced)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&inventoryCount=240&sessionListDelay=900`)
+        await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=chat&inventoryCount=240&sessionListDelay=900`)
         if (width! < 768) await page.evaluate(`document.querySelector('.app-header__menu').click()`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && Number(document.querySelector('${scope} .session-list [aria-setsize]')?.getAttribute('aria-setsize') ?? 0) === window.remoteInventoryReport().rows`); attempt++) await Bun.sleep(50)
         const baseline = await page.evaluate(`(() => { const list = document.querySelector('${scope} .session-list'); return { requests: window.remoteInventoryReport().workspaceRequests, rows: Number(list.querySelector('[aria-setsize]')?.getAttribute('aria-setsize') ?? 0), busy: list.getAttribute('aria-busy') === 'true', enabled: [...list.querySelectorAll('.session-row')].every(row => !row.disabled) }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, requests: (decodeNumber)(record["requests"]), rows: (decodeNumber)(record["rows"]), busy: (decodeBoolean)(record["busy"]), enabled: (decodeBoolean)(record["enabled"]) } })
@@ -166,7 +181,7 @@ describe("remote inventory feed", () => {
         await page.setViewport(width!, height!)
         await page.setColorScheme(theme)
         await page.setReducedMotion(reduced)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
+        await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`) !== 25; attempt++) await Bun.sleep(50)
         const initial = await page.evaluate(`(() => { window.backgroundRow = document.querySelector('.sessions-table__row'); return { requests: window.remoteInventoryReport().workspaceRequests, rows: (Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1), busy: document.querySelector('.sessions-results').getAttribute('aria-busy'), enabled: !window.backgroundRow.querySelector('button').disabled }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, requests: (decodeNumber)(record["requests"]), rows: (decodeNumber)(record["rows"]), busy: (decodeNullable(decodeString))(record["busy"]), enabled: (decodeBoolean)(record["enabled"]) } })
         expect(initial).toMatchObject({ requests: 1, rows: 25, busy: "false", enabled: true })
@@ -190,7 +205,7 @@ describe("remote inventory feed", () => {
         await page.setViewport(width!, height!)
         await page.setColorScheme(theme)
         await page.setReducedMotion(reduced)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
+        await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`) !== 25; attempt++) await Bun.sleep(50)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 10; attempt++) await Bun.sleep(25)
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && document.querySelector('.conversation-pane .transcript-message') !== null`); attempt++) await Bun.sleep(50)
@@ -204,6 +219,7 @@ describe("remote inventory feed", () => {
           expect(pending.connected).toBe(true)
           expect(pending.busy).toBe(true)
           expect(pending.disabled).toBe(true)
+          expect(await page.evaluate(`[...document.querySelectorAll('.sessions-page button')].some(button => button.textContent === 'Load older Sessions' && button.disabled)`)).toBe(true)
           expect(Math.abs(pending.height - before.height)).toBeLessThanOrEqual(2)
           expect(Math.abs(pending.scrollHeight - before.scrollHeight)).toBeLessThanOrEqual(2)
           expect(Math.abs(pending.top - before.top)).toBeLessThanOrEqual(2)
@@ -224,7 +240,7 @@ describe("remote inventory feed", () => {
     if (!browser) throw new Error("Browser did not start")
     const page = await browser.openPage()
     try {
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&inventoryCount=14501`)
+      await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=chat&inventoryCount=14501`)
       for (let attempt = 0; attempt < 50; attempt += 1) {
         if (await page.evaluate(`window.remoteInventoryReport?.().rows ?? 0`) === 25) break
         await Bun.sleep(100)
@@ -258,7 +274,7 @@ describe("remote inventory feed", () => {
     if (!browser) throw new Error("Browser did not start")
     const page = await browser.openPage()
     try {
-      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=14501`)
+      await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=14501`)
       for (let attempt = 0; attempt < 50; attempt += 1) {
         if (await page.evaluate(`window.remoteInventoryReport?.().rows ?? 0`) === 25) break
         await Bun.sleep(100)

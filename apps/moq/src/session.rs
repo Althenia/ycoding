@@ -2,7 +2,7 @@ use crate::{
     Carrier, Error, Incoming, Side,
     wire::{self, Body, Malformed, ReadError, Reader},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use std::{future::pending, time::Duration};
 use tokio::{
@@ -18,6 +18,8 @@ const GRACE: Duration = Duration::from_millis(250);
 const FLUSH: Duration = Duration::from_secs(1);
 const FLUSH_GRACE: Duration = Duration::from_millis(25);
 const ALIAS: u64 = 0;
+const WRITE_BYTES: usize = 16 * 1024;
+const WRITE_OBJECTS: usize = 16;
 
 pub(crate) type OnClose = Box<dyn FnOnce(u16) + Send>;
 
@@ -475,11 +477,31 @@ async fn publish<S: Session>(
     if let Err(error) = stream.write_all(&wire::subgroup_header(ALIAS)).await {
         return transport_stop(error);
     }
-    while let Some(frame) = queued.recv().await {
-        if let Err(error) = stream.write_all(&wire::object_header(frame.len())).await {
+    while let Some(mut frame) = queued.recv().await {
+        // Keep each object's wire header. Only combine writes that are already ready.
+        let mut batch = BytesMut::new();
+        let mut objects = 0;
+        let separate_payload = loop {
+            wire::object_header(&mut batch, frame.len());
+            if frame.len() > WRITE_BYTES.saturating_sub(batch.len()) {
+                break Some(frame);
+            }
+            batch.extend_from_slice(&frame);
+            objects += 1;
+            if objects == WRITE_OBJECTS || batch.len() >= WRITE_BYTES {
+                break None;
+            }
+            match queued.try_recv() {
+                Ok(next) => frame = next,
+                Err(_) => break None,
+            }
+        };
+        if let Err(error) = stream.write_chunk(batch.freeze()).await {
             return transport_stop(error);
         }
-        if let Err(error) = stream.write_chunk(frame).await {
+        if let Some(payload) = separate_payload
+            && let Err(error) = stream.write_chunk(payload).await
+        {
             return transport_stop(error);
         }
     }

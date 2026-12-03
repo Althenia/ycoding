@@ -645,15 +645,37 @@ async fn run(
     let mut watched = VecDeque::<String>::new();
     let mut owner = None;
     let mut delay = 1000u64;
+    let mut access = host.access().subscribe();
     'running: loop {
         if *signals.stopped.borrow() || !owner_fence() {
             break;
         }
+        access.borrow_and_update();
         let configuration = host.configuration().ok();
         if configuration != owner {
             watched.clear();
             owner = configuration.clone();
             delay = 1000;
+        }
+        if configuration == Some(Configuration::Disabled)
+            && host
+                .access()
+                .get()
+                .is_ok_and(|preference| !preference.enabled)
+        {
+            // Global Off has a durable revision and its own change notification.
+            // Keep retrying unavailable credentials and failed reads on their backoff.
+            loop {
+                tokio::select! {
+                    _ = signals.stopped.changed() => break 'running,
+                    _ = signals.retired.changed() => break 'running,
+                    _ = access.changed() => continue 'running,
+                    command = commands.recv() => match command {
+                        Some(command) => offline(command, owner.as_ref(), &mut watched),
+                        None => break 'running,
+                    },
+                }
+            }
         }
         if let Some(configuration @ Configuration::Enabled { .. }) = configuration {
             let attempt = async {

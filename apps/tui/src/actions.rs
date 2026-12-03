@@ -33,6 +33,7 @@ pub(crate) struct State {
     pub carry: Option<(String, Option<String>)>,
     pub undo_paging: bool,
     pub landing_goal: Option<String>,
+    submitted_goal: Option<(String, u64, String)>,
     pub goal_after: Option<(Option<String>, String)>,
     pub models: Option<crate::cycle::Preference>,
 }
@@ -166,7 +167,12 @@ pub(crate) fn title(app: &App, command: Command) -> Option<String> {
     (command == Command::GoalToggle).then(|| {
         if app.autonomy.is_null() {
             "Goal: unknown"
-        } else if goal_active(&app.autonomy) {
+        } else if goal_active(&app.autonomy)
+            || matches!(
+                app.autonomy["goalRequest"]["status"].as_str(),
+                Some("accepted" | "generating")
+            )
+        {
             "Goal: on (toggle off)"
         } else {
             "Goal: off (toggle on)"
@@ -208,6 +214,11 @@ pub(crate) fn mode_label(view: &Value) -> String {
             parts.push("manual".into());
         } else {
             parts.extend(automated);
+        }
+        if let Some(status @ ("accepted" | "generating" | "failed")) =
+            view["goalRequest"]["status"].as_str()
+        {
+            parts.push(format!("goal {status}"));
         }
         if goal_active(view) {
             parts.push("goal".into());
@@ -261,7 +272,12 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
                 );
                 return Next::Autonomy;
             }
-            if goal_active(&app.autonomy) {
+            if goal_active(&app.autonomy)
+                || matches!(
+                    app.autonomy["goalRequest"]["status"].as_str(),
+                    Some("accepted" | "generating")
+                )
+            {
                 return Next::Act(Op::Mode(Value::Null));
             }
             match app.autonomy["goal"]["text"]
@@ -269,7 +285,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
             {
-                Some(text) => Next::Act(Op::Mode(json!(text))),
+                Some(_) => Next::Act(Op::Mode(json!(true))),
                 None => {
                     open(app, Form::Goal, "");
                     Next::None
@@ -392,11 +408,7 @@ pub(crate) fn due(app: &mut App) -> Option<Op> {
         return None;
     }
     let (_, goal) = app.actions.goal_after.take()?;
-    Some(Op::GoalCommand(
-        json!(goal),
-        "Goal activated",
-        String::new(),
-    ))
+    Some(Op::GoalCommand(json!(goal), "Goal accepted", String::new()))
 }
 
 pub(crate) fn destination(app: &App) -> Option<String> {
@@ -420,9 +432,14 @@ fn goal_command(app: &mut App, candidate: Option<String>) -> Next {
         return landing_goal(app, candidate);
     }
     if let Some(text) = candidate {
-        return Next::Act(Op::GoalCommand(json!(text), "Goal activated", draft));
+        return Next::Act(Op::GoalCommand(json!(text), "Goal accepted", draft));
     }
-    if goal_active(&app.autonomy) {
+    if goal_active(&app.autonomy)
+        || matches!(
+            app.autonomy["goalRequest"]["status"].as_str(),
+            Some("accepted" | "generating")
+        )
+    {
         return Next::Act(Op::GoalCommand(Value::Null, "Goal deactivated", draft));
     }
     if app.autonomy["goal"]["text"]
@@ -527,7 +544,77 @@ async fn call(
     wire::decode(result).map_err(|error| error.to_string())
 }
 
-pub(crate) async fn perform(client: &Client, id: &str, op: &Op) -> Result<Value, String> {
+#[derive(Default)]
+pub(crate) struct GoalVersion {
+    generation: Option<u64>,
+    expected_revision: Option<u64>,
+}
+
+pub(crate) fn goal_version(app: &mut App, op: &Op) -> GoalVersion {
+    if matches!(op, Op::Mode(goal) | Op::GoalCommand(goal, ..) if !goal.is_string()) {
+        return GoalVersion {
+            generation: None,
+            expected_revision: app.autonomy["revision"].as_u64(),
+        };
+    }
+    GoalVersion {
+        generation: goal_generation(app, op),
+        expected_revision: None,
+    }
+}
+
+fn goal_generation(app: &mut App, op: &Op) -> Option<u64> {
+    let text = match op {
+        Op::Goal(text) => text.as_str(),
+        Op::GoalCommand(goal, ..) | Op::Mode(goal) => goal.as_str()?,
+        _ => return None,
+    };
+    let request = &app.autonomy["goalRequest"];
+    let current = request["generation"].as_u64().unwrap_or(0);
+    let same = request["text"].as_str() == Some(text)
+        && (matches!(request["status"].as_str(), Some("accepted" | "generating"))
+            || request["status"] == "active" && goal_active(&app.autonomy));
+    let generation = if same { current } else { current + 1 };
+    app.actions.submitted_goal = Some((app.id.clone()?, generation, text.to_owned()));
+    toast(app, Variant::Info, None, "Submitting goal", 3000);
+    Some(generation)
+}
+
+pub(crate) fn apply_autonomy(current: &mut Value, incoming: Value) {
+    if incoming["revision"].as_u64() >= current["revision"].as_u64() {
+        *current = incoming;
+    }
+}
+
+pub(crate) fn reconcile_goal_draft(app: &mut App) {
+    let Some((owner, generation, text)) = &app.actions.submitted_goal else {
+        return;
+    };
+    let request = &app.autonomy["goalRequest"];
+    if app.id.as_ref() != Some(owner) || request["generation"].as_u64() < Some(*generation) {
+        return;
+    }
+    if request["generation"].as_u64() == Some(*generation) && request["text"].as_str() == Some(text)
+    {
+        if matches!(request["status"].as_str(), Some("accepted" | "generating")) {
+            return;
+        }
+        if request["status"] == "failed"
+            && request["failure"] != "superseded"
+            && app.draft.text().is_empty()
+        {
+            app.draft.insert(&format!("/goal {text}"));
+        }
+    }
+    app.actions.submitted_goal = None;
+}
+
+pub(crate) async fn perform(
+    client: &Client,
+    id: &str,
+    op: &Op,
+    version: GoalVersion,
+) -> Result<Value, String> {
     match op {
         Op::Rename(title) => call(client, "session.rename", id, Some(json!({"title":title}))).await,
         Op::Compact => call(client, "session.compact", id, Some(json!({}))).await,
@@ -541,29 +628,20 @@ pub(crate) async fn perform(client: &Client, id: &str, op: &Op) -> Result<Value,
             .await
         }
         Op::Redo => call(client, "session.revert.clear", id, None).await,
-        Op::Mode(goal) | Op::GoalCommand(goal, ..) => {
-            call(
-                client,
-                "session.autonomy.set",
-                id,
-                Some(json!({"goal":goal})),
-            )
-            .await
-        }
-        Op::Goal(goal) => {
-            let current = call(client, "session.autonomy.get", id, None).await?;
-            let active = &current["data"]["goal"];
-            let text = active.get("rawText").unwrap_or(&active["text"]);
-            if active["status"] == "active" && text == goal {
-                return Ok(current);
+        Op::Mode(_) | Op::GoalCommand(..) | Op::Goal(_) => {
+            let goal = match op {
+                Op::Mode(value) | Op::GoalCommand(value, ..) => value.clone(),
+                Op::Goal(text) => json!(text),
+                _ => unreachable!(),
+            };
+            let mut payload = json!({"goal": goal});
+            if let Some(number) = version.generation {
+                payload["generation"] = json!(number);
             }
-            call(
-                client,
-                "session.autonomy.set",
-                id,
-                Some(json!({"goal":goal})),
-            )
-            .await
+            if let Some(revision) = version.expected_revision {
+                payload["expectedRevision"] = json!(revision);
+            }
+            call(client, "session.autonomy.set", id, Some(payload)).await
         }
         Op::Defer(defer) => {
             call(
@@ -612,7 +690,7 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
         (Op::Compact | Op::Redo, Ok(_)) => {}
         (Op::Mode(_), Ok(mut state)) => {
             if current {
-                app.autonomy = state["data"].take();
+                apply_autonomy(&mut app.autonomy, state["data"].take());
                 let label = mode_label(&app.autonomy);
                 toast(
                     app,
@@ -634,10 +712,13 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
         }
         (Op::Goal(_), Ok(mut state)) => {
             if current {
-                app.autonomy = state["data"].take();
+                apply_autonomy(&mut app.autonomy, state["data"].take());
             }
-            app.actions.prompt = None;
-            toast(app, Variant::Success, None, "Goal mode activated", 3000);
+            if current {
+                app.actions.prompt = None;
+                reconcile_goal_draft(app);
+                toast(app, Variant::Success, None, "Goal accepted", 3000);
+            }
         }
         (Op::Goal(_), Err(error)) => {
             toast(
@@ -650,19 +731,26 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
         }
         (Op::GoalCommand(_, message, draft), Ok(mut state)) => {
             if current {
-                app.autonomy = state["data"].take();
-                if app.draft.text() == draft {
+                let receipt = state["data"].take();
+                let request = &app.autonomy["goalRequest"];
+                let failed = request["generation"].as_u64().is_some()
+                    && request["generation"] == receipt["goalRequest"]["generation"]
+                    && request["status"] == "failed"
+                    && request["failure"] != "superseded";
+                apply_autonomy(&mut app.autonomy, receipt);
+                if !failed && app.draft.text() == draft {
                     app.draft.clear();
                 }
+                reconcile_goal_draft(app);
+                toast(app, Variant::Success, None, message, 3000);
             }
-            toast(app, Variant::Success, None, message, 3000);
         }
         (Op::GoalCommand(..), Err(error)) => {
             toast(app, Variant::Error, Some("Failed to set goal"), error, 5000);
         }
         (Op::Defer(defer), Ok(mut state)) => {
             if current {
-                app.autonomy = state["data"].take();
+                apply_autonomy(&mut app.autonomy, state["data"].take());
             }
             let message = if defer {
                 "Reviews deferred"
@@ -981,6 +1069,21 @@ mod tests {
     }
 
     #[test]
+    fn goal_receipts_and_replayed_views_preserve_the_latest_revision() {
+        let mut state = json!({"revision": 7, "goalRequest": {"status": "active"}});
+        apply_autonomy(
+            &mut state,
+            json!({"revision": 6, "goalRequest": {"status": "accepted"}}),
+        );
+        assert_eq!(state["goalRequest"]["status"], "active");
+        apply_autonomy(
+            &mut state,
+            json!({"revision": 9, "goalRequest": {"status":"generating"}}),
+        );
+        assert_eq!(state["goalRequest"]["status"], "generating");
+    }
+
+    #[test]
     fn action_prompt_centers_its_painted_rows_and_cursor() {
         let mut app = self::app(manual(false));
         open(&mut app, Form::Goal, "");
@@ -1176,10 +1279,7 @@ mod tests {
             Ok(json!({"data": active})),
         );
         assert!(app.actions.prompt.is_none());
-        assert_eq!(
-            app.actions.toast.as_ref().unwrap().message,
-            "Goal mode activated"
-        );
+        assert_eq!(app.actions.toast.as_ref().unwrap().message, "Goal accepted");
         assert_eq!(
             title(&app, Command::GoalToggle).unwrap(),
             "Goal: on (toggle off)"
@@ -1206,7 +1306,7 @@ mod tests {
         let Next::Act(op) = run(&mut app, Command::GoalToggle) else {
             panic!()
         };
-        assert_eq!(op, Op::Mode(json!("ship")));
+        assert_eq!(op, Op::Mode(json!(true)));
         let mut active = manual(false);
         active["permissions"] = json!("auto");
         active["effective"]["permissions"] = json!("auto");
@@ -1236,7 +1336,7 @@ mod tests {
             op,
             Op::GoalCommand(
                 json!("land the rail"),
-                "Goal activated",
+                "Goal accepted",
                 "/goal  land the rail ".into()
             )
         );
@@ -1648,7 +1748,7 @@ mod tests {
             due(&mut app),
             Some(Op::GoalCommand(
                 json!("ship the rail"),
-                "Goal activated",
+                "Goal accepted",
                 String::new()
             ))
         );

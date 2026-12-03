@@ -130,9 +130,13 @@ impl Arguments {
 
 #[cfg(unix)]
 pub(crate) use unix::Target;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use unix::service;
 
 #[cfg(unix)]
 mod unix {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) mod service;
     use super::{Arguments, Mode, Selection, VERSION};
     use crate::wire;
     use serde_json::{Value, json};
@@ -267,34 +271,11 @@ mod unix {
                     })?)
                 }
                 Mode::Managed => {
-                    let bundle = Bundle::resolve()?;
-                    let paths = timeout(
-                        CONNECT_TIMEOUT,
-                        bundle
-                            .command()
-                            .arg("--paths")
-                            .stdout(Stdio::piped())
-                            .kill_on_drop(true)
-                            .output(),
-                    );
-                    let output = tokio::select! {
+                    tokio::select! {
                         biased;
                         _ = shutdown.as_mut() => return Ok(None),
-                        output = paths => output,
+                        managed = Managed::resolve() => Self::Managed(managed?),
                     }
-                    .map_err(|_| {
-                        io::Error::other("the sibling runtime did not report its paths")
-                    })??;
-                    if !output.status.success() {
-                        return Err(io::Error::other(
-                            "the sibling runtime could not resolve its paths",
-                        ));
-                    }
-                    Self::Managed(Managed {
-                        registration: registration_path(&output.stdout)?,
-                        bundle,
-                        initial: true,
-                    })
                 }
                 Mode::Private => {
                     let Some(private) = Private::start(&Bundle::resolve()?, shutdown).await? else {
@@ -350,6 +331,31 @@ mod unix {
     }
 
     impl Managed {
+        async fn resolve() -> io::Result<Self> {
+            let bundle = Bundle::resolve()?;
+            let output = timeout(
+                CONNECT_TIMEOUT,
+                bundle
+                    .command()
+                    .arg("--paths")
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| io::Error::other("the sibling runtime did not report its paths"))??;
+            if !output.status.success() {
+                return Err(io::Error::other(
+                    "the sibling runtime could not resolve its paths",
+                ));
+            }
+            Ok(Self {
+                registration: registration_path(&output.stdout)?,
+                bundle,
+                initial: true,
+            })
+        }
+
         async fn connect(&mut self) -> io::Result<Client> {
             let initial = std::mem::take(&mut self.initial);
             let stale = match registration(&self.registration).await? {
@@ -372,8 +378,13 @@ mod unix {
                 },
                 None => None,
             };
-            if registration(&self.registration).await? != stale {
-                return Err(io::Error::other(
+            self.start(stale.as_ref()).await
+        }
+
+        async fn start(&self, stale: Option<&Identity>) -> io::Result<Client> {
+            if registration(&self.registration).await?.as_ref() != stale {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
                     "managed registration changed before startup",
                 ));
             }
@@ -382,7 +393,7 @@ mod unix {
                 loop {
                     let status = child.try_wait()?;
                     if let Some(current) = registration(&self.registration).await?
-                        && Some(&current) != stale.as_ref()
+                        && Some(&current) != stale
                     {
                         if current.version != VERSION {
                             return Err(io::Error::other(
@@ -391,10 +402,10 @@ mod unix {
                         }
                         return self.authenticate(&current).await;
                     }
-                    if status.is_some() {
-                        return Err(io::Error::other(
-                            "the managed runtime could not start; check its service diagnostics",
-                        ));
+                    if let Some(status) = status {
+                        return Err(io::Error::other(format!(
+                            "the managed runtime exited ({status}) before readiness; check the service port and runtime log"
+                        )));
                     }
                     sleep(Duration::from_millis(100)).await;
                 }
@@ -471,13 +482,18 @@ mod unix {
                                 Error::Transport("health request").to_string(),
                             ));
                         }
+                        Err(Error::EndpointStatus(500)) => {
+                            return Err(io::Error::other(
+                                "managed runtime startup failed; inspect the runtime log or use service stop",
+                            ));
+                        }
                         Err(error) => return Err(client_error(error)),
                     }
                 }
             };
             let client = timeout(START_TIMEOUT, ready)
                 .await
-                .map_err(|_| io::Error::other("managed runtime did not finish starting"))??;
+                .map_err(managed_readiness_timeout)??;
             if !expected.matches(&client)
                 || registration(&self.registration).await?.as_ref() != Some(expected)
             {
@@ -581,6 +597,13 @@ mod unix {
         timeout(CONNECT_TIMEOUT, Client::connect(endpoint))
             .await
             .map_err(|_| Error::Transport("connection timed out"))?
+    }
+
+    fn managed_readiness_timeout(_: tokio::time::error::Elapsed) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for managed runtime readiness",
+        )
     }
 
     fn client_error(error: Error) -> io::Error {

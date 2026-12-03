@@ -139,9 +139,7 @@ impl Service {
     }
 
     pub async fn rehydrate(&self) -> Result<(), Error> {
-        let Some(awake) = shared(&self.client).awake() else {
-            return Ok(());
-        };
+        let awake = shared(&self.client).awake();
         let snapshot = self.client.snapshot()?;
         let mut after = None;
         loop {
@@ -155,7 +153,20 @@ impl Service {
             };
             after = Some(SessionTable::primary_key(last));
             for row in page {
-                if row.parent_id.as_ref().is_none_or(LosslessString::is_empty)
+                let state = State::read(row.autonomy.as_ref());
+                if let Some(request) = &state.goal_request
+                    && request.status.in_flight()
+                    && let Ok(id) = session::Id::new(row.id.clone())
+                {
+                    self.goal_progress(
+                        &id,
+                        request.generation,
+                        super::RequestStatus::Failed(super::RequestFailure::Interrupted),
+                    )
+                    .await?;
+                }
+                if let Some(awake) = &awake
+                    && row.parent_id.as_ref().is_none_or(LosslessString::is_empty)
                     && State::read(row.autonomy.as_ref()).is_deferred()
                 {
                     awake.hold(&hold_key(&row.id)).await;
@@ -238,15 +249,20 @@ impl Service {
                 row.autonomy = Some(after.encode());
                 let members = family::members(&mut family::Reader::Transaction(&mut *tx), &id)?;
                 for member in members {
-                    let mut changed = if member == id {
+                    let changed = if member == id {
                         row.clone()
                     } else {
                         tx.get::<SessionTable>(&key(&member))?
                             .ok_or(ycoding_store::Error::Rejected("family member disappeared"))?
                     };
-                    changed.autonomy_revision += 1;
-                    changed.time_updated = now;
-                    SessionTable::put(tx, &changed)?;
+                    let mut state = State::read(changed.autonomy.as_ref());
+                    if let Some(request) = state.goal_request.as_mut()
+                        && request.status.in_flight()
+                    {
+                        request.status =
+                            super::RequestStatus::Failed(super::RequestFailure::Superseded);
+                    }
+                    super::service::publish_state(tx, &changed, &state, now, true)?;
                     projector::append(
                         tx,
                         &NewEvent {

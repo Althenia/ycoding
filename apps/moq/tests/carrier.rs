@@ -4,6 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
+    serve::ListenerExt,
 };
 use prost::Message;
 use std::{net::SocketAddr, time::Duration};
@@ -94,12 +95,21 @@ async fn relay(cap: u64, select: bool) -> Relay {
         .with_state((sender, cap, select));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(
+            listener.tap_io(|socket| socket.set_nodelay(true).unwrap()),
+            router,
+        )
+        .await
+        .unwrap()
+    });
     Relay { address, accepted }
 }
 
+type RelayState = (mpsc::Sender<Result<Carrier, Error>>, u64, bool);
+
 async fn upgrade(
-    State((sender, cap, select)): State<(mpsc::Sender<Result<Carrier, Error>>, u64, bool)>,
+    State((sender, cap, select)): State<RelayState>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -334,4 +344,37 @@ async fn long_lived_sessions_carry_more_than_one_moq_net_group_of_objects() {
     let initiator = sender.await.unwrap();
     assert!(responder.send(frame(0, 10)));
     drop(initiator);
+}
+
+#[path = "carrier/latency.rs"]
+mod latency;
+
+#[tokio::test]
+async fn stalled_bulk_consumer_can_send_control_after_a_cancelled_receive() {
+    let (mut sender, mut slow) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
+    tokio::select! {
+        biased;
+        incoming = sender.recv() => panic!("unexpected pre-transfer message: {incoming:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    for ordinal in 0..128 {
+        assert!(sender.send(frame(ordinal, 40_000)));
+    }
+    // The far end withholds reads until its control message crosses in the other direction.
+    let ping = v5::Frame {
+        revision: 5,
+        connection_epoch: Some("carrier-fixture".into()),
+        ledger: Some(v5::LedgerClass::Tiny as i32),
+        delivery_ordinal: Some(1),
+        body: Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Ping(v5::Ping { id: 1 })),
+        })),
+        ..Default::default()
+    };
+    assert!(slow.send(ping.encode_to_vec()));
+    let Incoming::Frame(bytes) = next(&mut sender).await else {
+        panic!("missing control")
+    };
+    assert_eq!(decode_strict::<v5::Frame>(&bytes).unwrap(), ping);
+    expect_frames(&mut slow, 0..128, 40_000).await;
 }

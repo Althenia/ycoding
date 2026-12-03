@@ -294,7 +294,7 @@ fn fixture(
         backend,
         factory,
         || Some("synthetic-explicit".into()),
-        move |notice| {
+        move |notice, _permit| {
             let _ = publish.send(notice);
         },
     );
@@ -1097,4 +1097,66 @@ async fn lifecycle_pre_spawn_validation_failure_allows_explicit_retry() {
     assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
     assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);
     assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn stalled_renderer_bounds_events_and_allows_disconnect() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49790));
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(91, "managed"), "synthetic-registered"));
+    let (client, send) = FakeClient::new(None);
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client, None));
+    send_event(&send, Some(first("managed")));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let lifecycle = Lifecycle::start(
+        backend,
+        factory,
+        || Some("synthetic-explicit".into()),
+        move |notice, permit| {
+            let _ = tx.send((notice, permit));
+        },
+    );
+    lifecycle.connect(Selection::default()).await.unwrap();
+    for n in 0..RENDER_EVENT_SLOTS + 2 {
+        send_event(&send, Some(ClientEvent::Event(n.to_string())));
+    }
+    let mut held = Vec::new();
+    while held.len() < RENDER_EVENT_SLOTS {
+        let (notice, permit) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Notice::Event {
+            event: Event::Native(text),
+            ..
+        } = notice
+        {
+            assert_eq!(text, held.len().to_string());
+            held.push(permit.unwrap());
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    held.pop();
+    let (notice, permit) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(notice, Notice::Event { event: Event::Native(text), .. } if text == RENDER_EVENT_SLOTS.to_string())
+    );
+    held.push(permit.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), lifecycle.disconnect())
+        .await
+        .unwrap()
+        .unwrap();
+    lifecycle.shutdown().await.unwrap();
 }

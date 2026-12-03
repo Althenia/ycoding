@@ -172,7 +172,7 @@ fn upgrade_open(
     }
     drop(read);
     drop(database);
-    pruned.upgrade(path, options, &metadata, free_bytes, storage)?;
+    pruned.upgrade(path, options, &metadata, free_bytes, storage, budget)?;
     if !current {
         migrate(
             &storage.open(
@@ -186,9 +186,74 @@ fn upgrade_open(
     Ok(Outcome::Upgraded(outcome))
 }
 
+fn prune_upgrade_copy(path: &Path, target_version: u64) -> Result<std::path::PathBuf, Error> {
+    let latest = backup::catalog_upgrade_path(path, target_version);
+    if latest.try_exists()? {
+        Ok(latest)
+    } else {
+        Ok(backup::upgrade_path(path))
+    }
+}
+
+// A writer can die while migrating the published pre-prune snapshot. Its own
+// pre-upgrade copy was verified before that writer was opened. Prove either
+// side of the atomic migration against that copy before publishing a repair.
+fn repair_prune_migration(
+    path: &Path,
+    metadata: &Metadata,
+    storage: &Budget,
+    options: Options,
+    budget: decimal::Budget,
+) -> Result<(), Error> {
+    #[cfg(unix)]
+    backup::reclaim_recovery_stages(path, storage)?;
+    let target = native::catalog(DatabaseKind::Core);
+    let copy = prune_upgrade_copy(path, target.version)?;
+    let original = backup::open_copy(&copy).map_err(|error| match error {
+        Error::Io(ref source) if source.kind() == ErrorKind::NotFound => {
+            Error::Rejected("interrupted backup migration has no pre-upgrade copy")
+        }
+        other => other,
+    })?;
+    let original = original.begin_read()?;
+    let predecessor = Predecessor::identify(&stored_manifest(&original)?)?;
+    let catalog = predecessor.catalog()?;
+    if inspect(&original, catalog)? != *metadata {
+        return Err(Error::Rejected("pre-upgrade copy identity mismatch"));
+    }
+    backup::recover(path, storage, |stage| {
+        let mut db = storage.open(
+            stage,
+            Database::builder().set_cache_size(options.cache_bytes),
+        )?;
+        if !db.check_integrity()? {
+            return Err(Error::Rejected("pre-prune backup integrity mismatch"));
+        }
+        let read = db.begin_read()?;
+        if stored_manifest(&read)? == catalog.manifest() {
+            if inspect(&read, catalog)? != *metadata {
+                return Err(Error::Rejected("pre-prune backup identity mismatch"));
+            }
+            let mut available = budget;
+            let plan = decimal::prepare(&read, catalog, &mut available)?;
+            if catalog.version != target.version || plan.is_some() {
+                backup::same_rows(&original, &read, catalog)?;
+                drop(read);
+                migrate(&db, predecessor, plan)?;
+            }
+        }
+        let read = db.begin_read()?;
+        if inspect(&read, target)? != *metadata {
+            return Err(Error::Rejected("pre-prune backup identity mismatch"));
+        }
+        migrated_rows(&original, &read, predecessor, budget)
+    })
+}
+
 enum Pruned {
     Absent,
     UnsealedFirst,
+    InterruptedMigration,
     Predecessor {
         predecessor: Predecessor,
         decimals: Option<decimal::Plan>,
@@ -210,17 +275,17 @@ impl Pruned {
         if !backup.try_exists()? {
             return Ok(Self::Absent);
         }
+        let file = match backup::open_copy(&backup) {
+            Err(Error::Storage(redb::Error::RepairAborted)) => {
+                return Ok(Self::InterruptedMigration);
+            }
+            result => result?,
+        };
         let sealed = backup::sealed(database, metadata)?;
-        let file = backup::open_copy(&backup)?;
         let read = file.begin_read()?;
         let manifest = stored_manifest(&read)?;
         let target = native::catalog(DatabaseKind::Core);
-        let latest = backup::catalog_upgrade_path(&backup, target.version);
-        let copy = if latest.try_exists()? {
-            latest
-        } else {
-            backup::upgrade_path(&backup)
-        };
+        let copy = prune_upgrade_copy(&backup, target.version)?;
         if ordinary_open
             && current
             && sealed == Some(true)
@@ -261,7 +326,7 @@ impl Pruned {
             if inspect(&original, predecessor.catalog()?)? != *metadata {
                 return Err(Error::Rejected("pre-upgrade copy identity mismatch"));
             }
-            migrated_rows(&original, &read, predecessor, budget)?;
+            migrated_rows(&original, &read, predecessor, *budget)?;
             return Ok(Self::Upgraded {
                 sealed: sealed == Some(true),
             });
@@ -296,6 +361,7 @@ impl Pruned {
         metadata: &Metadata,
         free_bytes: FreeBytes<'_>,
         storage: &Budget,
+        budget: decimal::Budget,
     ) -> Result<(), Error> {
         let backup = backup::path(database);
         match self {
@@ -306,6 +372,15 @@ impl Pruned {
                 metadata,
                 storage,
             ),
+            Self::InterruptedMigration => {
+                repair_prune_migration(&backup, metadata, storage, options, budget)?;
+                backup::reseal(
+                    database,
+                    native::catalog(DatabaseKind::Core),
+                    metadata,
+                    storage,
+                )
+            }
             Self::Predecessor {
                 predecessor,
                 decimals,
@@ -832,15 +907,16 @@ fn migrated_rows(
     original: &ReadTransaction,
     upgraded: &ReadTransaction,
     predecessor: Predecessor,
-    budget: &mut decimal::Budget,
+    budget: decimal::Budget,
 ) -> Result<(), Error> {
     let catalog = predecessor.catalog()?;
+    let transformed = decimal::verify_transform(original, upgraded, catalog, budget)?;
     let previous = catalog.names();
     let mapped = executors(&original.open_table(definition(KvTable::NAME))?)?;
     let scrub = artifact_removal::Expected::new(original, catalog)?;
     scrub.removed(upgraded, catalog)?;
     for name in native::catalog(DatabaseKind::Core).names() {
-        if decimal::changed(name) && previous.contains(&name) {
+        if transformed && decimal::changed(name) {
             continue;
         }
         if !previous.contains(FACTS)
@@ -901,7 +977,6 @@ fn migrated_rows(
     if !previous.contains(FACTS) {
         backfilled_rows(original, upgraded)?;
     }
-    decimal::verify(original, upgraded, catalog, budget)?;
     Ok(())
 }
 
@@ -910,10 +985,23 @@ fn mismatch() -> Error {
 }
 
 fn stored_manifest(read: &ReadTransaction) -> Result<Vec<u8>, Error> {
-    read.open_table(definition("storage_metadata"))?
+    let table = read.open_table(definition("storage_metadata"))?;
+    let manifest = table
         .get(MANIFEST)?
-        .map(|value| value.value().to_vec())
-        .ok_or(Error::Incompatible("missing catalog manifest"))
+        .ok_or(Error::Incompatible("missing catalog manifest"))?;
+    // All supported catalogs are subsets of the current declarations plus
+    // the retired artifact tables. Do not allocate from an untrusted length.
+    static MAX_BYTES: OnceLock<usize> = OnceLock::new();
+    let max_bytes = MAX_BYTES.get_or_init(|| {
+        native::catalog(DatabaseKind::Core)
+            .manifest()
+            .len()
+            .max(Catalog::new(5, with_artifacts()).manifest().len())
+    });
+    if manifest.value().len() > *max_bytes {
+        return Err(Error::Incompatible("unknown store catalog"));
+    }
+    Ok(manifest.value().to_vec())
 }
 
 macro_rules! frozen {

@@ -168,6 +168,16 @@ pub trait Backend: Send + Sync {
     fn prompt(&self, request: pending::Request, admission: Admission) -> NativeFuture<'_, ()>;
     fn interrupt(&self, session: session::Id) -> NativeFuture<'_, ()>;
     fn subscribe(&self, listener: Listener, on_retire: Retirement) -> Result<Subscription, Error>;
+    /// Backends can filter before waking a listener. Listeners still validate each event.
+    fn subscribe_types(
+        &self,
+        _scope: event_feed::Scope,
+        _types: &[&str],
+        listener: Listener,
+        on_retire: Retirement,
+    ) -> Result<Subscription, Error> {
+        self.subscribe(listener, on_retire)
+    }
 }
 pub struct Options {
     pub access: Access,
@@ -215,7 +225,14 @@ impl Host {
             .unwrap_or_else(|error| error.into_inner()) = Some(access_listener);
         let weak = Arc::downgrade(&host.0);
         let failed = Arc::downgrade(&host.0);
-        let event_listener = host.0.options.backend.subscribe(
+        let event_listener = host.0.options.backend.subscribe_types(
+            event_feed::Scope::Global,
+            &[
+                "session.archived.2",
+                "session.deleted.2",
+                "config.updated",
+                "integration.connection.updated",
+            ],
             Arc::new(move |item| {
                 let Some(host) = weak.upgrade() else {
                     return;
@@ -277,6 +294,9 @@ impl Host {
             .unwrap_or_else(|error| error.into_inner()) = Some(event_listener);
         host.configuration()?;
         Ok(host)
+    }
+    pub(super) fn access(&self) -> &Access {
+        &self.0.options.access
     }
     pub fn configuration_observer(&self) -> Retirement {
         let weak = Arc::downgrade(&self.0);

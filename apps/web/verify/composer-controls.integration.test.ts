@@ -465,7 +465,7 @@ test("status stays out of a fixed-height composer and pending picks survive unre
     await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
     expect(await page.evaluate(`document.querySelector('.session-status__goal-sheet')?.textContent`)).toContain("Finish task")
     await page.evaluate(`document.querySelector('.session-status__goal-sheet button')?.click()`)
-    expect(await page.evaluate(`window.composerRequests().at(-1)?.operation`)).toBe("session.goal.stop")
+    expect(await page.evaluate(`window.composerRequests().at(-1)?.operation`)).toBe("session.autonomy.set")
   } finally { await page.close() }
 }, 30_000)
 
@@ -618,12 +618,12 @@ test("the approval chip keeps readable targets, contains YOLO risk focus, and re
       expect(await page.evaluate(`(() => { const rect=document.querySelector('${goalSurface}').getBoundingClientRect(); return rect.left>=0 && rect.right<=innerWidth && rect.top>=0 && rect.bottom<=innerHeight })()`)).toBe(true)
       await type(page, `${goalPanel(width!)} input[aria-label='Goal']`, "Ship the next release")
       await page.evaluate(`document.querySelector('${goalPanel(width!)} button')?.click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.goal.set", input: { goal: "Ship the next release" } })
+      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { goal: "Ship the next release" } })
       if (width === 390) await wait(page, `document.querySelector('dialog.overlay--confirm') === null`)
       await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
       expect(await page.evaluate(`document.querySelector('${goalPanel(width!)}')?.textContent`)).toContain("Ship the next release")
       await page.evaluate(`document.querySelector('${goalPanel(width!)} button')?.click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.goal.stop", input: { goal: null } })
+      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { goal: null } })
       expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
     } finally { await page.close() }
   }
@@ -734,7 +734,7 @@ test("a Session switch closes its autonomy picker without carrying a goal draft 
     await type(page, ".session-status__goal-popover input[aria-label='Goal']", "Only for first Session")
     await page.evaluate(`window.composerSwitchSession()`)
     expect(await page.evaluate(`document.querySelector('.session-status__goal-popover') === null`)).toBe(true)
-    expect(await page.evaluate(`window.composerRequests().every(item => item.operation !== 'session.goal.set')`)).toBe(true)
+    expect(await page.evaluate(`window.composerRequests().every(item => item.operation !== 'session.autonomy.set')`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 
@@ -844,7 +844,7 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
       await wait(page, `document.querySelector('${goalPanel(width)} input[aria-label="Goal"]') !== null`)
       await type(page, `${goalPanel(width)} input[aria-label='Goal']`, "Ship a reliable Session")
       await page.evaluate(`document.querySelector('${goalPanel(width)} button')?.click()`)
-      await wait(page, `(window.remoteOperationReport().operations['session.goal.set'] ?? 0) === 1`)
+      await wait(page, `(window.remoteOperationReport().operations['session.autonomy.set'] ?? 0) === 1`)
     } finally { await page.close() }
 
     const active = await browser!.openPage()
@@ -857,7 +857,7 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
       await active.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await wait(active, `document.querySelector('${goalPanel(width)} button')?.textContent === 'Stop goal'`)
       await active.evaluate(`document.querySelector('${goalPanel(width)} button')?.click()`)
-      await wait(active, `(window.remoteOperationReport().operations['session.goal.stop'] ?? 0) === 1`)
+      await wait(active, `(window.remoteOperationReport().operations['session.autonomy.set'] ?? 0) === 1`)
     } finally { await active.close() }
   }
 }, 45_000)
@@ -1418,8 +1418,8 @@ test("selected slash, dollar, at and hash suggestions dispatch their TUI-equival
     await select("/go", "/goal")
     await type(page, input, "/goal keep progress. Ship safely")
     await send()
-    await wait(page, `window.composerRequests().some(item => item.operation === 'session.goal.set')`)
-    expect((await operations()).map((item) => item.operation)).toEqual(["session.goal.set"])
+    await wait(page, `window.composerRequests().some(item => item.operation === 'session.autonomy.set')`)
+    expect((await operations()).map((item) => item.operation)).toEqual(["session.autonomy.set"])
     expect((await operations())[0]?.input).toEqual({ goal: "keep progress. Ship safely" })
 
     await select("$gpt-", "$gpt-subgent-routing")
@@ -1517,7 +1517,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       const send = `document.querySelector('${mount} button[aria-label="Send prompt"]')?.click()`
       await type(page, `${mount} textarea`, "/goal ship it safely")
       await page.evaluate(send)
-      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.goal.set')`)
+      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set')`)
       await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') !== null`)
 
       expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
@@ -1543,7 +1543,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       await type(page, `${mount} textarea`, "/goal another objective")
       await page.evaluate(send)
       await wait(page, `document.querySelector('.notice-strip')?.textContent?.includes('A goal is already being set for this Session.') === true`)
-      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.autonomy.set').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelector('${mount} textarea').value`)).toBe("/goal another objective")
       await type(page, `${mount} textarea`, "")
 
@@ -1578,7 +1578,7 @@ test("a failed or uncertain composer goal returns to the empty draft with its ou
       expect(await page.evaluate(`document.querySelector('.mutation-toast')?.textContent ?? ''`)).toContain("Set goal")
       expect(await page.evaluate(`document.querySelector('${mount} textarea').value`)).toBe("/goal ship it safely")
       expect(await page.evaluate(`document.querySelector('${mount} .session-status__goal-progress') === null && document.querySelector('${mount} .session-status__goal-trigger').getAttribute('aria-busy') === null`)).toBe(true)
-      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.autonomy.set').length`)).toBe(1)
     } finally { await page.close() }
   }
 }, 60_000)

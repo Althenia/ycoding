@@ -1403,3 +1403,39 @@ async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "local synthetic decision contention measurement"]
+async fn concurrent_decision_wake_latency() {
+    let replies = (0..45).map(|_| valid()).collect();
+    let mut world = World::new(Mode::Responses, 16384, replies).await;
+    let input = parse_json(INPUT).unwrap();
+    for round in 0..5 {
+        for shared in [true, false] {
+            let seen = world.seen().len();
+            let world = &world;
+            let input = &input;
+            let [a, b, c, d, e, f, g, h] = std::array::from_fn(|index| {
+                Box::pin(async move {
+                    let key = if shared {
+                        format!("shared-{round}")
+                    } else {
+                        format!("parallel-{round}-{index}")
+                    };
+                    let start = std::time::Instant::now();
+                    bounded(world.evaluate_as(input, None, None, Some(&key)))
+                        .await
+                        .unwrap();
+                    start.elapsed().as_micros()
+                })
+            });
+            let latency = tokio::join!(a, b, c, d, e, f, g, h);
+            let dispatched = world.seen().len() - seen;
+            assert_eq!(dispatched, if shared { 1 } else { 8 });
+            eprintln!(
+                "round={round} shared={shared} physical_requests={dispatched} decision_us={latency:?}"
+            );
+        }
+    }
+    world.stop().await;
+}

@@ -8,7 +8,6 @@ use redb::{
     ReadableTableMetadata, WriteTransaction,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
@@ -225,12 +224,7 @@ impl Store {
         metadata.validate()?;
         let path = path.as_ref();
         let storage_budget = Budget::for_store(path)?;
-        storage_budget.admit()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let file = storage_budget.create_store_file(path)?;
         Self::start(
             Database::builder()
                 .set_cache_size(options.cache_bytes)
@@ -994,15 +988,21 @@ fn transact<R>(
     let changed = std::mem::take(&mut write.changed);
     let dirty = write.dirty || !events.is_empty();
     match result {
+        Ok(Ok(value)) if !failed && !dirty => {
+            // An exact replay, empty maintenance batch or writer-side read has
+            // no new durable state. A quick-repair commit would still rewrite
+            // allocator pages and pin the old pages behind active snapshots.
+            transaction.abort().map_err(|error| {
+                fenced.store(true, Ordering::Release);
+                Error::RollbackFailed(error)
+            })?;
+            Ok(value)
+        }
         Ok(Ok(value)) if !failed => {
-            if dirty {
-                epoch_advance(&stamp.epoch);
-            }
+            epoch_advance(&stamp.epoch);
             let committed = transaction.commit();
-            if dirty {
-                stamp.tables.bump(&changed);
-                epoch_advance(&stamp.epoch);
-            }
+            stamp.tables.bump(&changed);
+            epoch_advance(&stamp.epoch);
             match committed {
                 Ok(()) => {
                     observers.committed(&changed);
@@ -1293,26 +1293,11 @@ impl Write<'_> {
                 .map(|value| decode_record::<T>(&key, value.value()))
                 .transpose()?
         };
+        self.update_indexes::<T>(old.as_ref(), Some(record), &key)?;
         if let Some(old) = old {
-            self.remove_indexes::<T>(&old, &key)?;
             tool_result::remove::<T>(self, &old, &key)?;
         }
         let encoded = tool_result::encode::<T>(self, record, &key)?;
-        for index in T::INDEXES {
-            let Some(index_key) = T::index_key(index, record)? else {
-                continue;
-            };
-            let storage_key = index_storage_key(index, &index_key, &key);
-            let mut table = self.transaction.open_table(definition(index.name))?;
-            if index.unique
-                && table
-                    .get(storage_key.as_slice())?
-                    .is_some_and(|existing| existing.value() != key)
-            {
-                return Err(Error::UniqueViolation { index: index.name });
-            }
-            table.insert(storage_key.as_slice(), key.as_slice())?;
-        }
         self.transaction
             .open_table(definition(T::NAME))?
             .insert(key.as_slice(), encoded.as_slice())?;
@@ -1333,7 +1318,7 @@ impl Write<'_> {
             let Some(old) = old else {
                 return Ok(false);
             };
-            self.remove_indexes::<T>(&old, key)?;
+            self.update_indexes::<T>(Some(&old), None, key)?;
             tool_result::remove::<T>(self, &old, key)?;
             self.transaction
                 .open_table(definition(T::NAME))?
@@ -1349,22 +1334,45 @@ impl Write<'_> {
         result
     }
 
-    fn remove_indexes<T: TableSpec>(
+    fn update_indexes<T: TableSpec>(
         &self,
-        record: &T::Record,
+        old: Option<&T::Record>,
+        new: Option<&T::Record>,
         primary: &[u8],
     ) -> Result<(), Error> {
         for index in T::INDEXES {
-            let Some(key) = T::index_key(index, record)? else {
+            let membership = |row: &T::Record| T::index_key(index, row);
+            let previous = old.map(membership).transpose()?.flatten();
+            let next = new.map(membership).transpose()?.flatten();
+            if previous.is_none() && next.is_none() {
                 continue;
-            };
-            let storage_key = index_storage_key(index, &key, primary);
+            }
             let mut table = self.transaction.open_table(definition(index.name))?;
-            if table
-                .remove(storage_key.as_slice())?
-                .is_none_or(|value| value.value() != primary)
-            {
-                return Err(Error::Incompatible("missing or inconsistent index entry"));
+            if let Some(key) = &previous {
+                let storage_key = index_storage_key(index, key, primary);
+                let unchanged = previous == next;
+                let existing = if unchanged {
+                    table.get(storage_key.as_slice())?
+                } else {
+                    table.remove(storage_key.as_slice())?
+                };
+                if existing.is_none_or(|value| value.value() != primary) {
+                    return Err(Error::Incompatible("missing or inconsistent index entry"));
+                }
+                if unchanged {
+                    continue;
+                }
+            }
+            if let Some(key) = next {
+                let storage_key = index_storage_key(index, &key, primary);
+                if index.unique
+                    && table
+                        .get(storage_key.as_slice())?
+                        .is_some_and(|existing| existing.value() != primary)
+                {
+                    return Err(Error::UniqueViolation { index: index.name });
+                }
+                table.insert(storage_key.as_slice(), primary)?;
             }
         }
         Ok(())
@@ -2076,6 +2084,7 @@ mod tests {
         let (release, barrier) = mpsc::channel();
         let receipt = store
             .submit_with_snapshot(move |tx| {
+                tx.dirty = true; // Raw fault injection bypasses the typed write API.
                 tx.transaction
                     .open_table(definition("storage_metadata"))?
                     .insert(b"generation".as_slice(), 2_u64.to_be_bytes().as_slice())?;
@@ -2760,6 +2769,7 @@ mod tests {
         drop(snapshot);
         store
             .submit(|tx| {
+                tx.dirty = true; // Raw fault injection bypasses the typed write API.
                 tx.transaction.open_table(definition(Stamp::NAME))?.insert(
                     1_u64.to_be_bytes().as_slice(),
                     2_u64.to_be_bytes().as_slice(),
@@ -2785,6 +2795,7 @@ mod tests {
         drop(snapshot);
         store
             .submit(|tx| {
+                tx.dirty = true; // Raw fault injection bypasses the typed write API.
                 tx.transaction
                     .open_table(definition(Stamp::NAME))?
                     .remove(1_u64.to_be_bytes().as_slice())?;

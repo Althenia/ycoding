@@ -63,6 +63,7 @@ pub struct Resolved {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
+    pub revision: i64,
     pub state: State,
     pub applied: bool,
 }
@@ -310,9 +311,112 @@ impl Service {
         }
     }
 
+    pub fn view(&self, id: &session::Id) -> Result<(State, i64, Resolved), Error> {
+        let snapshot = self.client.snapshot()?;
+        let row = snapshot
+            .get::<SessionTable>(&key(id.as_lossless()))?
+            .ok_or_else(|| Error::NotFound(id.clone()))?;
+        let resolved = resolve_in(&snapshot, id)?;
+        let mut state = State::read(row.autonomy.as_ref());
+        state.defer = resolved.effective.deferred;
+        Ok((state, row.autonomy_revision, resolved))
+    }
+
+    /// Clients assign the next generation from the last observed request.
+    /// Equal generations can only acknowledge the identical intent.
+    pub async fn accept_goal(
+        &self,
+        id: &session::Id,
+        expected_revision: i64,
+        generation: Option<u64>,
+        text: String,
+        max: u64,
+    ) -> Result<Applied, Error> {
+        self.mutate(id, Some(expected_revision), move |state| {
+            let current = state.goal_request.as_ref();
+            let previous = current.map_or(0, |r| r.generation);
+            let next = previous
+                .checked_add(1)
+                .filter(|n| *n <= 9_007_199_254_740_991)?;
+            if generation.is_some_and(|n| n != next)
+                || generation.is_none()
+                    && current.is_some_and(|r| {
+                        r.text.as_str() == Some(&text)
+                            && r.max_no_progress == max
+                            && (r.status.in_flight()
+                                || r.status == super::RequestStatus::Active
+                                    && state.goal.as_ref().is_some_and(Goal::is_active))
+                    })
+            {
+                return None;
+            }
+            Some(State {
+                goal_request: Some(super::GoalRequest {
+                    generation: next,
+                    text: text.into(),
+                    max_no_progress: max,
+                    status: super::RequestStatus::Accepted,
+                }),
+                ..state.clone()
+            })
+        })
+        .await
+    }
+
+    pub async fn goal_progress(
+        &self,
+        id: &session::Id,
+        generation: u64,
+        status: super::RequestStatus,
+    ) -> Result<Applied, Error> {
+        self.mutate(id, None, move |state| {
+            let mut next = state.clone();
+            let request = next.goal_request.as_mut()?;
+            if request.generation != generation
+                || !request.status.in_flight()
+                || !matches!(
+                    (request.status, status),
+                    (
+                        super::RequestStatus::Accepted,
+                        super::RequestStatus::Generating
+                    ) | (_, super::RequestStatus::Failed(_))
+                )
+            {
+                return None;
+            }
+            request.status = status;
+            Some(next)
+        })
+        .await
+    }
+
+    pub async fn activate_request(
+        &self,
+        id: &session::Id,
+        generation: u64,
+        goal: Goal,
+        input: crate::session::pending::Request,
+    ) -> Result<Applied, Error> {
+        let _inbox = super::inbox(&self.client, id).await;
+        self.mutate_with_input(id, None, Some(input), move |state| {
+            let mut next = state.replace_goal(goal);
+            let request = next.goal_request.as_mut()?;
+            if request.generation != generation
+                || request.status != super::RequestStatus::Generating
+            {
+                return None;
+            }
+            request.status = super::RequestStatus::Active;
+            Some(next)
+        })
+        .await
+    }
+
     pub async fn set_goal(&self, id: &session::Id, goal: Goal) -> Result<State, Error> {
-        self.apply(id, None, move |state| Some(state.replace_goal(goal)))
-            .await
+        self.apply(id, None, move |state| {
+            Some(state.replace_goal(goal).supersede_request())
+        })
+        .await
     }
 
     pub async fn set_goal_if_current(
@@ -322,7 +426,7 @@ impl Service {
         goal: Goal,
     ) -> Result<Applied, Error> {
         self.mutate(id, Some(expected_sequence), move |state| {
-            Some(state.replace_goal(goal))
+            Some(state.replace_goal(goal).supersede_request())
         })
         .await
     }
@@ -338,6 +442,16 @@ impl Service {
 
     pub async fn change(&self, id: &session::Id, goal: GoalChange) -> Result<State, Error> {
         self.apply(id, None, move |state| state.change(Some(&goal)))
+            .await
+    }
+
+    pub async fn change_if_current(
+        &self,
+        id: &session::Id,
+        revision: i64,
+        goal: GoalChange,
+    ) -> Result<Applied, Error> {
+        self.mutate(id, Some(revision), move |state| state.change(Some(&goal)))
             .await
     }
 
@@ -550,6 +664,16 @@ impl Service {
         expected: Option<i64>,
         transition: impl FnOnce(&State) -> Option<State> + Send + 'static,
     ) -> Result<Applied, Error> {
+        self.mutate_with_input(id, expected, None, transition).await
+    }
+
+    async fn mutate_with_input(
+        &self,
+        id: &session::Id,
+        expected: Option<i64>,
+        input: Option<crate::session::pending::Request>,
+        transition: impl FnOnce(&State) -> Option<State> + Send + 'static,
+    ) -> Result<Applied, Error> {
         let session_id = id.as_lossless().clone();
         let now = chrono::Utc::now().timestamp_millis();
         let applied = self
@@ -574,12 +698,14 @@ impl Service {
                 };
                 if expected.is_some_and(|sequence| sequence != row.autonomy_revision) {
                     return Ok(Some(Applied {
+                        revision: row.autonomy_revision,
                         state: reported(state),
                         applied: false,
                     }));
                 }
                 let Some(mut next) = transition(&state) else {
                     return Ok(Some(Applied {
+                        revision: row.autonomy_revision,
                         state: reported(state),
                         applied: false,
                     }));
@@ -587,11 +713,40 @@ impl Service {
                 if let Some(goal) = &mut next.goal {
                     goal.normalize_phase();
                 }
-                row.autonomy = Some(next.encode());
-                row.autonomy_revision += 1;
-                row.time_updated = now;
-                SessionTable::put(tx, &row)?;
+                if let (Some(old), Some(new)) = (&state.goal_request, &next.goal_request)
+                    && old.generation != new.generation
+                    && old.status.in_flight()
+                {
+                    let mut ended = state.clone();
+                    ended.goal_request.as_mut().unwrap().status =
+                        super::RequestStatus::Failed(super::RequestFailure::Superseded);
+                    publish_state(tx, &row, &ended, now, false)?;
+                    row.autonomy_revision += 1;
+                }
+                let changed_modes = state.permissions != next.permissions
+                    || state.guardrails != next.guardrails
+                    || state.answers != next.answers;
+                publish_state(tx, &row, &next, now, changed_modes)?;
+                if changed_modes {
+                    for member in family::members(&mut family::Reader::Transaction(tx), &row.id)? {
+                        if member != row.id
+                            && let Some(child) = tx.get::<SessionTable>(&key(&member))?
+                        {
+                            publish_state(
+                                tx,
+                                &child,
+                                &State::read(child.autonomy.as_ref()),
+                                now,
+                                true,
+                            )?;
+                        }
+                    }
+                }
+                if let Some(input) = input {
+                    crate::session::pending::admit_in(tx, &input, &None)?;
+                }
                 Ok(Some(Applied {
+                    revision: row.autonomy_revision + 1,
                     state: reported(next),
                     applied: true,
                 }))
@@ -603,6 +758,32 @@ impl Service {
         }
         Ok(applied)
     }
+}
+
+pub(super) fn publish_state(
+    tx: &mut ycoding_store::Write<'_>,
+    row: &ycoding_store::session::Session,
+    state: &State,
+    now: i64,
+    effective_changed: bool,
+) -> Result<(), ycoding_store::Error> {
+    use crate::session::projector;
+    projector::append(
+        tx,
+        &ycoding_store::session::NewEvent {
+            id: projector::random_event_id()?.as_lossless().clone(),
+            aggregate_id: row.id.clone(),
+            created: now,
+            type_: "session.autonomy.updated.1".into(),
+            data: ycoding_schema::ObjectEncoder::new()
+                .field("sessionID", &row.id)
+                .field("revision", &((row.autonomy_revision + 1) as f64))
+                .field("state", &state.encode())
+                .optional("effectiveChanged", &effective_changed.then_some(true))
+                .finish(),
+        },
+    )?;
+    Ok(())
 }
 
 pub(crate) fn effective_in(

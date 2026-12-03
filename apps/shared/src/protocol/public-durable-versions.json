@@ -11,6 +11,7 @@
   "session.daybreak.set": 1,
   "session.decision.audited": 1,
   "session.deleted": 2,
+  "session.autonomy.updated": 1,
   "session.dots.access.changed": 1,
   "session.dots.binding.bound": 1,
   "session.dots.binding.unbound": 1,
