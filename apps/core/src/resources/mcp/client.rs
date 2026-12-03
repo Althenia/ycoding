@@ -251,6 +251,12 @@ pub struct Connection {
     output_schemas: Mutex<BTreeMap<String, output_schema::Cached>>,
 }
 
+#[derive(Default)]
+pub(super) struct Catalog {
+    pub items: Vec<Value>,
+    pub first_page_meta: Option<Value>,
+}
+
 impl Connection {
     pub async fn connect(
         server: &str,
@@ -580,6 +586,18 @@ impl Connection {
     pub fn is_closed(&self) -> bool {
         self.peer.is_transport_closed()
     }
+
+    pub(super) fn server_info(&self) -> Result<Option<Value>, Error> {
+        self.peer.peer_info().map(|info| {
+            let raw = serde_json::to_value(&info.server_info).map_err(|_| Error::InvalidResult("serverInfo"))?;
+            Ok(Value::Object(["name", "title", "version", "description", "icons", "websiteUrl"].into_iter()
+                .map(|field| (field.into(), raw[field].clone())).collect()))
+        }).transpose()
+    }
+
+    pub(super) fn server_capabilities(&self) -> &Value {
+        &self.capabilities
+    }
     pub(super) fn app_available(&self) -> bool {
         self.capabilities["resources"].is_object()
             && !self.is_closed()
@@ -729,8 +747,8 @@ impl Connection {
         params: Value,
         timeout: Duration,
         cache_fields: bool,
-    ) -> Result<Vec<Value>, Error> {
-        let mut collected = Vec::new();
+    ) -> Result<Catalog, Error> {
+        let mut collected = Catalog::default();
         let mut cursors = BTreeSet::new();
         let mut params = params;
         loop {
@@ -745,7 +763,10 @@ impl Connection {
             if method == mcp_skill::DIRECTORY_READ_METHOD && result["resultType"] != "complete" {
                 return Err(Error::InvalidResult("resultType"));
             }
-            collected.extend(
+            if cursors.is_empty() {
+                collected.first_page_meta = result.get("_meta").filter(|value| !value.is_null()).cloned();
+            }
+            collected.items.extend(
                 result[key]
                     .as_array()
                     .ok_or(Error::InvalidResult(key))?
@@ -766,10 +787,14 @@ impl Connection {
     }
 
     pub async fn tools(&self) -> Result<Vec<Value>, Error> {
+        Ok(self.tool_catalog().await?.items)
+    }
+
+    pub(super) async fn tool_catalog(&self) -> Result<Catalog, Error> {
         if self.capabilities.get("tools").is_none() {
-            return Ok(Vec::new());
+            return Ok(Catalog::default());
         }
-        let mut tools = self
+        let tools = self
             .list(
                 "tools/list",
                 "tools",
@@ -784,7 +809,7 @@ impl Connection {
             .lock()
             .map_err(|_| Error::Closed)?
             .clone();
-        for tool in &mut tools {
+        for tool in &tools.items {
             let name = tool["name"]
                 .as_str()
                 .ok_or(Error::InvalidResult("tool.name"))?
@@ -812,19 +837,26 @@ impl Connection {
                 self.catalog_timeout,
                 false,
             )
-            .await?;
+            .await?
+            .items;
         if prompts.iter().any(|prompt| !prompt["name"].is_string()) {
             return Err(Error::InvalidResult("prompt.name"));
         }
         Ok(prompts)
     }
     pub async fn resources(&self) -> Result<Vec<Value>, Error> {
-        self.resource_list(false).await
+        self.resource_list(false, &["name", "uri", "description", "mimeType"]).await
     }
     pub async fn resource_templates(&self) -> Result<Vec<Value>, Error> {
-        self.resource_list(true).await
+        self.resource_list(true, &["name", "uriTemplate", "description", "mimeType"]).await
     }
-    async fn resource_list(&self, templates: bool) -> Result<Vec<Value>, Error> {
+    pub(super) async fn native_resources(&self) -> Result<(Vec<Value>, Vec<Value>), Error> {
+        tokio::try_join!(
+            self.resource_list(false, &["name", "uri", "description", "mimeType", "title", "size", "annotations", "icons", "_meta"]),
+            self.resource_list(true, &["name", "uriTemplate", "description", "mimeType", "title", "annotations"]),
+        )
+    }
+    async fn resource_list(&self, templates: bool, fields: &[&str]) -> Result<Vec<Value>, Error> {
         let unsupported = {
             let supported = self.resource_methods.lock().map_err(|_| Error::Closed)?;
             if templates {
@@ -853,6 +885,7 @@ impl Connection {
                 false,
             )
             .await
+            .map(|catalog| catalog.items)
         {
             Err(Error::Rpc { code: -32601, .. }) => {
                 let mut supported = self.resource_methods.lock().map_err(|_| Error::Closed)?;
@@ -863,21 +896,7 @@ impl Connection {
                 }
                 Ok(Vec::new())
             }
-            result => result.map(|items| {
-                items
-                    .iter()
-                    .map(|item| {
-                        project(
-                            item,
-                            if templates {
-                                &["name", "uriTemplate", "description", "mimeType"]
-                            } else {
-                                &["name", "uri", "description", "mimeType"]
-                            },
-                        )
-                    })
-                    .collect()
-            }),
+            result => result.map(|items| items.iter().map(|item| project(item, fields)).collect()),
         }
     }
     pub async fn read_resource(
@@ -1021,6 +1040,7 @@ impl Connection {
                 true,
             )
             .await?
+            .items
             .iter()
             .filter_map(|raw| {
                 parse_json(&raw.to_string())
@@ -1079,7 +1099,7 @@ impl Connection {
         .map(|entries| {
             Some(
                 entries
-                    .iter()
+                    .items.iter()
                     .map(|entry| project(entry, &["uri", "name", "mimeType"]))
                     .collect(),
             )
@@ -1369,5 +1389,7 @@ pub fn tool_result(result: &Value) -> Result<ToolResult, Error> {
 }
 
 pub fn native_arguments(raw: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(raw).ok().filter(Value::is_object)
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(Value::is_object)
 }

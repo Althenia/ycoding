@@ -2,6 +2,7 @@ export * from "./ycoding/v5/connector_pb.js"
 export * from "./ycoding/v5/coordination_pb.js"
 export * from "./ycoding/v5/events_pb.js"
 export * from "./ycoding/v5/foundation_pb.js"
+export * from "./ycoding/v5/native_mcp_pb.js"
 export * from "./ycoding/v5/operations_pb.js"
 export * from "./ycoding/v5/platform_pb.js"
 export * from "./ycoding/v5/resources_pb.js"
@@ -1983,6 +1984,13 @@ import {
   PublicEvent_mcp_resources_changed_dataSchema,
   PublicEventSchema,
 } from "./ycoding/v5/events_pb.js"
+import {
+  NativeMcpTargetSchema,
+  native_mcp_list_RequestSchema,
+  native_mcp_list_ResultSchema,
+  native_mcp_call_RequestSchema,
+  native_mcp_call_ResultSchema,
+} from "./ycoding/v5/native_mcp_pb.js"
 import {
   autonomyDefaults_get_RequestSchema,
   autonomyDefaults_get_ResultSchema,
@@ -4751,6 +4759,11 @@ schemas.push(
   PublicEvent_mcp_resources_changed_metadataEntrySchema,
   PublicEvent_mcp_resources_changed_dataSchema,
   PublicEventSchema,
+  NativeMcpTargetSchema,
+  native_mcp_list_RequestSchema,
+  native_mcp_list_ResultSchema,
+  native_mcp_call_RequestSchema,
+  native_mcp_call_ResultSchema,
   autonomyDefaults_get_RequestSchema,
   autonomyDefaults_get_ResultSchema,
   AutonomyDefaults_InfoSchema,

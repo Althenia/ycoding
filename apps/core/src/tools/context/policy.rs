@@ -2,11 +2,14 @@ use super::Context;
 use crate::{
     process::guardrails::{self, Guardrails, Input, Reservation},
     tools::{
-        code_mode::Cancellation, policy::permissions::{self, Permissions},
+        code_mode::Cancellation,
+        policy::permissions::{self, Permissions},
         registry::Failure,
     },
 };
-use ycoding_schema::{JsonObject, LosslessString, agent, guardrail, permission, session, session_message};
+use ycoding_schema::{
+    JsonObject, LosslessString, agent, guardrail, permission, session, session_message,
+};
 
 pub struct DirectLeaf {
     pub session_id: session::Id,
@@ -25,13 +28,25 @@ struct Identity<'a> {
 
 impl<'a> From<&'a Context> for Identity<'a> {
     fn from(context: &'a Context) -> Self {
-        Self { session: &context.session_id, agent: &context.agent, holder: &context.call_id, message: Some(&context.message_id), cancellation: &context.cancellation }
+        Self {
+            session: &context.session_id,
+            agent: &context.agent,
+            holder: &context.call_id,
+            message: Some(&context.message_id),
+            cancellation: &context.cancellation,
+        }
     }
 }
 
 impl<'a> From<&'a DirectLeaf> for Identity<'a> {
     fn from(context: &'a DirectLeaf) -> Self {
-        Self { session: &context.session_id, agent: &context.agent, holder: &context.invocation_id, message: None, cancellation: &context.cancellation }
+        Self {
+            session: &context.session_id,
+            agent: &context.agent,
+            holder: &context.invocation_id,
+            message: None,
+            cancellation: &context.cancellation,
+        }
     }
 }
 
@@ -75,15 +90,39 @@ impl LeafPolicy {
         metadata: Option<JsonObject>,
         consume_review: bool,
     ) -> Result<Result<(), permissions::Error>, Failure> {
-        self.permission(context.into(), action, resources, save, metadata, consume_review).await
+        self.permission(
+            context.into(),
+            action,
+            resources,
+            save,
+            metadata,
+            consume_review,
+        )
+        .await
     }
 
-    pub(crate) async fn assert_direct(&self, context: &DirectLeaf, action: &str, resources: Vec<LosslessString>, save: Vec<LosslessString>, metadata: Option<JsonObject>) -> Result<(), Failure> {
-        self.permission(context.into(), action, resources, save, metadata, false).await?
+    pub(crate) async fn assert_direct(
+        &self,
+        context: &DirectLeaf,
+        action: &str,
+        resources: Vec<LosslessString>,
+        save: Vec<LosslessString>,
+        metadata: Option<JsonObject>,
+    ) -> Result<(), Failure> {
+        self.permission(context.into(), action, resources, save, metadata, false)
+            .await?
             .map_err(|error| Failure::message(format!("Permission rejected: {error:?}")))
     }
 
-    async fn permission(&self, identity: Identity<'_>, action: &str, resources: Vec<LosslessString>, save: Vec<LosslessString>, metadata: Option<JsonObject>, consume_review: bool) -> Result<Result<(), permissions::Error>, Failure> {
+    async fn permission(
+        &self,
+        identity: Identity<'_>,
+        action: &str,
+        resources: Vec<LosslessString>,
+        save: Vec<LosslessString>,
+        metadata: Option<JsonObject>,
+        consume_review: bool,
+    ) -> Result<Result<(), permissions::Error>, Failure> {
         let request = permission::Request {
             id: permission::Id::new(
                 crate::platform::identifier("per_")
@@ -143,15 +182,36 @@ impl LeafPolicy {
         metadata: Option<JsonObject>,
         skip_review: bool,
     ) -> Result<Result<Reservation, guardrails::Error>, Failure> {
-        self.guardrail(context.into(), action, resources, metadata, skip_review).await
+        self.guardrail(context.into(), action, resources, metadata, skip_review)
+            .await
     }
 
-    pub(crate) async fn reserve_direct(&self, context: &DirectLeaf, action: &str, resources: Vec<LosslessString>, metadata: Option<JsonObject>) -> Result<Reservation, Failure> {
-        self.guardrail(context.into(), action, resources, metadata, false).await?
-            .map_err(|error| Failure::message(error.review_message().unwrap_or_else(|| format!("Session guardrail rejected: {error:?}"))))
+    pub(crate) async fn reserve_direct(
+        &self,
+        context: &DirectLeaf,
+        action: &str,
+        resources: Vec<LosslessString>,
+        metadata: Option<JsonObject>,
+    ) -> Result<Reservation, Failure> {
+        self.guardrail(context.into(), action, resources, metadata, false)
+            .await?
+            .map_err(|error| {
+                Failure::message(
+                    error
+                        .review_message()
+                        .unwrap_or_else(|| format!("Session guardrail rejected: {error:?}")),
+                )
+            })
     }
 
-    async fn guardrail(&self, identity: Identity<'_>, action: &str, resources: Vec<LosslessString>, metadata: Option<JsonObject>, skip_review: bool) -> Result<Result<Reservation, guardrails::Error>, Failure> {
+    async fn guardrail(
+        &self,
+        identity: Identity<'_>,
+        action: &str,
+        resources: Vec<LosslessString>,
+        metadata: Option<JsonObject>,
+        skip_review: bool,
+    ) -> Result<Result<Reservation, guardrails::Error>, Failure> {
         let admission = match self.guardrails.assert(Input {
             session_id: identity.session.clone(),
             action: action.into(),

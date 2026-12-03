@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "1f01cd0e1d48fa9492c4e4393224ab2a10eb987c744afa59ea13cb209e27a3b6"
+export const CONTRACT_DIGEST = "9d1c90a479e5e7ae449c5766fb7130ee68f17d15917d6633d5e8ef4d6c9bf7f9"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -63754,6 +63754,143 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.PublicEvent_mcp_resources_changed",
         group: 0,
+      },
+    ],
+  },
+  "ycoding.v5.NativeMcpTarget": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "expectedDirectory",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "expectedProjectID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+    ],
+  },
+  "ycoding.v5.native_mcp_list_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "target",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeMcpTarget",
+      },
+      {
+        tag: 2,
+        name: "server",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "cursor",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 4,
+        name: "limit",
+        type: 13,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 5,
+        name: "toolsOnly",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.native_mcp_list_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.native_mcp_call_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "target",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeMcpTarget",
+      },
+      {
+        tag: 2,
+        name: "server",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 3,
+        name: "tool",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 4,
+        name: "arguments",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
+      },
+    ],
+  },
+  "ycoding.v5.native_mcp_call_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Value",
       },
     ],
   },
