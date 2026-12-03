@@ -12,6 +12,40 @@ struct Inventory {
     selected: credential::Info,
     providers: Vec<ProviderRecord>,
 }
+
+enum ClaudeDiscoveryFailure {
+    Setup(&'static str),
+    Probe(credential::Error),
+    Catalog(&'static str),
+}
+
+impl ClaudeDiscoveryFailure {
+    fn diagnostic(self) -> (&'static str, String) {
+        match self {
+            Self::Setup(reason) => ("adapter_setup", reason.into()),
+            Self::Catalog(reason) => ("model_inventory", reason.into()),
+            Self::Probe(error) => (
+                match error {
+                    credential::Error::ClaudeCliUnauthenticated
+                    | credential::Error::ClaudeCliNonSubscription => "subscription_verification",
+                    credential::Error::ClaudeAgent(_) => "adapter_discovery",
+                    _ => "cli_preflight",
+                },
+                error.to_string(),
+            ),
+        }
+    }
+
+    fn retain_inventory(&self) -> bool {
+        matches!(self, Self::Probe(error) if !matches!(error,
+            credential::Error::ClaudeCliUnauthenticated
+                | credential::Error::ClaudeCliNonSubscription
+                | credential::Error::ClaudeCliProfileUnavailable
+                | credential::Error::ClaudeCliMissing
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub struct AccountCatalog {
     pub preparation: auth::Preparation,
@@ -239,6 +273,9 @@ impl AccountCatalog {
         let mut next = Vec::new();
         let mut diagnostics = Vec::new();
         let mut claude_failed = false;
+        if let Some(store) = &self.claude {
+            store.retain_discovery_errors(&saved);
+        }
         for selected in &saved {
             let integration = selected.integration_id().as_str().unwrap_or("");
             if !matches!(
@@ -255,77 +292,59 @@ impl AccountCatalog {
                 auth::claude::ensure_inference_profile(selected),
                 Err(credential::Error::ClaudeCliUnavailable)
             ) {
-                let provider_id = provider::Id(integration.into());
-                let record = baseline
-                    .providers
-                    .iter()
-                    .find(|record| record.provider.id == provider_id);
-                let result = match (self.claude.as_ref(), record) {
-                    (Some(store), Some(record)) => match store.resolve_sdk() {
-                        Ok(sdk) => sdk
-                            .discover(store.cli_source(), selected, &record.models)
-                            .await
-                            .map(|models| ProviderRecord {
-                                models,
-                                ..record.clone()
-                            }),
-                        Err(reason) => Err(credential::Error::ClaudeAgent(reason)),
-                    },
-                    (None, _) => Err(credential::Error::ClaudeAgent(auth::claude::CLI_REQUIRED)),
-                    (Some(_), None) => Err(credential::Error::ClaudeAgent(
-                        "Anthropic catalog baseline is unavailable",
-                    )),
-                };
+                let store = self.claude.as_ref();
+                let result = async {
+                    let store = store.ok_or(ClaudeDiscoveryFailure::Setup(auth::claude::CLI_REQUIRED))?;
+                    let sdk = store.resolve_sdk().map_err(ClaudeDiscoveryFailure::Setup)?;
+                    let record = baseline
+                        .providers
+                        .iter()
+                        .find(|record| record.provider.id.0.as_str() == Some(integration))
+                        .ok_or(ClaudeDiscoveryFailure::Catalog(
+                            "Anthropic catalog baseline is unavailable",
+                        ))?;
+                    let models = sdk
+                        .discover(store.cli_source(), selected, &record.models)
+                        .await
+                        .map_err(ClaudeDiscoveryFailure::Probe)?;
+                    if models.is_empty() {
+                        return Err(ClaudeDiscoveryFailure::Catalog(
+                            "Claude Code model discovery found no models with verified catalog metadata",
+                        ));
+                    }
+                    Ok(ProviderRecord {
+                        models,
+                        ..record.clone()
+                    })
+                }
+                .await;
+                if credentials.current_account(selected).is_err() {
+                    claude_failed = true;
+                    continue;
+                }
                 match result {
-                    Ok(record) if credentials.current_account(selected).is_ok() => {
-                        if let (Some(store), Some(id)) =
-                            (self.claude.as_ref(), selected.id().as_str())
-                        {
-                            store.clear_discovery_error(id);
+                    Ok(record) => {
+                        if let Some(store) = store {
+                            store.update_discovery_error(selected, None);
                         }
                         next.push(Inventory {
                             selected: selected.clone(),
                             providers: vec![record],
                         });
                     }
-                    Ok(_) => {
-                        claude_failed = true;
-                        if let (Some(store), Some(id)) =
-                            (self.claude.as_ref(), selected.id().as_str())
-                        {
-                            store.clear_discovery_error(id);
-                        }
-                    }
                     Err(error) => {
                         claude_failed = true;
-                        let reason = error.to_string();
+                        let retain = error.retain_inventory();
+                        let (stage, reason) = error.diagnostic();
                         tracing::warn!(
                             provider = integration,
+                            stage,
                             reason = %reason,
                             "Claude Code profile models unavailable"
                         );
-                        let sdk_ready = self
-                            .claude
-                            .as_ref()
-                            .is_some_and(|store| store.sdk().is_some());
-                        if let (Some(store), Some(id)) =
-                            (self.claude.as_ref(), selected.id().as_str())
-                        {
-                            if sdk_ready {
-                                store.record_discovery_error(id, reason);
-                            } else {
-                                store.clear_discovery_error(id);
-                            }
+                        if let Some(store) = store {
+                            store.update_discovery_error(selected, Some(reason));
                         }
-                        let retain = sdk_ready
-                            && !matches!(
-                                error,
-                                credential::Error::ClaudeCliUnauthenticated
-                                    | credential::Error::ClaudeCliNonSubscription
-                                    | credential::Error::ClaudeCliProfileUnavailable
-                                    | credential::Error::ClaudeCliMissing
-                            )
-                            && credentials.current_account(selected).is_ok();
                         if retain
                             && let Some(previous) = self.accounts.iter().find(|account| {
                                 account.selected.id() == selected.id()

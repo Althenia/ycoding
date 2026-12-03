@@ -237,6 +237,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
     }
     let configuration = r#"{
       "efficiency":{"title":"local","goal_synthesis":"local"},
+      "model_fallbacks":{"anthropic/claude-haiku-5-5":["antigravity/gemini-4-neon#low"]},
       "permissions":[
         {"action":"shell","resource":"*","effect":"allow"},
         {"action":"skill","resource":"acp-sample","effect":"allow"},
@@ -505,7 +506,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
     let error = field(field(&failed, "data"), "error");
     assert_eq!(
         string(field(error, "type")),
-        Some("provider.invalid-output")
+        Some("provider.invalid-request")
     );
     assert_eq!(
         string(field(error, "message")),
@@ -523,7 +524,12 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
     );
     assert!(!rejected_log.iter().any(|event| matches!(
         kind(event),
-        Some("session.step.rerouted" | "session.tool.input.ended" | "session.execution.succeeded")
+        Some(
+            "session.retry.scheduled"
+                | "session.step.rerouted"
+                | "session.tool.input.ended"
+                | "session.execution.succeeded"
+        )
     )));
     drop(rejected_events);
     phase.set("stopping the fixture");
