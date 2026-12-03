@@ -2510,8 +2510,8 @@ export function readGuardrailRequests(payload: unknown, now: number): readonly P
 }
 
 export function readFormRequests(payload: unknown, now: number): readonly Extract<PendingRequestView, { kind: "form" }>[] {
-  const raw = Array.isArray(payload) ? payload : []
-  return readForms(payload).map((form) => {
+  const raw = Array.isArray(payload) ? payload : readDataList(payload)
+  return readForms(raw).map((form) => {
     const source = raw.find((item) => isRecord(item) && item.id === form.id)
     return { kind: "form", id: form.id, form, ...(isRecord(source) ? projectEscalationOf(source) : {}), askedAt: now }
   })

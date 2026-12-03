@@ -465,7 +465,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
                 entry.operation === "session.deleteMessage" &&
                   decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "subagent_read_only"
                   ? "subagent_read_only"
-                  : failureCode(decision.payload.typeName)
+                  : failureCode(decision.payload.typeName, record.kind)
               ),
               message: record.message ?? record._tag ?? "The device rejected the request",
             },
@@ -1055,7 +1055,9 @@ function presentationView(item: Presentation): NoticePresentationView {
   }
 }
 
-function failureCode(type: string): RemoteError["code"] {
+function failureCode(type: string, kind?: string): RemoteError["code"] {
+  // Operations without ServiceUnavailableError encode backend failures as InvalidRequestError.
+  if (type === "ycoding.v5.InvalidRequestError" && kind === "unavailable") return "internal_error"
   if (
     [
       "ycoding.v5.SessionNotFoundError",

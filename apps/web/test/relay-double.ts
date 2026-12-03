@@ -817,6 +817,8 @@ export function fixtureResult(operation: string, value: unknown, sessionID?: str
   if (operation === "session.team.shell.list") return { truncated: false, ...record }
   if (operation === "shell.output")
     return { location: { directory: "/work", project: { id: "prj_fixture", directory: "/work" } }, ...record }
+  if (operation === "session.permission.list" && Array.isArray(record?.data))
+    return { data: record.data.map((request) => ({ sessionID, ...request })) }
   if (operation === "session.guardrail.request.list")
     return {
       data: Array.isArray(record?.data)

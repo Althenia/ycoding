@@ -51,6 +51,7 @@ export function fixtureSession(id: string) {
     id,
     title: id,
     projectID: "prj_fixture",
+    scope: "bound",
     location: { directory: "/work" },
     time: { created: 1, updated: 1 },
     tokens: fixtureTokens,
