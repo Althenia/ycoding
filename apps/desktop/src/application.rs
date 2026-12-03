@@ -331,6 +331,7 @@ enum Job {
         outcome: Result<(), WorkspaceError>,
     },
     ChildAnswer(ui::ChildAnswerResult),
+    ReviewAnswer(ui::ChildAnswerResult),
     PendingInput {
         token: u64,
         revision: u64,
@@ -1126,13 +1127,30 @@ async fn run(
                         jobs.spawn(async move { Job::Pinned { revision, title, pinned, outcome: workspace.pin(revision,&session_id,pinned).await } });
                     }
                     Intent::Answer(answer) => {
-                        let Some(selected_session_id) = view.selected.clone() else { continue; };
-                        let workspace = workspace.clone();
                         let child = matches!(answer.decision, ui::Decision::ChildQuestion { .. });
-                        if child {
+                        let review = matches!(answer.decision, ui::Decision::Review(_));
+                        if child || review {
                             view.child_answer_attempt = view.child_answer_attempt.wrapping_add(1);
                         }
                         let attempt = view.child_answer_attempt;
+                        if view.selected.as_deref() != Some(answer.selected_session_id.as_str()) || workspace.revision() != Some(answer.revision) {
+                            let error = WorkspaceError::NotSent("The selected Session or connection changed.");
+                            if review || child {
+                                let result = ui::ChildAnswerResult {
+                                    attempt, revision: answer.revision, selected_session_id: answer.selected_session_id,
+                                    owner_session_id: answer.owner_session_id, request_id: answer.request_id, outcome: Err(error),
+                                };
+                                update(&snapshot, |state| {
+                                    if review { state.review_answer_result = Some(result); }
+                                    else { state.chat.child_answer_result = Some(result); }
+                                });
+                            } else {
+                                update(&snapshot, |state| state.notice = Some(error.to_string()));
+                            }
+                            continue;
+                        }
+                        let selected_session_id = answer.selected_session_id;
+                        let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let request = PendingAnswer {
                                 revision: answer.revision,
@@ -1142,14 +1160,15 @@ async fn run(
                                 decision: answer.decision,
                             };
                             let outcome = workspace.answer(request).await;
-                            if child {
-                                Job::ChildAnswer(ui::ChildAnswerResult {
+                            if child || review {
+                                let result = ui::ChildAnswerResult {
                                     attempt,
                                     revision: answer.revision, selected_session_id,
                                     owner_session_id: answer.owner_session_id,
                                     request_id: answer.request_id,
                                     outcome,
-                                })
+                                };
+                                if child { Job::ChildAnswer(result) } else { Job::ReviewAnswer(result) }
                             } else {
                                 Job::Mutation { revision: answer.revision, outcome }
                             }
@@ -1653,6 +1672,11 @@ async fn run(
                             update(&snapshot, |state| state.chat.child_answer_result = Some(result));
                         }
                         pending_reads.union(Reads { rail:true,chat:true,..Reads::default() });
+                    }
+                    Some(Ok(Job::ReviewAnswer(result))) => {
+                        let current = workspace.revision() == Some(result.revision);
+                        update(&snapshot, |state| state.review_answer_result = Some(result));
+                        if current { pending_reads.union(Reads { rail:true,chat:true,..Reads::default() }); }
                     }
                     Some(Ok(Job::PendingInput { token, revision, session_id, outcome })) => {
                         if token == view.pending_input_request && workspace.revision() == Some(revision) && view.selected.as_deref() == Some(session_id.as_str()) {
@@ -5540,6 +5564,282 @@ mod workspace_page_tests {
         assert_eq!(events[0]["id"], "0");
         assert_eq!(events[299]["id"], "299");
         assert!(app.drain_attention().1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_answer_preserves_selected_session_at_controller_boundary() {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFuture, Endpoint,
+            Health, ManagedRegistration,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Backend;
+        impl crate::backend::Backend for Backend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+        struct Transport {
+            script: Arc<workspace_support::Script>,
+            connected: AtomicBool,
+        }
+        impl Client for Transport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+            fn request(
+                &self,
+                request: ycoding_protocol::v5::Request,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<ycoding_protocol::v5::Result, ClientError>> {
+                self.script.request(request, cancel)
+            }
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                if !self.connected.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Ok(Some(ClientEvent::Connected {
+                            source_epoch: "source".into(),
+                            connection_epoch: "connection".into(),
+                        }))
+                    });
+                }
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(ClientError::Cancelled)
+                })
+            }
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct Factory(Arc<Transport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                Box::pin(async {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 42,
+                            source_epoch: "source".into(),
+                        },
+                        client: self.0.clone(),
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected service start")
+            }
+        }
+        let script = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                match workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str()
+                {
+                    "session.review.list" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":[{"itemID":"rvw_same","kind":"recovery","reason":"restart","origin":{"requestID":"req_test"},"payload":{"type":"recovery","tools":[{"messageID":"msg_test","callID":"call_test","name":"edit"}]},"sessionID":"ses_child","rootSessionID":"ses_b","sessionTitle":"Child","created":1}]}),
+                    )),
+                    "session.review.decide" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(ycoding_protocol::v5::scope::Target::Session(
+                                "ses_child".into()
+                            ))
+                        );
+                        let input = workspace_support::request_data(&request);
+                        assert_eq!(
+                            workspace_support::get(
+                                workspace_support::get(&input, "params"),
+                                "itemID"
+                            ),
+                            &workspace_support::json_domain(json!("rvw_same"))
+                        );
+                        assert_eq!(
+                            workspace_support::get(
+                                workspace_support::get(
+                                    workspace_support::get(&input, "payload"),
+                                    "decision"
+                                ),
+                                "choice"
+                            ),
+                            &workspace_support::json_domain(json!("continue"))
+                        );
+                        Ok(workspace_support::success(request, json!({"data":{}})))
+                    }
+                    _ => Err(ClientError::Unavailable),
+                }
+            })
+        });
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: script.clone(),
+                connected: AtomicBool::new(false),
+            }))),
+            PathBuf::from("/dev/null/preferences"),
+            None,
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+        let wait = |predicate: Box<dyn Fn(&ui::State) -> bool>| {
+            let app = &app;
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if predicate(&state) {
+                            break state;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let ready = wait(Box::new(|state| state.connection.revision().is_some())).await;
+        let revision = ready.connection.revision().unwrap();
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_a".into(),
+        })
+        .unwrap();
+        let current = wait(Box::new(|state| {
+            state.chat.selected_session.as_deref() == Some("ses_a")
+        }))
+        .await;
+        let item = ui::PendingRequest {
+            id: "rvw_same".into(),
+            owner_session_id: "ses_child".into(),
+            title: "Recovery".into(),
+            details: ui::DisplayValue::Text("Recovery".into()),
+            kind: ui::RequestKind::Review(ui::ReviewKind::Recovery),
+        };
+        let key = crate::view::RequestKey::new(revision, &item);
+        let mut source = (*current).clone();
+        source.chat.requests = ui::Read::Ready(ui::AtRevision {
+            revision,
+            value: vec![item.clone()],
+        });
+        let stale = crate::view::decide(
+            &source,
+            &key,
+            ui::Decision::Review(ui::ReviewDecision::ContinueRecovery),
+        )
+        .unwrap();
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_b".into(),
+        })
+        .unwrap();
+        wait(Box::new(|state| {
+            state.chat.selected_session.as_deref() == Some("ses_b")
+        }))
+        .await;
+        app.submit(stale).unwrap();
+        let result = wait(Box::new(|state| state.review_answer_result.is_some())).await;
+        let receipt = result.review_answer_result.as_ref().unwrap();
+        assert_eq!(receipt.selected_session_id, "ses_a");
+        assert!(matches!(receipt.outcome, Err(WorkspaceError::NotSent(_))));
+        assert!(
+            !script
+                .calls()
+                .iter()
+                .any(|call| workspace_support::operation(call).diagnostic_name
+                    == "session.review.decide")
+        );
+        source.chat.selected_session = Some("ses_b".into());
+        let valid = crate::view::decide(
+            &source,
+            &key,
+            ui::Decision::Review(ui::ReviewDecision::ContinueRecovery),
+        )
+        .unwrap();
+        app.submit(valid).unwrap();
+        let result = wait(Box::new(move |state| {
+            state
+                .review_answer_result
+                .as_ref()
+                .is_some_and(|result| result.attempt > receipt.attempt)
+        }))
+        .await;
+        let receipt = result.review_answer_result.as_ref().unwrap();
+        assert_eq!(receipt.selected_session_id, "ses_b");
+        assert_eq!(receipt.outcome, Ok(()));
+        assert_eq!(
+            script
+                .calls()
+                .iter()
+                .filter(|call| workspace_support::operation(call).diagnostic_name
+                    == "session.review.decide")
+                .count(),
+            1
+        );
+        app.shutdown();
+        for call in script.calls() {
+            assert!(matches!(
+                workspace_support::operation(&call).diagnostic_name.as_str(),
+                "session.list"
+                    | "session.outstanding"
+                    | "decision.list"
+                    | "session.get"
+                    | "session.snapshot"
+                    | "session.permission.list"
+                    | "session.form.list"
+                    | "session.question.list"
+                    | "session.guardrail.request.list"
+                    | "session.review.list"
+                    | "session.review.decide"
+                    | "session.pending.list"
+                    | "session.fileChange.list"
+                    | "session.active"
+                    | "project.inventory"
+                    | "session.capturedChanges.list"
+            ));
+        }
     }
 
     #[test]

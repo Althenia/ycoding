@@ -613,6 +613,7 @@ pub struct ShellOutput {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tab {
     Activity,
+    Review,
     Running,
     Changes,
     #[default]
@@ -623,6 +624,7 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Activity => "Activity",
+            Self::Review => "Review",
             Self::Running => "Running",
             Self::Changes => "Changes",
             Self::Context => "Context",
@@ -630,15 +632,22 @@ impl Tab {
     }
 
     pub fn tabs(running: bool) -> Vec<Self> {
-        [Self::Activity, Self::Running, Self::Changes, Self::Context]
-            .into_iter()
-            .filter(|tab| running || *tab != Self::Running)
-            .collect()
+        [
+            Self::Activity,
+            Self::Review,
+            Self::Running,
+            Self::Changes,
+            Self::Context,
+        ]
+        .into_iter()
+        .filter(|tab| running || *tab != Self::Running)
+        .collect()
     }
 
     pub fn new_chat_text(self) -> &'static str {
         match self {
             Self::Activity | Self::Running => "Activity is available after a Session starts.",
+            Self::Review => "Review is available after a Session starts.",
             Self::Changes => "No Session changes are available yet.",
             Self::Context => "Context is not reported until a response is available.",
         }
@@ -1222,9 +1231,9 @@ mod tests {
     fn running_tab_appears_only_while_running() {
         assert_eq!(
             Tab::tabs(false),
-            vec![Tab::Activity, Tab::Changes, Tab::Context]
+            vec![Tab::Activity, Tab::Review, Tab::Changes, Tab::Context]
         );
-        assert_eq!(Tab::tabs(true).len(), 4);
+        assert_eq!(Tab::tabs(true).len(), 5);
         let mut companion = Companion::default();
         assert!(!companion.select(Tab::Running, false));
         assert!(companion.select(Tab::Running, true));

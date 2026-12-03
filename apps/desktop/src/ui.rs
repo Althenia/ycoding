@@ -96,6 +96,7 @@ pub struct State {
     pub page: Page,
     pub sessions: Read<AtRevision<SessionPage>>,
     pub chat: Chat,
+    pub review_answer_result: Option<ChildAnswerResult>,
     pub workspace: Read<AtRevision<Vec<DisplayRow>>>,
     pub usage_query: crate::usage::Query,
     pub usage_error: Option<String>,
@@ -1115,6 +1116,7 @@ pub enum ReviewDecision {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
     pub revision: u64,
+    pub selected_session_id: String,
     pub owner_session_id: String,
     pub request_id: String,
     pub decision: Decision,

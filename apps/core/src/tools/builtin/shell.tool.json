@@ -1,5 +1,5 @@
 {
- "description": "Execute one shell command string. By default, commands use the host user's filesystem, process, and network authority. shell_sandbox=optional uses an enforceable sandbox backend when available and warns otherwise; shell_sandbox=required rejects before approval or spawn when unavailable. The active Location is the default working directory. Relative workdir values resolve from that Location. External workdir values require external_directory approval; best-effort command-argument path warnings are advisory only. An optional process timeout may be provided in milliseconds, up to 3600000; zero or omission uses the 600000 ms default. memory_limit_mb supplies Go and Node runtime hints and terminates the command process tree if sampled aggregate resident memory exceeds the limit; zero disables a configured default. Foreground commands still running after 300000 ms move to the background without stopping the process. Uses the configured shell when set; otherwise uses /bin/sh on POSIX and COMSPEC or cmd.exe on Windows. Background mode (background=true) launches the command asynchronously and returns immediately; you are notified when it finishes.",
+ "description": "Execute one shell command string. By default, commands use the host user's filesystem, process, and network authority. shell_sandbox=optional uses an enforceable sandbox backend when available and warns otherwise; shell_sandbox=required rejects before approval or spawn when unavailable. The active Location is the default working directory. Relative workdir values resolve from that Location. External workdir values require external_directory approval; best-effort command-argument path warnings are advisory only. An optional process timeout may be provided in milliseconds, up to 3600000; zero or omission uses the 600000 ms default. memory_limit_mb supplies Go and Node runtime hints and terminates the command process tree if sampled aggregate resident memory exceeds the limit; zero disables a configured default. Foreground commands still running after 300000 ms move to the background without stopping the process. Uses the configured shell when set; otherwise uses /bin/sh on POSIX and COMSPEC or cmd.exe on Windows. Commands run in the background by default and return a shellID; you are notified when they finish. Set background=false to wait for the result in the foreground.",
  "inputSchema": {
   "type": "object",
   "properties": {
@@ -25,7 +25,7 @@
    },
    "background": {
     "type": "boolean",
-    "description": "Run the command in the background and return immediately. You will be notified when it completes. DO NOT poll its progress."
+    "description": "Defaults to true: run in the background and return immediately. Set false to wait in the foreground. You will be notified when background work completes; do not poll its progress."
    }
   },
   "required": [

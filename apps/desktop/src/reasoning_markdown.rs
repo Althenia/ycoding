@@ -412,7 +412,7 @@ pub(crate) fn parse(input: &str) -> Vec<Block> {
             Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
                 paragraph.push(&text, style);
             }
-            Event::SoftBreak => paragraph.push(" ", style),
+            Event::SoftBreak => paragraph.push("\n", style),
             Event::HardBreak => paragraph.push("\n", style),
             Event::Rule => {
                 paragraph.finish(&mut blocks, quote_depth);

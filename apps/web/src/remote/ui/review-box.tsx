@@ -1,7 +1,7 @@
-import { For, Show, type JSX } from "solid-js"
+import { For, Show, createEffect, createSignal, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
-import type { FormAnswerView, ReviewItemView, ReviewReason } from "../projection"
+import type { FormAnswerView, ReviewItemView, ReviewReason, SessionView } from "../projection"
 import { permissionDisplay } from "../projection"
 import type { ReviewDecision } from "../store"
 import { FormRequest } from "./form-request"
@@ -9,22 +9,71 @@ import { TeamAnswerForm } from "./subagent-bar"
 import { DecisionProvenance } from "./decision-grades"
 import { escalationText } from "../decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
-import { PresenceList } from "./presence-list"
 
-export function ReviewBox(props: { readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
+export function ReviewBox(props: { readonly review: () => SessionView["review"]; readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
   const remote = useRemote()
   const items = () => {
-    const view = remote.state().view
-    return view !== undefined && view.id === remote.state().activeSessionID ? view.review?.items ?? [] : []
+    return props.review()?.items ?? []
   }
-  const failed = () => remote.state().view?.review?.status === "error"
-  return <PresenceList items={items().length > 0 || failed() ? ["review"] : []} keyOf={(key) => key}>{() =>
+  const failed = () => props.review()?.status === "error"
+  const [selected, setSelected] = createSignal<string>()
+  const [detail, setDetail] = createSignal(false)
+  let selectedIndex = 0
+  const scopeKey = () => `${remote.state().activeDeviceID}:${remote.state().generation}:${remote.state().activeSessionID}`
+  let scope = ""
+  createEffect(() => {
+    const current = scopeKey()
+    if (current === scope) return
+    scope = current
+    setSelected(undefined)
+    setDetail(false)
+  })
+  createEffect(() => {
+    if (selected() && !items().some((item) => item.itemID === selected())) {
+      const next = items()[Math.min(selectedIndex, items().length - 1)]?.itemID
+      const panel = document.getElementById("team-panel-review")
+      const restore = panel !== null && !panel.hidden && (panel.contains(document.activeElement) || document.activeElement === document.body)
+      setSelected(undefined)
+      setDetail(false)
+      if (restore) queueMicrotask(() => {
+        const target = next ? document.querySelector<HTMLButtonElement>(`[data-review-row="${CSS.escape(next)}"]`) : document.querySelector<HTMLButtonElement>('[data-tab="review"]')
+        target?.focus()
+      })
+    }
+  })
+  const back = () => {
+    const id = selected()
+    setDetail(false)
+    queueMicrotask(() => document.querySelector<HTMLButtonElement>(`[data-review-row="${CSS.escape(id ?? "")}"]`)?.focus())
+  }
+  return (
     <section class="requests review-box" aria-labelledby="review-box-title">
       <h2 id="review-box-title" class="review-box__title">Review<Show when={items().length > 0}> · {items().length} waiting</Show></h2>
       <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
-      <PresenceList items={items()} keyOf={(item) => item.itemID}>{(item) => <ReviewItemCard item={item} onOpenSession={props.onOpenSession} />}</PresenceList>
+      <Show when={props.review() === undefined}><p role="status">Loading review items…</p></Show>
+      <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>
+      <Show when={!failed() && props.review()?.status === "ready" && items().length === 0}><p>No items waiting for review.</p></Show>
+      <div class="review-box__layout" classList={{ "review-box__layout--detail": detail() }}>
+        <ul class="review-box__list"><For each={items().map((item) => item.itemID)}>{(id) => {
+          const item = () => items().find((entry) => entry.itemID === id)!
+          return <li><button type="button" data-review-row={id} aria-pressed={selected() === id} onClick={(event) => { selectedIndex = items().findIndex((entry) => entry.itemID === id); setSelected(id); setDetail(true); const trigger = event.currentTarget; queueMicrotask(() => { const back = document.querySelector<HTMLButtonElement>(".review-box__back"); if (back?.getClientRects().length) back.focus(); else trigger.focus() }) }}><strong>{kindLabel[item().kind]}</strong><span>{attribution(item())}</span><span>{summary(item())}</span></button></li>
+        }}</For></ul>
+        <div class="review-box__details">
+          <Show when={selected()}><button type="button" class="button button--secondary button--small review-box__back" onClick={back}>Back to review list</button></Show>
+          <For each={[scopeKey()]}>{() => <For each={items().map((item) => item.itemID)}>{(id) => <div hidden={selected() !== id} inert={selected() !== id}><ReviewItemCard item={() => items().find((item) => item.itemID === id)!} onOpenSession={props.onOpenSession} /></div>}</For>}</For>
+          <Show when={!selected() && items().length > 0}><p>Select an item to review.</p></Show>
+        </div>
+      </div>
     </section>
-  }</PresenceList>
+  )
+}
+
+function summary(item: ReviewItemView) {
+  if (item.kind === "guardrail") return `${item.action} · ${item.detail}`
+  if (item.kind === "permission") return permissionDisplay(item).action
+  if (item.kind === "subagent_question") return item.text
+  if (item.kind === "question") return item.form.title
+  return "Uncertain tool calls"
 }
 
 function ReviewItemCard(props: { readonly item: () => ReviewItemView; readonly onOpenSession: (sessionID: string) => void }): JSX.Element {

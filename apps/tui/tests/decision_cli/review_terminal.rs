@@ -168,8 +168,7 @@ pub(super) async fn saved_session(
     pty.until("Approval: Auto").await;
     pty.until("defer off").await;
     if fail {
-        pty.until("session.outstanding was not available · Ctrl+R")
-            .await;
+        pty.until("session.active was not available · Ctrl+R").await;
     } else {
         pty.until("Last reported").await;
         pty.until("Synchronizing session…").await;
@@ -216,7 +215,7 @@ async fn saved_session_reports_read_failures_and_recovers_without_resending() {
     assert!(result.status.success());
     for (operation, attempts) in [
         ("session.snapshot", 3),
-        ("session.outstanding", 2),
+        ("session.active", 2),
         ("session.prompt", 0),
     ] {
         assert_eq!(
@@ -245,7 +244,7 @@ async fn saved_session_renders_with_catalog_and_execution_activity_unavailable()
     for operation in [
         "session.snapshot",
         "session.autonomy.get",
-        "session.outstanding",
+        "session.active",
         "model.list",
     ] {
         assert!(

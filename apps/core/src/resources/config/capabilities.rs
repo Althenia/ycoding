@@ -71,6 +71,7 @@ pub struct ConfigCapabilities {
     pub mcp: Selection,
     pub plugins: Selection,
     pub home_roots: Option<bool>,
+    pub no_question_ask: Option<bool>,
     pub websearch_provider: Option<WebsearchProvider>,
 }
 
@@ -101,6 +102,7 @@ impl ConfigCapabilities {
                 }
             }
             merge_bool(&mut resolved.home_roots, value, "home_roots");
+            merge_bool(&mut resolved.no_question_ask, value, "no_question_ask");
             if let Some(JsonValue::String(provider)) = field(value, "websearch_provider") {
                 match provider.as_str() {
                     Some("exa") => resolved.websearch_provider = Some(WebsearchProvider::Exa),
@@ -115,6 +117,9 @@ impl ConfigCapabilities {
     }
 
     pub fn allows_tool(&self, name: &LosslessString) -> bool {
+        if name.as_str() == Some("question") && self.no_question_ask == Some(true) {
+            return false;
+        }
         if name.as_str() == Some("skill") && self.skills.enabled == Some(false) {
             return false;
         }

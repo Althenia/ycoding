@@ -615,11 +615,16 @@ async fn test045_oversize_output_is_bounded_and_cancel_settles_without_effect() 
             Options::direct(),
         )
         .unwrap();
-    let settlement = within(registry.materialize(&[]).invoke(
-        "shell",
-        parse_json(r#"{"command":"head -c 1100000 /dev/zero | tr '\\0' 'x'"}"#).unwrap(),
-        world.fixture.context(),
-    ))
+    let settlement = within(
+        registry.materialize(&[]).invoke(
+            "shell",
+            parse_json(
+                r#"{"command":"head -c 1100000 /dev/zero | tr '\\0' 'x'", "background":false}"#,
+            )
+            .unwrap(),
+            world.fixture.context(),
+        ),
+    )
     .await
     .unwrap();
     let output = settlement.output.expect("shell output");
@@ -1009,7 +1014,7 @@ async fn test046_file_repository_and_shell_effects_reach_the_consumer() {
     let shell = ShellWorld::new().await;
     let root = shell.fixture.root.clone();
     let output = shell
-        .call(serde_json::json!({"command": "printf 'shell-needle' > made-by-shell.txt && cat made-by-shell.txt"}))
+        .call(serde_json::json!({"command": "printf 'shell-needle' > made-by-shell.txt && cat made-by-shell.txt", "background": false}))
         .await
         .unwrap();
     assert_eq!(structured(&output)["exit"], 0);
@@ -1018,7 +1023,7 @@ async fn test046_file_repository_and_shell_effects_reach_the_consumer() {
         "shell-needle"
     );
     let nonzero = shell
-        .call(serde_json::json!({"command": "exit 7"}))
+        .call(serde_json::json!({"command": "exit 7", "background": false}))
         .await
         .unwrap();
     assert_eq!(structured(&nonzero)["exit"], 7);

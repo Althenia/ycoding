@@ -571,19 +571,15 @@ async fn run(
                         if peer.open.remove(id) {
                             peer.end(id.into());
                         }
-                    } else if fixture.saved_session && name == "session.outstanding" {
-                        assert_eq!(value, json!({"query":{}}));
+                    } else if fixture.saved_session && name == "session.active" {
+                        assert_eq!(value, json!({}));
                         activity += 1;
                         if !fixture.fail_saved_session {
                             peer.report_neon_context();
                         } else if activity == 1 {
                             peer.reply(&request, operation, Err(json!({"_tag":"InvalidRequestError","message":"synthetic private detail"})));
                         } else {
-                            peer.reply(
-                                &request,
-                                operation,
-                                Ok(json!({"data":[],"running":[],"lost":[],"failed":[]})),
-                            );
+                            peer.reply(&request, operation, Ok(json!({"data":{}})));
                         }
                     } else if let Some(answer) = fixture.handle(name, &value, &mut sends) {
                         #[cfg(unix)]

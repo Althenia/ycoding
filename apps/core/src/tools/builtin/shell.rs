@@ -640,7 +640,7 @@ fn parse(input: &JsonValue) -> Result<Input, Failure> {
         )?
         .map(|value| value as u64),
         background: match object.get(&"background".into()) {
-            None => false,
+            None => true,
             Some(JsonValue::Bool(value)) => *value,
             Some(_) => return Err(Failure::message("Invalid tool input: Invalid background")),
         },

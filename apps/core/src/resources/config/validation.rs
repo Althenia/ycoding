@@ -91,6 +91,7 @@ const CAPABILITIES: Shape = Shape::Object(&[
     optional("mcp", CAPABILITY_SELECTION),
     optional("plugins", CAPABILITY_SELECTION),
     optional("home_roots", Shape::Bool),
+    optional("no_question_ask", Shape::Bool),
     optional("websearch_provider", Shape::Enum(&["exa", "parallel"])),
 ]);
 const HEADERS: Shape = Shape::Record(&Shape::String);

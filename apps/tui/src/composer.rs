@@ -25,11 +25,18 @@ const RIGHT: usize = 4;
 pub(crate) enum Tab {
     Projects,
     Subagents,
+    Review,
     Shell,
     SideChats,
 }
 
-const TABS: [Tab; 4] = [Tab::Projects, Tab::Subagents, Tab::Shell, Tab::SideChats];
+const TABS: [Tab; 5] = [
+    Tab::Projects,
+    Tab::Subagents,
+    Tab::Review,
+    Tab::Shell,
+    Tab::SideChats,
+];
 
 fn project_state(app: &App) -> Option<&crate::projects::Projects> {
     let state = app.inline_projects.as_deref()?;
@@ -107,6 +114,7 @@ pub(crate) fn project_confirmation(app: &App) -> Option<&crate::confirm::Confirm
 pub(crate) struct State {
     pub tab: Option<Tab>,
     selected: Option<String>,
+    review: Option<crate::decision::Identity>,
     pub page: Option<Page>,
     pub dirty: bool,
     loading: bool,
@@ -196,6 +204,8 @@ pub(crate) enum Next {
     Shells,
     Output(String),
     Answer(ChildTarget),
+    Review(crate::decision::Identity),
+    RefreshReviews,
     ProjectWrite(Box<crate::projects::Write>),
     ProjectSettings,
 }
@@ -252,6 +262,67 @@ pub(crate) fn visible(app: &App) -> Option<Tab> {
     app.composer
         .tab
         .filter(|tab| app.id.is_some() && !blocked(app) && tab_list(app).contains(tab))
+}
+
+pub(crate) fn review_count(app: &App) -> usize {
+    app.decisions.iter().filter(|item| item.is_review()).count()
+}
+
+pub(crate) fn open_reviews(app: &mut App) -> Next {
+    if app.id.is_some() && !blocked(app) {
+        app.composer.tab = Some(Tab::Review);
+    }
+    Next::None
+}
+
+pub(crate) fn review_click(app: &mut App, item: &str, owner: &str) -> Next {
+    if visible(app) != Some(Tab::Review) || !app.fresh {
+        return Next::None;
+    }
+    let Some(request) = app
+        .decisions
+        .iter()
+        .find(|request| request.review_key() == Some((item, owner)))
+    else {
+        return Next::None;
+    };
+    app.composer.review = Some(request.identity.clone());
+    Next::Review(request.identity.clone())
+}
+
+fn review_index(app: &App, rows: &[&crate::decision::Pending]) -> usize {
+    rows.iter()
+        .position(|row| app.composer.review.as_ref() == Some(&row.identity))
+        .unwrap_or(0)
+}
+
+fn review_key(app: &mut App, key: &Key) -> Option<Next> {
+    if *key == Key::Char('r') {
+        return Some(Next::RefreshReviews);
+    }
+    let rows: Vec<_> = app.decisions.iter().filter(|row| row.is_review()).collect();
+    let index = review_index(app, &rows);
+    match key {
+        Key::Up | Key::Down => {
+            let selected = if *key == Key::Up {
+                index.saturating_sub(1)
+            } else {
+                (index + 1).min(rows.len().saturating_sub(1))
+            };
+            app.composer.review = rows.get(selected).map(|row| row.identity.clone());
+            Some(Next::None)
+        }
+        Key::Enter => {
+            if app.fresh
+                && let Some(request) = rows.get(index)
+            {
+                app.composer.review = Some(request.identity.clone());
+                return Some(Next::Review(request.identity.clone()));
+            }
+            Some(Next::None)
+        }
+        _ => None,
+    }
 }
 
 fn parent(app: &App) -> Option<String> {
@@ -636,7 +707,8 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
             return Some(project_key(app, key));
         }
     }
-    if matches!(key, Key::Up | Key::Down) && prompt_moves(&mut app.draft, key) {
+    if tab != Tab::Review && matches!(key, Key::Up | Key::Down) && prompt_moves(&mut app.draft, key)
+    {
         return Some(Next::None);
     }
     match key {
@@ -659,6 +731,7 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
     match tab {
         Tab::Projects => Some(project_key(app, key)),
         Tab::Subagents => subagent_key(app, key),
+        Tab::Review => review_key(app, key),
         Tab::Shell => shell_key(app, key),
         Tab::SideChats => side_key(app, key),
     }
@@ -1384,6 +1457,9 @@ pub(crate) fn panel(
     let inner = width.saturating_sub(INSET + RIGHT);
     let viewport = height.saturating_sub(16).clamp(1, 16);
     let top = if height <= 24 { 1 } else { 2 };
+    if tab == Tab::Review {
+        return (review_panel(app, width, viewport), None);
+    }
     let mut rows: Vec<Spans> = vec![Vec::new(); 3];
     let mut tasks = BTreeMap::new();
     rows.push(tabs(app, tab));
@@ -1392,6 +1468,7 @@ pub(crate) fn panel(
     let pin = app.keymap.display("session_task_pin_toggle");
     let hints = match tab {
         Tab::Projects => unreachable!("project panel returned above"),
+        Tab::Review => unreachable!("review panel returned above"),
         Tab::Subagents => {
             let (body, hints, task_rows) = subagents(app, inner, now, &answer, &pin);
             let offset = scroll_offset(body.0.len(), body.1, viewport, top);
@@ -1465,6 +1542,61 @@ pub(crate) fn panel(
     (lines, None)
 }
 
+fn review_panel(app: &App, width: usize, viewport: usize) -> Vec<Line> {
+    let line = |mut spans: Spans| {
+        spans.insert(0, gap(INSET));
+        crate::chrome::line(spans, width, PANEL)
+    };
+    let mut lines = vec![line(tabs(app, Tab::Review))];
+    let rows: Vec<_> = app.decisions.iter().filter(|row| row.is_review()).collect();
+    let selected = review_index(app, &rows);
+    if !app.fresh {
+        let notice = if app.notice.is_empty() || !app.danger {
+            "Refreshing reviews..."
+        } else {
+            &app.notice
+        };
+        lines.push(line(vec![text(terminal::safe(notice), WARNING)]));
+    } else if rows.is_empty() {
+        lines.push(line(vec![text("No deferred reviews", SUBDUED)]));
+    }
+    for (index, request) in rows
+        .iter()
+        .enumerate()
+        .skip(scroll_offset(rows.len(), selected, viewport, 0))
+        .take(viewport)
+    {
+        let active = index == selected;
+        let (owner, summary) = request.review_preview();
+        let summary = terminal::safe(summary)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let max_title = width.saturating_sub(INSET + 7) / 3;
+        let title = terminal::trim_cells(&terminal::safe(&request.title), max_title);
+        let owner = terminal::trim_cells(&terminal::safe(owner), max_title.min(20));
+        let mut spans = vec![
+            bold(if active { "> " } else { "  " }, SUCCESS),
+            bold(title, if active { SUCCESS } else { TEXT }),
+        ];
+        spans.extend([gap(2), text(owner, SUBDUED), gap(2), text(summary, TEXT)]);
+        let row = line(spans);
+        lines.push(match request.review_key().filter(|_| app.fresh) {
+            Some((item, owner)) => row.action(terminal::Hit::Toggle {
+                target: "review-item".into(),
+                message: item.into(),
+                part: owner.into(),
+            }),
+            None => row,
+        });
+    }
+    lines.push(line(vec![text(
+        "Up/Down select  Enter inspect  r refresh  Esc close",
+        SUBDUED,
+    )]));
+    lines
+}
+
 fn scrolled((body, focus): (Vec<Spans>, usize), viewport: usize, top: usize) -> Vec<Spans> {
     let offset = scroll_offset(body.len(), focus, viewport, top);
     let mut content = vec![Vec::new(); top];
@@ -1500,6 +1632,7 @@ fn tabs(app: &App, tab: Tab) -> Spans {
         let label = match item {
             Tab::Projects => "Projects",
             Tab::Subagents => "Subagents",
+            Tab::Review => "Review",
             Tab::Shell => "Shell",
             Tab::SideChats => "Side chats",
         };
@@ -1512,6 +1645,10 @@ fn tabs(app: &App, tab: Tab) -> Spans {
             Tab::Subagents => {
                 spans.push(gap(2));
                 spans.push(text(app.subagents.to_string(), WARNING));
+            }
+            Tab::Review => {
+                spans.push(gap(2));
+                spans.push(text(review_count(app).to_string(), WARNING));
             }
             Tab::Shell => {
                 spans.push(gap(1));
@@ -2392,6 +2529,30 @@ mod tests {
     }
 
     #[test]
+    fn team_review_tab_lists_only_deferred_requests() {
+        let mut app = app();
+        app.decisions = [
+            crate::decision::Pending::parse(
+                crate::decision::Kind::Review,
+                "ses_palette_keyboard",
+                &json!({"itemID":"rvw_report","sessionID":"ses_team_child","rootSessionID":"ses_palette_keyboard","sessionTitle":"Build agent","kind":"guardrail","reason":"defer_entry","payload":{"type":"guardrail","action":"Write report","hardReview":true}}),
+            ).unwrap(),
+            crate::decision::Pending::parse(
+                crate::decision::Kind::Question,
+                "ses_palette_keyboard",
+                &json!({"id":"qst_live","sessionID":"ses_palette_keyboard","questions":[{"header":"Live question","question":"This stays out of Review"}]}),
+            ).unwrap(),
+        ].into();
+        assert_eq!(toggle(&mut app), Next::None);
+        assert_eq!(key(&mut app, &Key::Right), Some(Next::None));
+        let screen = text(&app, SIZE).join("\n");
+        for value in ["Review  1", "Build agent", "Write report"] {
+            assert!(screen.contains(value), "missing {value:?}: {screen}");
+        }
+        assert!(!screen.contains("This stays out of Review"), "{screen}");
+    }
+
+    #[test]
     fn failed_subagent_list_is_visible_and_retryable() {
         let mut app = app();
         app.composer.tab = Some(Tab::Subagents);
@@ -2569,6 +2730,7 @@ mod tests {
         let mut app = app();
         app.react(Key::Down, SIZE);
         settle(&mut app, json!([]));
+        assert_eq!(app.react(Key::Right, SIZE), Some(Next::None));
         assert_eq!(app.react(Key::Right, SIZE), Some(Next::Shells));
         failures.extend(check("subagents-right", &app, SIZE));
         assert_eq!(app.react(Key::Right, SIZE), Some(Next::None));

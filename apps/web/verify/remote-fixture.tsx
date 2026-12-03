@@ -948,6 +948,8 @@ function createFixtureStore(): Fixture {
     : undefined
   const withChain = <T extends object>(item: T) => projectChain === undefined ? item : { ...item, coordinationEscalation: projectChain }
   const reviewBase = { rootSessionID: sessionID, created: 1_000 }
+  let failNextReview = false
+  Object.assign(window, { remoteFailNextReview: () => { failNextReview = true } })
   let reviewItems: Record<string, unknown>[] = accountParams.get("review") === "1" ? [
     { ...reviewBase, itemID: "rvw_question", sessionID, sessionTitle: "Stream remote output safely", kind: "question", reason: "free_text", origin: { messageID: "msg_review", callID: "call_review" },
       payload: withChain({ type: "form", title: "Release", questionTool: true, fields: [{ key: "q0", type: "string", title: "Branch", description: "Which branch should ship?", options: [{ value: "main", label: "main" }, { value: "next", label: "next" }], custom: true }] }) },
@@ -1556,6 +1558,7 @@ function createFixtureStore(): Fixture {
       return autonomyResponse({ mode: "normal", ...autonomyExtras() })
     }
     if (operation === "session.review.list") {
+      if (failNextReview) { failNextReview = false; return { status: "failed", error: { code: "internal_error", message: "Review list unavailable" } } }
       if (accountParams.get("reviewList") === "error" && operationCounts.get(operation) === 1) return { status: "failed", error: { code: "internal_error", message: "Review list unavailable" } }
       return { status: "ok", value: { data: structuredClone(reviewItems) } }
     }

@@ -243,6 +243,7 @@ fn connection_replacement_does_not_replay_or_clear_the_previous_draft() {
 #[test]
 fn an_answer_uses_the_exact_pending_revision_owner_and_form_keys() {
     let mut state = connected(7);
+    state.chat.selected_session = Some("ses_parent".into());
     let key = RequestKey {
         revision: 7,
         owner_session_id: "ses_child".into(),
@@ -274,11 +275,15 @@ fn an_answer_uses_the_exact_pending_revision_owner_and_form_keys() {
         decide(&state, &key, decision.clone()),
         Some(Intent::Answer(Answer {
             revision: 7,
+            selected_session_id: "ses_parent".into(),
             owner_session_id: "ses_child".into(),
             request_id: "frm_test".into(),
             decision
         }))
     );
+    let mut no_selection = state.clone();
+    no_selection.chat.selected_session = None;
+    assert!(decide(&no_selection, &key, Decision::CancelForm).is_none());
     assert!(decide(&state, &key, Decision::Guardrail(Allow::Once)).is_none());
     assert!(
         decide(
@@ -916,6 +921,7 @@ fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result(
 #[test]
 fn child_answer_action_preserves_literal_text_and_yields_to_live_review() {
     let mut state = connected(7);
+    state.chat.selected_session = Some("ses_parent".into());
     let request = PendingRequest {
         id: "qst_exact".into(),
         owner_session_id: "ses_child".into(),
@@ -938,6 +944,7 @@ fn child_answer_action_preserves_literal_text_and_yields_to_live_review() {
         decide(&state, &key, decision.clone()),
         Some(Intent::Answer(Answer {
             revision: 7,
+            selected_session_id: "ses_parent".into(),
             owner_session_id: request.owner_session_id.clone(),
             request_id: request.id.clone(),
             decision: decision.clone(),

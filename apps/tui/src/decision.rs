@@ -503,6 +503,40 @@ impl Pending {
         self.identity.kind == Kind::Review
     }
 
+    pub(crate) fn review_key(&self) -> Option<(&str, &str)> {
+        self.is_review()
+            .then_some((&self.identity.id, &self.identity.owner))
+    }
+
+    pub(crate) fn review_preview(&self) -> (&str, &str) {
+        let payload = &self.source["payload"];
+        let owner = field(&self.source, "sessionTitle").unwrap_or(&self.identity.owner);
+        let summary = field(payload, "action")
+            .or_else(|| field(payload, "text"))
+            .or_else(|| {
+                list(&payload["fields"]).first().and_then(|first| {
+                    field(first, "description")
+                        .or_else(|| field(first, "title"))
+                        .or_else(|| field(first, "key"))
+                })
+            })
+            .or_else(|| {
+                list(&payload["questions"])
+                    .first()
+                    .and_then(|question| field(question, "question"))
+            })
+            .or_else(|| field(payload, "reason"))
+            .or_else(|| {
+                list(&payload["tools"])
+                    .first()
+                    .and_then(|tool| field(tool, "name"))
+            })
+            .or_else(|| field(payload, "title"))
+            .or_else(|| field(&self.source, "reason"))
+            .unwrap_or_default();
+        (owner, summary)
+    }
+
     pub(crate) fn blocks_prompt(&self) -> bool {
         self.location.is_none()
             && matches!(

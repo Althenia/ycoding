@@ -10,6 +10,8 @@ pub use plugins::plugins_recovery;
 
 mod paging;
 pub use paging::paging_journey;
+mod review;
+pub use review::review_journey;
 
 const REFERENCE: (u16, u16) = (1440, 900);
 

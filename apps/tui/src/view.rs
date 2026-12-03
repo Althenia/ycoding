@@ -1468,8 +1468,7 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             ),
             Modal::Decisions(selected) => (
                 "Pending decisions",
-                app.decisions
-                    .iter()
+                app.live_decisions()
                     .map(|item| item.title.clone())
                     .collect(),
                 selected,
@@ -1796,10 +1795,10 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     });
     let state = if !app.online {
         "Disconnected"
+    } else if app.live_decisions().next().is_some() {
+        LIVE_DECISION_STATUS
     } else if !app.fresh {
         "Synchronizing"
-    } else if !app.decisions.is_empty() {
-        "Waiting for action"
     } else if app.transcript.running {
         "Running"
     } else {
@@ -1831,7 +1830,12 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         .unwrap_or(&app.transcript.info["model"]);
     let model = field(selected, "id");
     let profile = field(selected, "profile");
-    let mut header = format!("YCoding {VERSION} · {state}");
+    let review = review_count_label(app);
+    let mut header = if state == LIVE_DECISION_STATUS || review.is_some() {
+        format!("{state}{} · YCoding {VERSION}", review.unwrap_or_default())
+    } else {
+        format!("YCoding {VERSION} · {state}")
+    };
     if let Some(model) = model {
         header.push_str(&format!(" · {model}"));
     }
@@ -1841,7 +1845,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     lines.push(Line::new(header, Ink::Chrome));
     if height >= 2 {
         let status = if app.leader.is_some() {
-            "Ctrl+X then: l Sessions · n New · q Pending · r Reviews · d Steer · ? Help".into()
+            "Ctrl+X then: l Sessions · n New · q Pending · r Decisions · d Steer · ? Help".into()
         } else if app.paging {
             "Loading older messages".into()
         } else {
@@ -2410,6 +2414,44 @@ fn pending_agent(app: &App) -> Option<String> {
         .then(|| format!("→ {name}"))
 }
 
+const LIVE_DECISION_STATUS: &str = "? awaiting input";
+
+fn review_count_label(app: &App) -> Option<String> {
+    let count = crate::composer::review_count(app);
+    (app.online && app.id.is_some() && count > 0).then(|| format!(" · Review {count}"))
+}
+
+pub(crate) enum SessionCue {
+    LiveInput,
+    Review,
+}
+
+pub(crate) fn session_cue_at(
+    app: &App,
+    frame: &Frame,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<SessionCue> {
+    if !app.online || app.id.is_none() || row != usize::from(size.1 >= 14) || col >= size.0 {
+        return None;
+    }
+    let line = &frame.lines.get(row)?.text;
+    let at = |label: &str| {
+        let start = line.rfind(label)?;
+        let first = terminal::cell_width(&line[..start]);
+        (first..first + terminal::cell_width(label))
+            .contains(&col)
+            .then_some(())
+    };
+    if app.live_decisions().next().is_some() && at(LIVE_DECISION_STATUS).is_some() {
+        return Some(SessionCue::LiveInput);
+    }
+    let review = review_count_label(app)?;
+    at(review.trim_start_matches(" · "))?;
+    Some(SessionCue::Review)
+}
+
 pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::Status {
     use crossterm::style::Color;
     const SUBDUED: Color = Color::Rgb {
@@ -2453,10 +2495,10 @@ pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::St
             spinner: None,
         };
     }
-    let (label, color, spinner) = if !app.decisions.is_empty() {
-        ("? awaiting input", WARNING, None)
+    let live = app.live_decisions().next().is_some();
+    let (label, color, spinner) = if live {
+        (LIVE_DECISION_STATUS, WARNING, None)
     } else if app.transcript.running {
-        let _ = width;
         let frame = if app.settings.animations() {
             ["..●", ".●.", "●.."][tick % 3]
         } else {
@@ -2497,12 +2539,19 @@ pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::St
     } else {
         color
     };
+    let mut label = if deferred {
+        format!("deferred · {label}")
+    } else {
+        label.into()
+    };
+    if live && width >= 60 {
+        label.push_str(" ⌃x r");
+    }
+    if let Some(review) = review_count_label(app) {
+        label.push_str(&review);
+    }
     chrome::Status {
-        label: if deferred {
-            format!("deferred · {label}")
-        } else {
-            label.into()
-        },
+        label,
         color,
         spinner,
     }
@@ -2941,6 +2990,22 @@ pub(crate) fn session_frame(
     let identity = session_identity(app, version, home);
     let status = session_status(app, width, tick);
     let mut lines = chrome::header(&identity, &status, width);
+    if (app.live_decisions().next().is_some() || review_count_label(app).is_some())
+        && lines[1].text.rfind(&status.label).is_some_and(|start| {
+            terminal::cell_width(&lines[1].text[..start + status.label.len()]) > width
+        })
+    {
+        let ink = crossterm::style::ContentStyle {
+            foreground_color: Some(status.color),
+            background_color: Some(chrome::CHROME),
+            ..Default::default()
+        };
+        lines[1] = chrome::line(
+            vec![(ink, format!(" {}", status.label))],
+            width,
+            chrome::CHROME,
+        );
+    }
     let header_rows = lines.len();
     let layout = SessionGeometry::new(app, size);
     let chat = layout.chat_rows();
