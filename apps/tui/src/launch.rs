@@ -493,7 +493,7 @@ mod unix {
             };
             let client = timeout(START_TIMEOUT, ready)
                 .await
-                .map_err(|_| io::Error::other("managed runtime did not finish starting"))??;
+                .map_err(managed_readiness_timeout)??;
             if !expected.matches(&client)
                 || registration(&self.registration).await?.as_ref() != Some(expected)
             {
@@ -597,6 +597,13 @@ mod unix {
         timeout(CONNECT_TIMEOUT, Client::connect(endpoint))
             .await
             .map_err(|_| Error::Transport("connection timed out"))?
+    }
+
+    fn managed_readiness_timeout(_: tokio::time::error::Elapsed) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for managed runtime readiness",
+        )
     }
 
     fn client_error(error: Error) -> io::Error {

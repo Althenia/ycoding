@@ -83,10 +83,7 @@ async fn discover(managed: &Managed) -> io::Result<State> {
                     return Err(unconfirmed_owner());
                 }
                 if registration(&managed.registration).await?.as_ref() != Some(&current) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "managed registration changed during discovery; retry",
-                    ));
+                    return Err(registration_changed());
                 }
                 return Ok(State::Running(Running {
                     identity: current,
@@ -96,7 +93,12 @@ async fn discover(managed: &Managed) -> io::Result<State> {
                 }));
             }
             Err(Error::Transport("health connection refused")) => Some(current),
-            Err(error) => return Err(client_error(error)),
+            Err(error) => {
+                if registration(&managed.registration).await?.as_ref() != Some(&current) {
+                    return Err(registration_changed());
+                }
+                return Err(client_error(error));
+            }
         }
     } else {
         None
@@ -110,12 +112,16 @@ async fn discover(managed: &Managed) -> io::Result<State> {
         ));
     }
     if registration(&managed.registration).await? != stale {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "managed registration changed during discovery; retry",
-        ));
+        return Err(registration_changed());
     }
     Ok(State::Stopped(stale))
+}
+
+fn registration_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "managed registration changed during discovery; retry",
+    )
 }
 
 async fn control(action: &str) -> io::Result<String> {
@@ -134,7 +140,7 @@ async fn control(action: &str) -> io::Result<String> {
         }
     })
     .await
-    .map_err(|_| io::Error::other("timed out waiting for managed runtime readiness"))?
+    .map_err(super::managed_readiness_timeout)?
 }
 
 async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
@@ -250,4 +256,60 @@ async fn wait_stopped(managed: &Managed, expected: &Identity, lease: &File) -> i
             }
         }
     }).await.map_err(|_| io::Error::other("shutdown timed out waiting for the managed registration and service lease to be released"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::unix::{Bundle, random_hex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn discovery_retries_a_replaced_registration_but_preserves_stable_auth_failures() {
+        let root =
+            std::env::temp_dir().join(format!("ycoding-discovery-{}", random_hex().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let managed = Managed {
+            registration: root.join("service.json"),
+            bundle: Bundle {
+                runtime: root.join("runtime"),
+                frontend: root.join("frontend"),
+            },
+            initial: true,
+        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut owner = serde_json::json!({
+            "id": "owner-a", "pid": 101, "version": "fixture", "password": "synthetic",
+            "url": format!("http://{}", listener.local_addr().unwrap())
+        });
+        std::fs::write(&managed.registration, owner.to_string()).unwrap();
+        for replace in [true, false] {
+            let peer = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                if replace {
+                    owner["id"] = "owner-b".into();
+                    let next = root.join("next.json");
+                    std::fs::write(&next, owner.to_string()).unwrap();
+                    std::fs::rename(next, &managed.registration).unwrap();
+                }
+                socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(10), async {
+                tokio::join!(discover(&managed), peer)
+            })
+            .await
+            .unwrap();
+            let error = result.err().expect("health must reject the request");
+            if replace {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            } else {
+                assert_eq!(error.to_string(), Error::Authentication.to_string());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
