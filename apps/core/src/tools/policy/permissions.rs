@@ -678,7 +678,7 @@ impl Permissions {
         Ok(authority)
     }
 
-    fn recheck(
+    pub(super) fn recheck(
         &self,
         request: &permission::Request,
         agent: Option<&LosslessString>,

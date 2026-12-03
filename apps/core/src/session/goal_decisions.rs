@@ -2,6 +2,7 @@ mod candidate;
 mod family;
 mod pass;
 mod receipt;
+mod recovery;
 mod resume;
 mod trigger;
 
@@ -42,6 +43,7 @@ pub const HANDLED_EVENTS: &[&str] = &[
     "form.cancelled",
     "form.timed_out",
     "form.deferred",
+    crate::session::question_settlement::KIND,
     "question.asked",
     "question.replied",
     "question.rejected",
@@ -57,7 +59,6 @@ pub const HANDLED_EVENTS: &[&str] = &[
 const MAX_ROUNDS: usize = 2;
 const FAMILY_LIMIT: usize = 512;
 const REQUEST_LIMIT: usize = 64;
-const RECEIPT_SCAN_LIMIT: usize = 200;
 const SCAN_PAGES: usize = 64;
 const PAGE: usize = 128;
 const TEXT_LIMIT: usize = 1000;
@@ -483,6 +484,12 @@ impl GoalDecisions {
             let this = self.clone();
             let work = work[1].clone();
             let mut stopped = stopped;
+            let recovery = self.clone();
+            locked_work(&work).spawn(async move {
+                if let Err(error) = recovery.recover_pending_question_settlements().await {
+                    tracing::warn!(%error, "Goal question settlement recovery failed");
+                }
+            });
             tokio::spawn(async move {
                 loop {
                     let id = tokio::select! {
@@ -511,12 +518,50 @@ impl GoalDecisions {
         let Some(trigger) = self.trigger(payload) else {
             return;
         };
+        let question_settled = match payload {
+            Payload::Durable(event) => {
+                event.type_.as_str() == Some(crate::session::question_settlement::KIND)
+            }
+            Payload::Ephemeral(event) => {
+                let request = match &event.data {
+                    crate::event_feed::Data::QuestionReplied(reply) => Some(&reply.request_id),
+                    crate::event_feed::Data::QuestionRejected(reply) => Some(&reply.request_id),
+                    _ => None,
+                };
+                request.is_some_and(|id| {
+                    self.0
+                        .client
+                        .snapshot()
+                        .and_then(|snapshot| {
+                            crate::session::question_settlement::lookup(
+                                &snapshot,
+                                &trigger.session,
+                                id,
+                            )
+                        })
+                        .is_ok_and(|event| event.is_some())
+                })
+            }
+        };
+        if question_settled {
+            if let Err(error) = self
+                .recover_question_settlements(&trigger.session, None)
+                .await
+            {
+                tracing::warn!(%error, "Goal question settlement replay failed");
+                return;
+            }
+        }
         let Some(owner) = self.owner_of(&trigger.session) else {
             return;
         };
-        if let Some(answered) = &trigger.answered {
+        if (!question_settled || matches!(payload, Payload::Ephemeral(_)))
+            && let Some(answered) = &trigger.answered
+        {
             let _guard = self.lock(&owner).await;
-            self.resume(&owner, answered).await;
+            if let Err(error) = self.resume(&owner, answered).await {
+                tracing::warn!(%error, "Goal decision resume failed");
+            }
         }
         self.inspect(&owner).await;
     }

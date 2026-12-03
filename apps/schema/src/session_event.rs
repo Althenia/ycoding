@@ -174,6 +174,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         durable("session.provider.request.recorded", 1),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
+        durable("session.question.settled", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
     ]);
@@ -193,6 +194,7 @@ pub fn all_event_types() -> Vec<LosslessString> {
             "session.provider.request.recorded",
             "session.harness.before",
             "session.harness.after",
+            "session.question.settled",
             "session.profile.bound",
             "session.guardrail.approved",
         ]
@@ -325,6 +327,7 @@ fn all_definitions() -> Vec<crate::event::Definition> {
         durable("session.provider.request.recorded", 1),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
+        durable("session.question.settled", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
     ]);
@@ -667,6 +670,12 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
         ],
         "session.agent.selected" => &[("sessionID", false), ("agent", false)],
         "session.model.selected" => &[("sessionID", false), ("model", false)],
+        "session.question.settled" => &[
+            ("sessionID", false),
+            ("requestID", false),
+            ("fingerprint", false),
+            ("outcome", false),
+        ],
         "session.profile.bound" => &[("sessionID", false), ("binding", true)],
         "session.guardrail.approved" => &[("sessionID", false), ("directories", false)],
         "session.daybreak.set" => &[("sessionID", false), ("daybreak", true)],
@@ -1195,6 +1204,7 @@ fn validate_event_field(
         ("session.created", "origin") => Some(&["dots-executor"]),
         ("session.created", "scope") => Some(&["bound", "standalone"]),
         ("session.dots.instruction.rejected", "reason") => Some(&["delegation_invalid"]),
+        ("session.question.settled", "outcome") => Some(&["answered", "rejected"]),
         ("session.dots.decision.settled", "reply") => Some(&["once", "reject"]),
         ("session.execution.interrupted", "reason") => Some(&["user", "shutdown", "superseded"]),
         ("session.skill.deactivated", "reason") => Some(&["conflict_resolved"]),
@@ -1272,6 +1282,9 @@ fn validate_event_field(
     }
     match (event_type, key) {
         ("session.dots.access.changed", "enabled") => validate_as::<bool>(value, path),
+        ("session.question.settled", "requestID") => {
+            validate_as::<crate::question::Id>(value, path)
+        }
         ("session.autonomy.updated", "effectiveChanged") => validate_as::<bool>(value, path),
         ("session.autonomy.updated", "state") => ObjectDecoder::new(value, path).map(|_| ()),
         ("session.dots.access.changed" | "session.autonomy.updated", "revision") => {
@@ -1281,7 +1294,9 @@ fn validate_event_field(
             validate_as::<crate::schema::PositiveInt>(value, path)
         }
         (
-            "session.dots.device-delegation.created" | "session.dots.device-delegation.revoked",
+            "session.dots.device-delegation.created"
+            | "session.dots.device-delegation.revoked"
+            | "session.question.settled",
             "fingerprint",
         ) => {
             let value = LosslessString::decode_at(value, path)?;

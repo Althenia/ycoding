@@ -1,10 +1,6 @@
-use super::{
-    Fallible, GoalDecisions, Outcome,
-    receipt::{Record, Reference},
-    trigger::Answered,
-};
+use super::{Fallible, GoalDecisions, Outcome, receipt::Record, trigger::Answered};
 use crate::session::{key, review_fold};
-use std::{collections::BTreeMap, ops::Bound};
+use std::ops::Bound;
 use ycoding_schema::{LosslessString, session};
 use ycoding_store::{
     IndexOrder, IndexQuery, KeyPart, session::SessionTable, session::TaskTable, tuple_key,
@@ -19,24 +15,15 @@ const ACTIVE_TASKS: [&str; 5] = [
 ];
 
 impl GoalDecisions {
-    pub(super) async fn resume(&self, owner: &session::Id, answered: &Answered) {
-        let Some(requirement) = self.capture(owner) else {
-            return;
+    pub(super) async fn resume(&self, owner: &session::Id, answered: &Answered) -> Fallible<()> {
+        let Some(requirement) = self.try_capture(owner)? else {
+            return Ok(());
         };
-        let waiting = match self.waiting_for(owner, answered, &requirement.goal_digest) {
-            Ok(waiting) => waiting
-                .into_iter()
-                .map(|reference| (reference.fingerprint.clone(), reference))
-                .collect::<BTreeMap<LosslessString, Reference>>(),
-            Err(error) => {
-                tracing::warn!(error = %error, "Goal decision resume lookup failed");
-                return;
-            }
-        };
-        let mut fresh = false;
-        for reference in waiting.values() {
-            fresh |= self
-                .record(Record {
+        let waiting = self.waiting_for(owner, answered, &requirement.goal_digest)?;
+        let mut ready = false;
+        for reference in &waiting {
+            ready |= self
+                .record_checked(Record {
                     owner,
                     requirement: &requirement,
                     reference,
@@ -46,22 +33,23 @@ impl GoalDecisions {
                     via: None,
                     reason: None,
                 })
-                .await;
-        }
-        if !fresh {
-            return;
-        }
-        match self.resumable(owner).await {
-            Ok(true) => {
-                if let Err(error) = self.0.execution.wake(owner) {
-                    tracing::warn!(error = %error, "Goal decision resume wake failed");
-                }
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(error = %error, "Goal decision resume check failed");
+                .await?;
+            // A process can stop after admitting the receipt and before waking the runner.
+            // Only the outstanding durable question cursor can retry this exact pending input.
+            if !ready
+                && answered.fingerprint.is_some()
+                && self.pending_resume(owner, reference, &requirement)?
+            {
+                ready = true;
             }
         }
+        if ready && self.resumable(owner).await? {
+            self.0
+                .execution
+                .wake(owner)
+                .map_err(|_| ycoding_store::Error::Rejected("goal decision wake failed"))?;
+        }
+        Ok(())
     }
 
     async fn resumable(&self, owner: &session::Id) -> Fallible<bool> {

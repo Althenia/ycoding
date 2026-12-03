@@ -23,6 +23,8 @@ use ycoding_schema::{
     session_id::SessionId, session_review,
 };
 
+pub mod spending;
+
 #[derive(Debug)]
 pub enum Error {
     NotFound,
@@ -34,11 +36,13 @@ pub enum Error {
     Review(review::Error),
 }
 struct Pending {
+    spending: Option<Arc<spending::Approval>>,
     order: u64,
     request: question::Request,
     sender: oneshot::Sender<Result<Vec<question::Answer>, Error>>,
 }
 struct Inner {
+    spending_policy: Option<spending::LocationPolicy>,
     authority: Authority,
     publish: Publisher,
     pending: Mutex<BTreeMap<question::Id, Pending>>,
@@ -74,6 +78,9 @@ impl Questions {
             .get(id)
             .filter(|item| crate::dots::authority::fingerprint(&item.request) == fingerprint)
             .ok_or(Error::NotFound)?;
+        if item.spending.is_some() {
+            return Err(Error::Rejected);
+        }
         if let Some(answers) = &answers
             && invalid_answers(&item.request, answers)
         {
@@ -112,8 +119,31 @@ impl Questions {
         published.map_err(Error::Publish)
     }
     pub fn new(authority: Authority, publish: Publisher) -> Self {
+        Self::build(authority, publish, None)
+    }
+    pub fn for_location(
+        authority: Authority,
+        publish: Publisher,
+        permissions: super::permissions::Permissions,
+        location: ycoding_schema::location::Ref,
+    ) -> Self {
+        Self::build(
+            authority,
+            publish,
+            Some(spending::LocationPolicy {
+                permissions,
+                location,
+            }),
+        )
+    }
+    fn build(
+        authority: Authority,
+        publish: Publisher,
+        spending_policy: Option<spending::LocationPolicy>,
+    ) -> Self {
         Self(Arc::new(Inner {
             authority,
+            spending_policy,
             publish,
             pending: Mutex::new(BTreeMap::new()),
             reviews: OnceLock::new(),
@@ -157,7 +187,7 @@ impl Questions {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .values()
-            .filter(|entry| &entry.request.session_id == session)
+            .filter(|entry| entry.spending.is_none() && &entry.request.session_id == session)
             .map(|entry| (entry.request.clone(), entry.order))
             .collect::<Vec<_>>();
         for (request, order) in entries {
@@ -225,7 +255,7 @@ impl Questions {
                 .unwrap_or_else(|error| error.into_inner());
             let ids = pending
                 .iter()
-                .filter(|(_, item)| &item.request.session_id == session)
+                .filter(|(_, item)| item.spending.is_none() && &item.request.session_id == session)
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             ids.iter()
@@ -298,7 +328,7 @@ impl Questions {
             }
             let (sender, receiver) = oneshot::channel();
             let id = request.id.clone();
-            self.register(request, sender)?;
+            self.register(request, sender, None)?;
             let service = self.clone();
             return Ok(Admission::Pending(Wait::new(receiver, move || {
                 service.cancel(&id);
@@ -321,7 +351,7 @@ impl Questions {
             {
                 let (sender, receiver) = oneshot::channel();
                 let id = request.id.clone();
-                self.register(request, sender)?;
+                self.register(request, sender, None)?;
                 let service = self.clone();
                 return Ok(Admission::Pending(Wait::new(receiver, move || {
                     service.cancel(&id)
@@ -408,7 +438,7 @@ impl Questions {
                         _ => {
                             let (forward, waiting) = oneshot::channel();
                             let session = request.session_id.clone();
-                            match service.register(request, forward) {
+                            match service.register(request, forward, None) {
                                 Ok(()) => {
                                     if let Err(error) = service.reconcile_autonomy(&session).await {
                                         let _ = sender.send(Err(error));
@@ -440,10 +470,36 @@ impl Questions {
         Ok(Admission::Pending(Wait::new(receiver, move || drop(task))))
     }
 
+    fn spending_wait(
+        &self,
+        request: question::Request,
+        approval: Arc<spending::Approval>,
+    ) -> Result<Wait<Result<Vec<question::Answer>, Error>>, Error> {
+        let (sender, receiver) = oneshot::channel();
+        let id = request.id.clone();
+        self.register(request, sender, Some(approval.clone()))?;
+        let service = self.clone();
+        Ok(Wait::new(receiver, move || {
+            let mut pending = service
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if pending
+                .get(&id)
+                .and_then(|item| item.spending.as_ref())
+                .is_some_and(|item| Arc::ptr_eq(item, &approval))
+            {
+                pending.remove(&id);
+            }
+        }))
+    }
+
     fn register(
         &self,
         request: question::Request,
         sender: oneshot::Sender<Result<Vec<question::Answer>, Error>>,
+        spending: Option<Arc<spending::Approval>>,
     ) -> Result<(), Error> {
         let id = request.id.clone();
         let mut pending = self
@@ -451,12 +507,24 @@ impl Questions {
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if pending.contains_key(&id) {
+        if pending.contains_key(&id)
+            || spending.as_ref().is_some_and(|approval| {
+                pending.values().any(|item| {
+                    item.spending
+                        .as_ref()
+                        .is_some_and(|other| approval.same_operation(other))
+                })
+            })
+        {
             return Err(Error::Duplicate);
+        }
+        if let Some(approval) = &spending {
+            approval.check_registration(&self.0.authority.store)?;
         }
         pending.insert(
             id.clone(),
             Pending {
+                spending,
                 order: state::next_order(),
                 request: request.clone(),
                 sender,
@@ -470,42 +538,89 @@ impl Questions {
     }
 
     pub fn reply(&self, id: &question::Id, answers: Vec<question::Answer>) -> Result<(), Error> {
-        let mut pending = self
-            .0
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let item = pending.get(id).ok_or(Error::NotFound)?;
-        state::emit::<question::Replied>(
-            &self.0.publish,
-            &question::RepliedData {
-                session_id: item.request.session_id.clone(),
-                request_id: id.clone(),
-                answers: answers.clone(),
-            },
-        )
-        .map_err(Error::Publish)?;
-        let item = pending.remove(id).expect("pending question held by lock");
-        let _ = item.sender.send(Ok(answers));
-        Ok(())
+        self.settle(None, id, Some(answers), false)
     }
     pub fn reject(&self, id: &question::Id) -> Result<(), Error> {
+        self.settle(None, id, None, false)
+    }
+    pub fn settle_for_session(
+        &self,
+        session: &SessionId,
+        id: &question::Id,
+        answers: Option<Vec<question::Answer>>,
+    ) -> Result<(), Error> {
+        self.settle(Some(session), id, answers, true)
+    }
+    pub fn settle_delegated_for_session(
+        &self,
+        session: &SessionId,
+        id: &question::Id,
+        answers: Option<Vec<question::Answer>>,
+    ) -> Result<(), Error> {
+        self.settle(Some(session), id, answers, false)
+    }
+    fn settle(
+        &self,
+        session: Option<&SessionId>,
+        id: &question::Id,
+        answers: Option<Vec<question::Answer>>,
+        owner_reply: bool,
+    ) -> Result<(), Error> {
         let mut pending = self
             .0
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let item = pending.get(id).ok_or(Error::NotFound)?;
-        state::emit::<question::Rejected>(
-            &self.0.publish,
-            &question::RejectedData {
-                session_id: item.request.session_id.clone(),
-                request_id: id.clone(),
-            },
-        )
-        .map_err(Error::Publish)?;
+        let item = pending
+            .get(id)
+            .filter(|item| session.is_none_or(|id| &item.request.session_id == id))
+            .ok_or(Error::NotFound)?;
+        if let Some(approval) = &item.spending {
+            if !owner_reply
+                || answers
+                    .as_ref()
+                    .is_some_and(|answers| !approval.permits(answers))
+            {
+                return Err(Error::Rejected);
+            }
+            let answered = answers.is_some();
+            if answered {
+                approval.check()?;
+            }
+            let approval = approval.clone();
+            let request = item.request.clone();
+            self.0
+                .authority
+                .store
+                .submit(move |tx| approval.settle(tx, &request, answered))
+                .and_then(|receipt| receipt.wait())
+                .map_err(|err| Error::Review(review::Error::Store(err)))?;
+        }
+        let published = match &answers {
+            Some(answers) => state::emit::<question::Replied>(
+                &self.0.publish,
+                &question::RepliedData {
+                    session_id: item.request.session_id.clone(),
+                    request_id: id.clone(),
+                    answers: answers.clone(),
+                },
+            ),
+            None => state::emit::<question::Rejected>(
+                &self.0.publish,
+                &question::RejectedData {
+                    session_id: item.request.session_id.clone(),
+                    request_id: id.clone(),
+                },
+            ),
+        };
+        if let Err(error) = published {
+            if item.spending.is_none() {
+                return Err(Error::Publish(error));
+            }
+            tracing::warn!(%error, "Committed payment decision notification failed");
+        }
         let item = pending.remove(id).expect("pending question held by lock");
-        let _ = item.sender.send(Err(Error::Rejected));
+        let _ = item.sender.send(answers.ok_or(Error::Rejected));
         Ok(())
     }
     pub fn list(&self) -> Vec<question::Request> {
@@ -527,14 +642,38 @@ impl Questions {
         pending
     }
     pub fn snapshots(&self, session: &SessionId, limit: usize) -> Vec<Snapshot<question::Request>> {
-        self.list_ordered()
+        self.inspection_snapshots(session, limit)
             .into_iter()
-            .filter(|(_, request)| &request.session_id == session)
+            .map(|(snapshot, _)| snapshot)
+            .collect()
+    }
+    pub(crate) fn inspection_snapshots(
+        &self,
+        session: &SessionId,
+        limit: usize,
+    ) -> Vec<(Snapshot<question::Request>, bool)> {
+        let mut entries = self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|item| &item.request.session_id == session)
+            .map(|item| (item.order, item.request.clone(), item.spending.is_some()))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(order, _, _)| *order);
+        entries
+            .into_iter()
             .take(limit)
-            .map(|(order, request)| Snapshot {
-                order,
-                fingerprint: fingerprint(&request),
-                request,
+            .map(|(order, request, spending)| {
+                (
+                    Snapshot {
+                        order,
+                        fingerprint: fingerprint(&request),
+                        request,
+                    },
+                    spending,
+                )
             })
             .collect()
     }
@@ -557,6 +696,9 @@ impl Questions {
             else {
                 return Ok(Reconsidered::stale(fingerprint));
             };
+            if item.spending.is_some() {
+                return escalate("explicit-decision:purchase-spend");
+            }
             (item.request.clone(), item.order)
         };
         let Some(_claim) = Claim::acquire(&self.0.reconsidering, id.clone()) else {
@@ -678,6 +820,9 @@ impl Questions {
         else {
             return Ok(Reconsidered::stale(fingerprint));
         };
+        if item.spending.is_some() {
+            return escalate("explicit-decision:purchase-spend");
+        }
         if !current() {
             return escalate("delegation-invalid");
         }
@@ -764,6 +909,9 @@ impl Questions {
             else {
                 return Ok(Reconsidered::stale(fingerprint));
             };
+            if item.spending.is_some() {
+                return escalate("explicit-decision:purchase-spend");
+            }
             (item.request.clone(), item.order)
         };
         let Some(_claim) = Claim::acquire(&self.0.reconsidering, id.clone()) else {

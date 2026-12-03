@@ -1300,6 +1300,7 @@ impl Locations {
                 .transpose()
                 .map_err(|_| unrepresentable())?,
         };
+        let spending_location = event_location.clone();
         let publisher: Publisher = Arc::new(move |event| {
             if event.type_ == "guardrail.asked" {
                 let request = guardrail::Request::decode(&event.data)
@@ -1382,9 +1383,14 @@ impl Locations {
             saved: SavedPermissions {
                 store: self.0.client.clone(),
             },
+            questions: Questions::for_location(
+                authority.clone(),
+                publisher.clone(),
+                permissions.clone(),
+                spending_location,
+            )
+            .with_reviews(review.clone()),
             permissions,
-            questions: Questions::new(authority.clone(), publisher.clone())
-                .with_reviews(review.clone()),
             forms: Forms::new(authority, publisher.clone()).with_reviews(review),
             guardrails,
             agents,

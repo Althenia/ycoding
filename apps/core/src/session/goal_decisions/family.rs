@@ -67,9 +67,18 @@ fn owner_in(
 }
 
 pub(super) fn atomic(fence: &Fence) -> Atomic {
-    let owner = fence.owner.clone();
-    let requirement = fence.requirement.clone();
-    let member = fence.session.clone();
+    active_owner(
+        fence.owner.clone(),
+        fence.session.clone(),
+        fence.requirement.clone(),
+    )
+}
+
+pub(super) fn active_owner(
+    owner: session::Id,
+    member: session::Id,
+    requirement: Requirement,
+) -> Atomic {
     transactional(move |tx| {
         let Some(record) = tx.get::<SessionTable>(&key(owner.as_lossless()))? else {
             return Ok(false);
@@ -103,15 +112,22 @@ impl GoalDecisions {
     }
 
     pub(super) fn owner_of(&self, id: &session::Id) -> Option<session::Id> {
+        self.try_owner_of(id).ok().flatten()
+    }
+
+    pub(super) fn try_owner_of(&self, id: &session::Id) -> Fallible<Option<session::Id>> {
         let mut current = id.clone();
         for _ in 0..64 {
-            let row = self.row(&current).ok()??;
+            let Some(row) = self.row(&current)? else {
+                break;
+            };
             if eligible(&row) {
-                return Some(row.id);
+                return Ok(Some(row.id));
             }
-            current = row.parent?;
+            let Some(parent) = row.parent else { break };
+            current = parent;
         }
-        None
+        Ok(None)
     }
 
     pub(super) fn subtree(&self, root: &session::Id, prune: bool) -> Fallible<Vec<Row>> {
@@ -169,16 +185,27 @@ impl GoalDecisions {
     }
 
     pub(super) fn capture(&self, owner: &session::Id) -> Option<Requirement> {
-        if !self.row(owner).ok()?.as_ref().is_some_and(eligible) {
-            return None;
-        }
-        let snapshot = self.0.autonomy.snapshot(owner).ok()?;
-        let goal = snapshot.state.goal?;
-        goal.is_active().then(|| Requirement {
-            goal_digest: sha256(&readable(&goal.text)),
-            iteration: goal.iteration,
-            revision: snapshot.sequence,
-        })
+        self.try_capture(owner).ok().flatten()
+    }
+
+    pub(super) fn try_capture(&self, owner: &session::Id) -> Fallible<Option<Requirement>> {
+        let Some(row) = self
+            .0
+            .client
+            .snapshot()?
+            .get::<SessionTable>(&key(owner.as_lossless()))?
+            .filter(|row| row.time_archived.is_none())
+        else {
+            return Ok(None);
+        };
+        Ok(State::read(row.autonomy.as_ref())
+            .goal
+            .filter(|goal| goal.is_active())
+            .map(|goal| Requirement {
+                goal_digest: sha256(&readable(&goal.text)),
+                iteration: goal.iteration,
+                revision: row.autonomy_revision,
+            }))
     }
 
     pub(super) fn owner_current(&self, owner: &session::Id, requirement: &Requirement) -> bool {

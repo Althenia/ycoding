@@ -978,3 +978,20 @@ fn request_origins_keep_an_executor_marker_only_when_true() {
         );
     }
 }
+
+#[test]
+fn native_question_settlement_is_a_private_durable_fact() {
+    let name = "session.question.settled";
+    assert_eq!(
+        durable_version(&session_event::durable_definitions(), name),
+        Some(1)
+    );
+    assert_eq!(
+        durable_version(&session_event::public_durable_definitions(), name),
+        None
+    );
+    assert!(has(
+        &durable_event_manifest::definitions(),
+        "session.question.settled.1"
+    ));
+}

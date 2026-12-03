@@ -128,6 +128,8 @@ struct Entry {
     target: Option<Value>,
     lease: Option<String>,
     revision: Option<u64>,
+    // Element IDs and their confirmation requirements belong to one observation.
+    confirmation_targets: HashSet<String>,
     last_revision: u64,
     busy: bool,
     previewing: bool,
@@ -359,6 +361,7 @@ impl Authority {
                 target: None,
                 lease: None,
                 revision: None,
+                confirmation_targets: HashSet::new(),
                 last_revision: 0,
                 busy: false,
                 previewing: false,
@@ -611,6 +614,7 @@ impl Authority {
             return Err(Error("unavailable"));
         };
         entry.revision = result["revision"].as_u64();
+        entry.confirmation_targets.clear();
         entry.last_revision = entry.revision.unwrap_or_default();
         call.settled = true;
         Ok(result)
@@ -643,11 +647,13 @@ impl Authority {
             return Err(Error("unavailable"));
         }
         if target["kind"] == "chrome-isolated" {
+            require_confirmation(&mut entry.confirmation_targets, &action);
             return Ok(Some(refused("unsupported")));
         }
         if matches!(text(&action, "type"), "scroll" | "navigate") {
             return Err(Error("unavailable"));
         }
+        require_confirmation(&mut entry.confirmation_targets, &action);
         let request = json!({"candidateID":uuid()?,"sessionID":session,"sessionLabel":entry.label,"purpose":"confirm","targetID":target["id"],"revision":revision,"action":action,"expiresAt":now()+60000});
         entry.candidate = Some(Candidate {
             request: request.clone(),
@@ -686,7 +692,12 @@ impl Authority {
                 call.settled = true;
                 return refused("policy");
             }
-            if call.target["kind"] == "chrome-isolated" && action["destructive"] == true {
+            if action["destructive"] == true {
+                require_confirmation(&mut entry.confirmation_targets, &action);
+            }
+            if call.target["kind"] == "chrome-isolated"
+                && requires_confirmation(&entry.confirmation_targets, &action)
+            {
                 call.settled = true;
                 return refused("unsupported");
             }
@@ -700,7 +711,7 @@ impl Authority {
                         && c.request["expiresAt"].as_u64().is_some_and(|v| v > now())
                 })
                 .and_then(|c| c.proof.clone());
-            if action["destructive"] == true && consent.is_none() {
+            if requires_confirmation(&entry.confirmation_targets, &action) && consent.is_none() {
                 call.settled = true;
                 return refused("confirmation_required");
             }
@@ -739,6 +750,7 @@ impl Authority {
                 .expect("active call owns an entry");
             if result["reason"] == "confirmation_required" && call.live(entry) {
                 entry.revision = Some(revision);
+                require_confirmation(&mut entry.confirmation_targets, &action);
             }
             call.live(entry)
         };
@@ -814,6 +826,10 @@ impl Authority {
                 self.retire(session, Some(generation), "expired");
                 call.settled = true;
                 return Ok(refused("stale"));
+            }
+            if !entry.confirmation_targets.is_empty() {
+                call.settled = true;
+                return Ok(refused("confirmation_required"));
             }
             entry.calls.insert(uuid()?);
             entry.revision = None;
@@ -1487,6 +1503,26 @@ fn bounded_label(text: &str) -> String {
         .take(128)
         .collect()
 }
+// Empty denotes a driver requirement with no addressable element. The native
+// observation contract exposes at most 200 elements. Invalid extra IDs cannot
+// grow the set indefinitely or silently discard a requirement.
+fn require_confirmation(targets: &mut HashSet<String>, action: &Value) {
+    let element = text(action, "elementID");
+    if targets.contains("") || targets.contains(element) {
+        return;
+    }
+    if element.is_empty() || targets.len() >= 200 {
+        targets.clear();
+        targets.insert(String::new());
+    } else {
+        targets.insert(element.to_owned());
+    }
+}
+
+fn requires_confirmation(targets: &HashSet<String>, action: &Value) -> bool {
+    targets.contains("") || targets.contains(text(action, "elementID"))
+}
+
 fn valid_action(target: &Value, action: &Value) -> bool {
     if !valid("Action", action)
         || action["platform"]

@@ -66,7 +66,9 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 fn goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption() {
     production_owner::run(|host| {
         Box::pin(async move {
-            timeout(Duration::from_secs(90), flow(host)).await.unwrap();
+            timeout(Duration::from_secs(90), flow(host, false))
+                .await
+                .unwrap();
         })
     });
 }
@@ -263,7 +265,187 @@ async fn observed(client: &mut support::Client, generation: u64) -> Vec<i32> {
         .collect()
 }
 
-async fn flow(host: &production_owner::Host) {
+#[test]
+fn native_spending_decision_is_bound_to_one_effect_and_one_goal_turn() {
+    // Each production execution owner requires its own process.
+    const CHILD: &str = "YCODING_TEST_QUESTION_TURN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_spending_decision_is_bound_to_one_effect_and_one_goal_turn",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("YCODING_TEST_GOAL_SCOPE")
+            .env_remove("YCODING_TEST_GOAL_CONTINUE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    production_owner::run(|host| {
+        Box::pin(async move {
+            timeout(Duration::from_secs(90), flow(host, true))
+                .await
+                .unwrap();
+        })
+    });
+}
+
+async fn native_spending_turn(
+    core: &Core,
+    client: &mut support::Client,
+    id: &session::Id,
+    turns: &mut tokio::sync::watch::Receiver<usize>,
+) {
+    use ycoding_core::{
+        event_feed::{Data, Payload, Scope},
+        session::autonomy::Goal,
+        tools::policy::questions::spending::SpendingAction,
+        ycoding_schema::{permission, question},
+    };
+    core.autonomy
+        .set_goal(id, Goal::new("Verify the parser", None, None))
+        .await
+        .unwrap();
+    let (_, location) = core.locations.session(id).unwrap();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let wake = ready.clone();
+    let events = core
+        .events
+        .subscribe(Scope::Session(id.clone()), None, move || wake.notify_one())
+        .unwrap();
+    let effects = std::sync::atomic::AtomicUsize::new(0);
+    let (request_id, wait) = location
+        .questions
+        .request_spending(
+            SpendingAction {
+                session: id.clone(),
+                operation: permission::Id::new("per_native_invoice").unwrap(),
+                payee: "synthetic-merchant".into(),
+                currency: "EUR".into(),
+                minor_units: 12345,
+            },
+            Default::default(),
+            |bound| {
+                assert_eq!(bound.session, *id);
+                assert_eq!(bound.minor_units, 12345);
+                effects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    let key = ycoding_core::coordination::decisions::id_text(&request_id)
+        .to_utf8()
+        .unwrap();
+    timeout(Duration::from_secs(12), async {
+        loop {
+            while let Some(item) = events.next().unwrap() {
+                if let Payload::Durable(entry) = &item.payload {
+                    if entry.type_.as_str() == Some("session.input.admitted.1") {
+                        let input = field(&entry.data, "input");
+                        let receipt =
+                            field(field(field(input, "data"), "metadata"), "goalDecision");
+                        assert_eq!(
+                            field(receipt, "outcome"),
+                            &JsonValue::String("waiting".into())
+                        );
+                        assert_eq!(
+                            field(field(receipt, "candidate"), "requestID"),
+                            &JsonValue::String(key.as_str().into())
+                        );
+                        return;
+                    }
+                }
+            }
+            ready.notified().await;
+        }
+    })
+    .await
+    .expect("normal goal decision consumer recorded the pending question");
+    assert_eq!(*turns.borrow(), 0);
+    let reply = v5::SessionQuestionReplyRequest {
+        params: v5::SessionQuestionReplyRequestParams {
+            session_id: support::text("ses_goal"),
+            request_id: support::text(&key),
+        },
+        payload: v5::QuestionReply {
+            answers: v5::QuestionReplyAnswers {
+                items: vec![v5::QuestionAnswer {
+                    items: vec![support::text("Approve this payment")],
+                }],
+            },
+        },
+    }
+    .encode_to_vec();
+    let _: v5::SessionQuestionReplyResult = support::success(
+        client
+            .call(
+                "session.question.reply",
+                support::session_scope("ses_goal"),
+                reply.clone(),
+            )
+            .await,
+    );
+    wait.await.unwrap();
+    assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let duplicate = support::rejected(
+        client
+            .call(
+                "session.question.reply",
+                support::session_scope("ses_goal"),
+                reply,
+            )
+            .await,
+    );
+    assert_eq!(duplicate.type_name, v5::QuestionNotFoundError::full_name());
+    for _ in 0..2 {
+        core.events
+            .emit(
+                Data::QuestionReplied(Box::new(question::RepliedData {
+                    session_id: id.clone(),
+                    request_id: request_id.clone(),
+                    answers: vec![vec!["One".into()]],
+                })),
+                None,
+            )
+            .unwrap();
+    }
+    timeout(Duration::from_secs(15), turns.wait_for(|n| *n > 0))
+        .await
+        .expect("production runner reached the local provider")
+        .unwrap();
+    let page = core.sessions.log(id, None, 512).unwrap();
+    let outcomes: Vec<_> = page
+        .events
+        .iter()
+        .filter(|entry| entry.event.0.event_type.as_str() == Some("session.input.admitted"))
+        .filter_map(|entry| {
+            let data = &entry.event.0.data.0;
+            let input = data.get(&"input".into())?;
+            let JsonValue::Object(body) = field(input, "data") else {
+                return None;
+            };
+            let metadata = body.get(&"metadata".into())?;
+            let receipt = field(metadata, "goalDecision");
+            Some(field(receipt, "outcome").clone())
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            JsonValue::String("waiting".into()),
+            JsonValue::String("resumed".into())
+        ]
+    );
+}
+
+async fn flow(host: &production_owner::Host, settlement: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let replies = Arc::new(Mutex::new(VecDeque::from([(200, SYNTHESIS), (200, STEER)])));
@@ -281,12 +463,14 @@ async fn flow(host: &production_owner::Host) {
     let held = hold.clone();
     let (stop_provider, stopped_provider) = tokio::sync::watch::channel(false);
     let stopped_requests = stopped_provider.clone();
+    let (turn_count, mut turns) = tokio::sync::watch::channel(0_usize);
     let handler = axum::routing::post(move |body: axum::body::Bytes| {
         let scripted = scripted.clone();
         let first_turn = first_turn.clone();
         let requests = requests.clone();
         let held = held.clone();
         let mut stopped = stopped_requests.clone();
+        let turn_count = turn_count.clone();
         async move {
             let body =
                 ycoding_core::ycoding_schema::parse_json(std::str::from_utf8(&body).unwrap())
@@ -299,6 +483,9 @@ async fn flow(host: &production_owner::Host) {
                 }
             }
             let (status, reply) = if !helper {
+                if settlement {
+                    turn_count.send_modify(|count| *count += 1);
+                }
                 if !first_turn.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     let _ = stopped.wait_for(|stopped| *stopped).await;
                 }
@@ -351,6 +538,13 @@ async fn flow(host: &production_owner::Host) {
     std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model"}},"efficiency":{{"helper_models":{{"goal":{{"providerID":"openai","model":"goal-role"}}}}}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
     if standalone {
         std::fs::write(roots.config.join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"session-model","profile":"fixture"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai","settings":{{"baseURL":"{endpoint}"}}}}}}}}"#)).unwrap();
+    }
+    if settlement {
+        std::fs::write(
+            roots.config.join("ycoding.jsonc"),
+            r#"{"coordination":{"delegated_decisions":{"enabled":false}}}"#,
+        )
+        .unwrap();
     }
     let catalog = roots.cache.join("models.json");
     std::fs::write(&catalog, r#"{"openai":{"id":"openai","name":"Fixture","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai-compatible","models":{"session-model":{"id":"session-model","name":"Session","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":128000,"output":8192},"cost":{"input":1,"output":2}},"goal-role":{"id":"goal-role","name":"Goal","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":false,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":128000,"output":8192},"cost":{"input":1,"output":2}}}}}"#).unwrap();
@@ -486,6 +680,18 @@ async fn flow(host: &production_owner::Host) {
         .await
         .unwrap();
     let id = session::Id::new("ses_goal").unwrap();
+
+    if settlement {
+        native_spending_turn(&core, &mut client, &id, &mut turns).await;
+        core.autonomy.stop(&id).await.unwrap();
+        core.execution.interrupt(&id).await.unwrap();
+        stop_provider.send(true).unwrap();
+        server.shutdown().await.unwrap();
+        core.shutdown().await.unwrap();
+        provider.await.unwrap();
+        assert_eq!(*turns.borrow(), 1);
+        return;
+    }
 
     match std::env::var("YCODING_TEST_GOAL_SCOPE").as_deref() {
         Ok("project") => {
