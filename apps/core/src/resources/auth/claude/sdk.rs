@@ -524,7 +524,13 @@ impl AgentAttempt {
             result = operation => result,
         };
         match finished {
-            Ok((frame, assistant, _)) if input.caller.is_some() => {
+            Ok((frame, assistant, pending))
+                if input.caller.is_some()
+                    && (pending
+                        || frame["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())) =>
+            {
                 *state = Some(Session {
                     native,
                     fingerprint,

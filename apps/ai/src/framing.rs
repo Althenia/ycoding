@@ -69,7 +69,10 @@ impl Sse {
         if self.line.is_empty() && self.data.is_empty() {
             Ok(())
         } else {
-            Err(Error::missing_terminal())
+            Err(Error::transport(
+                "Provider ended within an SSE frame",
+                "read",
+            ))
         }
     }
 }
@@ -169,7 +172,10 @@ impl AwsEventStream {
         if self.buffer.is_empty() {
             Ok(())
         } else {
-            Err(Error::missing_terminal())
+            Err(Error::transport(
+                "Provider ended within an AWS event frame",
+                "read",
+            ))
         }
     }
 }
@@ -199,7 +205,7 @@ mod tests {
         let mut parser = Sse::new(true);
         assert!(parser.push(b"data: [DONE]\r\n").is_empty());
         assert!(!parser.done());
-        assert_eq!(parser.finish(), Err(Error::missing_terminal()));
+        assert!(!parser.finish().unwrap_err().is_missing_terminal());
 
         assert!(parser.push(b"\r\ndata: {\"ignored\":").is_empty());
         assert!(parser.done());

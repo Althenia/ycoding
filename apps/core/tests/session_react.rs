@@ -52,7 +52,7 @@ fn a_silent_settled_step_recovers_once_then_completes() {
 }
 
 #[test]
-fn an_answered_or_truncated_step_completes() {
+fn truncation_recovers_only_when_there_is_no_visible_answer() {
     assert_eq!(
         evaluate(
             &observation(Some(FinishReason::Stop), true, false, false),
@@ -63,6 +63,13 @@ fn an_answered_or_truncated_step_completes() {
     assert_eq!(
         evaluate(
             &observation(Some(FinishReason::Length), false, false, false),
+            false
+        ),
+        verdict(Decision::Recover, Basis::Truncated)
+    );
+    assert_eq!(
+        evaluate(
+            &observation(Some(FinishReason::Length), true, false, false),
             false
         ),
         verdict(Decision::Complete, Basis::Truncated)

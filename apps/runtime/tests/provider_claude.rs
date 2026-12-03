@@ -16,6 +16,45 @@ const PROFILE: &str = "Claude fixture primary";
 const SELECTION: &str = r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"Claude fixture primary","variant":"low"}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_acp_recovers_an_empty_response_on_a_fresh_provider_session() {
+    let mut fixture = Fixture::start().await;
+    fixture.enroll(PROFILE, "fixture-primary").await;
+    fixture.scenario("empty_response");
+    let session = fixture.create().await;
+    fixture.select_initial(&session).await;
+    let mut events = fixture.events(&session).await;
+    fixture
+        .prompt(&session, "msg_claude_empty", "Answer this request")
+        .await;
+    let outcome = collect(&mut events, "session.execution.succeeded").await;
+    assert_eq!(
+        outcome
+            .iter()
+            .filter(|event| event_type(event) == "session.step.started")
+            .count(),
+        2
+    );
+    assert!(
+        outcome
+            .iter()
+            .any(|event| event_type(event) == "session.text.ended"
+                && text(field(data(event), "text")) == "fixture answer")
+    );
+    let trace = fixture.trace();
+    let prompts: Vec<_> = trace
+        .iter()
+        .filter(|row| method(row) == Some("session/prompt"))
+        .collect();
+    let [original, recovery] = prompts.as_slice() else {
+        panic!("expected one original prompt and one recovery")
+    };
+    assert_eq!(prompt(original), "Answer this request");
+    assert_eq!(prompt(recovery), prompt(original));
+    assert_ne!(connection(original), connection(recovery));
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_acp_keeps_adapter_slash_commands_in_model_text() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
