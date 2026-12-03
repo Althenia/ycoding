@@ -356,6 +356,213 @@ fn team_review_keeps_each_pending_answer_draft_when_switching_rows() {
 }
 
 #[test]
+fn decision_dock_keeps_session_chrome_and_transcript_visible() {
+    use decision::Kind::*;
+    let size = (192, 51);
+    let panel_top = 34;
+    let footer_start = 48;
+    let main = size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0);
+    let question = json!({"id":"qst_sample","sessionID":"ses_review","questions":[{"question":"Which label?","options":[{"label":"sample","description":"Use the sample label"}]}]});
+    let form = json!({"id":"frm_sample","sessionID":"ses_review","title":"Questions","fields":[{"key":"label","type":"string","required":true}]});
+    let permission = json!({"id":"per_sample","sessionID":"ses_review","action":"read","resources":["notes/a"],"save":["notes/*"]});
+    let mut short_guard = guardrail();
+    short_guard["resources"] = json!(["echo sample"]);
+    for (kind, item, marker, last_action) in [
+        (Question, question, "Which label?", "Reject question"),
+        (Form, form, "Questions", "Cancel request"),
+        (Permission, permission, "Permission request", "Deny"),
+        (Guardrail, short_guard, "Guardrail review", "Cancel request"),
+        (Guardrail, guardrail(), "Guardrail review", "Cancel request"),
+    ] {
+        let mut app = open_request(kind, item, size);
+        app.rail.hidden = false;
+        app.system_light = false;
+        app.transcript.info = json!({"id":"ses_review","title":"Review fixture"});
+        app.transcript.messages = vec![
+            json!({"id":"msg_latest","type":"user","text":"Latest transcript message","time":{"created":1}}),
+        ];
+        app.draft.replace("Keep this composer draft");
+        let docked = screen(&app, size);
+        let rows: Vec<_> = docked.lines().collect();
+        assert!(
+            rows[..panel_top]
+                .iter()
+                .any(|row| row.contains("Latest transcript message"))
+        );
+        assert!(
+            rows[panel_top..footer_start]
+                .iter()
+                .any(|row| row.contains(marker)),
+            "{kind:?}: {docked}"
+        );
+        assert!(
+            rows[panel_top..footer_start]
+                .iter()
+                .any(|row| row.contains(last_action)),
+            "{kind:?}: {docked}"
+        );
+        assert!(!docked.contains("Keep this composer draft"));
+        let panel_ink =
+            crate::dialog::style(crate::dialog::TEXT, crate::dialog::PANEL, false).background_color;
+        let actual = view::frame(&app, size);
+        for (row, line) in (panel_top..footer_start).zip(&actual.lines[panel_top..footer_start]) {
+            let cells = terminal::cells(line, size.0);
+            assert_eq!(
+                cells[0].0.background_color, panel_ink,
+                "first column on row {row}"
+            );
+            assert_eq!(
+                cells[main - 1].0.background_color,
+                panel_ink,
+                "last column on row {row}"
+            );
+        }
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: panel_top + 1,
+                    col: main + 1
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(matches!(app.modal, Modal::Decision));
+        app.edit(Key::Escape, size);
+        app.edit(Key::Escape, size);
+        let normal = view::frame(&app, size);
+        assert!(screen(&app, size).contains("Keep this composer draft"));
+        for row in 3..footer_start {
+            assert_eq!(
+                terminal::cells(&actual.lines[row], size.0)[main..],
+                terminal::cells(&normal.lines[row], size.0)[main..],
+                "sidebar row {row}"
+            );
+        }
+        for row in footer_start..size.1 {
+            assert_eq!(
+                terminal::cells(&actual.lines[row], size.0),
+                terminal::cells(&normal.lines[row], size.0),
+                "footer row {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decision_dock_pages_details_without_moving_controls() {
+    let size = (192, 51);
+    let mut app = open_request(decision::Kind::Guardrail, guardrail(), size);
+    app.edit(Key::BackTab, size);
+    let before = screen(&app, size);
+    let selected = before
+        .lines()
+        .position(|line| line.contains("▸ Cancel request"))
+        .unwrap();
+    let legend = before
+        .lines()
+        .position(|line| line.contains("Ctrl+G confirm"))
+        .unwrap();
+    assert!(matches!(
+        app.edit(
+            Key::Wheel {
+                up: false,
+                row: 39,
+                col: 4
+            },
+            size
+        ),
+        Action::None
+    ));
+    assert_ne!(
+        screen(&app, size),
+        before,
+        "the wheel must page within the dock"
+    );
+    for _ in 0..15 {
+        app.edit(Key::PageDown, size);
+    }
+    let after = screen(&app, size);
+    assert!(after.contains("end-of-command"));
+    assert!(after.contains("grq_tail"));
+    assert!(
+        after
+            .lines()
+            .nth(selected)
+            .unwrap()
+            .contains("▸ Cancel request")
+    );
+    assert!(
+        after
+            .lines()
+            .nth(legend)
+            .unwrap()
+            .contains("Ctrl+G confirm")
+    );
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+}
+
+#[test]
+fn decision_dock_confines_drag_to_its_painted_area() {
+    let size = (192, 51);
+    let mut app = open_request(decision::Kind::Guardrail, guardrail(), size);
+    app.apply_settings(crate::settings::Settings::with(
+        json!({"terminal":{"copy_on_select":true}}),
+    ));
+    app.transcript.info = json!({"id":"ses_review","title":"Review fixture"});
+    app.transcript.messages = vec![
+        json!({"id":"msg_latest","type":"user","text":"Outside the decision panel","time":{"created":1}}),
+    ];
+    let frame = view::frame(&app, size);
+    let locate = |text: &str| {
+        frame
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.text
+                    .find(text)
+                    .map(|at| (row, terminal::cell_width(&line.text[..at])))
+            })
+            .unwrap()
+    };
+    let (chat_row, chat_col) = locate("Outside the decision panel");
+    let (panel_row, panel_col) = locate("Guardrail review");
+    let drag = |app: &mut App, start: (usize, usize), end: (usize, usize)| {
+        app.edit(
+            Key::MouseDown {
+                row: start.0,
+                col: start.1,
+            },
+            size,
+        );
+        app.edit(
+            Key::MouseDrag {
+                row: end.0,
+                col: end.1,
+            },
+            size,
+        );
+        app.edit(
+            Key::Click {
+                row: end.0,
+                col: end.1,
+            },
+            size,
+        )
+    };
+    assert!(matches!(
+        drag(&mut app, (chat_row, chat_col), (chat_row, chat_col + 10)),
+        Action::None
+    ));
+    let Action::Copy(text) = drag(&mut app, (panel_row, panel_col + 15), (chat_row, chat_col))
+    else {
+        panic!("expected the panel text to be copied");
+    };
+    assert_eq!(text.trim(), "Guardrail review");
+}
+
+#[test]
 fn guardrail_shows_only_allowed_choices_before_explicit_confirmation() {
     for size in [(36, 14), (80, 24), (160, 50)] {
         let mut app = open_request(decision::Kind::Guardrail, guardrail(), size);
@@ -558,8 +765,13 @@ fn option_focus_and_answer_caret_remain_visible_while_paging_and_resizing() {
         assert!((panel.x..panel.x + panel.width).contains(&x));
         assert!((panel.y..panel.y + panel.lines.len()).contains(&y));
         assert!(screen(&app, size).contains("> "));
-        assert!(panel.width <= 98 && panel.lines.len() <= 26);
-        assert!(panel.x > 0 && panel.y > 0);
+        if size.1 >= 14 {
+            assert_eq!((panel.x, panel.width), (0, size.0));
+            assert_eq!(panel.y + panel.lines.len(), size.1 - 3);
+        } else {
+            assert!(panel.width <= 98 && panel.lines.len() <= 26);
+            assert!(panel.x > 0 && panel.y > 0);
+        }
         assert!(
             panel
                 .lines

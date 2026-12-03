@@ -117,8 +117,16 @@ fn legend(draft: &DecisionDraft, content: usize) -> Vec<&'static str> {
 }
 
 pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
-    let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
-    let height = dialog::bounded_height(size.1, 26);
+    let dock = crate::view::decision_dock(app, size);
+    let (width, height) = dock.map_or_else(
+        || {
+            (
+                dialog::bounded_width(size.0, dialog::PANEL_WIDTH),
+                dialog::bounded_height(size.1, 26),
+            )
+        },
+        |dock| (dock.width, dock.height),
+    );
     let inset = if width >= 30 { 3 } else { 1 };
     let content = width.saturating_sub(inset * 2);
     let row = |text: &str, ink: ContentStyle| {
@@ -201,9 +209,8 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
                 .max(usize::from(room > 0)),
         );
         let action_heading = usize::from(room >= input_height + action_height + 3);
-        page = room
-            .saturating_sub(input_height + action_height + action_heading)
-            .min(body.rows.len());
+        let detail_height = room.saturating_sub(input_height + action_height + action_heading);
+        page = detail_height.min(body.rows.len());
         limit = body.rows.len().saturating_sub(page);
         first = match draft.scroll {
             Scroll::Row(offset) => offset,
@@ -213,6 +220,9 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         lines.resize_with(lines.len() + gap, blank);
         for (text, ink) in body.rows.iter().skip(first).take(page) {
             lines.push(row(text, *ink));
+        }
+        if dock.is_some() {
+            lines.resize_with(lines.len() + detail_height - page, blank);
         }
         if let Some(editor) = editor
             && input_height > 0
@@ -272,16 +282,28 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         }
         lines.resize_with(lines.len() + pad, blank);
     }
+    if dock.is_some() {
+        lines.resize_with(height, blank);
+    }
+    let panel = Panel {
+        x: 0,
+        y: 0,
+        width,
+        lines,
+        cursor,
+    };
+    let panel = if let Some(dock) = dock {
+        Panel {
+            y: dock.top,
+            cursor: panel.cursor.map(|(x, y)| (x, dock.top + y)),
+            ..panel
+        }
+    } else {
+        panel.centered(size)
+    };
     Layout {
         dialog: CompactPanel {
-            panel: Panel {
-                x: 0,
-                y: 0,
-                width,
-                lines,
-                cursor,
-            }
-            .centered(size),
+            panel,
             options,
             close_row: pad,
         },
