@@ -151,6 +151,7 @@ pub(crate) struct App {
     pub decisions: Vec<decision::Pending>,
     forms_fresh: bool,
     pub decision_draft: Option<DecisionDraft>,
+    review_drafts: BTreeMap<decision::Identity, DecisionDraft>,
     pub receipt: Option<Submission>,
     upload: Option<PendingUpload>,
     upload_attempt: u64,
@@ -236,6 +237,25 @@ pub(crate) struct DecisionDraft {
     pub scroll: crate::review_dialog::Scroll,
     pub structured: Option<decision::Structured>,
     feedback: Option<(String, bool)>,
+}
+
+impl DecisionDraft {
+    fn new(request: decision::Pending) -> Self {
+        Self {
+            structured: request.structured(),
+            feedback: None,
+            request,
+            answer: Editor::default(),
+            selected: None,
+            scroll: crate::review_dialog::Scroll::Row(0),
+        }
+    }
+
+    fn matches(&self, pending: &decision::Pending) -> bool {
+        self.request.identity == pending.identity
+            && self.request.location == pending.location
+            && self.request.same_content(pending)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1678,6 +1698,7 @@ impl App {
             decisions: Vec::new(),
             forms_fresh: false,
             decision_draft: None,
+            review_drafts: BTreeMap::new(),
             receipt: None,
             upload: None,
             upload_attempt: 0,
@@ -2114,26 +2135,30 @@ impl App {
             self.draft = draft;
         }
         self.reset();
-        if self
-            .parked_uploads
-            .get(&id)
-            .is_some_and(|(upload, _, _)| upload.location == self.location)
-            && let Some((upload, receipt, error)) = self.parked_uploads.remove(&id)
-        {
-            self.upload = Some(upload);
-            self.receipt = Some(receipt);
-            self.send_error = Some(error);
-        }
         self.selection = Selection::Exact(id);
     }
 
-    fn home(&mut self, directory: String) {
+    fn bind_location(&mut self, location: Location) {
+        if self.location == location {
+            return;
+        }
+        self.location = location;
+        self.branch = None;
+        self.list.clear();
+        self.catalog = crate::target::Catalog::default();
+        self.agents.clear();
+        self.models.clear();
+        self.providers.clear();
         self.commands.clear();
         self.skill_catalog.clear();
-        self.location = Location {
+        self.mcp.clear();
+    }
+
+    fn home(&mut self, directory: String) {
+        self.bind_location(Location {
             directory,
             workspace_id: None,
-        };
+        });
         self.landing();
     }
 
@@ -2331,6 +2356,7 @@ impl App {
         self.modal = Modal::None;
         self.decisions.clear();
         self.decision_draft = None;
+        self.review_drafts.clear();
         self.receipt = None;
         self.send_error = None;
         self.clipboard_pending = false;
@@ -2361,6 +2387,7 @@ impl App {
 
     fn disconnected(&mut self, reason: &str) {
         self.services.clear_browser_start_cancel();
+        crate::services::dots_disconnected(self);
         self.frontend_manifests.clear();
         self.frontend_route = None;
         self.home_copy_prompt = None;
@@ -2378,6 +2405,7 @@ impl App {
         self.fresh = false;
         self.receipt_refreshed = false;
         self.forms_fresh = false;
+        self.transcript.reset_execution_observation();
         self.paging = false;
         self.interrupt = None;
         self.clipboard_pending = false;
@@ -2985,6 +3013,31 @@ impl App {
                     }
                     let frame = view::frame(self, dimensions);
                     self.activity_focus = None;
+                    match view::session_cue_at(self, &frame, dimensions, row, col) {
+                        Some(view::SessionCue::LiveInput) => {
+                            let request = {
+                                let mut live = self.live_decisions();
+                                live.next()
+                                    .filter(|request| {
+                                        self.fresh
+                                            && (request.location.is_none() || self.forms_fresh)
+                                    })
+                                    .filter(|_| live.next().is_none())
+                                    .cloned()
+                            };
+                            if let Some(request) = request {
+                                self.open_decision(request);
+                            } else {
+                                self.modal = Modal::Decisions(0);
+                            }
+                            return Action::None;
+                        }
+                        Some(view::SessionCue::Review) => {
+                            let next = crate::composer::open_reviews(self);
+                            return self.compose(next);
+                        }
+                        None => {}
+                    }
                     if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
                         match hit {
                             Hit::Toggle { target, .. } if target == "project-member-actions" => {
@@ -3013,6 +3066,14 @@ impl App {
                                 if let Some(next) = crate::composer::picker_task(self, &message) {
                                     return self.compose(next);
                                 }
+                            }
+                            Hit::Toggle {
+                                message,
+                                part,
+                                target,
+                            } if target == "review-item" => {
+                                let next = crate::composer::review_click(self, &message, &part);
+                                return self.compose(next);
                             }
                             Hit::Toggle {
                                 message,
@@ -3084,6 +3145,7 @@ impl App {
                     return self.edit(Key::Enter, dimensions);
                 }
                 let body = dimensions.1.saturating_sub(3);
+                let live_decisions = self.live_decisions().count();
                 let (selected, count) = match &mut self.modal {
                     Modal::Terminals(selected) => (selected, self.terminals.len()),
                     Modal::Attachments(selected) => (
@@ -3091,7 +3153,7 @@ impl App {
                         crate::attachment::list(&self.transcript.messages).len(),
                     ),
                     Modal::Shells(selected) => (selected, self.shells.len()),
-                    Modal::Decisions(selected) => (selected, self.decisions.len()),
+                    Modal::Decisions(selected) => (selected, live_decisions),
                     Modal::Changes {
                         selected,
                         detail: None,
@@ -3409,6 +3471,11 @@ impl App {
         if let Some(action) = self.route(&key, dimensions.0) {
             return action;
         }
+        let live_decisions = if matches!(self.modal, Modal::Decisions(_)) {
+            self.live_decisions().count()
+        } else {
+            0
+        };
         match &mut self.modal {
             Modal::Commands(_)
             | Modal::Agents(_)
@@ -3902,26 +3969,12 @@ impl App {
                 match key {
                     Key::Escape => self.modal = Modal::None,
                     Key::Up => *selected = selected.saturating_sub(1),
-                    Key::Down => {
-                        *selected = (*selected + 1).min(self.decisions.len().saturating_sub(1))
-                    }
+                    Key::Down => *selected = (*selected + 1).min(live_decisions.saturating_sub(1)),
                     Key::Enter => {
-                        if let Some(request) = self.decisions.get(*selected).cloned() {
-                            if !self.decision_draft.as_ref().is_some_and(|draft| {
-                                draft.request.identity == request.identity
-                                    && draft.request.location == request.location
-                                    && draft.request.same_content(&request)
-                            }) {
-                                self.decision_draft = Some(DecisionDraft {
-                                    structured: request.structured(),
-                                    feedback: None,
-                                    request,
-                                    answer: Editor::default(),
-                                    selected: None,
-                                    scroll: crate::review_dialog::Scroll::Row(0),
-                                });
-                            }
-                            self.modal = Modal::Decision;
+                        let index = *selected;
+                        let request = self.live_decisions().nth(index).cloned();
+                        if let Some(request) = request {
+                            self.open_decision(request);
                         }
                     }
                     Key::Ctrl('r') => return Action::Refresh,
@@ -4210,6 +4263,21 @@ impl App {
                 let next = crate::browse::run(self, Command::ProjectSettings);
                 self.browsed(next)
             }
+            Next::Review(identity) => {
+                if self.online
+                    && self.fresh
+                    && crate::composer::visible(self) == Some(crate::composer::Tab::Review)
+                    && let Some(request) = self
+                        .decisions
+                        .iter()
+                        .find(|request| request.is_review() && request.identity == identity)
+                        .cloned()
+                {
+                    self.open_decision(request);
+                }
+                Action::None
+            }
+            Next::RefreshReviews => Action::Refresh,
             Next::Shells => Action::Shells,
             Next::Output(id) => {
                 let Some(shell) = crate::composer::output(self, &id) else {
@@ -4434,6 +4502,10 @@ impl App {
                 }
                 "/review" => {
                     self.draft.clear();
+                    if self.id.is_some() && !crate::composer::blocked(self) {
+                        let next = crate::composer::open_reviews(self);
+                        return self.compose(next);
+                    }
                     self.modal = Modal::Decisions(0);
                     return Action::None;
                 }
@@ -5080,12 +5152,63 @@ impl App {
         if !self.online || !self.fresh || (draft.request.location.is_some() && !self.forms_fresh) {
             return Some(("Waiting for current request state", false));
         }
-        if !self.decisions.iter().any(|item| {
-            item.identity == draft.request.identity && item.same_content(&draft.request)
-        }) {
+        if !self.decisions.iter().any(|item| draft.matches(item)) {
             return Some(("Request is no longer current", true));
         }
         None
+    }
+
+    pub(crate) fn live_decisions(&self) -> impl Iterator<Item = &decision::Pending> {
+        self.decisions.iter().filter(|request| !request.is_review())
+    }
+
+    fn open_decision(&mut self, request: decision::Pending) {
+        if !self
+            .decision_draft
+            .as_ref()
+            .is_some_and(|draft| draft.matches(&request))
+        {
+            self.park_review_draft();
+            self.decision_draft = Some(
+                self.review_drafts
+                    .remove(&request.identity)
+                    .filter(|draft| draft.matches(&request))
+                    .unwrap_or_else(|| DecisionDraft::new(request)),
+            );
+        }
+        self.modal = Modal::Decision;
+    }
+
+    fn park_review_draft(&mut self) {
+        if self
+            .decision_draft
+            .as_ref()
+            .is_some_and(|draft| draft.request.is_review())
+            && let Some(draft) = self.decision_draft.take()
+            && self.decisions.iter().any(|request| draft.matches(request))
+        {
+            self.review_drafts
+                .insert(draft.request.identity.clone(), draft);
+        }
+    }
+
+    fn decision_settled(&mut self, identity: &decision::Identity) {
+        self.review_drafts.remove(identity);
+        let Some(draft) = self
+            .decision_draft
+            .as_ref()
+            .filter(|draft| &draft.request.identity == identity)
+        else {
+            return;
+        };
+        if matches!(self.modal, Modal::Decision) {
+            self.modal = if draft.request.is_review() {
+                Modal::None
+            } else {
+                Modal::Decisions(0)
+            };
+        }
+        self.decision_draft = None;
     }
 
     fn decision_notice(&mut self, text: impl Into<String>, danger: bool) {
@@ -5110,18 +5233,20 @@ impl App {
         };
         match key {
             Key::Escape => {
-                let index = self
-                    .decisions
-                    .iter()
-                    .position(|item| item.identity == draft.request.identity)
-                    .unwrap_or(0);
-                self.modal = Modal::Decisions(index);
+                let identity = draft.request.identity.clone();
+                self.modal = if draft.request.is_review() {
+                    self.park_review_draft();
+                    Modal::None
+                } else {
+                    let index = self
+                        .live_decisions()
+                        .position(|item| item.identity == identity)
+                        .unwrap_or(0);
+                    Modal::Decisions(index)
+                };
             }
             Key::Ctrl('o') => {
-                let current = self.decisions.iter().any(|current| {
-                    current.identity == draft.request.identity
-                        && current.same_content(&draft.request)
-                });
+                let current = self.decisions.iter().any(|current| draft.matches(current));
                 if current
                     && (draft.request.location.is_none() || self.forms_fresh)
                     && let Some(url) = draft
@@ -5165,7 +5290,7 @@ impl App {
                     );
                     return Action::None;
                 }
-                if !current.same_content(&draft.request) {
+                if !draft.matches(current) {
                     self.decision_notice("The request changed; reopen it before answering", true);
                     return Action::None;
                 }
@@ -5278,10 +5403,15 @@ impl App {
             self.status("Waiting for current Session state; draft retained", false);
             return Action::None;
         }
-        if !self.decisions.is_empty() {
+        if self.live_decisions().next().is_some() {
             self.modal = Modal::Decisions(0);
             self.status("Review the pending request before sending a prompt", false);
             return Action::None;
+        }
+        if crate::composer::review_count(self) > 0 {
+            let next = crate::composer::open_reviews(self);
+            self.status("Review the pending request before sending a prompt", false);
+            return self.compose(next);
         }
         if self
             .receipt
@@ -5353,6 +5483,17 @@ impl App {
             ));
         }
         self.transcript.latest(id, epoch, snapshot)?;
+        if self.receipt.is_none()
+            && self
+                .parked_uploads
+                .get(id)
+                .is_some_and(|(upload, _, _)| upload.location == self.location)
+            && let Some((upload, receipt, error)) = self.parked_uploads.remove(id)
+        {
+            self.upload = Some(upload);
+            self.receipt = Some(receipt);
+            self.send_error = Some(error);
+        }
         self.session_sync_error = None;
         Ok(())
     }
@@ -5364,21 +5505,31 @@ impl App {
 
     fn establish_controls(&mut self, controls: SessionControls) {
         self.transcript.pending = controls.pending;
-        self.transcript.running = controls.running;
+        self.transcript.sample_execution(controls.running);
         self.decisions.retain(|request| request.location.is_some());
         self.decisions.extend(controls.decisions);
+        self.review_drafts
+            .retain(|_, draft| self.decisions.iter().any(|request| draft.matches(request)));
+        if let Some(draft) = self
+            .decision_draft
+            .as_ref()
+            .filter(|draft| draft.request.is_review())
+            && !self
+                .decisions
+                .iter()
+                .any(|request| request.identity == draft.request.identity)
+        {
+            let identity = draft.request.identity.clone();
+            self.decision_settled(&identity);
+        }
         if let Some(draft) = &mut self.decision_draft
             && let Some(current) = self
                 .decisions
                 .iter()
                 .find(|p| p.identity == draft.request.identity)
         {
-            if !draft.request.same_content(current) {
-                draft.structured = current.structured();
-                draft.scroll = crate::review_dialog::Scroll::Row(0);
-                draft.feedback = None;
-                draft.answer.clear();
-                draft.selected = None;
+            if !draft.matches(current) {
+                *draft = DecisionDraft::new(current.clone());
             }
             let action = draft
                 .selected
@@ -5392,6 +5543,22 @@ impl App {
         self.reconcile_receipt(true);
         self.fresh = true;
         crate::composer::invalidate(self);
+    }
+
+    fn bind_connection(&mut self, location: Location, epoch: &str) {
+        if self.location != location || self.epoch != epoch {
+            self.review_drafts.clear();
+            if let Some(draft) = self
+                .decision_draft
+                .as_ref()
+                .filter(|draft| draft.request.is_review())
+            {
+                let identity = draft.request.identity.clone();
+                self.decision_settled(&identity);
+            }
+        }
+        self.bind_location(location);
+        self.epoch = epoch.to_owned();
     }
 
     fn reconcile_receipt(&mut self, authoritative: bool) {
@@ -5635,7 +5802,7 @@ pub(crate) async fn run(
                 return Err(error);
             }
         };
-        app.location = location;
+        app.bind_connection(location, client.source_epoch());
         if app.selection == Selection::Latest {
             if let Some(id) = id {
                 app.switch(id)
@@ -5652,7 +5819,7 @@ pub(crate) async fn run(
         }
         app.model_dialog_source = None;
         app.model_dialog_return = None;
-        app.epoch = client.source_epoch().to_owned();
+        crate::services::dots_disconnected(&mut app);
         app.online = true;
         app.reconnect_overlay_at = None;
         app.fresh = app.id.is_none();
@@ -5767,6 +5934,28 @@ async fn open(
     mut id: Option<String>,
     latest: bool,
 ) -> io::Result<(Location, Option<String>, Subscription)> {
+    let location = if let Some(id) = id.as_deref() {
+        let result = wire::read(
+            client,
+            "session.get",
+            Scope::Session(id.into()),
+            json!({"params":{"sessionID":id}}),
+        )
+        .await?;
+        let session = &result["data"];
+        if wire::field(session, "id") != Some(id) {
+            return Err(io::Error::other("the backend returned a different Session"));
+        }
+        let saved = &session["location"];
+        Location {
+            directory: wire::field(saved, "directory")
+                .ok_or_else(|| io::Error::other("Session Location did not resolve"))?
+                .to_owned(),
+            workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
+        }
+    } else {
+        location
+    };
     let mut location_query = json!({"directory":location.directory});
     if let Some(workspace) = &location.workspace_id {
         location_query["workspace"] = json!(workspace);
@@ -5900,22 +6089,16 @@ async fn session_controls(client: &Client, id: &str) -> io::Result<SessionContro
             json!({"params":{"sessionID":id}})
         ),
         decision::read(client, id),
-        wire::read(
-            client,
-            "session.outstanding",
-            Scope::Machine,
-            json!({"query":{}})
-        ),
+        wire::read(client, "session.active", Scope::Machine, json!({})),
     )?;
     let pending = pending["data"]
         .as_array_mut()
         .map(std::mem::take)
         .ok_or_else(|| io::Error::other("invalid pending input list"))?;
-    let running = running["running"]
-        .as_array()
+    let running = running["data"]
+        .as_object()
         .ok_or_else(|| io::Error::other("invalid Session activity list"))?
-        .iter()
-        .any(|value| value.as_str() == Some(id));
+        .contains_key(id);
     Ok(SessionControls {
         pending,
         decisions,
@@ -6673,6 +6856,9 @@ async fn connected(
             changes_dirty = false;
             reading_changes = true;
         }
+        if let Some(request) = crate::services::dots_due(app) {
+            service_jobs(&mut jobs, client, &app.location, vec![request]);
+        }
         if let Some(request) = crate::connect::due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
         }
@@ -6822,9 +7008,7 @@ async fn connected(
                     app.composer.dirty = true;
                 }
                 if sync.is_some() {
-                    let owner=app.id.as_deref();
-                    let relevant=if event.get("durable").is_some() {wire::field(&event["durable"],"aggregateID")==owner} else {wire::field(&event["data"],"sessionID")==owner || wire::field(&event["data"],"rootSessionID")==owner};
-                    if relevant {
+                    if app.id.as_deref().is_some_and(|owner|crate::transcript::belongs_to(owner,&event)) {
                         if buffered.len()>=EVENT_LIMIT {return Ok(Flow::Lost);}
                         buffered.push(event);
                     }
@@ -7263,7 +7447,7 @@ async fn connected(
                                     app.autonomy_defaults_revision=app.autonomy_defaults_revision.wrapping_add(1);
                                     app.autonomy_defaults=result["data"].clone();
                                 }
-                                if matches!(identity,Identity::Decision(_)) {app.modal=Modal::Decisions(0);app.decision_draft=None;}
+                                if let Identity::Decision(id)=&identity {app.decision_settled(id);}
                                 if let Identity::Model(session,model)=&identity {settled_model(app,session,model);}
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
                                 app.status(format!("{label} accepted"),false);
@@ -7271,8 +7455,9 @@ async fn connected(
                             (Mutation::Control(identity,label),Err(error))=>{
                                 if matches!(&identity,Identity::Model(..)|Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
                                 if let Identity::Decision(id) = &identity
-                                    && let Some(draft) = &mut app.decision_draft
-                                    && &draft.request.identity == id
+                                    && let Some(draft) = app.decision_draft.as_mut()
+                                        .filter(|draft| &draft.request.identity == id)
+                                        .or_else(|| app.review_drafts.get_mut(id))
                                 {
                                     draft.feedback = Some((format!("{label} {}", error.description()), true));
                                 }
@@ -7598,6 +7783,7 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
         return true;
     };
     let kind = wire::field(event, "type").unwrap_or_default();
+    let was_running = app.transcript.running;
     let result = app.transcript.event(id, &app.epoch, event);
     match result {
         Event::WrongEpoch => return false,
@@ -7625,10 +7811,11 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
                 crate::actions::apply_autonomy(&mut app.autonomy, state);
             }
         }
-        Event::Applied if kind.starts_with("session.execution.") => app.interrupt = None,
         _ => {}
     }
-    if result != Event::Ignored && kind.starts_with("session.execution.") {
+    if kind.starts_with("session.execution.")
+        && (result != Event::Ignored || was_running != app.transcript.running)
+    {
         app.interrupt = None;
         if kind == "session.execution.started" {
             app.uncertain.remove(&Identity::Interrupt(id.to_owned()));

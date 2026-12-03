@@ -288,15 +288,15 @@ async fn definition_input_bounds_and_registry_visibility() {
 
     for timeout in [600_001, 3_600_000] {
         let output = harness
-            .call(serde_json::json!({"command": "true", "timeout": timeout}))
+            .call(serde_json::json!({"background": false, "command": "true", "timeout": timeout}))
             .await
             .unwrap();
         assert_eq!(structured(&output)["exit"], 0);
     }
     for invalid in [
-        serde_json::json!({"command": "true", "timeout": 3_600_001}),
-        serde_json::json!({"command": "true", "timeout": -1}),
-        serde_json::json!({"command": "true", "timeout": 1.5}),
+        serde_json::json!({"background": false, "command": "true", "timeout": 3_600_001}),
+        serde_json::json!({"background": false, "command": "true", "timeout": -1}),
+        serde_json::json!({"background": false, "command": "true", "timeout": 1.5}),
     ] {
         assert_eq!(
             failure(harness.call(invalid).await),
@@ -306,7 +306,7 @@ async fn definition_input_bounds_and_registry_visibility() {
     assert_eq!(
         failure(
             harness
-                .call(serde_json::json!({"command": "true", "memory_limit_mb": 1_048_577}))
+                .call(serde_json::json!({"background": false, "command": "true", "memory_limit_mb": 1_048_577}))
                 .await
         ),
         "Invalid tool input: Invalid memory_limit_mb"
@@ -330,7 +330,7 @@ async fn definition_input_bounds_and_registry_visibility() {
 async fn returns_real_output_exit_and_model_text_from_the_active_location() {
     let harness = Harness::plain().await;
     let output = harness
-        .call(serde_json::json!({"command": "printf hello"}))
+        .call(serde_json::json!({"background": false, "command": "printf hello"}))
         .await
         .unwrap();
     assert_eq!(
@@ -339,7 +339,7 @@ async fn returns_real_output_exit_and_model_text_from_the_active_location() {
     );
     assert_eq!(texts(&output), ["hello", "Command exited with code 0."]);
     let nonzero = harness
-        .call(serde_json::json!({"command": "printf body && exit 7"}))
+        .call(serde_json::json!({"background": false, "command": "printf body && exit 7"}))
         .await
         .unwrap();
     assert_eq!(
@@ -348,17 +348,17 @@ async fn returns_real_output_exit_and_model_text_from_the_active_location() {
     );
     assert_eq!(texts(&nonzero), ["body", "Command exited with code 7."]);
     let silent = harness
-        .call(serde_json::json!({"command": "true"}))
+        .call(serde_json::json!({"background": false, "command": "true"}))
         .await
         .unwrap();
     assert_eq!(texts(&silent)[0], "(no output)");
     let stderr = harness
-        .call(serde_json::json!({"command": "printf 'stderr only' >&2"}))
+        .call(serde_json::json!({"background": false, "command": "printf 'stderr only' >&2"}))
         .await
         .unwrap();
     assert_eq!(texts(&stderr)[0], "stderr only");
     let mixed = harness
-        .call(serde_json::json!({"command": "printf stdout; sleep 0.05; printf stderr >&2"}))
+        .call(serde_json::json!({"background": false, "command": "printf stdout; sleep 0.05; printf stderr >&2"}))
         .await
         .unwrap();
     let mixed = texts(&mixed)[0].clone();
@@ -372,7 +372,7 @@ async fn resolves_relative_workdir_and_rejects_a_workdir_that_is_not_a_directory
     std::fs::create_dir(harness.fixture.root.join("src")).unwrap();
     std::fs::write(harness.fixture.root.join("plain.txt"), "file").unwrap();
     let output = harness
-        .call(serde_json::json!({"command": "pwd", "workdir": "src"}))
+        .call(serde_json::json!({"background": false, "command": "pwd", "workdir": "src"}))
         .await
         .unwrap();
     assert!(texts(&output)[0].contains(harness.fixture.root.join("src").to_str().unwrap()));
@@ -381,7 +381,7 @@ async fn resolves_relative_workdir_and_rejects_a_workdir_that_is_not_a_directory
     assert_eq!(
         failure(
             harness
-                .call(serde_json::json!({"command": command, "workdir": "plain.txt"}))
+                .call(serde_json::json!({"background": false, "command": command, "workdir": "plain.txt"}))
                 .await
         ),
         format!("Unable to execute command: {command}")
@@ -397,14 +397,18 @@ async fn permission_patterns_deny_and_approve_commands_without_executing_denied_
     rule(&harness.fixture, "shell", "touch *", "deny");
     let command = format!("touch '{}'", marker.display());
     assert_eq!(
-        failure(harness.call(serde_json::json!({"command": command})).await),
+        failure(
+            harness
+                .call(serde_json::json!({"background": false, "command": command}))
+                .await
+        ),
         format!("Unable to execute command: {command}")
     );
     assert!(!marker.exists() && harness.shell.list().is_empty());
     assert_eq!(
         texts(
             &harness
-                .call(serde_json::json!({"command": "printf ok"}))
+                .call(serde_json::json!({"background": false, "command": "printf ok"}))
                 .await
                 .unwrap()
         )[0],
@@ -422,7 +426,7 @@ async fn external_workdir_asks_external_directory_then_shell_and_denial_never_ex
     let tool = harness.tool.clone();
     let context = harness.fixture.context();
     let input = parse_json(
-        &serde_json::json!({"command": "pwd", "workdir": outside.root.to_str().unwrap()})
+        &serde_json::json!({"background": false, "command": "pwd", "workdir": outside.root.to_str().unwrap()})
             .to_string(),
     )
     .unwrap();
@@ -463,7 +467,7 @@ async fn external_workdir_asks_external_directory_then_shell_and_denial_never_ex
     assert_eq!(
         failure(
             harness
-                .call(serde_json::json!({"command": command, "workdir": outside.root.to_str().unwrap()}))
+                .call(serde_json::json!({"background": false, "command": command, "workdir": outside.root.to_str().unwrap()}))
                 .await
         ),
         format!("Unable to execute command: {command}")
@@ -491,7 +495,7 @@ async fn external_command_arguments_are_advisory_warnings_not_enforced_approval(
     let target = outside.root.join("secret.txt");
     std::fs::write(&target, "secret").unwrap();
     let output = harness
-        .call(serde_json::json!({"command": format!("cat {}", target.display())}))
+        .call(serde_json::json!({"background": false, "command": format!("cat {}", target.display())}))
         .await
         .unwrap();
     assert_eq!(
@@ -523,7 +527,7 @@ async fn required_sandbox_fails_closed_before_approval_or_spawn_and_optional_war
     assert_eq!(
         failure(
             harness
-                .call(serde_json::json!({"command": format!("touch '{}'", marker.display())}))
+                .call(serde_json::json!({"background": false, "command": format!("touch '{}'", marker.display())}))
                 .await
         ),
         "Shell sandboxing is required, but no enforceable backend is available."
@@ -538,7 +542,7 @@ async fn required_sandbox_fails_closed_before_approval_or_spawn_and_optional_war
     )
     .await;
     let output = harness
-        .call(serde_json::json!({"command": "printf hello"}))
+        .call(serde_json::json!({"background": false, "command": "printf hello"}))
         .await
         .unwrap();
     assert_eq!(
@@ -556,7 +560,7 @@ async fn required_sandbox_fails_closed_before_approval_or_spawn_and_optional_war
     )
     .await;
     let output = harness
-        .call(serde_json::json!({"command": "printf hello"}))
+        .call(serde_json::json!({"background": false, "command": "printf hello"}))
         .await
         .unwrap();
     assert_eq!(texts(&output), ["hello", "Command exited with code 0."]);
@@ -572,7 +576,11 @@ async fn guardrail_denies_catastrophic_commands_and_reviews_gate_execution() {
         marker.display()
     );
     assert_eq!(
-        failure(harness.call(serde_json::json!({"command": command})).await),
+        failure(
+            harness
+                .call(serde_json::json!({"background": false, "command": command}))
+                .await
+        ),
         format!("Session guardrail rejected shell command: {command}")
     );
     assert!(!marker.exists() && harness.shell.list().is_empty());
@@ -597,7 +605,10 @@ async fn guardrail_denies_catastrophic_commands_and_reviews_gate_execution() {
             let command = format!("touch '{}'; printf reviewed", marker.display());
             let tool = harness.tool.clone();
             let context = harness.fixture.context();
-            let input = parse_json(&serde_json::json!({"command": command}).to_string()).unwrap();
+            let input = parse_json(
+                &serde_json::json!({"background": false, "command": command}).to_string(),
+            )
+            .unwrap();
             let call = tokio::spawn(async move { tool.settle(input, context).await });
             let request = guardrail::Request::decode(
                 &asked(&harness.fixture, "guardrail.asked", index).await.data,
@@ -637,7 +648,7 @@ async fn memory_limit_hints_default_override_and_process_tree_termination() {
     .await;
     let hints = "printf '%s|%s' \"$GOMEMLIMIT\" \"$NODE_OPTIONS\"";
     let text = |memory: Option<u64>| {
-        let mut input = serde_json::json!({"command": hints});
+        let mut input = serde_json::json!({"background": false, "command": hints});
         if let Some(memory) = memory {
             input["memory_limit_mb"] = memory.into();
         }
@@ -653,6 +664,7 @@ async fn memory_limit_hints_default_override_and_process_tree_termination() {
 
     let output = harness
         .call(serde_json::json!({
+            "background": false,
             "command": "perl -e '$x = \"x\" x (200 * 1024 * 1024); sleep 20'",
             "memory_limit_mb": 64,
             "timeout": 20_000
@@ -677,7 +689,7 @@ async fn memory_limit_hints_default_override_and_process_tree_termination() {
 async fn timeout_settles_with_a_useful_message() {
     let harness = Harness::plain().await;
     let output = harness
-        .call(serde_json::json!({"command": "sleep 60", "timeout": 50}))
+        .call(serde_json::json!({"background": false, "command": "sleep 60", "timeout": 50}))
         .await
         .unwrap();
     assert_eq!(
@@ -700,7 +712,7 @@ async fn overflow_truncates_the_model_view_and_registry_spills_the_bounded_resul
     let bytes = MAX_CAPTURE_BYTES + 1024;
     let command = format!("head -c {bytes} /dev/zero | tr '\\0' 'x'");
     let output = harness
-        .call(serde_json::json!({"command": command}))
+        .call(serde_json::json!({"background": false, "command": command}))
         .await
         .unwrap();
     assert_eq!(
@@ -727,7 +739,8 @@ async fn overflow_truncates_the_model_view_and_registry_spills_the_bounded_resul
         .materialize(&[])
         .invoke(
             "shell",
-            parse_json(&serde_json::json!({"command": command}).to_string()).unwrap(),
+            parse_json(&serde_json::json!({"background": false, "command": command}).to_string())
+                .unwrap(),
             harness.fixture.context(),
         )
         .await
@@ -774,7 +787,8 @@ async fn reports_bounded_output_progress_while_a_command_runs() {
     let output = tokio::time::timeout(
         Duration::from_secs(30),
         harness.tool.settle(
-            parse_json(&serde_json::json!({"command": command}).to_string()).unwrap(),
+            parse_json(&serde_json::json!({"background": false, "command": command}).to_string())
+                .unwrap(),
             context,
         ),
     )
@@ -881,8 +895,10 @@ async fn a_session_signal_moves_a_foreground_command_to_the_background() {
     let harness = Harness::plain().await;
     let tool = harness.tool.clone();
     let context = harness.fixture.context();
-    let input =
-        parse_json(&serde_json::json!({"command": "sleep 60", "timeout": 0}).to_string()).unwrap();
+    let input = parse_json(
+        &serde_json::json!({"background": false, "command": "sleep 60", "timeout": 0}).to_string(),
+    )
+    .unwrap();
     let call = tokio::spawn(async move { tool.settle(input, context).await });
     let (job, signal) = until(|| harness.jobs.foreground.lock().unwrap().first().cloned()).await;
     assert_eq!(
@@ -927,7 +943,7 @@ async fn foreground_commands_past_the_deadline_background_once_with_a_steer() {
         let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_millis(300)).await;
         let release = harness.fixture.root.join("release");
         let command = release_loop(&release, "printf done");
-        let mut input = serde_json::json!({"command": command});
+        let mut input = serde_json::json!({"background": false, "command": command});
         if let Some(timeout) = timeout {
             input["timeout"] = timeout.into();
         }
@@ -987,7 +1003,7 @@ async fn explicit_background_has_no_steer_and_a_short_timeout_wins_without_detac
 
     let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_secs(3)).await;
     let output = harness
-        .call(serde_json::json!({"command": "sleep 60", "timeout": 300}))
+        .call(serde_json::json!({"background": false, "command": "sleep 60", "timeout": 300}))
         .await
         .unwrap();
     assert_eq!(structured(&output)["timeout"], true);
@@ -1000,7 +1016,7 @@ async fn explicit_background_has_no_steer_and_a_short_timeout_wins_without_detac
 async fn a_long_explicit_timeout_survives_automatic_backgrounding() {
     let harness = Harness::new("{\"shell\":\"/bin/sh\"}", Duration::from_millis(300)).await;
     let output = harness
-        .call(serde_json::json!({"command": "sleep 60", "timeout": 2500}))
+        .call(serde_json::json!({"background": false, "command": "sleep 60", "timeout": 2500}))
         .await
         .unwrap();
     let id = shell_id(&output);
@@ -1025,14 +1041,18 @@ async fn a_shell_over_the_family_limit_waits_then_reports_the_shell_limit_instea
     let tool = harness.tool.clone();
     let context = harness.fixture.context();
     let input = parse_json(
-        &serde_json::json!({"command": release_loop(&release, "echo released"), "timeout": 0})
+        &serde_json::json!({"background": false, "command": release_loop(&release, "echo released"), "timeout": 0})
             .to_string(),
     )
     .unwrap();
     let running = tokio::spawn(async move { tool.settle(input, context).await });
     until(|| harness.jobs.foreground.lock().unwrap().first().cloned()).await;
     assert_eq!(
-        failure(harness.call(serde_json::json!({"command": "pwd"})).await),
+        failure(
+            harness
+                .call(serde_json::json!({"background": false, "command": "pwd"}))
+                .await
+        ),
         "Shell limit reached: 1/1 shells running in this session family (call_tool); waited 1s. Wait for or stop a running shell, or raise guardrails.max_concurrent_shells."
     );
     assert_eq!(harness.shell.list().len(), 1);
@@ -1046,7 +1066,7 @@ async fn a_shell_over_the_family_limit_waits_then_reports_the_shell_limit_instea
     assert!(
         texts(
             &harness
-                .call(serde_json::json!({"command": "echo after"}))
+                .call(serde_json::json!({"background": false, "command": "echo after"}))
                 .await
                 .unwrap()
         )
@@ -1062,8 +1082,10 @@ async fn interrupting_a_foreground_command_removes_it_once_and_cancels_the_deadl
     let tool = harness.tool.clone();
     let context = harness.fixture.context();
     let cancellation = context.cancellation.clone();
-    let input =
-        parse_json(&serde_json::json!({"command": "sleep 60", "timeout": 0}).to_string()).unwrap();
+    let input = parse_json(
+        &serde_json::json!({"background": false, "command": "sleep 60", "timeout": 0}).to_string(),
+    )
+    .unwrap();
     let call = tokio::spawn(async move { tool.settle(input, context).await });
     until(|| harness.jobs.foreground.lock().unwrap().first().cloned()).await;
     let file = harness.shell.list()[0].file.to_utf8().unwrap();
@@ -1131,7 +1153,7 @@ async fn a_linked_managed_worktree_needs_no_external_directory_approval() {
     let tool = harness.tool.clone();
     let context = harness.fixture.context();
     let input = parse_json(
-        &serde_json::json!({"command": "pwd", "workdir": linked.to_str().unwrap()}).to_string(),
+        &serde_json::json!({"background": false, "command": "pwd", "workdir": linked.to_str().unwrap()}).to_string(),
     )
     .unwrap();
     let call = tokio::spawn(async move { tool.settle(input, context).await });
@@ -1260,7 +1282,8 @@ async fn failed_cleanup_retains_family_slot(background: bool) {
     let command = format!("printf admitted > '{}'", marker.display());
     let mut second = tokio::spawn(async move {
         tool.settle(
-            parse_json(&serde_json::json!({"command": command}).to_string()).unwrap(),
+            parse_json(&serde_json::json!({"background": false, "command": command}).to_string())
+                .unwrap(),
             context,
         )
         .await
@@ -1370,7 +1393,7 @@ async fn coordinator_denials_reach_the_shell_caller_as_feedback_without_running_
     let guardrails = harness.fixture.policy.guardrails.clone();
     let marker = harness.fixture.root.join("coordinator");
     let command = format!("touch '{}'", marker.display());
-    let call = harness.call(serde_json::json!({"command": command}));
+    let call = harness.call(serde_json::json!({"background": false, "command": command}));
     let (result, ()) = tokio::join!(call, coordinator_declines(&guardrails, &session));
     let message = failure(result);
     assert_ne!(

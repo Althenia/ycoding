@@ -51,10 +51,10 @@ fn next_ok(calls: Arc<AtomicUsize>) -> Prepare {
 
 #[test]
 fn embedded_skill_matches_the_pinned_digest() {
-    assert_eq!(SKILL.len(), 29_937);
+    assert_eq!(SKILL.len(), 30_023);
     assert_eq!(
         sha256(SKILL),
-        "594b7e86dc02c51b4ae4f3577693e2f496928c2da56fad713023022750bb83b8"
+        "3581dc079aa2243ceceb32c41828e850c6fc69916bd98d27bc1ce0e73ed37a2b"
     );
     assert!(SKILL.ends_with('\n'));
 }

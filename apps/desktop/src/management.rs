@@ -1,6 +1,6 @@
 use crate::ui::{
-    DisplayRow, DisplayValue, Intent, IsolatedBrowserControl, ModelSource, Service, ServiceAttempt,
-    ServiceChange, SystemChange, SystemView,
+    DisplayRow, DisplayValue, DotsAccess, Intent, IsolatedBrowserControl, ModelSource, Service,
+    ServiceAttempt, ServiceChange, SystemChange, SystemView,
 };
 
 pub const TITLE: &str = "System and Session tools";
@@ -338,41 +338,27 @@ fn controls(
             }
             controls
         }
-        Tab::Dots => {
-            let mut controls = Vec::new();
-            if let Some(change) = dots_change(view) {
-                let label = match change {
-                    SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access",
-                    _ => "Disable Dots access",
-                };
-                controls.push(control(label, change, !busy));
-            }
-            if let Some(receipt) = &view.dots_attachment {
-                controls.push(control(
+        Tab::Dots => dots_access_actions(view)
+            .into_iter()
+            .map(|access| {
+                control(
+                    dots_access_label(&access),
+                    SystemChange::DotsAccess(access),
+                    !busy,
+                )
+            })
+            .chain(view.dots_attachment.as_ref().map(|receipt| {
+                control(
                     if receipt.attached {
                         "Detach this computer"
                     } else {
-                        "Attach this computer"
+                        "Attach and replace other computers"
                     },
-                    SystemChange::DotsComputer {
-                        receipt: receipt.clone(),
-                        replace_others: false,
-                    },
+                    SystemChange::DotsComputer(receipt.clone()),
                     !busy,
-                ));
-                if !receipt.attached {
-                    controls.push(control(
-                        "Attach and replace other computers",
-                        SystemChange::DotsComputer {
-                            receipt: receipt.clone(),
-                            replace_others: true,
-                        },
-                        !busy,
-                    ));
-                }
-            }
-            controls
-        }
+                )
+            }))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -465,6 +451,8 @@ pub fn dots_status_rows(view: &SystemView) -> Vec<(&'static str, String)> {
         ),
     ];
     for (label, item, key) in [
+        ("ChatGPT profile", config, "profile"),
+        ("Configuration detail", config, "message"),
         ("Connection detail", connection, "message"),
         ("Computer", computer, "name"),
         ("Attachment detail", computer, "message"),
@@ -485,33 +473,62 @@ pub fn dots_status_rows(view: &SystemView) -> Vec<(&'static str, String)> {
 }
 
 pub(crate) fn dots_computer_allows(view: &SystemView, change: &SystemChange) -> bool {
-    matches!(change, SystemChange::DotsComputer { receipt, replace_others }
-        if view.dots_attachment.as_ref() == Some(receipt) && (!receipt.attached || !replace_others))
+    matches!(change, SystemChange::DotsComputer(receipt) if view.dots_attachment.as_ref() == Some(receipt))
 }
 
-pub fn dots_change(view: &SystemView) -> Option<SystemChange> {
-    let status = view.sections.get("Dots")?;
-    let access = property(status, "access")?;
+pub(crate) fn dots_access_label(access: &DotsAccess) -> &'static str {
+    match access {
+        DotsAccess::Allow {
+            already_enabled: false,
+            ..
+        } => "Allow access",
+        DotsAccess::Allow {
+            already_enabled: true,
+            ..
+        } => "Finish access",
+        DotsAccess::Revoke { .. } => "Revoke access",
+    }
+}
+
+pub(crate) fn dots_access_actions(view: &SystemView) -> Vec<DotsAccess> {
+    let Some(status) = view.sections.get("Dots") else {
+        return Vec::new();
+    };
+    let Some(access) = property(status, "access") else {
+        return Vec::new();
+    };
     let (Some(DisplayValue::Flag(enabled)), Some(DisplayValue::Number(revision))) =
         (property(access, "enabled"), property(access, "revision"))
     else {
-        return None;
+        return Vec::new();
     };
     if !(0.0..=9_007_199_254_740_991.0).contains(revision) || revision.fract() != 0.0 {
-        return None;
+        return Vec::new();
     }
-    if !enabled
-        && matches!(
-            property(status, "configuration").and_then(|value| property(value, "ready")),
-            Some(DisplayValue::Flag(false))
-        )
+    let expected_revision = *revision as u64;
+    let attached = view
+        .sections
+        .get(DOTS_COMPUTER_ATTACHMENT)
+        .and_then(|computer| text(computer, "state"))
+        == Some("attached");
+    let mut actions = Vec::new();
+    if (!*enabled || !attached)
+        && let Some(config) = property(status, "configuration")
+        && property(config, "ready") == Some(&DisplayValue::Flag(true))
+        && let Some(profile) = text(config, "profile").filter(|profile| !profile.trim().is_empty())
+        && let Some(binding) = &view.dots_consent_binding
     {
-        return None;
+        actions.push(DotsAccess::Allow {
+            already_enabled: *enabled,
+            expected_revision,
+            expected_profile: profile.to_owned(),
+            expected_binding: binding.clone(),
+        });
     }
-    Some(SystemChange::DotsSet {
-        enabled: !enabled,
-        expected_revision: *revision as u64,
-    })
+    if *enabled {
+        actions.push(DotsAccess::Revoke { expected_revision });
+    }
+    actions
 }
 
 pub fn remote_change(view: &SystemView) -> Option<SystemChange> {
@@ -738,15 +755,18 @@ pub fn prompt(change: &SystemChange) -> String {
         SystemChange::RemoteSet(true) => {
             "Enable remote access? Connecting grants the machine owner access to every existing and future Session on this backend.".into()
         }
-        SystemChange::DotsSet { enabled: true, .. } => "Enable Dots access for this backend?".into(),
-        SystemChange::DotsSet { enabled: false, .. } => "Disable Dots access for this backend?".into(),
-        SystemChange::DotsComputer { receipt, replace_others } => {
+        SystemChange::DotsAccess(DotsAccess::Allow { expected_profile, .. }) => format!(
+            "Let Dots use this computer with ChatGPT profile {}? Tasks can access local files and run commands within their YCoding permissions. This grant covers existing and future eligible Sessions on this backend. Other computers stay connected.",
+            crate::view::safe_text(expected_profile),
+        ),
+        SystemChange::DotsAccess(DotsAccess::Revoke { .. }) => {
+            "Revoking this grant stops new Dots access on this backend. Work already admitted can continue.".into()
+        }
+        SystemChange::DotsComputer(receipt) => {
             if receipt.attached {
                 "Detach this computer from Dots?".into()
-            } else if *replace_others {
-                "Attach this computer to Dots and replace other computer attachments?".into()
             } else {
-                "Attach this computer to Dots?".into()
+                "Attach this computer to Dots and replace other computer attachments?".into()
             }
         }
         SystemChange::RemoteSet(false) => "Disable remote access?".into(),
@@ -788,6 +808,7 @@ mod tests {
             notices: vec!["Skills".into(), "Dots".into(), "Server URLs".into()],
             pairing: None,
             dots_attachment: None,
+            dots_consent_binding: None,
         }
     }
 
@@ -1193,34 +1214,166 @@ mod tests {
     }
 
     #[test]
-    fn dots_access_offer_pins_the_exact_reported_revision() {
+    fn dots_on_offers_scoped_finish_only_when_attachment_is_unconfirmed() {
         let mut snapshot = view();
+        snapshot.dots_consent_binding =
+            Some(crate::ui::DotsConsentBinding("fixture-binding".into()));
         snapshot.sections.insert(
             "Dots".into(),
-            DisplayValue::Fields(BTreeMap::from([(
-                "access".into(),
-                DisplayValue::Fields(BTreeMap::from([
-                    ("enabled".into(), DisplayValue::Flag(false)),
-                    ("revision".into(), DisplayValue::Number(17.0)),
-                ])),
-            )])),
+            crate::pending::display(serde_json::json!({
+                "access":{"enabled":true,"revision":18},
+                "configuration":{"ready":true,"profile":"fixture-profile"},
+                "connection":{"state":"error"}
+            })),
         );
-        let expected = SystemChange::DotsSet {
-            enabled: true,
-            expected_revision: 17,
+        let labels = |snapshot: &SystemView| {
+            body(snapshot, Tab::Dots, None, false)
+                .controls
+                .into_iter()
+                .map(|control| control.label)
+                .collect::<Vec<_>>()
         };
-        assert_eq!(dots_change(&snapshot), Some(expected.clone()));
-        let visible = body(&snapshot, Tab::Dots, None, false);
-        assert_eq!(
-            (
-                visible.controls[0].change.clone(),
-                visible.controls[0].enabled
-            ),
-            (expected, true)
+        assert_eq!(labels(&snapshot), ["Finish access", "Revoke access"]);
+        snapshot.sections.insert(
+            DOTS_COMPUTER_ATTACHMENT.into(),
+            crate::pending::display(serde_json::json!({"state":"detached","usableForTasks":false})),
         );
+        snapshot.dots_attachment = Some(crate::ui::DotsAttachment {
+            attached: false,
+            access_revision: 18,
+            target: None,
+        });
+        assert_eq!(
+            labels(&snapshot),
+            [
+                "Finish access",
+                "Revoke access",
+                "Attach and replace other computers"
+            ]
+        );
+        let consent = prompt(&body(&snapshot, Tab::Dots, None, false).controls[0].change);
+        assert!(consent.contains("fixture-profile"));
+        assert!(consent.contains("Other computers stay connected"));
+        snapshot.sections.insert(
+            DOTS_COMPUTER_ATTACHMENT.into(),
+            crate::pending::display(serde_json::json!({"state":"attached"})),
+        );
+        snapshot.dots_attachment.as_mut().unwrap().attached = true;
+        assert_eq!(labels(&snapshot), ["Revoke access", "Detach this computer"]);
+    }
+
+    #[test]
+    fn dots_access_without_consent_binding_disables_allow_but_keeps_revocation() {
+        let mut snapshot = view();
+        for enabled in [false, true] {
+            snapshot.sections.insert(
+                "Dots".into(),
+                crate::pending::display(serde_json::json!({
+                    "access":{"enabled":enabled,"revision":17},
+                    "configuration":{"ready":true,"profile":"fixture-profile"},
+                    "connection":{"state":"off"}
+                })),
+            );
+            let controls = body(&snapshot, Tab::Dots, None, false).controls;
+            assert_eq!(
+                controls
+                    .into_iter()
+                    .map(|control| control.label)
+                    .collect::<Vec<_>>(),
+                if enabled {
+                    vec!["Revoke access"]
+                } else {
+                    Vec::new()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn dots_consent_view_requires_a_ready_profile_and_distinguishes_access_from_attachment() {
+        let mut snapshot = view();
+        snapshot.dots_consent_binding = Some(crate::ui::DotsConsentBinding(
+            "synthetic-consent-binding".into(),
+        ));
+        let status = |enabled, ready, profile: Option<&str>| {
+            crate::pending::display(serde_json::json!({
+                "access":{"enabled":enabled,"revision":17},
+                "configuration":{"ready":ready,"profile":profile},
+                "connection":{"state":"unavailable"}
+            }))
+        };
+        snapshot
+            .sections
+            .insert("Dots".into(), status(false, true, Some("fixture-profile")));
+        let visible = body(&snapshot, Tab::Dots, None, false);
+        let labels = visible
+            .controls
+            .iter()
+            .map(|control| control.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Allow access"]);
+        let allow = &visible.controls[0];
+        assert!(allow.enabled);
+        let mut replaced = snapshot.clone();
+        replaced.dots_consent_binding = Some(crate::ui::DotsConsentBinding(
+            "replaced-consent-binding".into(),
+        ));
+        let SystemChange::DotsAccess(allowed) = &allow.change else {
+            panic!("expected scoped access");
+        };
+        assert!(!dots_access_actions(&replaced).contains(allowed));
+        let consent = prompt(&allow.change);
+        for text in [
+            "fixture-profile",
+            "files",
+            "commands",
+            "existing and future eligible Sessions",
+            "Other computers",
+        ] {
+            assert!(consent.contains(text), "missing {text}: {consent}");
+        }
         assert!(!body(&snapshot, Tab::Dots, None, true).controls[0].enabled);
+        assert!(
+            dots_status_rows(&snapshot)
+                .iter()
+                .any(|(label, value)| *label == "ChatGPT profile" && value == "fixture-profile")
+        );
+
+        for (ready, profile) in [
+            (true, None),
+            (true, Some(" ")),
+            (false, Some("fixture-profile")),
+        ] {
+            snapshot
+                .sections
+                .insert("Dots".into(), status(false, ready, profile));
+            assert!(body(&snapshot, Tab::Dots, None, false).controls.is_empty());
+        }
+
+        snapshot
+            .sections
+            .insert("Dots".into(), status(true, false, None));
+        snapshot.sections.insert(
+            DOTS_COMPUTER_ATTACHMENT.into(),
+            crate::pending::display(serde_json::json!({
+                "state":"detached", "usableForTasks":false
+            })),
+        );
+        let on = body(&snapshot, Tab::Dots, None, false);
+        assert_eq!(on.controls[0].label, "Revoke access");
+        let revoke = prompt(&on.controls[0].change);
+        assert!(revoke.contains("stops new Dots access"));
+        assert!(revoke.contains("already admitted"));
+        let rows = dots_status_rows(&snapshot);
+        for (label, value) in [
+            ("Access", "Enabled"),
+            ("Computer attachment", "Detached"),
+            ("Task availability", "Cannot run tasks"),
+        ] {
+            assert!(rows.contains(&(label, value.to_owned())));
+        }
         snapshot.sections.remove("Dots");
-        assert_eq!(dots_change(&snapshot), None);
+        assert!(dots_access_actions(&snapshot).is_empty());
     }
 
     #[test]

@@ -52,7 +52,26 @@ Open `transient` for session-scoped live updates such as text deltas, command pr
 
 `Unsent` and `StaleConnection` report an unsent request. `Unknown` and `DeadlineUnknown` mean the caller cannot determine whether the operation took effect. A server refusal retains its type and payload without printing the payload. Reconcile an unknown creation by its requested session ID, a prompt by its input ID in pending inputs and history, and a decision by the exact open request or review item. Never replay an uncertain mutation automatically.[^bridge]
 
-## Public Codex shapes
+## Local app-server
+
+`native-executor` implements the Codex app-server wire protocol for a local YCoding workspace. It exchanges newline-delimited JSON-RPC messages without a `jsonrpc` header. The client sends `initialize`, reads its response, then sends `initialized`. The server identifies itself as YCoding. It does not run Codex, start a second backend, or use a model to translate commands.
+
+Run it against the registration for the matching YCoding runtime build:
+
+```sh
+cargo run --offline --locked -p native-executor -- \
+  --registration "$REGISTRATION" --workspace "$PWD" --listen stdio://
+```
+
+On Unix, use `--listen "unix://$PRIVATE_DIR/ycoding.sock"` to serve multiple local connections. Choose an existing directory owned by your account with mode `0700`, and a socket name that does not exist. The server checks the peer UID. A client that supports Unix app-server connections can attach to that path; `codex app-server proxy --sock "$PRIVATE_DIR/ycoding.sock"` carries the same protocol on standard input and output. No network listener is exposed.
+
+Use `thread/start` to create a Session, `thread/resume` to subscribe to an existing one, and `turn/start` for text input. `turn/steer` and `turn/interrupt` require the exact current turn ID. Closing the connection or unsubscribing drops delivery, not the Session. Resume reconstructs the view from retained native events and the projected transcript without resending a prompt. Subagent activity comes from the child’s actual task records. Decisions use `mcpServer/elicitation/request`; the response identifies one pending decision and cannot grant broader authority. `ycoding/artifact/read` accepts only a subscribed `threadId` and a referenced managed attachment `digest`.
+
+The thread view identifies its source as `appServer`. Its `cliVersion` is the YCoding adapter version, not a historical Codex version. It uses the Session’s selected provider or the workspace default; without either it cannot return the required provider field. The app-server exposes only provider-designated reasoning summaries, not private reasoning text or encrypted state.
+
+The server rejects unsupported operations and settings rather than silently ignoring a requested sandbox or approval policy. It supplies no ChatGPT account or cloud enrollment. A working local protocol connection does not establish that a cloud Dot thread or a particular desktop build has selected that connection.
+
+## Client-side Codex decoder
 
 `executor::codex` accepts the published app-server parameter and notification shapes for its mapped subset. It does not present an app-server transport or synthesize Codex thread or turn records. `thread/start` requires an explicit local `cwd`; a model override requires both `model` and `modelProvider`. `thread/list` translates a single directory filter to the native session inventory; ordering and archival visibility are native. Project and direct-parent filters belong to the native API. `thread/read` without turns and `thread/resume` with `excludeTurns: true` read native metadata. Use `Operation::ResumeSession` for a native snapshot. A resume that requests Codex turns is unsupported. Bind `model/list` to a local workspace with `decode_model_list`. `turn/start` maps one plain-text input with a stable `clientUserMessageId` to prompt admission. This does not construct a `TurnStartResponse`. The bridge cannot supply the public `initialize`, `ThreadStartResponse`, or `ThreadResumeResponse` contracts, which require Codex-specific state such as its home directory, approval policy, and sandbox. The adapter translates inputs and preserves real notification coordinates; its replies remain native.[^codex]
 
@@ -60,13 +79,15 @@ Codex `turn/steer` and `turn/interrupt` require an exact active turn ID; native 
 
 ## Dot integration
 
-This bridge does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
+To grant a ChatGPT Dot access to this computer, use **Allow access** in YCoding Desktop or `/dots`. This attaches YCoding’s Dots computer executor, not the local thread-and-turn app-server. The bridge itself does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
 
 ## Verification
 
-From `rust/`, run the focused contract and carrier tests:
+Run these from the repository root. The app-server checks use synthetic Sessions; the runtime integration test connects the adapter to a local test runtime.
 
 ```sh
+cargo test --offline --locked -p native-executor --test transport --test process --test lifecycle --test projection --test decisions
+cargo test --offline --locked -p ycoding-runtime --test native_app_server
 cargo test --offline --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
 cargo test --offline --locked -p ycoding-client --lib executor::native::tests::retained_native_patch_projects_to_an_expandable_file_change -- --exact
 ```

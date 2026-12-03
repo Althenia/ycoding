@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4112 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4115 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -7865,6 +7865,7 @@ message SessionLogItemValue17_durable {
 
 message SessionLogItemValue17_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional LosslessString appServerTurnID = 2;
 }
 
 message SessionLogItemValue18 {
@@ -7895,6 +7896,7 @@ message SessionLogItemValue18_durable {
 
 message SessionLogItemValue18_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional LosslessString appServerTurnID = 2;
 }
 
 message SessionLogItemValue19 {
@@ -7926,6 +7928,7 @@ message SessionLogItemValue19_durable {
 message SessionLogItemValue19_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required Session_StructuredError error = 2;
+  optional LosslessString appServerTurnID = 3;
 }
 
 message SessionLogItemValue20 {
@@ -7957,6 +7960,7 @@ message SessionLogItemValue20_durable {
 message SessionLogItemValue20_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required SessionLogItemValue20_data_reason reason = 2;
+  optional LosslessString appServerTurnID = 3;
 }
 
 message SessionLogItemValue21 {
@@ -11224,6 +11228,122 @@ service server_session {
       sensitivity: PRIVATE
     };
   }
+}
+
+service native_turn {
+  rpc session_turn_start(session_turn_start_Request) returns (session_turn_start_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4113
+      diagnostic_name: "session.turn.start"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: DURABLY_ADMITTED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: SECRET
+    };
+  }
+  rpc session_turn_steer(session_turn_steer_Request) returns (session_turn_steer_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4114
+      diagnostic_name: "session.turn.steer"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: DURABLY_ADMITTED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: SECRET
+    };
+  }
+  rpc session_turn_interrupt(session_turn_interrupt_Request) returns (session_turn_interrupt_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4115
+      diagnostic_name: "session.turn.interrupt"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+}
+
+message NativeTurnParams {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_id.rs#Id" }];
+}
+
+message session_turn_start_Request {
+  required NativeTurnParams params = 1;
+  required NativeTurnStartPayload payload = 2;
+}
+
+message NativeTurnStartPayload {
+  required LosslessString directory = 1;
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  optional LosslessString id = 3 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+}
+
+message session_turn_start_Result {
+  required NativeTurnStartReceipt data = 1;
+}
+
+message NativeTurnStartReceipt {
+  required LosslessString turnID = 1;
+  required NativeTurnStartStatus status = 2;
+}
+
+enum NativeTurnStartStatus {
+  NATIVE_TURN_START_STATUS_IN_PROGRESS = 1 [(ycoding.v5.domain_label) = "inProgress"];
+}
+
+message session_turn_steer_Request {
+  required NativeTurnParams params = 1;
+  required NativeTurnSteerPayload payload = 2;
+}
+
+message NativeTurnSteerPayload {
+  required LosslessString directory = 1;
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  optional LosslessString id = 3 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+  required LosslessString turnID = 4 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+}
+
+message session_turn_steer_Result {
+  required NativeTurnReceipt data = 1;
+}
+
+message NativeTurnReceipt {
+  required LosslessString turnID = 1;
+}
+
+message session_turn_interrupt_Request {
+  required NativeTurnParams params = 1;
+  required NativeTurnInterruptPayload payload = 2;
+}
+
+message NativeTurnInterruptPayload {
+  required LosslessString directory = 1;
+  required LosslessString turnID = 2 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+}
+
+message session_turn_interrupt_Result {
+  required Empty data = 1;
 }
 
 service server_guardrail {

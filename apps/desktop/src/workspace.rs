@@ -1,4 +1,6 @@
-use crate::client::{AttachmentAsset, Cancellation, Client};
+use crate::client::{
+    AttachmentAsset, Cancellation, Client, DOTS_ALLOW_ERROR, DOTS_ALLOW_ERROR_BYTES,
+};
 use crate::ui::MessagePart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -561,14 +563,17 @@ impl Workspace {
         if self.revision() != Some(lease.revision) {
             return Err(after(CHANGED));
         }
-        let Some(v5::result::Outcome::Success(success)) = result.outcome else {
-            return Err(after(FAILED));
+        let matching = result.request_id == request_id
+            && result.operation_id == descriptor.operation_id
+            && result.settlement == descriptor.settlement;
+        let success = match result.outcome {
+            Some(v5::result::Outcome::Success(success)) => success,
+            Some(v5::result::Outcome::Error(error)) if matching && name == "dots.allow" => {
+                return Err(after(dots_allow_remediation(&error).unwrap_or(FAILED)));
+            }
+            _ => return Err(after(FAILED)),
         };
-        if result.request_id != request_id
-            || result.operation_id != descriptor.operation_id
-            || result.settlement != descriptor.settlement
-            || success.type_name != descriptor.result_type
-        {
+        if !matching || success.type_name != descriptor.result_type {
             return Err(after("The backend response did not match the request."));
         }
         let data = domain_json::decode(&descriptor.result_type, &success.payload)
@@ -2530,6 +2535,32 @@ pub(crate) fn not_sent(error: WorkspaceError) -> WorkspaceError {
         other => other,
     }
 }
+fn dots_allow_remediation(error: &v5::TypedPayload) -> Option<&'static str> {
+    if error.type_name != DOTS_ALLOW_ERROR || error.payload.len() > DOTS_ALLOW_ERROR_BYTES {
+        return None;
+    }
+    let data = from_domain(domain_json::decode(DOTS_ALLOW_ERROR, &error.payload).ok()?);
+    if data["_tag"].as_str() != Some("InvalidRequestError")
+        || data["kind"].as_str() != Some("unavailable")
+        || data.get("field").is_some()
+        || data.get("rejection").is_some()
+    {
+        return None;
+    }
+    const RESTART: &str = "Dots was not configured when this service started. Configure the ChatGPT profile and restart the local YCoding service before allowing access.";
+    const DIAGNOSTICS: &str = "The local YCoding service could not prepare a restricted Dots executor. Check its startup diagnostics before allowing access.";
+    match data["message"].as_str()? {
+        RESTART => Some(RESTART),
+        DIAGNOSTICS => Some(DIAGNOSTICS),
+        "The local Dots executor cannot start: packaging_openssl_defaults. Resolve this prerequisite and restart the local YCoding service before allowing access." => {
+            Some(
+                "The local Dots executor is missing its OpenSSL defaults. Check the service startup diagnostics, then restart the local YCoding service before allowing access.",
+            )
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn not_confirmed(_: WorkspaceError) -> WorkspaceError {
     WorkspaceError::NotConfirmed("The backend returned invalid workspace data.")
 }

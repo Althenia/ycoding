@@ -44,8 +44,9 @@ mod tests;
 
 pub(super) const EXECUTOR_STATE_FILE: &str = "cca-executor.json";
 
-pub(crate) struct ExecutorSettings {
+pub(super) struct ExecutorSettings {
     pub host: native::Host,
+    pub scoped_ready: bool,
     pub state_path: PathBuf,
     pub hostname: String,
     pub home: PathBuf,
@@ -55,15 +56,16 @@ pub(crate) struct ExecutorSettings {
     pub post: enrollment::ExecutorPost,
     pub prepare: supervisor::Prepare,
     pub serve: supervisor::Serve,
+    pub transport: supervisor::Transport,
 }
 
-pub(crate) async fn start_executor(
+pub(super) async fn start_executor(
     settings: ExecutorSettings,
 ) -> Result<Arc<supervisor::Supervisor>, supervisor::PrepareError> {
     let prepare = operator::prepare(settings.data.clone(), settings.prepare);
     supervisor::Supervisor::start(supervisor::Settings {
-        source: supervisor::Source::host(settings.host, settings.name),
-        transport: supervisor::Transport::production(),
+        source: supervisor::Source::host(settings.host, settings.name, settings.scoped_ready),
+        transport: settings.transport,
         ambient: supervisor::Ambient::system(),
         post: settings.post,
         installation: settings.installation,

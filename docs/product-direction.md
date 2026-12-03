@@ -12,6 +12,8 @@ Latency and client-timing telemetry is local-only and consent-gated, disabled un
 
 Sessions and subagents can select named profiles independently for the same provider and model. Explicit selections remain bound to their accounts, with isolated authentication, provider state, and cache affinity; account replacement requires explicit reselection rather than automatic rotation.
 
+A local [app-server](./executor-bridge.md#local-app-server) exposes Sessions to compatible thread-and-turn clients. For a ChatGPT Dot, grant access in YCoding instead: Desktop and `/dots` can attach this computer without starting a separate server. ChatGPT decides which attached computer receives a task.
+
 ## Priorities
 
 ### Concepts at a glance

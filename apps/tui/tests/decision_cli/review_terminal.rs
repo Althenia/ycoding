@@ -168,8 +168,7 @@ pub(super) async fn saved_session(
     pty.until("Approval: Auto").await;
     pty.until("defer off").await;
     if fail {
-        pty.until("session.outstanding was not available · Ctrl+R")
-            .await;
+        pty.until("session.active was not available · Ctrl+R").await;
     } else {
         pty.until("Last reported").await;
         pty.until("Synchronizing session…").await;
@@ -216,7 +215,7 @@ async fn saved_session_reports_read_failures_and_recovers_without_resending() {
     assert!(result.status.success());
     for (operation, attempts) in [
         ("session.snapshot", 3),
-        ("session.outstanding", 2),
+        ("session.active", 2),
         ("session.prompt", 0),
     ] {
         assert_eq!(
@@ -245,7 +244,7 @@ async fn saved_session_renders_with_catalog_and_execution_activity_unavailable()
     for operation in [
         "session.snapshot",
         "session.autonomy.get",
-        "session.outstanding",
+        "session.active",
         "model.list",
     ] {
         assert!(
@@ -254,6 +253,33 @@ async fn saved_session_renders_with_catalog_and_execution_activity_unavailable()
         );
     }
     assert!(!requests.iter().any(|(name, _)| name == "session.prompt"));
+}
+
+#[tokio::test]
+async fn saved_antigravity_session_opens_in_its_recorded_directory() {
+    let directory = "/synthetic/neon";
+    let (result, requests) = run(
+        &[],
+        Fixture {
+            saved_session: true,
+            saved_session_directory: Some(directory),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert!(result.status.success());
+    let locations: Vec<_> = requests
+        .iter()
+        .filter(|(operation, _)| operation == "location.get")
+        .map(|(_, request)| &request["query"]["location"]["directory"])
+        .collect();
+    assert_eq!(locations, [&json!(directory)]);
+    assert!(
+        !requests
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "session.prompt" | "session.resume"))
+    );
 }
 
 #[tokio::test]

@@ -21,6 +21,46 @@ impl Render for Requests {
 }
 
 #[gpui::test]
+fn live_requests_exclude_deferred_reviews(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 5,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.requests = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: vec![
+            ui::PendingRequest {
+                id: "review".into(),
+                owner_session_id: "ses_child".into(),
+                title: "Deferred".into(),
+                details: ui::DisplayValue::Text("Review".into()),
+                kind: ui::RequestKind::Review(ui::ReviewKind::Recovery),
+            },
+            ui::PendingRequest {
+                id: "live".into(),
+                owner_session_id: "ses_child".into(),
+                title: "Permission".into(),
+                details: ui::DisplayValue::Text("Read".into()),
+                kind: ui::RequestKind::Permission {
+                    allow_always: false,
+                },
+            },
+        ],
+    });
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let output = opened.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Requests {
+        state,
+        opened: output,
+    });
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(opened.borrow()[0].id, "live");
+}
+
+#[gpui::test]
 fn request_selection_preserves_its_owner_and_revision(cx: &mut TestAppContext) {
     let mut state = ui::State::default();
     state.connection.phase = ui::ConnectionPhase::Ready {

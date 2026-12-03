@@ -255,7 +255,7 @@ export const configurationPages: readonly DocPage[] = [
               ["`provider_usage.codex_app_server`", "object", "unset", "Optional local Codex app-server quota source, displayed separately with unknown account attribution rather than as a stored profile."],
               ["`efficiency`", "object", "runtime-derived", "Helper models, title policy, prompt caching, Responses continuation."],
               ["`image_analyzer`", "object", "unset", "Image-to-text fallback for text-only models."],
-              ["`capabilities`", "object", "unset", "Turn off `AGENTS.md` files, built-in instruction blocks, skills, tools, MCP servers, external plugins, or `~/.agents` and `~/.claude` roots, and pin the `websearch` provider. Each field is last-wins across layers."],
+              ["`capabilities`", "object", "unset", "Turn off `AGENTS.md` files, built-in instruction blocks, skills, tools, MCP servers, external plugins, or `~/.agents` and `~/.claude` roots, and pin the `websearch` provider. Set `no_question_ask: true` to hide the built-in `question` tool and its instruction block; it defaults to false and does not affect pending questions, Forms, child questions, recovery, permissions, or guardrail reviews. Each field is last-wins across layers."],
               ["`experimental.subagent_depth`", "integer ≥ 0", "`1`", "Maximum subagent nesting depth."],
               ["`experimental.policies`", "array", "unset", "Ordered configured-resource policies."],
             ],
@@ -1792,6 +1792,7 @@ Confirm the account, cluster, namespace, and change plan.`,
           {
             kind: "list",
             items: [
+              "The `shell` tool runs in the background by default. Once the command starts, it returns a shell ID and delivers completion to the owning Session. Set `background: false` to wait in the foreground.",
               "The shell tool's `timeout` input accepts up to 3,600,000 ms (one hour); omission or `0` selects the 600,000 ms default. A foreground command still running after 300,000 ms moves to the background with its selected timeout preserved.",
               "A finite memory limit sets `GOMEMLIMIT=<limit>MiB`, appends `--max-old-space-size=<limit>` to `NODE_OPTIONS`, and samples the command's process group every 250 ms on macOS and Linux, ending it with status `memory-limit`. It is resource control, not a security boundary.",
               "Windows rejects a finite shell memory limit.",

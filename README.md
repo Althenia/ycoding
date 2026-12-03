@@ -15,6 +15,8 @@ Latency and client-timing telemetry stays in local SQLite and is disabled until 
   <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding in a terminal, a desktop browser, and a phone: the terminal shows a Session paused on a guardrail review, the browser shows the remote Session conversation, and the phone shows a guardrail review and a question waiting for an answer" width="900">
 </p>
 
+To let your ChatGPT Dot work on this computer, open **Dots access** in YCoding Desktop or type `/dots` in the terminal, then choose **Allow access**. This uses your [configured OpenAI profile](./docs/configuration.md#dots-profiles). You don’t need to run a command or set up a socket for the Dot. For a local thread-and-turn client, use the [app-server](./docs/executor-bridge.md#local-app-server).
+
 ## Why YCoding
 
 - **Durable Sessions.** History, pending prompts, todos, and subagents survive restarts and reconnects. Steer a running Session or queue work for when it goes idle.

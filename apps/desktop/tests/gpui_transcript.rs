@@ -36,6 +36,43 @@ impl Render for Transcript {
 }
 
 #[gpui::test]
+fn assistant_markdown_renders_table_and_code(cx: &mut TestAppContext) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reasoning-markdown-journey.json")).unwrap();
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![ui::Message {
+            id: "msg_markdown".into(),
+            created: 1,
+            streaming: false,
+            author: "Assistant".into(),
+            text: format!(
+                "{}\n\n| Name | Value |\n| --- | --- |\n| One | Two |",
+                fixture["source"].as_str().unwrap()
+            ),
+            from_user: false,
+            parts: vec![],
+        }],
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| Transcript {
+        state,
+        saved: Rc::default(),
+        grouping: Grouping::Auto,
+    });
+    assert!(
+        cx.debug_bounds("transcript-4-msg_markdown-0-4-copy")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("Assistant table").is_some());
+}
+
+#[gpui::test]
 fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
     let mut state = ui::State::default();
     state.connection.phase = ui::ConnectionPhase::Ready {
@@ -61,7 +98,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
             saved: Rc::default(),
             grouping: Grouping::Auto,
         });
-        let text = cx.debug_bounds("transcript-4-msg_example-0").unwrap();
+        let text = cx.debug_bounds("transcript-4-msg_example-0-0").unwrap();
         cx.simulate_click(text.center(), Default::default());
         cx.simulate_keystrokes("cmd-a cmd-c");
     }

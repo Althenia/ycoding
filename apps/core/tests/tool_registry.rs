@@ -806,3 +806,55 @@ async fn tool_failure_has_canonical_session_error_and_defects_propagate() {
         Some("tool.execution")
     );
 }
+
+#[tokio::test]
+async fn no_question_ask_hides_question_from_registry_and_catalog() {
+    for codemode in [false, true] {
+        let registry = configured_registry(r#"{"no_question_ask":true}"#);
+        let _scope = registry
+            .register(
+                vec![
+                    ("question".into(), tool("question")),
+                    ("read".into(), tool("read")),
+                ],
+                Options {
+                    namespace: None,
+                    codemode,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.available(&[]).into_iter().collect::<Vec<_>>(),
+            ["read"]
+        );
+        assert!(!ycoding_core::instructions::builtins::enabled(
+            "decision-input",
+            &ycoding_core::resources::config::capabilities::ConfigCapabilities::default(),
+            &registry.available(&[]),
+        ));
+        let materialized = registry.materialize(&[]);
+        assert!(
+            !materialized
+                .definitions
+                .iter()
+                .any(|definition| definition.name.as_str() == Some("question"))
+        );
+        let result = materialized
+            .invoke(
+                "execute",
+                parse_json(r#"{"code":"return (await search({})).items.map(x=>x.path)"}"#).unwrap(),
+                Context::new("ses_registry", "build", "msg_registry", "catalog").unwrap(),
+            )
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+        let ToolContent::Text(text) = &result.content[0] else {
+            panic!()
+        };
+        assert_eq!(
+            parse_json(text.text.as_str().unwrap()).unwrap(),
+            parse_json(r#"["tools.read"]"#).unwrap()
+        );
+    }
+}

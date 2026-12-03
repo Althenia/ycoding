@@ -9,6 +9,44 @@ pub(super) struct RequestEditor {
     prior_pane: Pane,
     child_failure: Option<String>,
     inline_question: bool,
+    pub(super) review_status: Option<String>,
+    review_sent: bool,
+    review_scope: Option<ReviewScope>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ReviewScope {
+    generation: u64,
+    revision: u64,
+    session: String,
+    location: Option<String>,
+}
+
+pub(super) struct ReviewSubmission {
+    scope: ReviewScope,
+    key: RequestKey,
+    in_flight: bool,
+    status: String,
+}
+
+pub(super) fn review_scope(state: &State) -> Option<ReviewScope> {
+    let session = state.chat.selected_session.as_ref()?;
+    let row = state
+        .chat
+        .session
+        .as_ref()
+        .filter(|row| &row.id == session)?;
+    Some(ReviewScope {
+        generation: state.connection.generation,
+        revision: state.connection.revision()?,
+        session: session.clone(),
+        location: row.directory.clone(),
+    })
+}
+
+pub(super) struct ReviewDraft {
+    editor: RequestEditor,
+    fields: HashMap<String, Input>,
 }
 
 fn direct_chat_question(state: &State, item: &ui::PendingRequest) -> bool {
@@ -35,13 +73,19 @@ impl Desktop {
         let Some(item) = key.current(&self.state).cloned() else {
             return;
         };
+        let scope = review_scope(&self.state);
+        if matches!(item.kind, RequestKind::Review(_)) && scope.is_none() {
+            return;
+        }
         let child = matches!(item.kind, RequestKind::ChildQuestion { .. });
         let inline = self.pane == Pane::Transcript && direct_chat_question(&self.state, &item);
-        if inline
-            && self
-                .request
-                .as_ref()
-                .is_some_and(|editor| editor.key == key && editor.item == item)
+        if (inline || matches!(item.kind, RequestKind::Review(_)))
+            && self.request.as_ref().is_some_and(|editor| {
+                editor.key == key
+                    && editor.item == item
+                    && (!matches!(item.kind, RequestKind::Review(_))
+                        || editor.review_scope == scope)
+            })
         {
             return;
         }
@@ -63,13 +107,33 @@ impl Desktop {
             self.suspended_answer = self.request.take();
             self.suspended_answer_field = self.inputs.remove("request-field-child");
         }
+        self.park_review();
         self.close_request();
+        if matches!(item.kind, RequestKind::Review(_))
+            && let Some(index) = self.review_drafts.iter().position(|draft| {
+                draft.editor.key == key
+                    && (draft.editor.item == item || draft.editor.review_sent)
+                    && draft.editor.review_scope == scope
+            })
+        {
+            let mut draft = self.review_drafts.remove(index);
+            draft.editor.opener = window.focused(cx);
+            self.inputs.extend(draft.fields);
+            self.request = Some(draft.editor);
+            window.focus(&self.focus, cx);
+            return;
+        }
         let prior_pane = self.pane;
-        if !child && !inline {
+        if !child && !inline && !matches!(item.kind, RequestKind::Review(_)) {
             self.pane = Pane::Requests;
         }
         self.find = false;
         let opener = window.focused(cx);
+        let submission = self.review_submissions.iter().find(|submission| {
+            matches!(item.kind, RequestKind::Review(_))
+                && scope.as_ref() == Some(&submission.scope)
+                && submission.key == key
+        });
         self.request = Some(RequestEditor {
             key: key.clone(),
             item,
@@ -78,6 +142,9 @@ impl Desktop {
             prior_pane,
             child_failure: None,
             inline_question: inline,
+            review_status: submission.map(|submission| submission.status.clone()),
+            review_sent: submission.is_some(),
+            review_scope: scope,
         });
         if child {
             self.field(
@@ -96,6 +163,65 @@ impl Desktop {
         }
     }
 
+    pub(super) fn reconcile_reviews(&mut self) {
+        let Some(scope) = review_scope(&self.state) else {
+            return;
+        };
+        let Some(items) = view::visible(&self.state.chat.requests, Some(scope.revision)) else {
+            return;
+        };
+        self.review_drafts.retain(|draft| {
+            draft.editor.review_scope.as_ref() == Some(&scope)
+                && items.iter().any(|item| {
+                    item == &draft.editor.item
+                        && RequestKey::new(scope.revision, item) == draft.editor.key
+                })
+        });
+        self.review_submissions.retain(|submission| {
+            submission.in_flight
+                || submission.scope != scope
+                || items
+                    .iter()
+                    .any(|item| RequestKey::new(scope.revision, item) == submission.key)
+        });
+    }
+
+    pub(super) fn park_review(&mut self) {
+        if !self
+            .request
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.item.kind, RequestKind::Review(_)))
+        {
+            return;
+        }
+        let editor = self.request.take().unwrap();
+        if editor.review_scope != review_scope(&self.state)
+            || view::visible(&self.state.chat.requests, self.state.connection.revision())
+                .is_some_and(|items| {
+                    !items.iter().any(|item| {
+                        item == &editor.item
+                            && RequestKey::new(editor.key.revision, item) == editor.key
+                    })
+                })
+        {
+            return;
+        }
+        let ids: Vec<_> = self
+            .inputs
+            .keys()
+            .filter(|id| id.starts_with("request-field-"))
+            .cloned()
+            .collect();
+        let fields = ids
+            .into_iter()
+            .filter_map(|id| self.inputs.remove(&id).map(|input| (id, input)))
+            .collect();
+        self.review_drafts.retain(|draft| {
+            draft.editor.key != editor.key || draft.editor.review_scope != editor.review_scope
+        });
+        self.review_drafts.push(ReviewDraft { editor, fields });
+    }
+
     pub(super) fn close_request(&mut self) {
         self.request = None;
         self.inputs
@@ -107,6 +233,7 @@ impl Desktop {
             .request
             .as_mut()
             .and_then(|request| request.opener.take());
+        self.park_review();
         self.close_request();
         if let Some(answer) = self.suspended_answer.take() {
             self.pane = answer.prior_pane;
@@ -125,24 +252,57 @@ impl Desktop {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.sent_requests.contains(&key) || self.sent_child_answers.contains(&key) {
+        if self.sent_requests.contains(&key)
+            || self.sent_child_answers.contains(&key)
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.key == key && request.review_sent)
+        {
             return;
         }
         if !self.request.as_ref().is_some_and(|request| {
             request.key == key
                 && key.current(&self.state) == Some(&request.item)
                 && (!request.inline_question || direct_chat_question(&self.state, &request.item))
+                && (!matches!(request.item.kind, RequestKind::Review(_))
+                    || request.review_scope == review_scope(&self.state))
         }) {
             self.notice = Some("The request changed. Open it again before answering.".into());
             return;
         }
         let child = matches!(decision, Decision::ChildQuestion { .. });
+        let review = matches!(decision, Decision::Review(_));
+        if review
+            && self
+                .review_submissions
+                .iter()
+                .any(|submission| submission.in_flight)
+        {
+            self.notice = Some("Another review decision is still submitting.".into());
+            return;
+        }
         let Some(intent) = view::decide(&self.state, &key, decision) else {
             self.notice =
                 Some("Check the answer fields or refresh this request before submitting.".into());
             return;
         };
         if self.write(intent) {
+            if review {
+                if let Some(editor) = &mut self.request {
+                    editor.review_sent = true;
+                    editor.review_status = Some("Submitting review decision…".into());
+                    if let Some(scope) = &editor.review_scope {
+                        self.review_submissions.push(ReviewSubmission {
+                            scope: scope.clone(),
+                            key,
+                            in_flight: true,
+                            status: "Submitting review decision…".into(),
+                        });
+                    }
+                }
+                return;
+            }
             if child {
                 self.sent_child_answers.push(key);
                 if let Some(editor) = &mut self.request {
@@ -154,6 +314,56 @@ impl Desktop {
             self.notice =
                 Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
             self.dismiss_request(window, cx);
+        }
+    }
+
+    pub(super) fn settle_review_answer(&mut self, result: ui::ChildAnswerResult) {
+        let Some(index) = self.review_submissions.iter().position(|submission| {
+            submission.in_flight
+                && submission.scope.revision == result.revision
+                && submission.scope.session == result.selected_session_id
+                && submission.key.owner_session_id == result.owner_session_id
+                && submission.key.id == result.request_id
+        }) else {
+            return;
+        };
+        let scope = self.review_submissions[index].scope.clone();
+        let not_sent = matches!(
+            result.outcome,
+            Err(crate::workspace::WorkspaceError::NotSent(_))
+        );
+        let status = match &result.outcome {
+            Ok(()) => "Review decision accepted.".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        if not_sent {
+            self.review_submissions.remove(index);
+        } else {
+            self.review_submissions[index].in_flight = false;
+            self.review_submissions[index].status = status.clone();
+        }
+        let matches = |editor: &RequestEditor| {
+            editor.review_sent
+                && editor.key.revision == result.revision
+                && editor.key.owner_session_id == result.owner_session_id
+                && editor.key.id == result.request_id
+                && editor.review_scope.as_ref() == Some(&scope)
+        };
+        let editor = self
+            .request
+            .as_mut()
+            .filter(|editor| matches(editor))
+            .or_else(|| {
+                self.review_drafts
+                    .iter_mut()
+                    .map(|draft| &mut draft.editor)
+                    .find(|editor| matches(editor))
+            });
+        if let Some(editor) = editor {
+            if not_sent {
+                editor.review_sent = false;
+            }
+            editor.review_status = Some(status);
         }
     }
 
@@ -608,6 +818,12 @@ impl Desktop {
                 None,
                 Action::CloseRequest,
             ));
+        if let Some(status) = &editor.review_status {
+            panel = panel.child(view::safe_text(status));
+            if editor.review_sent {
+                return panel;
+            }
+        }
         if key.current(&self.state) != Some(&item) {
             return panel.child("Refreshing request…");
         }

@@ -36,11 +36,20 @@ type Credential = Arc<
 type Subscribe = Arc<dyn Fn(Arc<dyn Fn() + Send + Sync>) -> native::Subscription + Send + Sync>;
 
 impl Source {
-    pub(crate) fn host(host: native::Host, name: Name) -> Self {
+    pub(crate) fn host(host: native::Host, name: Name, scoped_ready: bool) -> Self {
         let configuration = host.clone();
         let credential = host.clone();
         Self {
-            configuration: Arc::new(move || configuration.configuration()),
+            configuration: Arc::new(move || {
+                let selected = configuration.configuration()?;
+                if matches!(selected, native::Configuration::Enabled { .. })
+                    && configuration.is_scoped(&selected)?
+                    && !scoped_ready
+                {
+                    return Err(access::Error::Unavailable);
+                }
+                Ok(selected)
+            }),
             credential: Arc::new(move |profile, rejected| {
                 let host = credential.clone();
                 Box::pin(async move { host.credential(&profile, rejected).await })
@@ -116,14 +125,14 @@ pub(crate) type Acceptors =
     Arc<dyn Fn(Arc<noise::Identity>, String, String) -> Arc<dyn relay::Acceptor> + Send + Sync>;
 
 #[derive(Clone)]
-pub(in crate::dots::carrier) struct Transport {
-    pub connect: Connect,
-    pub registry: Arc<dyn Registry>,
-    pub acceptors: Acceptors,
+pub(in crate::dots) struct Transport {
+    pub(in crate::dots::carrier) connect: Connect,
+    pub(in crate::dots::carrier) registry: Arc<dyn Registry>,
+    pub(in crate::dots::carrier) acceptors: Acceptors,
 }
 
 impl Transport {
-    pub(in crate::dots::carrier) fn production() -> Self {
+    pub(in crate::dots) fn production() -> Self {
         Self {
             connect: connect_with(Some(rendezvous::socket_config())),
             registry: Arc::new(Network),

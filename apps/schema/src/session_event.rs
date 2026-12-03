@@ -724,13 +724,11 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("text", false),
         ],
         "session.diagnostics.updated" => &[("sessionID", false), ("diagnostics", false)],
-        "session.deleted"
-        | "session.archived"
-        | "session.unarchived"
-        | "session.pinned"
-        | "session.unpinned"
-        | "session.execution.started"
-        | "session.execution.succeeded" => &[("sessionID", false)],
+        "session.deleted" | "session.archived" | "session.unarchived" | "session.pinned"
+        | "session.unpinned" => &[("sessionID", false)],
+        "session.execution.started" | "session.execution.succeeded" => {
+            &[("sessionID", false), ("appServerTurnID", true)]
+        }
         "session.forked" => &[
             ("sessionID", false),
             ("parentID", false),
@@ -748,8 +746,16 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
         "session.input.withdrawn" | "session.input.steered" | "session.input.deleted" => {
             &[("sessionID", false), ("inputID", false)]
         }
-        "session.execution.failed" => &[("sessionID", false), ("error", false)],
-        "session.execution.interrupted" => &[("sessionID", false), ("reason", false)],
+        "session.execution.failed" => &[
+            ("sessionID", false),
+            ("error", false),
+            ("appServerTurnID", true),
+        ],
+        "session.execution.interrupted" => &[
+            ("sessionID", false),
+            ("reason", false),
+            ("appServerTurnID", true),
+        ],
         "session.work.completed" => &[
             ("sessionID", false),
             ("inputID", false),
@@ -1392,6 +1398,7 @@ fn validate_event_field(
         (
             _,
             "inputID"
+            | "appServerTurnID"
             | "assistantMessageID"
             | "sourceMessageID"
             | "activationMessageID"

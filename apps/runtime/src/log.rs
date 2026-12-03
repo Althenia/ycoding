@@ -281,14 +281,16 @@ pub fn record(
             Value17,
             SessionLogItemValue17,
             v5::SessionLogItemValue17Data {
-                session_id: text(data, "sessionID")?
+                session_id: text(data, "sessionID")?,
+                app_server_turn_id: opt_text(data, "appServerTurnID")?,
             }
         ),
         Some("session.execution.succeeded") => item!(
             Value18,
             SessionLogItemValue18,
             v5::SessionLogItemValue18Data {
-                session_id: text(data, "sessionID")?
+                session_id: text(data, "sessionID")?,
+                app_server_turn_id: opt_text(data, "appServerTurnID")?,
             }
         ),
         Some("session.execution.failed") => item!(
@@ -296,7 +298,8 @@ pub fn record(
             SessionLogItemValue19,
             v5::SessionLogItemValue19Data {
                 session_id: text(data, "sessionID")?,
-                error: message::structured_error(data.field("error")?)?
+                error: message::structured_error(data.field("error")?)?,
+                app_server_turn_id: opt_text(data, "appServerTurnID")?,
             }
         ),
         Some("session.execution.interrupted") => item!(
@@ -304,6 +307,7 @@ pub fn record(
             SessionLogItemValue20,
             v5::SessionLogItemValue20Data {
                 session_id: text(data, "sessionID")?,
+                app_server_turn_id: opt_text(data, "appServerTurnID")?,
                 reason: literal(
                     data,
                     "reason",

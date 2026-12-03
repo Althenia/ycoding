@@ -200,7 +200,9 @@ impl ShellHarness {
     ) -> Result<ycoding_ai::llm::ToolOutput, ycoding_core::tools::registry::Failure> {
         let tool = self.tool.clone();
         let context = self.context(session_id, call);
-        let input = parse_json(&serde_json::json!({"command": command}).to_string()).unwrap();
+        let input =
+            parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
+                .unwrap();
         within(async move { tool.settle(input, context).await }).await
     }
 
@@ -279,7 +281,9 @@ async fn test019_permission_rules_reply_ownership_and_child_ceiling_gate_real_sh
     let tool = harness.tool.clone();
     let context = harness.context(&root, "call_ask");
     let command = format!("touch '{}'", asked.display());
-    let input = parse_json(&serde_json::json!({"command": command}).to_string()).unwrap();
+    let input =
+        parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
+            .unwrap();
     let call = tokio::spawn(async move { tool.settle(input, context).await });
     let pending = until(|| permissions_a.list().into_iter().next()).await;
     assert_eq!(pending.session_id, root);
@@ -306,7 +310,9 @@ async fn test019_permission_rules_reply_ownership_and_child_ceiling_gate_real_sh
     let tool = harness.tool.clone();
     let context = harness.context(&root, "call_reject");
     let command = format!("touch '{}'", rejected.display());
-    let input = parse_json(&serde_json::json!({"command": command}).to_string()).unwrap();
+    let input =
+        parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
+            .unwrap();
     let call = tokio::spawn(async move { tool.settle(input, context).await });
     let pending = until(|| permissions_a.list().into_iter().next()).await;
     permissions_a
@@ -436,7 +442,7 @@ async fn provider_server(
 }
 
 fn sse_tool(command: &str) -> String {
-    let arguments = serde_json::json!({"command": command}).to_string();
+    let arguments = serde_json::json!({"command": command, "background": false}).to_string();
     let first = serde_json::json!({"id":"tool","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_runner","type":"function","function":{"name":"shell","arguments":arguments}}]},"finish_reason":null}]});
     let second = serde_json::json!({"id":"tool","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
     format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n")
@@ -776,7 +782,7 @@ async fn test019_root_child_family_and_location_review_reply_matrix_gates_shell_
         let marker = fixture.temp.outside.join(format!("ownership-{index}"));
         // The no-op names a non-temporary review target; the only write stays in our fixture.
         let input = parse_json(
-            &serde_json::json!({"command":format!(": '/authority-fixture/outside/file'; printf 'effect\\n' >> '{}'", marker.display())})
+            &serde_json::json!({"command":format!(": '/authority-fixture/outside/file'; printf 'effect\\n' >> '{}'", marker.display()), "background": false})
                 .to_string(),
         )
         .unwrap();

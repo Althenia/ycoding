@@ -212,7 +212,7 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 268);
+    assert_eq!(operations.len(), 260);
     for (name, id, roles) in [
         ("incident.report", 2064, &[1, 2, 3][..]),
         ("incident.recent", 2065, &[1, 2, 3][..]),
@@ -221,11 +221,15 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         ("session.permission.reject", 4088, &[1][..]),
         ("session.subagent.switchModel", 4089, &[1][..]),
         ("remote.enroll", 3053, &[1][..]),
+        ("dots.allow", 2086, &[1][..]),
         ("dots.attach", 2071, &[1, 2, 3][..]),
         ("dots.detach", 2074, &[1, 2, 3][..]),
         ("dots.remove", 2075, &[1, 2, 3][..]),
         ("provider.auth.refresh", 5053, &[2, 3][..]),
         ("decision.list", 4102, &[1][..]),
+        ("session.turn.start", 4113, &[1][..]),
+        ("session.turn.steer", 4114, &[1][..]),
+        ("session.turn.interrupt", 4115, &[1][..]),
     ] {
         let operation = operations
             .iter()
@@ -323,9 +327,9 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 164),
-            (vec![1, 2, 3], 85),
-            (vec![2, 3], 15),
+            (vec![1], 151),
+            (vec![1, 2, 3], 91),
+            (vec![2, 3], 14),
             (vec![2], 4),
         ]),
         "a new operation role pattern or count needs an explicit assertion mapping"

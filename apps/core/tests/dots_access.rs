@@ -21,6 +21,7 @@ fn ready() -> ConfigurationStatus {
     ConfigurationStatus {
         ready: true,
         profile: Some("synthetic".into()),
+        consent_binding: None,
         message: None,
     }
 }
@@ -295,6 +296,7 @@ async fn display_is_bounded_and_errors_use_fixed_guidance() {
             Ok(ConfigurationStatus {
                 ready: true,
                 profile: Some(format!("\0{}", "p".repeat(300))),
+                consent_binding: None,
                 message: Some("m".repeat(600)),
             })
         }),
@@ -332,6 +334,7 @@ async fn displayed_text_is_sliced_by_utf16_units_and_may_end_in_a_lone_surrogate
             Ok(ConfigurationStatus {
                 ready: true,
                 profile: Some(configured.clone()),
+                consent_binding: None,
                 message: Some(format!("{}\u{1f600}", "m".repeat(499))),
             })
         }),
@@ -537,6 +540,7 @@ async fn attaching_a_computer_needs_an_owner_enabled_access_and_a_ready_configur
             Ok(ConfigurationStatus {
                 ready: false,
                 profile: None,
+                consent_binding: None,
                 message: None,
             })
         }),

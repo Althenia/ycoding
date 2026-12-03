@@ -104,7 +104,7 @@ impl Protocol for AcpProtocol {
         for (name, instruction) in [
             (
                 "subagent",
-                "To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with a configured agent from its tool description. Antigravity's invoke_subagent creates a different kind of child.",
+                "To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description. Antigravity's invoke_subagent creates a different kind of child.",
             ),
             (
                 "subagent_control",
@@ -154,7 +154,7 @@ impl Protocol for AcpProtocol {
 
 #[cfg(unix)]
 struct Live {
-    connection: Connected,
+    provider: Prepared,
     bridge: Bridge,
     /// The outstanding `session/prompt`, or `None` while the session is parked between turns.
     prompt: Option<Prompt>,
@@ -167,8 +167,13 @@ struct Live {
     system_updates: Vec<String>,
     deferred_context: bool,
     selection: Vec<(String, String)>,
-    capacity: i64,
     context: Option<(u64, u64)>,
+}
+
+struct Prepared {
+    connection: Connected,
+    initialized: schema::InitializeResponse,
+    capacity: i64,
 }
 
 #[cfg(not(unix))]
@@ -192,16 +197,34 @@ impl Conversation {
 
 #[cfg(unix)]
 impl Live {
-    async fn cancel(mut self) {
-        if let Some(prompt) = self.prompt.as_mut() {
-            let _ = self
+    async fn close(self) -> Result<Prepared, Error> {
+        let Self {
+            mut provider,
+            prompt,
+            session,
+            bridge,
+            ..
+        } = self;
+        if let Some(prompt) = prompt {
+            let _ = provider
                 .connection
                 .client
-                .cancel_prompt(&self.session, prompt)
+                .cancel_prompt(&session, prompt)
                 .await;
         }
-        let _ = self.connection.close_session(&self.session).await;
-        let _ = self.connection.shutdown().await;
+        let closed = provider.connection.close_session(&session).await;
+        drop(bridge);
+        if let Err(error) = closed {
+            let _ = provider.connection.shutdown().await;
+            return Err(error);
+        }
+        Ok(provider)
+    }
+
+    async fn cancel(self) {
+        if let Ok(provider) = self.close().await {
+            let _ = provider.connection.shutdown().await;
+        }
     }
 }
 
@@ -210,7 +233,7 @@ struct Attempt {
     selection: Selection,
     context: crate::tools::context::Context,
     conversation: Conversation,
-    prepared: Arc<Mutex<Option<(Connected, schema::InitializeResponse, i64)>>>,
+    prepared: Arc<Mutex<Option<Prepared>>>,
 }
 
 impl Host {
@@ -232,7 +255,7 @@ impl Host {
             .lock()
             .await
             .as_ref()
-            .map(|live| live.capacity);
+            .map(|live| live.provider.capacity);
         #[cfg(not(unix))]
         let existing: Option<i64> = None;
         let (capacity, prepared) = match existing {
@@ -240,7 +263,14 @@ impl Host {
             None => {
                 let (connection, capacity, initialized) =
                     self.prepare(selection.clone(), context).await?;
-                (capacity, Some((connection, initialized, capacity)))
+                (
+                    capacity,
+                    Some(Prepared {
+                        connection,
+                        initialized,
+                        capacity,
+                    }),
+                )
             }
         };
         let mut route = Route::openai_chat();
@@ -296,7 +326,7 @@ async fn run(
     _: Selection,
     _: crate::tools::context::Context,
     _: Conversation,
-    _: Arc<Mutex<Option<(Connected, schema::InitializeResponse, i64)>>>,
+    _: Arc<Mutex<Option<Prepared>>>,
     _: ProcessInput,
     _: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
@@ -311,7 +341,7 @@ async fn run(
     selection: Selection,
     context: crate::tools::context::Context,
     conversation: Conversation,
-    prepared: Arc<Mutex<Option<(Connected, schema::InitializeResponse, i64)>>>,
+    prepared: Arc<Mutex<Option<Prepared>>>,
     input: ProcessInput,
     sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
@@ -373,6 +403,7 @@ async fn run(
         _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
         slot = conversation.live.lock() => slot,
     };
+    let mut recycled = None;
     let reused = match slot.take() {
         Some(mut previous) => match resume(
             &previous,
@@ -404,7 +435,7 @@ async fn run(
             }
             Ok(Resume::Turn(text)) => {
                 previous.prompt = Some(prompt_text(
-                    &previous.connection.client,
+                    &previous.provider.connection.client,
                     &previous.session,
                     text,
                 ));
@@ -412,7 +443,14 @@ async fn run(
             }
             Ok(Resume::Fresh(reason)) => {
                 tracing::info!(reason, "ACP conversation opens a new provider session");
-                previous.cancel().await;
+                if previous.provider.connection.client.is_closed() {
+                    previous.cancel().await;
+                } else {
+                    recycled =
+                        Some(previous.close().await.map_err(|_| {
+                            failed("could not close the previous provider session")
+                        })?);
+                }
                 None
             }
         },
@@ -447,8 +485,11 @@ async fn run(
             .map_err(|_| failed("could not start the MCP relay"))?;
         let relay = bridge.relay();
         let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
-        let prepared_connection = prepared.lock().await.take();
-        let (mut connection, initialized, capacity) = match prepared_connection {
+        let prepared_connection = match recycled {
+            Some(connection) => Some(connection),
+            None => prepared.lock().await.take(),
+        };
+        let mut provider = match prepared_connection {
             Some(prepared) => prepared,
             None => {
                 let (connection, capacity, initialized) = tokio::select! {
@@ -464,11 +505,15 @@ async fn run(
                         })?
                     }
                 };
-                (connection, initialized, capacity)
+                Prepared {
+                    connection,
+                    initialized,
+                    capacity,
+                }
             }
         };
-        let caps =
-            serde_json::to_value(&initialized).map_err(|_| failed("invalid agent capabilities"))?;
+        let caps = serde_json::to_value(&provider.initialized)
+            .map_err(|_| failed("invalid agent capabilities"))?;
         if caps
             .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
             .and_then(Value::as_bool)
@@ -491,7 +536,8 @@ async fn run(
                 .clone(),
         );
         let session = async {
-            let opened = connection
+            let opened = provider
+                .connection
                 .client
                 .new_session(request)
                 .await
@@ -503,10 +549,11 @@ async fn run(
                     _ => failed("provider could not open the Session"),
                 })?;
             if let Some(validate) = selection.validate {
-                validate(&initialized, &opened)
+                validate(&provider.initialized, &opened)
                     .map_err(|_| failed("provider authorization check failed"))?;
             }
-            connection
+            provider
+                .connection
                 .client
                 .configure(
                     &opened.session_id,
@@ -517,15 +564,18 @@ async fn run(
                 .map_err(|_| failed("provider did not confirm the selected model options"))?;
             Ok::<_, ycoding_ai::Error>(opened.session_id)
         };
-        let session = tokio::select! {
+        let session = match tokio::select! {
             biased;
-            _ = &mut cancelled => {
-                connection.shutdown().await.map_err(|_| failed("could not close the interrupted connection"))?;
-                return Err(ycoding_ai::Error::interrupted());
+            _ = &mut cancelled => Err(ycoding_ai::Error::interrupted()),
+            session = session => session,
+        } {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = provider.connection.shutdown().await;
+                return Err(error);
             }
-            session = session => session?,
         };
-        while let Ok(event) = connection.client.incoming.try_recv() {
+        while let Ok(event) = provider.connection.client.incoming.try_recv() {
             if let Incoming::Request(_, responder) = event {
                 (*responder)
                     .respond_with_error(agent_client_protocol::Error::method_not_found())
@@ -533,13 +583,13 @@ async fn run(
             }
         }
         let pending = send_prompt(
-            &connection.client,
+            &provider.connection.client,
             &session,
             &history,
             &input.current_user_inputs,
         )?;
         Live {
-            connection,
+            provider,
             bridge,
             prompt: Some(pending),
             session,
@@ -551,7 +601,6 @@ async fn run(
             system_updates: system_updates.clone(),
             deferred_context: false,
             selection: selection.options.clone(),
-            capacity,
             context: None,
         }
     };
@@ -564,7 +613,7 @@ async fn run(
         result = async {
             emit(sender, json!({"type":"stream-start","warnings":[]})).await?;
             let prompt = live.prompt.as_mut().ok_or_else(|| failed("no prompt is outstanding"))?;
-            pump(&mut live.connection.client, &mut live.bridge, prompt, &live.session, &tools, &mut live.permissions, sender).await
+            pump(&mut live.provider.connection.client, &mut live.bridge, prompt, &live.session, &tools, &mut live.permissions, sender).await
         } => result,
     };
     match outcome {
@@ -718,7 +767,7 @@ fn resume(
                 || tail.iter().any(|entry| entry["role"] == "user"),
         });
     }
-    if previous.connection.client.is_closed() {
+    if previous.provider.connection.client.is_closed() {
         return Ok(Resume::Fresh("the agent connection ended"));
     }
     if !matches || new_system_updates || previous.deferred_context {

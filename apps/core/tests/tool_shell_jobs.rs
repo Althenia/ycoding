@@ -169,6 +169,23 @@ fn synthetic(message: &session_pending::Message) -> (String, Option<String>, Str
 }
 
 #[tokio::test]
+async fn omitted_background_returns_shell_id_and_delivers_completion() {
+    let harness = Harness::new(AUTO_BACKGROUND).await;
+    let output = harness
+        .call(serde_json::json!({"command": "echo done"}))
+        .await;
+    let structured = stringify_json(&output.structured);
+    assert!(structured.contains("shellID"), "{structured}");
+    assert!(!structured.contains("exit"), "{structured}");
+    until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
+    let delivered = harness.delivered.lock().unwrap().clone();
+    assert_eq!(delivered[0].0, session::Id::new("ses_tool").unwrap());
+    assert!(synthetic(&delivered[0].1).0.contains("done"));
+    until(|| (!harness.outstanding()).then_some(())).await;
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_admitted() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let release = harness.fixture.root.join("release");
@@ -297,7 +314,7 @@ async fn a_foreground_shell_that_finishes_is_not_outstanding_and_delivers_nothin
     let harness = Harness::new(AUTO_BACKGROUND).await;
     assert!(
         harness
-            .call(serde_json::json!({"command": "echo done"}))
+            .call(serde_json::json!({"command": "echo done", "background": false}))
             .await
             .structured
             != JsonValue::Null
@@ -316,7 +333,9 @@ async fn a_user_background_request_moves_a_foreground_shell_and_keeps_it_outstan
     let command = release_loop(&release, "echo moved");
     let running = tokio::spawn({
         let (tool, context) = (harness.tool.clone(), harness.fixture.context());
-        let input = parse_json(&serde_json::json!({"command": command}).to_string()).unwrap();
+        let input =
+            parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
+                .unwrap();
         async move { tool.settle(input, context).await }
     });
 
@@ -353,7 +372,7 @@ async fn the_foreground_deadline_delivers_a_steer_and_keeps_the_shell_outstandin
     let command = release_loop(&release, "echo late");
 
     harness
-        .call(serde_json::json!({"command": command, "timeout": 60000}))
+        .call(serde_json::json!({"command": command, "timeout": 60000, "background": false}))
         .await;
     assert!(harness.outstanding());
     assert_eq!(

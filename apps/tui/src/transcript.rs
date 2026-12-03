@@ -32,9 +32,18 @@ pub(crate) struct Transcript {
     pub still: bool,
     epoch: String,
     through: Option<u64>,
+    execution: ExecutionObservation,
     older: BTreeSet<String>,
     promoted: BTreeSet<String>,
     live: BTreeMap<String, LiveFragments>,
+}
+
+#[derive(Default)]
+enum ExecutionObservation {
+    #[default]
+    Sample,
+    Idle,
+    Durable(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,7 +55,29 @@ pub(crate) enum Event {
     WrongEpoch,
 }
 
+pub(crate) fn belongs_to(session: &str, event: &Value) -> bool {
+    if let Some(durable) = event.get("durable") {
+        return field(durable, "aggregateID") == Some(session);
+    }
+    let data = &event["data"];
+    if event["type"] == "form.created" {
+        return field(&data["form"], "sessionID") == Some(session);
+    }
+    field(data, "sessionID") == Some(session) || field(data, "rootSessionID") == Some(session)
+}
+
 impl Transcript {
+    pub fn reset_execution_observation(&mut self) {
+        self.execution = ExecutionObservation::Sample;
+        self.running = false;
+    }
+
+    pub fn sample_execution(&mut self, running: bool) {
+        if matches!(self.execution, ExecutionObservation::Sample) {
+            self.running = running;
+        }
+    }
+
     pub fn latest(&mut self, session: &str, epoch: &str, snapshot: Value) -> io::Result<()> {
         let page = Page::parse(&snapshot, session, epoch)?;
         let same_source = self.epoch == epoch;
@@ -59,6 +90,7 @@ impl Transcript {
             self.older.clear();
             self.promoted.clear();
             self.live.clear();
+            self.reset_execution_observation();
         }
         let anchored = same_source
             && page.before.is_some()
@@ -274,24 +306,34 @@ impl Transcript {
         }
         let data = &event["data"];
         let kind = field(event, "type").unwrap_or_default();
+        if event.get("durable").is_some() && field(event, "sourceEpoch") != Some(epoch) {
+            return Event::WrongEpoch;
+        }
+        if !belongs_to(session, event) {
+            return Event::Ignored;
+        }
         if let Some(durable) = event.get("durable") {
-            if field(event, "sourceEpoch") != Some(epoch) {
-                return Event::WrongEpoch;
-            }
-            if field(durable, "aggregateID") != Some(session) {
-                return Event::Ignored;
-            }
             let Some(seq) = durable["seq"].as_u64() else {
                 return Event::WrongEpoch;
             };
+            let running = match kind {
+                "session.execution.started" => Some(true),
+                "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted" => Some(false),
+                _ => None,
+            };
+            if let Some(running) = running {
+                if matches!(self.execution, ExecutionObservation::Durable(seen) if seen >= seq) {
+                    return Event::Ignored;
+                }
+                self.execution = ExecutionObservation::Durable(seq);
+                self.running = running;
+            }
             if self.through.is_some_and(|seen| seen >= seq) {
                 return Event::Ignored;
             }
             self.through = Some(seq);
-        } else if field(data, "sessionID") != Some(session)
-            && field(data, "rootSessionID") != Some(session)
-        {
-            return Event::Ignored;
         }
         let input = field(data, "inputID");
         match kind {
@@ -352,13 +394,20 @@ impl Transcript {
                     }
                 }
             }
-            "session.execution.started" => self.running = true,
+            "session.execution.started" => {}
             "session.execution.succeeded"
             | "session.execution.failed"
             | "session.execution.interrupted" => {
-                self.running = false;
                 self.live.clear();
                 return Event::Resnapshot;
+            }
+            "session.status"
+                if field(data, "sessionID") == Some(session)
+                    && data["status"]["type"] == "idle"
+                    && matches!(self.execution, ExecutionObservation::Sample) =>
+            {
+                self.execution = ExecutionObservation::Idle;
+                self.running = false;
             }
             "session.step.started" => {
                 if let Some(id) = field(data, "assistantMessageID") {

@@ -20,6 +20,7 @@ fn ready() -> ConfigurationStatus {
     ConfigurationStatus {
         ready: true,
         profile: Some("synthetic".into()),
+        consent_binding: None,
         message: None,
     }
 }

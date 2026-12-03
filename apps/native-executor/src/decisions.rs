@@ -1,0 +1,242 @@
+mod elicitation;
+mod native;
+
+use crate::{Fault, Runtime};
+use native::{Candidate, Owner};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use ycoding_client::Scope;
+
+static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+pub struct Decisions {
+    threads: BTreeMap<String, Thread>,
+}
+
+struct Thread {
+    owner: Owner,
+    requests: BTreeMap<String, Request>,
+}
+
+struct Request {
+    candidate: Candidate,
+    state: RequestState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestState {
+    Pending,
+    Dispatched,
+    ClosedAfterDispatch,
+    Resolved,
+}
+
+impl Decisions {
+    pub async fn refresh(
+        &mut self,
+        runtime: &impl Runtime,
+        thread_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<Value>, Fault> {
+        if thread_id.is_empty() || session_id.is_empty() {
+            return Err(Fault::invalid("Thread and Session identities are required"));
+        }
+        let previous = self.threads.get(thread_id).map(|thread| &thread.owner);
+        if previous.is_some_and(|owner| owner.id != session_id) {
+            return Err(Fault::invalid("Thread is already bound to another Session"));
+        }
+        let (owner, candidates) = native::pending(runtime, session_id, previous).await?;
+        self.threads
+            .entry(thread_id.into())
+            .or_insert_with(|| Thread {
+                owner,
+                requests: BTreeMap::new(),
+            })
+            .reconcile(thread_id, candidates)
+    }
+
+    pub async fn reply(
+        &mut self,
+        runtime: &impl Runtime,
+        id: &Value,
+        response: &Value,
+    ) -> Result<Vec<Value>, Fault> {
+        let invalid = || Fault::invalid("No pending server request matches this response");
+        let key = id.as_str().ok_or_else(invalid)?;
+        if response.get("id") != Some(id) || response.get("method").is_some() {
+            return Err(invalid());
+        }
+        let (thread_id, thread) = self
+            .threads
+            .iter_mut()
+            .find(|(_, thread)| {
+                thread
+                    .requests
+                    .get(key)
+                    .is_some_and(|request| request.state == RequestState::Pending)
+            })
+            .ok_or_else(invalid)?;
+        let request = thread.requests.get_mut(key).ok_or_else(invalid)?;
+        let Some(call) = request.candidate.decode(&thread.owner.id, response)? else {
+            request.state = RequestState::Resolved;
+            return Ok(vec![resolved(thread_id, key)]);
+        };
+        let (_, current) = native::pending(runtime, &thread.owner.id, Some(&thread.owner)).await?;
+        if !current.contains(&request.candidate) {
+            return thread.reconcile(thread_id, current);
+        }
+        request.state = RequestState::Dispatched;
+        match runtime.call(call.operation, call.scope, call.body).await {
+            Ok(_) => {
+                request.state = RequestState::Resolved;
+                Ok(vec![resolved(thread_id, key)])
+            }
+            Err(error) => {
+                if error.code == -32602 {
+                    request.state = RequestState::Pending;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn close(&mut self, thread_id: &str) {
+        if let Some(thread) = self.threads.get_mut(thread_id) {
+            thread.requests.retain(|_, request| match request.state {
+                RequestState::Dispatched | RequestState::ClosedAfterDispatch => {
+                    request.state = RequestState::ClosedAfterDispatch;
+                    true
+                }
+                _ => false,
+            });
+            if thread.requests.is_empty() {
+                self.threads.remove(thread_id);
+            }
+        }
+    }
+
+    pub async fn artifact(
+        runtime: &impl Runtime,
+        method: &str,
+        session_id: &str,
+        params: &Value,
+    ) -> Result<Value, Fault> {
+        if method != "ycoding/artifact/read" {
+            return Err(Fault::unsupported(
+                "This method does not read YCoding Session attachments",
+            ));
+        }
+        let invalid =
+            || Fault::invalid("Expected threadId and a lowercase SHA-256 attachment digest");
+        let fields = params
+            .as_object()
+            .filter(|fields| fields.len() == 2)
+            .ok_or_else(invalid)?;
+        if session_id.is_empty() || text(params, "threadId").is_none() {
+            return Err(invalid());
+        }
+        let digest = fields
+            .get("digest")
+            .and_then(Value::as_str)
+            .filter(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .ok_or_else(invalid)?;
+        let mut asset = runtime
+            .call(
+                "session.attachment.read",
+                Scope::Session(session_id.into()),
+                json!({"params":{"sessionID":session_id,"digest":digest}}),
+            )
+            .await?;
+        let invalid = || Fault::internal("Native attachment returned invalid metadata or bytes");
+        let bytes = asset["bytes"].take();
+        let mime = text(&asset["metadata"], "mime").ok_or_else(invalid)?;
+        let data = bytes.as_array().ok_or_else(invalid)?;
+        if asset["metadata"]["bytes"].as_u64() != Some(data.len() as u64)
+            || data
+                .iter()
+                .any(|byte| !byte.as_u64().is_some_and(|value| value <= 255))
+        {
+            return Err(invalid());
+        }
+        Ok(Value::Object(
+            [
+                ("digest".into(), json!(digest)),
+                ("mime".into(), json!(mime)),
+                ("bytes".into(), bytes),
+            ]
+            .into_iter()
+            .collect(),
+        ))
+    }
+}
+
+impl Request {
+    fn blocks_reissue(&self) -> bool {
+        matches!(
+            self.state,
+            RequestState::Dispatched | RequestState::ClosedAfterDispatch
+        )
+    }
+}
+
+impl Thread {
+    fn reconcile(&mut self, thread: &str, candidates: Vec<Candidate>) -> Result<Vec<Value>, Fault> {
+        let mut frames = Vec::new();
+        self.requests.retain(|id, request| {
+            let keep = candidates.contains(&request.candidate)
+                || (request.blocks_reissue()
+                    && candidates
+                        .iter()
+                        .any(|candidate| candidate.same_target(&request.candidate)));
+            if !keep
+                && matches!(
+                    request.state,
+                    RequestState::Pending | RequestState::Dispatched
+                )
+            {
+                frames.push(resolved(thread, id));
+            }
+            keep
+        });
+        for candidate in candidates {
+            if self.requests.values().any(|request| {
+                request.candidate == candidate
+                    || (request.blocks_reissue() && request.candidate.same_target(&candidate))
+            }) {
+                continue;
+            }
+            let id = REQUEST_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                    value.checked_add(1)
+                })
+                .map_err(|_| Fault::internal("Server request IDs exhausted"))?;
+            let id = format!("ycoding-elicitation-{id}");
+            frames.push(candidate.frame(thread, &id)?);
+            self.requests.insert(
+                id,
+                Request {
+                    candidate,
+                    state: RequestState::Pending,
+                },
+            );
+        }
+        Ok(frames)
+    }
+}
+
+fn resolved(thread: &str, id: &str) -> Value {
+    json!({"method":"serverRequest/resolved","params":{"threadId":thread,"requestId":id}})
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str().filter(|text| !text.is_empty())
+}

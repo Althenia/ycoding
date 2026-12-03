@@ -11,7 +11,7 @@ Options:
   --server <url>     Connect only to this endpoint (YCODING_PASSWORD if needed)
   --standalone       Own a private sibling runtime for this terminal
   -c, --continue     Open the most recent root Session in this Location
-  -s, --session      Open a specific Session in this Location
+  -s, --session      Open a specific Session in its saved Location
   --workspace <id>   Select a workspace within the Location
   -h, --help         Print this help without a backend
   -V, --version      Print the terminal client version without a backend

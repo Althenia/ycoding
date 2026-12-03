@@ -447,7 +447,21 @@ impl Registry {
         Ok(reservation)
     }
     pub fn materialize(&self, permissions: &[permission::Rule]) -> Materialization {
+        self.materialize_for_provider(permissions, false)
+    }
+    pub(crate) fn materialize_for_provider(
+        &self,
+        permissions: &[permission::Rule],
+        expose_code_tools: bool,
+    ) -> Materialization {
         let (mut direct, codemode) = self.select(permissions);
+        if expose_code_tools {
+            direct.extend(
+                codemode
+                    .iter()
+                    .map(|(name, entry)| (name.clone(), entry.clone())),
+            );
+        }
         if !codemode.is_empty() {
             direct.insert(
                 "execute".into(),

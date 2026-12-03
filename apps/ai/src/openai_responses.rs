@@ -821,6 +821,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
 struct ReasoningItem {
     encrypted: Option<JsonValue>,
     parts: BTreeMap<usize, LosslessString>,
+    summaries: BTreeMap<usize, LosslessString>,
 }
 #[derive(Default)]
 pub struct Parser {
@@ -855,8 +856,12 @@ fn text_id(event: &JsonValue) -> LosslessString {
         .map(|index| indexed_id(&id, &index.to_string()))
         .unwrap_or(id)
 }
-fn reasoning_metadata(id: &LosslessString, encrypted: Option<&JsonValue>) -> Option<JsonValue> {
-    metadata(json::object([
+fn reasoning_metadata(
+    id: &LosslessString,
+    encrypted: Option<&JsonValue>,
+    summary: Option<&LosslessString>,
+) -> Option<JsonValue> {
+    let mut state = json::object([
         ("itemId", s(id.clone())),
         (
             "reasoningEncryptedContent",
@@ -865,7 +870,11 @@ fn reasoning_metadata(id: &LosslessString, encrypted: Option<&JsonValue>) -> Opt
                 .cloned()
                 .unwrap_or(JsonValue::Null),
         ),
-    ]))
+    ]);
+    if let Some(summary) = summary.filter(|text| !text.is_empty()) {
+        json::set(&mut state, "displaySummary", s(summary.clone()));
+    }
+    metadata(state)
 }
 fn suffix(
     previous: &LosslessString,
@@ -934,15 +943,16 @@ impl Parser {
     }
     fn end_reasoning(&mut self, events: &mut Vec<Event>) {
         if let Some((id, index)) = self.reasoning_active.take() {
-            let encrypted = self
-                .reasoning
-                .get(&id)
-                .and_then(|item| item.encrypted.as_ref());
+            let item = self.reasoning.get(&id);
             self.lifecycle.end(
                 events,
                 &indexed_id(&id, &index.to_string()),
                 true,
-                reasoning_metadata(&id, encrypted),
+                reasoning_metadata(
+                    &id,
+                    item.and_then(|v| v.encrypted.as_ref()),
+                    item.and_then(|v| v.summaries.get(&index)),
+                ),
             );
         }
     }
@@ -976,7 +986,7 @@ impl Parser {
                 Err(Error::output("Provider changed a closed reasoning summary"))
             };
         }
-        let metadata = reasoning_metadata(id, item.encrypted.as_ref());
+        let metadata = reasoning_metadata(id, item.encrypted.as_ref(), None);
         let text = item.parts.entry(index).or_default();
         if !chunk.is_empty() {
             json::concat(text, &chunk);
@@ -994,6 +1004,30 @@ impl Parser {
         }
         Ok(())
     }
+    fn summary_part(
+        &mut self,
+        id: &LosslessString,
+        index: usize,
+        text: Option<&LosslessString>,
+        snapshot: bool,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Error> {
+        if let Some(text) = text {
+            let summary = self
+                .reasoning
+                .entry(id.clone())
+                .or_default()
+                .summaries
+                .entry(index)
+                .or_default();
+            if snapshot {
+                summary.clone_from(text);
+            } else {
+                json::concat(summary, text);
+            }
+        }
+        self.reasoning_part(id, index, text, snapshot, events)
+    }
     fn reasoning_item(
         &mut self,
         item: &JsonValue,
@@ -1010,7 +1044,7 @@ impl Parser {
         if let Some(summary) = get(item, "summary").and_then(json::array) {
             for (index, part) in summary.iter().enumerate() {
                 if get(part, "type").and_then(json::text) == Some("summary_text") {
-                    self.reasoning_part(id, index, string(part, "text"), true, events)?;
+                    self.summary_part(id, index, string(part, "text"), true, events)?;
                 }
             }
         }
@@ -1342,7 +1376,11 @@ impl Parser {
                         .unwrap_or_else(|| "reasoning-0".into());
                     let index =
                         openai_options::safe_integer(get(event, "summary_index")).unwrap_or(0);
-                    self.reasoning_part(&item, index, Some(delta), done, &mut events)?;
+                    if kind.starts_with("response.reasoning_summary") {
+                        self.summary_part(&item, index, Some(delta), done, &mut events)?;
+                    } else {
+                        self.reasoning_part(&item, index, Some(delta), done, &mut events)?;
+                    }
                 }
             }
             "response.output_item.added" => {
@@ -1381,10 +1419,14 @@ impl Parser {
                     string(event, "item_id").filter(|value| !value.is_empty()),
                     openai_options::safe_integer(get(event, "summary_index")),
                 ) {
-                    self.reasoning_part(
+                    self.summary_part(
                         id,
                         index,
-                        get(event, "part").and_then(|part| string(part, "text")),
+                        get(event, "part")
+                            .filter(|part| {
+                                get(part, "type").and_then(json::text) == Some("summary_text")
+                            })
+                            .and_then(|part| string(part, "text")),
                         true,
                         &mut events,
                     )?;

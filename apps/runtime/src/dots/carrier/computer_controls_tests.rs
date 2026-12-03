@@ -102,6 +102,7 @@ impl Fake {
             body: String::new(),
         };
         let disconnect = format!("/tbo/{DOT}/computers/{EXECUTOR}/disconnect");
+        let connect = format!("/tbo/{DOT}/computers/{EXECUTOR}/connect");
         let delete = format!("/computers/{EXECUTOR}");
         match (request.method, request.path.as_str()) {
             (Method::Get, "/tbo") => json(format!(
@@ -160,6 +161,15 @@ impl Fake {
                     let _ = held.await;
                 }
                 self.change(|fake| *fake.attached.lock().unwrap() = false)
+            }
+            (Method::Post, path) if path == connect => {
+                assert_eq!(request.base, Base::Backend);
+                assert_eq!(
+                    request.query,
+                    [("expected_thread_id".into(), THREAD.into())]
+                );
+                assert_eq!(request.credential.account_id, "synthetic-account");
+                self.change(|fake| *fake.attached.lock().unwrap() = true)
             }
             (Method::Delete, path) if path == delete => {
                 self.change(|fake| *fake.listed.lock().unwrap() = false)
@@ -263,6 +273,113 @@ fn outcome(status: &ComputerStatus) -> (ComputerState, Option<ComputerProblem>) 
 
 const READY: &str = r#"{"environment_id":"executor-synthetic","status":"connected"}"#;
 const ENVIRONMENT: &str = r#"{"environmentId":"env_cloud_1","status":"offline","capabilities":[{"type":"remote_desktop","status":"ready"}]}"#;
+
+#[tokio::test]
+async fn scoped_consent_attaches_only_the_ready_local_executor_without_replacement() {
+    let (fixture, fake, control) = arrange().await;
+    *fake.attached.lock().unwrap() = false;
+    let configuration = fixture.grant_scope().await;
+    assert_eq!(
+        control
+            .attach_scoped(&configuration, "other-executor")
+            .await,
+        Err(ComputerProblem::TargetChanged)
+    );
+    assert!(fake.requests(Method::Post).is_empty());
+    let attached = control
+        .attach_scoped(&configuration, EXECUTOR)
+        .await
+        .unwrap();
+    assert_eq!(outcome(&attached), (ComputerState::Attached, None));
+    assert_eq!(receipt(&attached).environment_id.as_str(), Some(EXECUTOR));
+    assert_eq!(
+        control
+            .attach_scoped(&configuration, EXECUTOR)
+            .await
+            .unwrap(),
+        attached
+    );
+    let [request] = &fake.requests(Method::Post)[..] else {
+        panic!("expected one attach request");
+    };
+    assert_eq!(
+        request.path,
+        format!("/tbo/{DOT}/computers/{EXECUTOR}/connect")
+    );
+    assert!(fake.requests(Method::Delete).is_empty());
+}
+
+#[tokio::test]
+async fn scoped_consent_does_not_replay_an_unconfirmed_attachment_after_controller_replacement() {
+    let (fixture, fake, first) = arrange().await;
+    *fake.attached.lock().unwrap() = false;
+    fake.queue(None, false);
+    let configuration = fixture.grant_scope().await;
+    let reported = first.attach_scoped(&configuration, EXECUTOR).await.unwrap();
+    assert_eq!(
+        outcome(&reported),
+        (ComputerState::Detached, Some(ComputerProblem::Unconfirmed))
+    );
+    let restarted = control(&fixture, &fake);
+    assert_eq!(
+        restarted.attach_scoped(&configuration, EXECUTOR).await,
+        Err(ComputerProblem::Unconfirmed)
+    );
+    assert_eq!(fake.requests(Method::Post).len(), 1);
+}
+
+#[tokio::test]
+async fn scoped_consent_retires_uncertain_claim_after_positive_confirmation_or_detach() {
+    for confirm_by_detach in [false, true] {
+        let (fixture, fake, first) = arrange().await;
+        *fake.attached.lock().unwrap() = false;
+        fake.queue(None, false);
+        let configuration = fixture.grant_scope().await;
+        let reported = first.attach_scoped(&configuration, EXECUTOR).await.unwrap();
+        assert_eq!(
+            outcome(&reported),
+            (ComputerState::Detached, Some(ComputerProblem::Unconfirmed))
+        );
+
+        *fake.attached.lock().unwrap() = true;
+        let control = control(&fixture, &fake);
+        let attached = control.computer().await;
+        assert_eq!(attached.state, ComputerState::Attached);
+        *fake.attached.lock().unwrap() = false;
+        assert_eq!(
+            control.attach_scoped(&configuration, EXECUTOR).await,
+            Err(ComputerProblem::Unconfirmed)
+        );
+        assert_eq!(fake.requests(Method::Post).len(), 1);
+
+        *fake.attached.lock().unwrap() = true;
+        if confirm_by_detach {
+            let status = control.detach(detach(Some(receipt(&attached)))).await;
+            assert_eq!(outcome(&status), (ComputerState::Detached, None));
+        } else {
+            let status = control
+                .attach_scoped(&configuration, EXECUTOR)
+                .await
+                .unwrap();
+            assert_eq!(outcome(&status), (ComputerState::Attached, None));
+            assert_eq!(fake.requests(Method::Post).len(), 1);
+            *fake.attached.lock().unwrap() = false;
+        }
+
+        let fresh = control.attach_scoped(&configuration, EXECUTOR).await;
+        assert_eq!(
+            fresh.as_ref().map(outcome),
+            Ok((ComputerState::Attached, None)),
+            "confirm_by_detach={confirm_by_detach}"
+        );
+        let requests = fake.requests(Method::Post);
+        assert_eq!(requests.len(), if confirm_by_detach { 3 } else { 2 });
+        assert_eq!(
+            requests.last().unwrap().path,
+            format!("/tbo/{DOT}/computers/{EXECUTOR}/connect")
+        );
+    }
+}
 
 #[tokio::test]
 async fn status_reads_cloud_readiness_task_usability_and_the_dot_environment_for_the_listed_row() {

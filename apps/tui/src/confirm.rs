@@ -121,7 +121,7 @@ impl Confirm {
         None
     }
 
-    fn panel(&self, size: (usize, usize)) -> (Panel, usize, usize) {
+    pub(crate) fn panel(&self, size: (usize, usize)) -> (Panel, usize, usize) {
         let panel = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
         let available = dialog::bounded_height(size.1, usize::MAX);
         let spacious = available >= 12;

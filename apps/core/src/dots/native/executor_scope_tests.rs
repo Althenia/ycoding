@@ -360,6 +360,7 @@ impl Fixture {
                 Ok(ConfigurationStatus {
                     ready: true,
                     profile: Some("selected".into()),
+                    consent_binding: None,
                     message: None,
                 })
             }),
@@ -380,6 +381,7 @@ impl Fixture {
         let library = Arc::new(Library::default());
         let scopes = ExecutorScopes::new(
             host.clone(),
+            host.configuration().unwrap(),
             services.clone(),
             Some(library.clone()),
             "synthetic-environment".into(),

@@ -604,6 +604,7 @@ pub fn child_answer_blocked(state: &State) -> bool {
 
 pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Intent> {
     let kind = &key.current(state)?.kind;
+    let selected_session_id = state.chat.selected_session.clone()?;
     let mut decision = decision;
     use Decision as D;
     use ReviewDecision as R;
@@ -658,6 +659,7 @@ pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Int
     allowed.then(|| {
         Intent::Answer(Answer {
             revision: key.revision,
+            selected_session_id,
             owner_session_id: key.owner_session_id.clone(),
             request_id: key.id.clone(),
             decision,

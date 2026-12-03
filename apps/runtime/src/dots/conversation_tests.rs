@@ -427,6 +427,7 @@ async fn stale_replay(owner: crate::Handle) {
             },
             connect_upstream,
             rest,
+            ExecutorUpstream::production(),
         )
         .await
         .unwrap(),

@@ -952,6 +952,29 @@ impl Desktop {
         }
     }
 
+    fn system_change_button(
+        &self,
+        revision: u64,
+        source: &ui::ModelSource,
+        control: management::Control,
+    ) -> AnyElement {
+        if !control.enabled {
+            return disabled(&control.label).into_any_element();
+        }
+        let id = if matches!(&control.change, ui::SystemChange::RemoteSet(_)) {
+            "remote-connection".to_owned()
+        } else {
+            control.label.clone()
+        };
+        self.button(
+            id,
+            control.label,
+            None,
+            Action::SystemChange(revision, source.clone(), control.change),
+        )
+        .into_any_element()
+    }
+
     pub(super) fn system_panel(
         &mut self,
         tab: management::Tab,
@@ -960,10 +983,10 @@ impl Desktop {
     ) -> Div {
         let state = self.state.clone();
         let providers = tab == management::Tab::Providers;
-        let heading = if providers {
-            "Connect providers"
-        } else {
-            management::TITLE
+        let heading = match tab {
+            management::Tab::Providers => "Connect providers",
+            management::Tab::Dots => "Dots access",
+            _ => management::TITLE,
         };
         let mut panel = column()
             .when(providers, |panel| {
@@ -1079,7 +1102,21 @@ impl Desktop {
                 _ => panel,
             };
         }
+        let mut controls = body.controls.into_iter().peekable();
         if tab == management::Tab::Dots {
+            while let Some(control) = controls
+                .next_if(|control| matches!(control.change, ui::SystemChange::DotsAccess(_)))
+            {
+                panel = panel.child(self.system_change_button(revision, &system.source, control));
+            }
+            if state.system_busy {
+                panel = panel.child(
+                    div()
+                        .id("dots-working")
+                        .role(Role::Status)
+                        .child("Applying Dots change…"),
+                );
+            }
             for (label, value) in management::dots_status_rows(system) {
                 panel = panel.child(
                     column()
@@ -1103,15 +1140,13 @@ impl Desktop {
                 },
             );
         }
-        for control in body.controls {
-            if !control.enabled {
-                panel = panel.child(disabled(&control.label));
-                continue;
-            }
-            if matches!(
-                &control.change,
-                ui::SystemChange::IsolatedBrowserStart { .. }
-            ) {
+        for control in controls {
+            if control.enabled
+                && matches!(
+                    &control.change,
+                    ui::SystemChange::IsolatedBrowserStart { .. }
+                )
+            {
                 panel = panel.child("Browser URL").child(self.field(
                     "browser-url",
                     "Isolated browser URL",
@@ -1121,17 +1156,7 @@ impl Desktop {
                     cx,
                 ));
             }
-            let id = if matches!(&control.change, ui::SystemChange::RemoteSet(_)) {
-                "remote-connection".to_owned()
-            } else {
-                control.label.clone()
-            };
-            panel = panel.child(self.button(
-                id,
-                control.label,
-                None,
-                Action::SystemChange(revision, system.source.clone(), control.change),
-            ));
+            panel = panel.child(self.system_change_button(revision, &system.source, control));
         }
         if matches!(
             tab,

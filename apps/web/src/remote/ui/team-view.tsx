@@ -10,10 +10,11 @@ import { SwarmPane } from "./swarm-pane"
 import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShellOutput, type TeamSubagent } from "./team-model"
 import "./team-view.css"
 
-type Tab = "subagents" | "shell" | "side-chats" | "swarm"
-const baseTabs: readonly Tab[] = ["subagents", "shell", "side-chats"]
+type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
+const baseTabs: readonly Tab[] = ["subagents", "review", "shell", "side-chats"]
 const tabMeta: Readonly<Record<Tab, { readonly label: string; readonly icon: IconName }>> = {
   subagents: { label: "Subagents", icon: "team" },
+  review: { label: "Review", icon: "alert" },
   shell: { label: "Shell", icon: "terminal" },
   "side-chats": { label: "Side chats", icon: "chat" },
   swarm: { label: "Swarm", icon: "team" },
@@ -92,9 +93,15 @@ export function TeamView(props: {
   readonly onLoadOlderSideChats: () => Promise<void>
   readonly swarm?: () => SwarmExecutionView | undefined
   readonly swarmReadStatus?: () => "loading" | "unavailable" | undefined
+  readonly reviewCount?: () => number
+  readonly reviewContent?: JSX.Element
+  readonly reviewEnabled?: boolean
+  readonly reviewRequest?: number
 }): JSX.Element {
   const [tab, setTab] = createSignal<Tab>("subagents")
-  const tabs = (): readonly Tab[] => props.swarm?.() === undefined ? baseTabs : [...baseTabs, "swarm"]
+  createEffect(() => { if ((props.reviewRequest ?? 0) > 0) setTab("review") })
+  const tabbed = () => !props.sheet || props.reviewEnabled === true
+  const tabs = (): readonly Tab[] => [...baseTabs.filter((value) => value !== "review" || props.reviewEnabled === true), ...(props.swarm?.() === undefined ? [] : ["swarm" as const])]
   const [expanded, setExpanded] = createSignal<HTMLButtonElement>()
   const [selectedChild, setSelectedChild] = createSignal<string>()
   const [descendants, setDescendants] = createSignal<readonly TeamSubagent[]>([])
@@ -213,8 +220,8 @@ export function TeamView(props: {
   const controlsChecking = () => !controlsAvailable() && (props.data().shellStatus === "loading" || props.data().sideChatStatus === "loading")
   const canControl = () => controlsAvailable() && props.data().status === "ready"
   const sectionCount = (id: string) => props.data().tasks.filter((entry) => isActiveSubagent(entry.state) === (id === "section:active")).length
-  const tabCount = (value: Tab) => value === "subagents" ? props.data().total ?? props.data().tasks.length : value === "shell" ? props.data().shells.length : value === "swarm" ? props.swarm?.()?.members.length ?? 0 : props.data().sideChats.length
-  const subagentsPanel = <section id="team-panel-subagents" role={props.sheet ? "region" : "tabpanel"} aria-label={props.sheet ? undefined : "Subagents"} aria-labelledby={props.sheet ? "team-heading-subagents" : undefined} aria-busy={props.data().status === "loading" || props.data().refreshing === true || controlsChecking()} hidden={!props.sheet && tab() !== "subagents"} inert={!props.sheet && tab() !== "subagents"}>
+  const tabCount = (value: Tab) => value === "subagents" ? props.data().total ?? props.data().tasks.length : value === "review" ? props.reviewCount?.() ?? 0 : value === "shell" ? props.data().shells.length : value === "swarm" ? props.swarm?.()?.members.length ?? 0 : props.data().sideChats.length
+  const subagentsPanel = <section id="team-panel-subagents" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Subagents" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-subagents"} aria-busy={props.data().status === "loading" || props.data().refreshing === true || controlsChecking()} hidden={tabbed() && tab() !== "subagents"} inert={tabbed() && tab() !== "subagents"}>
         <Show when={props.sheet}><div class="team-view__group-heading"><h3 id="team-heading-subagents">Subagent tasks</h3><span class="team-view__count">{tabCount("subagents")}</span></div></Show>
         <Show when={!firstLoad()} fallback={<LoadingPlaceholder kind="team" label="Loading subagents…" />}>
           <Show when={props.data().status === "unsupported" || props.data().status === "error"}><p class="team-view__note" role="status">{props.data().status === "unsupported" ? "Update YCoding on this machine to view subagents." : "Subagents could not be loaded."}</p></Show>
@@ -262,7 +269,7 @@ export function TeamView(props: {
           </Show>
         </Show>
     </section>
-  const shellPanel = <section id="team-panel-shell" role={props.sheet ? "region" : "tabpanel"} aria-label={props.sheet ? undefined : "Shell"} aria-labelledby={props.sheet ? "team-heading-shell" : undefined} hidden={!props.sheet && tab() !== "shell"} inert={!props.sheet && tab() !== "shell"}>
+  const shellPanel = <section id="team-panel-shell" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Shell" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-shell"} hidden={tabbed() && tab() !== "shell"} inert={tabbed() && tab() !== "shell"}>
         <Show when={props.sheet}><div class="team-view__group-heading"><h3 id="team-heading-shell">Shell processes</h3><span class="team-view__count">{tabCount("shell")}</span></div></Show>
         <Show when={props.data().shellStatus !== "unsupported" && (props.data().shellStatus === "ready" || props.data().shells.length > 0)} fallback={props.data().shellStatus === "loading" ? <LoadingPlaceholder kind="team" label="Loading shells…" /> : <p role="status">{props.data().shellStatus === "unsupported" ? "Update YCoding on this machine to manage shells." : "Shells could not be loaded."}</p>}>
           <ul class="team-view__list"><For each={shells()}>{(id) => id.startsWith("owner:")
@@ -281,7 +288,7 @@ export function TeamView(props: {
             <Show when={current().page?.truncated}><p>Output was truncated on the device.</p></Show></section>}</Show>
         </Show>
     </section>
-  const sideChatsPanel = <section id="team-panel-side-chats" role={props.sheet ? "region" : "tabpanel"} aria-label={props.sheet ? undefined : "Side chats"} aria-labelledby={props.sheet ? "team-heading-side-chats" : undefined} hidden={!props.sheet && tab() !== "side-chats"} inert={!props.sheet && tab() !== "side-chats"}>
+  const sideChatsPanel = <section id="team-panel-side-chats" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Side chats" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-side-chats"} hidden={tabbed() && tab() !== "side-chats"} inert={tabbed() && tab() !== "side-chats"}>
         <Show when={props.sheet}><div class="team-view__group-heading"><h3 id="team-heading-side-chats">Side chats</h3><span class="team-view__count">{tabCount("side-chats")}</span></div></Show>
         <Show when={props.data().sideChatStatus !== "unsupported" && (props.data().sideChatStatus === "ready" || props.data().sideChats.length > 0)} fallback={props.data().sideChatStatus === "loading" ? <LoadingPlaceholder kind="team" label="Loading side chats…" /> : <p role="status">{props.data().sideChatStatus === "unsupported" ? "Update YCoding on this machine to use side chats." : "Side chats could not be loaded."}</p>}>
           <button type="button" class="team-view__button team-view__button--primary" data-action="new-side-chat" disabled={working() !== undefined} onClick={() => {
@@ -300,7 +307,7 @@ export function TeamView(props: {
           <Show when={props.data().sideChatLoading}><LoadingPlaceholder kind="team" label="Loading older side chats…" /></Show>
         </Show>
     </section>
-  const swarmPanel = <Show when={props.swarm?.()}><section id="team-panel-swarm" role={props.sheet ? "region" : "tabpanel"} aria-label="Swarm" hidden={!props.sheet && tab() !== "swarm"} inert={!props.sheet && tab() !== "swarm"}>
+  const swarmPanel = <Show when={props.swarm?.()}><section id="team-panel-swarm" role={tabbed() ? "tabpanel" : "region"} aria-label="Swarm" hidden={tabbed() && tab() !== "swarm"} inert={tabbed() && tab() !== "swarm"}>
         <SwarmPane execution={() => props.swarm?.() ?? emptySwarmExecution} onOpenSession={props.onOpen} onOpenEvent={() => {}} />
     </section></Show>
   const panel = <section class="team-view" classList={{ "team-view--sheet": props.sheet }} ref={section} aria-label="Team">
@@ -311,7 +318,7 @@ export function TeamView(props: {
       <Show when={summary().autonomyLabel}><button type="button" class="team-view__button" onClick={props.onOpenAutonomy}>{summary().autonomyLabel}</button></Show>
       <Show when={summary().goalText}><span>Goal active · {summary().goalText}</span></Show>
     </section>}</Show>
-    <Show when={!props.sheet}><div class="team-view__tabs" role="tablist" aria-label="Team sections">
+    <Show when={tabbed()}><div class="team-view__tabs" role="tablist" aria-label="Team sections">
       <For each={tabs()}>{(value, index) => <button type="button" role="tab" data-tab={value} aria-selected={tab() === value} aria-controls={`team-panel-${value}`}
         tabIndex={tab() === value ? 0 : -1} onClick={() => selectTab(value)} onKeyDown={(event) => moveTab(event, index())}>
         <Icon name={tabMeta[value].icon} size={16} /><span class="team-view__tab-label">{tabMeta[value].label}</span>{" "}<span class="team-view__count">{tabCount(value)}</span>
@@ -319,8 +326,8 @@ export function TeamView(props: {
     </div></Show>
     <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
     <Show when={props.swarmReadStatus?.()}>{(status) => <p class="team-view__note" role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show>
-    <Show when={props.sheet} fallback={<>{subagentsPanel}{shellPanel}{sideChatsPanel}{swarmPanel}</>}>
-      {shellPanel}{subagentsPanel}{sideChatsPanel}{swarmPanel}
+    <Show when={tabbed()} fallback={<>{shellPanel}{subagentsPanel}{sideChatsPanel}{swarmPanel}</>}>
+      {subagentsPanel}<Show when={props.reviewEnabled}><section id="team-panel-review" role="tabpanel" aria-label="Review" hidden={tab() !== "review"} inert={tab() !== "review"}>{props.reviewContent}</section></Show>{shellPanel}{sideChatsPanel}{swarmPanel}
     </Show>
   </section>
   return <>

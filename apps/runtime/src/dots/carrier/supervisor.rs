@@ -11,7 +11,7 @@ mod sessions_tests;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::dots::carrier) use self::ports::Transport;
+pub(in crate::dots) use self::ports::Transport;
 pub(crate) use self::{
     diagnostic::{Diagnostic, Diagnostics, Sink, Summary},
     ports::{Ambient, Borrowed, Boxed, Name, Source},
@@ -51,6 +51,7 @@ pub(crate) struct ServeFailed;
 
 pub(crate) struct Opened {
     pub channel: relay::Channel,
+    pub configuration: native::Configuration,
     pub sessions: Arc<Sessions>,
     pub environment_id: String,
     pub summary: Summary,
@@ -88,11 +89,13 @@ struct Shared {
     diagnostics: Diagnostics,
     serve: Serve,
     connection: Arc<Mutex<ConnectionObservation>>,
+    connection_change: watch::Sender<()>,
 }
 
 struct ConnectionObservation {
     configuration: Option<native::Configuration>,
     status: access::TransportStatus,
+    environment_id: Option<String>,
 }
 
 impl ConnectionObservation {
@@ -100,6 +103,7 @@ impl ConnectionObservation {
         Self {
             configuration: None,
             status: off_status(),
+            environment_id: None,
         }
     }
 }
@@ -115,10 +119,16 @@ fn off_status() -> access::TransportStatus {
 
 impl Shared {
     fn observe_connection(&self, status: access::TransportStatus) {
-        self.connection
+        self.publish_connection(status, None);
+    }
+    fn publish_connection(&self, status: access::TransportStatus, environment_id: Option<String>) {
+        let mut connection = self
+            .connection
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .status = status;
+            .unwrap_or_else(|error| error.into_inner());
+        connection.status = status;
+        connection.environment_id = environment_id;
+        self.connection_change.send_replace(());
     }
 }
 
@@ -184,6 +194,7 @@ pub(crate) struct Supervisor {
     stop: watch::Sender<bool>,
     completion: SharedFuture<Boxed<Result<(), CleanupError>>>,
     connection: Arc<Mutex<ConnectionObservation>>,
+    connection_change: watch::Sender<()>,
     configuration: Arc<dyn Fn() -> Result<native::Configuration, access::Error> + Send + Sync>,
 }
 
@@ -193,6 +204,7 @@ impl Supervisor {
     ) -> Result<Arc<Self>, PrepareError> {
         (settings.prepare)().await?;
         let connection = Arc::new(Mutex::new(ConnectionObservation::new()));
+        let (connection_change, _) = watch::channel(());
         let configuration = settings.source.configuration.clone();
         let shared = Arc::new(Shared {
             roots: executor::capability_roots(&settings.home, &settings.data),
@@ -207,6 +219,7 @@ impl Supervisor {
             detached_ttl_ms: settings.detached_ttl_ms,
             serve: settings.serve,
             connection: connection.clone(),
+            connection_change: connection_change.clone(),
         });
         let (changes, observed) = watch::channel(0u64);
         let subscription = (shared.source.subscribe)(Arc::new(move || {
@@ -214,6 +227,7 @@ impl Supervisor {
         }));
         let (stop, stopped) = watch::channel(false);
         let final_connection = connection.clone();
+        let final_change = connection_change.clone();
         let follower = tokio::spawn(async move {
             let mut control = Control {
                 selected: None,
@@ -241,6 +255,7 @@ impl Supervisor {
                     ..off_status()
                 }
             };
+            final_change.send_replace(());
             CleanupError::result(failures)
         });
         let completion: Boxed<Result<(), CleanupError>> = Box::pin(async move {
@@ -255,6 +270,7 @@ impl Supervisor {
             stop,
             completion: completion.shared(),
             connection,
+            connection_change,
             configuration,
         });
         Ok(supervisor)
@@ -283,6 +299,41 @@ impl Supervisor {
             return access::TransportStatus::connecting();
         }
         connection.status.clone()
+    }
+
+    pub(crate) fn ready_environment(
+        &self,
+        expected: &native::Configuration,
+    ) -> Result<Option<String>, access::Error> {
+        if *self.stop.borrow() || (self.configuration)()? != *expected {
+            return Err(access::Error::Conflict);
+        }
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Ok(connection.environment_id.clone().filter(|_| {
+            connection.configuration.as_ref() == Some(expected)
+                && connection.status.state == "connected"
+        }))
+    }
+
+    pub(crate) async fn wait_ready(
+        &self,
+        expected: &native::Configuration,
+    ) -> Result<String, access::Error> {
+        let mut changes = self.connection_change.subscribe();
+        let mut stopped = self.stop.subscribe();
+        loop {
+            if let Some(environment_id) = self.ready_environment(expected)? {
+                return Ok(environment_id);
+            }
+            tokio::select! {
+                biased;
+                _ = cancelled(&mut stopped) => return Err(access::Error::Unavailable),
+                change = changes.changed() => change.map_err(|_| access::Error::Unavailable)?,
+            }
+        }
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), CleanupError> {
@@ -340,6 +391,8 @@ impl Supervisor {
                 .unwrap_or_else(|error| error.into_inner());
             connection.configuration = selected.clone();
             connection.status = off_status();
+            connection.environment_id = None;
+            shared.connection_change.send_replace(());
         }
         if *stopped.borrow() {
             return Ok(());

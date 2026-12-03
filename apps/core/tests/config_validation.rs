@@ -933,3 +933,29 @@ fn dots_have_no_capability_selection_input() {
         &["$.capabilities.dots"],
     );
 }
+
+#[test]
+fn no_question_ask_is_boolean_last_wins_and_filters_only_question() {
+    let entries = [
+        r#"{"capabilities":{"no_question_ask":true}}"#,
+        r#"{"capabilities":{"no_question_ask":false}}"#,
+    ]
+    .map(|input| {
+        let decoded = decode_document(input, "fixture.jsonc");
+        assert!(decoded.diagnostics.is_empty());
+        Entry::Document {
+            path: None,
+            info: decoded.info.unwrap(),
+        }
+    });
+    assert!(ConfigCapabilities::default().allows_tool(&"question".into()));
+    let enabled = ConfigCapabilities::resolve(&entries[..1]);
+    assert!(!enabled.allows_tool(&"question".into()));
+    assert!(enabled.allows_tool(&"form".into()));
+    assert!(ConfigCapabilities::resolve(&entries).allows_tool(&"question".into()));
+    recover(
+        r#"{"capabilities":{"no_question_ask":"true"}}"#,
+        r#"{"capabilities":{}}"#,
+        &["$.capabilities.no_question_ask"],
+    );
+}

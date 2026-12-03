@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 use tokio::{sync::watch, task::JoinSet};
-use ycoding_schema::{session, session_error};
+use ycoding_schema::{session, session_error, session_message};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptReason {
@@ -22,6 +22,7 @@ pub enum Error {
     Panicked,
     Closed,
     AlreadyInstalled,
+    TurnConflict(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -45,6 +46,7 @@ impl std::fmt::Display for Error {
             Self::Panicked => formatter.write_str("Session execution panicked"),
             Self::Closed => formatter.write_str("Session execution is closed"),
             Self::AlreadyInstalled => formatter.write_str("Session execution is already installed"),
+            Self::TurnConflict(message) => formatter.write_str(message),
         }
     }
 }
@@ -103,6 +105,12 @@ struct Entry {
     stopping: bool,
     settling: bool,
     pending_wake: bool,
+    turn: Option<Turn>,
+}
+struct Turn {
+    id: session_message::Id,
+    admission: Arc<tokio::sync::Mutex<()>>,
+    wake: bool,
 }
 struct Transition {
     users: usize,
@@ -133,6 +141,18 @@ pub struct TransitionGuard {
 }
 
 impl Coordinator {
+    pub(crate) fn app_turn(&self, id: &session::Id) -> Option<session_message::Id> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .get(id)?
+            .turn
+            .as_ref()
+            .map(|turn| turn.id.clone())
+    }
+
     pub fn new(drain: Arc<dyn Drain>) -> Self {
         Self(Arc::new(Inner {
             state: Mutex::new(State::default()),
@@ -179,7 +199,7 @@ impl Coordinator {
             entry.pending_wake = true;
             None
         } else {
-            Some(start(&self.0, &mut state, id.clone(), false))
+            Some(start(&self.0, &mut state, id.clone(), false, None))
         };
         drop(state);
         if let Some(task) = task {
@@ -231,7 +251,7 @@ impl Coordinator {
                     continue;
                 }
                 let task = (!state.entries.contains_key(id))
-                    .then(|| start(&self.0, &mut state, id.clone(), true));
+                    .then(|| start(&self.0, &mut state, id.clone(), true, None));
                 let entry = state.entries.get(id).expect("started execution exists");
                 (entry.done.subscribe(), entry.stopping, task)
             };
@@ -256,6 +276,136 @@ impl Coordinator {
             .unwrap_or_else(|error| error.into_inner());
         stop(&mut state, id, reason);
         Ok(())
+    }
+
+    pub(crate) async fn start_turn(
+        &self,
+        id: &session::Id,
+        turn: &session_message::Id,
+        verify: impl FnOnce() -> Outcome,
+        admit: impl Future<Output = Outcome>,
+    ) -> Outcome {
+        let transition = self.transition(id).await?;
+        verify()?;
+        {
+            let state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = state.entries.get(id) {
+                if !entry.stopping
+                    && !entry.settling
+                    && entry.turn.as_ref().is_some_and(|active| active.id == *turn)
+                {
+                    return Ok(());
+                }
+                return Err(Error::TurnConflict(
+                    "Another execution already owns this Session",
+                ));
+            }
+        }
+        admit.await?;
+        let task = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            start(&self.0, &mut state, id.clone(), false, Some(turn.clone()))
+        };
+        spawn(&self.0, task);
+        drop(transition);
+        Ok(())
+    }
+
+    pub(crate) async fn steer_turn(
+        &self,
+        id: &session::Id,
+        turn: &session_message::Id,
+        admit: impl Future<Output = Outcome>,
+    ) -> Outcome {
+        let _transition = self.transition(id).await?;
+        let _admission = self.turn_admission(id, turn).await?;
+        {
+            let state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            exact_turn(&state, id, turn)
+                .filter(|entry| !entry.stopping)
+                .ok_or(stale_turn())?;
+        }
+        admit.await?;
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(turn) = state
+            .entries
+            .get_mut(id)
+            .filter(|entry| !entry.stopping)
+            .and_then(|entry| entry.turn.as_mut())
+        {
+            turn.wake = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn interrupt_turn(
+        &self,
+        id: &session::Id,
+        turn: &session_message::Id,
+        verify: impl FnOnce() -> Outcome,
+        on_stop: impl FnOnce(),
+    ) -> Outcome {
+        let transition = self.transition(id).await?;
+        let admission = self.turn_admission(id, turn).await?;
+        verify()?;
+        let receiver = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            exact_turn(&state, id, turn).ok_or(stale_turn())?;
+            on_stop();
+            stop(&mut state, id, InterruptReason::User)
+                .ok_or(stale_turn())?
+                .done
+                .subscribe()
+        };
+        drop(admission);
+        drop(transition);
+        match wait(receiver).await {
+            Err(Error::Interrupted(_)) => Ok(()),
+            outcome => outcome,
+        }
+    }
+
+    async fn turn_admission(
+        &self,
+        id: &session::Id,
+        turn: &session_message::Id,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Error> {
+        let lock = {
+            let state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            exact_turn(&state, id, turn)
+                .and_then(|entry| entry.turn.as_ref())
+                .ok_or(stale_turn())?
+                .admission
+                .clone()
+        };
+        Ok(lock.lock_owned().await)
     }
 
     pub async fn interrupt(&self, id: &session::Id, reason: InterruptReason) -> Outcome {
@@ -417,16 +567,32 @@ fn stop<'a>(state: &'a mut State, id: &session::Id, reason: InterruptReason) -> 
     Some(entry)
 }
 
+fn stale_turn() -> Error {
+    Error::TurnConflict("The requested turn is not active")
+}
+
+fn exact_turn<'a>(
+    state: &'a State,
+    id: &session::Id,
+    turn: &session_message::Id,
+) -> Option<&'a Entry> {
+    state.entries.get(id).filter(|entry| {
+        !entry.settling && entry.turn.as_ref().is_some_and(|active| active.id == *turn)
+    })
+}
+
 fn start(
     inner: &Arc<Inner>,
     state: &mut State,
     id: session::Id,
     force: bool,
+    turn: Option<session_message::Id>,
 ) -> impl Future<Output = ()> + Send + 'static {
     state.generation += 1;
     let generation = state.generation;
     let (done, _) = watch::channel(None);
     let (cancel, cancellation) = watch::channel(None);
+    let admission = turn.as_ref().map(|_| Arc::new(tokio::sync::Mutex::new(())));
     state.entries.insert(
         id.clone(),
         Entry {
@@ -436,6 +602,11 @@ fn start(
             stopping: false,
             settling: false,
             pending_wake: false,
+            turn: turn.zip(admission.clone()).map(|(id, admission)| Turn {
+                id,
+                admission,
+                wake: false,
+            }),
         },
     );
     let owner = Owner {
@@ -465,29 +636,43 @@ fn start(
                         reason = cancellation.cancelled() => Err(Error::Interrupted(reason)),
                         outcome = protect(async { drain.drain(request).await }) => outcome,
                     };
-                    if outcome.is_err() {
-                        break outcome;
-                    }
+                    let guard = match &admission {
+                        Some(admission) => Some(admission.lock().await),
+                        None => None,
+                    };
                     let again = owner.inner.upgrade().is_some_and(|inner| {
                         let mut state = inner
                             .state
                             .lock()
                             .unwrap_or_else(|error| error.into_inner());
                         state.entries.get_mut(&id).is_some_and(|entry| {
-                            if entry.stopping || !entry.pending_wake {
+                            let turn_wake = entry
+                                .turn
+                                .as_mut()
+                                .is_some_and(|turn| std::mem::take(&mut turn.wake));
+                            if outcome.is_err()
+                                || entry.stopping
+                                || (!entry.pending_wake && !turn_wake)
+                            {
+                                entry.settling = true;
                                 return false;
                             }
                             entry.pending_wake = false;
                             true
                         })
                     });
+                    drop(guard);
                     if !again {
-                        break Ok(());
+                        break outcome;
                     }
                     force = false;
                     tokio::task::yield_now().await;
                 }
             }
+        };
+        let guard = match &admission {
+            Some(admission) => Some(admission.lock().await),
+            None => None,
         };
         if let Some(inner) = owner.inner.upgrade()
             && let Some(entry) = inner
@@ -499,6 +684,7 @@ fn start(
         {
             entry.settling = true;
         }
+        drop(guard);
         let settled = id.clone();
         let outcome = match protect(async { drain.settled(settled, outcome.clone()).await }).await {
             Ok(()) => outcome,
@@ -557,7 +743,7 @@ impl Owner {
                         transition.doorbell = true;
                         None
                     } else {
-                        Some(start(&inner, &mut state, self.id.clone(), false))
+                        Some(start(&inner, &mut state, self.id.clone(), false, None))
                     }
                 } else {
                     None
@@ -603,7 +789,7 @@ impl Drop for Reservation {
                     entry.pending_wake = true;
                     None
                 } else {
-                    Some(start(&inner, &mut state, self.id.clone(), false))
+                    Some(start(&inner, &mut state, self.id.clone(), false, None))
                 }
             } else {
                 None

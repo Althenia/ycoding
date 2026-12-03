@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "22e5440ceb828c189b808557b54476da888e51857fbe0139fb5c7883d9b2983c"
+export const CONTRACT_DIGEST = "1f01cd0e1d48fa9492c4e4393224ab2a10eb987c744afa59ea13cb209e27a3b6"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -35838,6 +35838,14 @@ export const messages = {
           domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
         },
       },
+      {
+        tag: 2,
+        name: "appServerTurnID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
     ],
   },
   "ycoding.v5.SessionLogItemValue18": {
@@ -36005,6 +36013,14 @@ export const messages = {
         constraints: {
           domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
         },
+      },
+      {
+        tag: 2,
+        name: "appServerTurnID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },
@@ -36182,6 +36198,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Session_StructuredError",
       },
+      {
+        tag: 3,
+        name: "appServerTurnID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
     ],
   },
   "ycoding.v5.SessionLogItemValue20": {
@@ -36357,6 +36381,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.SessionLogItemValue20_data_reason",
+      },
+      {
+        tag: 3,
+        name: "appServerTurnID",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
       },
     ],
   },
@@ -46483,6 +46515,263 @@ export const messages = {
     ],
   },
   "ycoding.v5.event_unsubscribe_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Empty",
+      },
+    ],
+  },
+  "ycoding.v5.NativeTurnParams": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["rust/crates/schema/src/session_id.rs#Id"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_turn_start_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnParams",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnStartPayload",
+      },
+    ],
+  },
+  "ycoding.v5.NativeTurnStartPayload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "directory",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "text",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+        },
+      },
+      {
+        tag: 3,
+        name: "id",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["rust/crates/schema/src/session_message_id.rs#Id"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_turn_start_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnStartReceipt",
+      },
+    ],
+  },
+  "ycoding.v5.NativeTurnStartReceipt": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "turnID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "status",
+        type: 14,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnStartStatus",
+      },
+    ],
+  },
+  "ycoding.v5.session_turn_steer_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnParams",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnSteerPayload",
+      },
+    ],
+  },
+  "ycoding.v5.NativeTurnSteerPayload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "directory",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "text",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+        },
+      },
+      {
+        tag: 3,
+        name: "id",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["rust/crates/schema/src/session_message_id.rs#Id"],
+        },
+      },
+      {
+        tag: 4,
+        name: "turnID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["rust/crates/schema/src/session_message_id.rs#Id"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_turn_steer_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnReceipt",
+      },
+    ],
+  },
+  "ycoding.v5.NativeTurnReceipt": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "turnID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+    ],
+  },
+  "ycoding.v5.session_turn_interrupt_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnParams",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.NativeTurnInterruptPayload",
+      },
+    ],
+  },
+  "ycoding.v5.NativeTurnInterruptPayload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "directory",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+      },
+      {
+        tag: 2,
+        name: "turnID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["rust/crates/schema/src/session_message_id.rs#Id"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_turn_interrupt_Result": {
     oneofs: 0,
     fields: [
       {
@@ -73842,6 +74131,18 @@ export const messages = {
           domainObligations: ["packages/schema/src/dots.ts#Dots.NativeStatus"],
         },
       },
+      {
+        tag: 4,
+        name: "consentBinding",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 64,
+          utf16Max: 64,
+        },
+      },
     ],
   },
   "ycoding.v5.Dots_NativeStatus_connection": {
@@ -74224,6 +74525,73 @@ export const messages = {
     ],
   },
   "ycoding.v5.dots_set_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Dots_NativeStatus",
+      },
+    ],
+  },
+  "ycoding.v5.Dots_AccessAllow": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "expectedRevision",
+        type: 4,
+        required: true,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 2,
+        name: "expectedProfile",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 256,
+        },
+      },
+      {
+        tag: 3,
+        name: "expectedBinding",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 64,
+          utf16Max: 64,
+        },
+      },
+    ],
+  },
+  "ycoding.v5.dots_allow_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "payload",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.Dots_AccessAllow",
+      },
+    ],
+  },
+  "ycoding.v5.dots_allow_Result": {
     oneofs: 0,
     fields: [
       {
@@ -84971,6 +85339,7 @@ export const enums = {
   "ycoding.v5.SessionsQuery_status": [1, 2, 3],
   "ycoding.v5.SessionsQuery_searchFields": [1],
   "ycoding.v5.SessionsQuery_background": [1, 2],
+  "ycoding.v5.NativeTurnStartStatus": [1],
   "ycoding.v5.SessionLogItemValue86_type": [1],
   "ycoding.v5.GoalRequestStatus": [1, 2, 3, 4],
   "ycoding.v5.GoalRequestFailure": [1, 2, 3, 4],

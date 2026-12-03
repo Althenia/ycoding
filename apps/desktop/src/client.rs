@@ -615,22 +615,14 @@ impl Client for NativeClient {
                 biased;
                 _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
                 _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
-                output = self.client.call(&operation.diagnostic_name, scope, body) => output.map_err(|_| ClientError::Protocol)?,
+                output = self.client.call(&operation.diagnostic_name, scope, body) => output,
             };
-            let payload = domain_json::encode(
-                &operation.result_type,
-                &output,
-                limits::BULK_MESSAGE_BYTES as usize,
-            )
-            .map_err(|_| ClientError::Protocol)?;
+            let outcome = workspace_outcome(operation, output)?;
             Ok(v5::Result {
                 request_id: request.request_id,
                 operation_id: operation.operation_id,
                 settlement: operation.settlement,
-                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
-                    type_name: operation.result_type.clone(),
-                    payload,
-                })),
+                outcome: Some(outcome),
             })
         })
     }
@@ -662,6 +654,40 @@ pub(crate) fn transcript_event_kind(kind: &str) -> bool {
     let kind = kind.strip_suffix(".1").unwrap_or(kind);
     matches!(kind, "session.cue.detected" | "session.recall.recorded")
         || ycoding_client::lifecycle::is_event(kind)
+}
+
+pub(crate) const DOTS_ALLOW_ERROR: &str = "ycoding.v5.InvalidRequestError";
+pub(crate) const DOTS_ALLOW_ERROR_BYTES: usize = 1024;
+
+fn workspace_outcome(
+    operation: &v5::OperationDescriptor,
+    output: Result<Domain, SharedError>,
+) -> Result<v5::result::Outcome, ClientError> {
+    match output {
+        Ok(output) => {
+            let payload = domain_json::encode(
+                &operation.result_type,
+                &output,
+                limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .map_err(|_| ClientError::Protocol)?;
+            Ok(v5::result::Outcome::Success(v5::TypedPayload {
+                type_name: operation.result_type.clone(),
+                payload,
+            }))
+        }
+        Err(SharedError::Server { type_name, payload })
+            if operation.diagnostic_name == "dots.allow" && type_name == DOTS_ALLOW_ERROR =>
+        {
+            let payload = domain_json::encode(&type_name, &payload, DOTS_ALLOW_ERROR_BYTES)
+                .map_err(|_| ClientError::Protocol)?;
+            Ok(v5::result::Outcome::Error(v5::TypedPayload {
+                type_name,
+                payload,
+            }))
+        }
+        Err(_) => Err(ClientError::Protocol),
+    }
 }
 
 fn attachment_response(
@@ -803,6 +829,62 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn dots_allow_adapter_preserves_only_a_bounded_typed_server_failure() {
+        let descriptor = |name| {
+            OPERATIONS
+                .iter()
+                .find(|op| op.diagnostic_name == name)
+                .unwrap()
+        };
+        let domain = |message: &str| {
+            Domain::Object(
+                [
+                    ("_tag", "InvalidRequestError"),
+                    ("message", message),
+                    ("kind", "unavailable"),
+                ]
+                .map(|(key, value)| {
+                    (
+                        key.encode_utf16().collect(),
+                        Domain::Text(value.encode_utf16().collect()),
+                    )
+                })
+                .into(),
+            )
+        };
+        let error = |message| {
+            Err(SharedError::Server {
+                type_name: DOTS_ALLOW_ERROR.into(),
+                payload: domain(message),
+            })
+        };
+        let allow = descriptor("dots.allow");
+        let Ok(v5::result::Outcome::Error(error_payload)) =
+            workspace_outcome(allow, error("fixture readiness"))
+        else {
+            panic!("typed Dots error was dropped by the native adapter");
+        };
+        assert_eq!(error_payload.type_name, DOTS_ALLOW_ERROR);
+        assert_eq!(
+            domain_json::decode(&error_payload.type_name, &error_payload.payload).unwrap(),
+            domain("fixture readiness")
+        );
+        let oversized_message = "x".repeat(DOTS_ALLOW_ERROR_BYTES);
+        assert!(matches!(
+            workspace_outcome(allow, error(&oversized_message)),
+            Err(ClientError::Protocol)
+        ));
+        assert!(matches!(
+            workspace_outcome(allow, Err(SharedError::Unknown)),
+            Err(ClientError::Protocol)
+        ));
+        assert!(matches!(
+            workspace_outcome(descriptor("dots.set"), error("fixture readiness")),
+            Err(ClientError::Protocol)
+        ));
+    }
 
     #[cfg(unix)]
     #[tokio::test]

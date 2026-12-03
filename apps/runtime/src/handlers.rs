@@ -59,6 +59,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("dots.remove", crate::dots::remove)?;
     dispatcher.handle("dots.get", crate::dots::get)?;
     dispatcher.handle("dots.set", crate::dots::set)?;
+    dispatcher.handle("dots.allow", crate::dots::allow)?;
     dispatcher.handle("dots.threads", crate::dots::threads)?;
     dispatcher.handle("dots.task.updates", crate::dots::task_updates)?;
     dispatcher.handle("dots.thread.read", crate::dots::thread_read)?;
@@ -163,6 +164,9 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.revert.stage", session_revert::stage)?;
     dispatcher.handle("session.revert.clear", session_revert::clear)?;
     dispatcher.handle("session.prompt", session_prompt)?;
+    dispatcher.handle("session.turn.start", native_turn::start)?;
+    dispatcher.handle("session.turn.steer", native_turn::steer)?;
+    dispatcher.handle("session.turn.interrupt", native_turn::interrupt)?;
     dispatcher.handle("session.prediction", session_helpers::prediction)?;
     dispatcher.handle("session.promptGenerate", session_helpers::prompt_generate)?;
     dispatcher.handle("session.snapshot", session_snapshot)?;
@@ -263,6 +267,8 @@ async fn session_get(
             .map_err(|_| Failure::Unavailable("stored Session is not representable".into()))?,
     })
 }
+
+mod native_turn;
 
 async fn session_prompt(
     invocation: Invocation,

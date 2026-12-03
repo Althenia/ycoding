@@ -186,6 +186,7 @@ pub(super) struct HostFixture {
     pub host: native::Host,
     pub access: access::Access,
     pub root: session::Id,
+    credentials: credential::Service,
     subscriptions: Arc<AtomicUsize>,
     directory: PathBuf,
     _fixture: Fixture,
@@ -226,6 +227,7 @@ impl HostFixture {
             .unwrap(),
         );
         let fixture = Fixture::default();
+        let client = fixture.store.client();
         let root = fixture.session("ses_carrier_root", None, 0, false, None);
         fixture.session(
             "ses_carrier_child",
@@ -234,20 +236,16 @@ impl HostFixture {
             false,
             None,
         );
-        let credentials = credential::Service::new(fixture.store.client());
+        let credentials = credential::Service::new(client.clone());
         credentials.create("credential_selected".into(), "openai".into(), Some("selected".into()), ycoding_store::resources::Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap()).unwrap(), 1).await.unwrap();
+        let status_global = global.clone();
+        let status_credentials = credentials.clone();
         let access = access::Access::new(
-            fixture.store.client(),
-            Arc::new(|| {
-                Ok(access::ConfigurationStatus {
-                    ready: true,
-                    profile: Some("selected".into()),
-                    message: None,
-                })
-            }),
+            client.clone(),
+            Arc::new(move || native::configuration_status(&status_global, &status_credentials)),
         );
         access.set(true, 0).await.unwrap();
-        let sessions = Service::new(fixture.store.client());
+        let sessions = Service::new(client.clone());
         let forms = Forms::new(fixture.authority(), fixture.publisher());
         let permissions = fixture.permissions();
         let guardrails = Guardrails::new(
@@ -287,10 +285,10 @@ impl HostFixture {
             global,
             credentials: credentials.clone(),
             sessions: sessions.clone(),
-            client: fixture.store.client(),
+            client: client.clone(),
             backend: Arc::new(Backend {
                 sessions,
-                client: fixture.store.client(),
+                client,
                 decisions,
                 subscriptions: subscriptions.clone(),
             }),
@@ -341,10 +339,31 @@ impl HostFixture {
             host,
             access,
             root,
+            credentials,
             subscriptions,
             directory,
             _fixture: fixture,
         }
+    }
+    pub async fn grant_scope(&self) -> native::Configuration {
+        let shown = self.access.status().await.unwrap();
+        self.host
+            .grant_scoped(
+                shown.access.revision,
+                "selected",
+                shown
+                    .configuration
+                    .consent_binding
+                    .unwrap()
+                    .as_str()
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn replace_account(&self) {
+        self.credentials.update("credential_selected".into(), None, Some(ycoding_store::resources::Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"replacement-access","refresh":"replacement-refresh","expires":9007199254740000,"metadata":{"accountID":"replacement-account"}}"#).unwrap()).unwrap()), 2).await.unwrap();
     }
     pub fn state_path(&self) -> PathBuf {
         self.directory.join("carrier-state.json")
@@ -383,6 +402,67 @@ impl Drop for HostFixture {
         self.host.close();
         std::fs::remove_dir_all(&self.directory).unwrap();
     }
+}
+
+#[tokio::test]
+async fn consent_rotates_legacy_access_and_rejects_a_same_profile_account_change() {
+    let fixture = HostFixture::new().await;
+    let initial = fixture.access.status().await.unwrap();
+    let legacy = fixture.host.configuration().unwrap();
+    assert!(!fixture.host.is_scoped(&legacy).unwrap());
+    let displayed = initial.configuration.consent_binding.unwrap();
+    let selected = fixture
+        .host
+        .grant_scoped(
+            initial.access.revision,
+            "selected",
+            displayed.as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(fixture.host.is_scoped(&selected).unwrap());
+    assert_eq!(
+        fixture.access.get().unwrap().revision,
+        initial.access.revision + 1
+    );
+    assert!(matches!(
+        fixture.host.is_scoped(&legacy),
+        Err(access::Error::Conflict)
+    ));
+
+    let disabled = fixture
+        .access
+        .set(false, initial.access.revision + 1)
+        .await
+        .unwrap();
+    fixture.replace_account().await;
+    assert!(matches!(
+        fixture
+            .host
+            .grant_scoped(disabled.revision, "selected", displayed.as_str().unwrap())
+            .await,
+        Err(access::Error::Conflict)
+    ));
+    assert_eq!(fixture.access.get().unwrap(), disabled);
+    let refreshed = fixture
+        .access
+        .status()
+        .await
+        .unwrap()
+        .configuration
+        .consent_binding
+        .unwrap();
+    assert_ne!(displayed, refreshed);
+    let replacement = fixture
+        .host
+        .grant_scoped(disabled.revision, "selected", refreshed.as_str().unwrap())
+        .await
+        .unwrap();
+    assert!(fixture.host.is_scoped(&replacement).unwrap());
+    assert!(matches!(
+        fixture.host.is_scoped(&selected),
+        Err(access::Error::Conflict)
+    ));
 }
 
 pub(super) type TestSocket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;

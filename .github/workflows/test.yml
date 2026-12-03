@@ -316,6 +316,7 @@ jobs:
         id: client-tests
         if: needs.build-inputs.outputs.clients != 'false'
         run: |
+          cargo test --locked --manifest-path Cargo.toml -p native-executor --test native_app_server
           cargo test --locked --manifest-path Cargo.toml -p ycoding-jsonc -p ycoding-tui -p ycoding-desktop
           cargo test --locked --manifest-path Cargo.toml -p ycoding-client --lib -- endpoint::tests:: tests::schema_json_round_trips_lone_utf16_and_rejects_non_json_domains tests::scoped_requests_preserve_named_query_and_selector_fields
 

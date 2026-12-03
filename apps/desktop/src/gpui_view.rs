@@ -401,7 +401,14 @@ pub(crate) fn request_label(request: &ui::PendingRequest) -> String {
         ui::RequestKind::Form(_) => "Form",
         ui::RequestKind::Question(_) => "Question",
         ui::RequestKind::ChildQuestion { .. } => "Subagent question",
-        ui::RequestKind::Review(_) => "Deferred review",
+        ui::RequestKind::Review(kind) => match kind {
+            ui::ReviewKind::Permission { .. } => "Deferred permission",
+            ui::ReviewKind::Guardrail { .. } => "Deferred guardrail",
+            ui::ReviewKind::Form(_) => "Deferred form",
+            ui::ReviewKind::Question(_) => "Deferred question",
+            ui::ReviewKind::SubagentQuestion => "Deferred subagent question",
+            ui::ReviewKind::Recovery => "Recovery review",
+        },
     };
     format!(
         "{kind}: {}\nSession {} · Request {}",
@@ -462,10 +469,18 @@ pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoEle
         Read::Ready(requests) if state.connection.revision() == Some(requests.revision) => requests,
         Read::Ready(_) => return panel.child("Requests unavailable."),
     };
-    if requests.value.is_empty() {
+    if !requests
+        .value
+        .iter()
+        .any(|item| !matches!(item.kind, ui::RequestKind::Review(_)))
+    {
         return panel.child("No pending requests for this Session.");
     }
-    for item in &requests.value {
+    for item in requests
+        .value
+        .iter()
+        .filter(|item| !matches!(item.kind, ui::RequestKind::Review(_)))
+    {
         let child = matches!(item.kind, ui::RequestKind::ChildQuestion { .. });
         if child {
             panel = panel.child(ChildQuestion {
@@ -831,13 +846,22 @@ fn transcript_rows(
             use crate::view::TranscriptBlock;
             match block {
                 TranscriptBlock::Text { index, text } => {
-                    row = row.child(TranscriptText {
-                        id: format!("transcript-{}-{}-{index}", messages.revision, message.id)
-                            .into(),
-                        text: text.into(),
-                        markdown: Vec::new(),
-                        links: Vec::new(),
-                    });
+                    let id = format!("transcript-{}-{}-{index}", messages.revision, message.id);
+                    row = if message.from_user {
+                        row.child(TranscriptText {
+                            id: id.into(),
+                            text: text.into(),
+                            markdown: Vec::new(),
+                            links: Vec::new(),
+                        })
+                    } else {
+                        row.child(markdown_evidence(
+                            &id,
+                            &text,
+                            presentation.theme,
+                            "Assistant table",
+                        ))
+                    };
                 }
                 TranscriptBlock::Reasoning {
                     index,
@@ -1068,7 +1092,8 @@ impl RenderOnce for TranscriptDisclosure {
                     .children(self.evidence.into_iter().enumerate().map(|(index, text)| {
                         let id = format!("{}-evidence-{index}", self.id);
                         if self.reasoning {
-                            reasoning_evidence(&id, &text, self.theme).into_any_element()
+                            markdown_evidence(&id, &text, self.theme, "Reasoning table")
+                                .into_any_element()
                         } else {
                             TranscriptText {
                                 id: id.into(),
@@ -1118,7 +1143,12 @@ fn reasoning_icon() -> impl IntoElement {
     .flex_none()
 }
 
-fn reasoning_evidence(id: &str, source: &str, theme: &'static str) -> Div {
+fn markdown_evidence(
+    id: &str,
+    source: &str,
+    theme: &'static str,
+    table_label: &'static str,
+) -> Div {
     use crate::reasoning_markdown::Block;
 
     let mut body = div().flex().flex_col().min_w_0().gap_2();
@@ -1140,9 +1170,10 @@ fn reasoning_evidence(id: &str, source: &str, theme: &'static str) -> Div {
                 alignment,
                 header,
                 rows,
-            } => {
-                quoted_reasoning_block(quote_depth, reasoning_table(&id, &alignment, header, rows))
-            }
+            } => quoted_reasoning_block(
+                quote_depth,
+                reasoning_table(&id, &alignment, header, rows, table_label),
+            ),
             Block::Code {
                 language,
                 text,
@@ -1178,12 +1209,14 @@ fn reasoning_table(
     alignment: &[crate::reasoning_markdown::Alignment],
     header: Vec<crate::reasoning_markdown::Text>,
     rows: Vec<Vec<crate::reasoning_markdown::Text>>,
+    label: &'static str,
 ) -> impl IntoElement {
     use crate::reasoning_markdown::Alignment;
     let table = div()
         .id(id.to_owned())
+        .debug_selector(|| label.to_owned())
         .role(Role::Table)
-        .aria_label("Reasoning table")
+        .aria_label(label)
         .focusable()
         .tab_stop(true)
         .w_full()
@@ -1670,15 +1703,17 @@ mod conversation_layout_tests {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .child(reasoning_evidence(
+                    .child(markdown_evidence(
                         "quoted",
                         ">> ```js\n>>   const x = 1;\n>> ```",
                         "dark",
+                        "Reasoning table",
                     ))
-                    .child(reasoning_evidence(
+                    .child(markdown_evidence(
                         "plain",
                         "```js\n  const x = 1;\n```",
                         "dark",
+                        "Reasoning table",
                     ))
             }
         }
@@ -1701,10 +1736,11 @@ mod conversation_layout_tests {
         struct Fixture;
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                reasoning_evidence(
+                markdown_evidence(
                     "links",
                     "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
                     "dark",
+                    "Reasoning table",
                 )
             }
         }

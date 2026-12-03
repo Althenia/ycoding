@@ -242,6 +242,8 @@ struct Desktop {
     settings_service_focus: [FocusHandle; 2],
     remote_poll: std::time::Instant,
     request: Option<requests::RequestEditor>,
+    review_drafts: Vec<requests::ReviewDraft>,
+    review_submissions: Vec<requests::ReviewSubmission>,
     sent_requests: Vec<RequestKey>,
     sent_child_answers: Vec<RequestKey>,
     prompted_child_answer: Option<RequestKey>,
@@ -524,6 +526,8 @@ impl Desktop {
             settings_service_focus: [cx.focus_handle(), cx.focus_handle()],
             remote_poll: std::time::Instant::now(),
             request: None,
+            review_drafts: Vec::new(),
+            review_submissions: Vec::new(),
             sent_requests: Vec::new(),
             sent_child_answers: Vec::new(),
             prompted_child_answer: None,
@@ -606,6 +610,7 @@ impl Desktop {
             Intent::SelectSession { .. } | Intent::OpenTeamChild { .. } | Intent::NewChat
         ) {
             self.pane = Pane::Transcript;
+            self.park_review();
             self.close_request();
             self.find = false;
             self.inputs.remove("find");
@@ -676,6 +681,7 @@ impl Desktop {
             self.variant = None;
         }
         if self.state.connection.revision() != revision {
+            self.review_drafts.clear();
             self.sent_requests.clear();
             self.sent_child_answers.clear();
             self.close_request();
@@ -689,6 +695,16 @@ impl Desktop {
             self.model_cursor = None;
             self.profile = None;
             self.variant = None;
+        }
+        if requests::review_scope(&self.state) != requests::review_scope(&snapshot) {
+            self.review_drafts.clear();
+            if self
+                .request
+                .as_ref()
+                .is_some_and(|request| matches!(request.item.kind, ui::RequestKind::Review(_)))
+            {
+                self.close_request();
+            }
         }
         let scope_changed = self.state.connection.revision() != revision
             || self.state.chat.session.as_ref().map(|row| &row.id)
@@ -745,7 +761,14 @@ impl Desktop {
             != snapshot.chat.child_answer_result)
             .then(|| snapshot.chat.child_answer_result.clone())
             .flatten();
+        let review_result = (self.state.review_answer_result != snapshot.review_answer_result)
+            .then(|| snapshot.review_answer_result.clone())
+            .flatten();
         self.state = snapshot;
+        if let Some(result) = review_result {
+            self.settle_review_answer(result);
+        }
+        self.reconcile_reviews();
         if self
             .suppressed_pairing
             .as_ref()
@@ -1489,7 +1512,13 @@ impl Desktop {
                     self.model_return_focus = None;
                 }
                 self.pane = pane;
-                self.close_request();
+                if !self
+                    .request
+                    .as_ref()
+                    .is_some_and(|editor| matches!(editor.item.kind, ui::RequestKind::Review(_)))
+                {
+                    self.close_request();
+                }
                 self.find = false;
             }
             Action::Filter(filter) => self.rail_filter = filter,
@@ -2710,10 +2739,17 @@ impl Desktop {
         } else {
             change
         };
+        let (title, accept) = match &change {
+            ui::SystemChange::DotsAccess(change) => {
+                let label = management::dots_access_label(change);
+                (format!("{label} for Dots?"), label)
+            }
+            _ => ("Confirm system action".into(), "Confirm"),
+        };
         self.prompt(
-            "Confirm system action",
+            &title,
             &management::prompt(&change),
-            &["Cancel", "Confirm"],
+            &["Cancel", accept],
             window,
             cx,
             move |root, _, _| {
@@ -2732,11 +2768,13 @@ impl Desktop {
                                 .as_ref()
                                 == Some(&change)
                     }
-                    ui::SystemChange::DotsSet { .. } => {
+                    ui::SystemChange::DotsAccess(access) => {
                         root.system == Some(management::Tab::Dots)
-                            && current.and_then(management::dots_change).as_ref() == Some(&change)
+                            && current.is_some_and(|view| {
+                                management::dots_access_actions(view).contains(access)
+                            })
                     }
-                    ui::SystemChange::DotsComputer { .. } => {
+                    ui::SystemChange::DotsComputer(_) => {
                         root.system == Some(management::Tab::Dots)
                             && current
                                 .is_some_and(|view| management::dots_computer_allows(view, &change))
@@ -2760,6 +2798,9 @@ impl Desktop {
                         source,
                         change,
                     });
+                } else if matches!(change, ui::SystemChange::DotsAccess(_)) {
+                    root.notice =
+                        Some("The Dots status changed. Refresh it before trying again.".into());
                 }
             },
         );
@@ -3005,11 +3046,21 @@ impl Desktop {
                 .aria_label("Commands"),
             )
             .when(state.connection.revision().is_some(), |header| {
-                header.child(
-                    self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
-                        .flex_none()
-                        .aria_label("Refresh"),
-                )
+                header
+                    .child(
+                        self.button(
+                            "dots-access",
+                            "Dots access",
+                            None,
+                            Action::System(management::Tab::Dots),
+                        )
+                        .flex_none(),
+                    )
+                    .child(
+                        self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
+                            .flex_none()
+                            .aria_label("Refresh"),
+                    )
             });
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
@@ -3333,7 +3384,12 @@ impl Desktop {
             let _ = tx.send(Action::OpenRequest(key));
         });
         let composer = self.composer(palette);
-        if self.request.is_some() && self.pane == Pane::Requests && !self.inline_child_answer_open()
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|editor| !matches!(editor.item.kind, ui::RequestKind::Review(_)))
+            && self.pane == Pane::Requests
+            && !self.inline_child_answer_open()
         {
             return body
                 .child(scroll_panel(

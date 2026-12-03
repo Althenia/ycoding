@@ -4,6 +4,12 @@ fn main() -> Result<(), String> {
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
         "usage: visual_scene <streaming|settings|new-chat|context-meter|context-breakdown> <output-directory> [WIDTHxHEIGHT], --paging-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey [WIDTHxHEIGHT]",
     )?;
+    if scene == "--review-journey" {
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::review_journey();
+    }
     if scene == "--paging-journey" {
         let output = args.next().ok_or("missing output directory")?;
         let viewport = args

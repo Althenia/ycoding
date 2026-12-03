@@ -221,6 +221,7 @@ impl Desktop {
             Some(Query::Activity),
             match tab {
                 Tab::Activity | Tab::Running => Some(Query::Bridges),
+                Tab::Review => None,
                 Tab::Changes => Some(Query::Changes),
                 Tab::Context => Some(Query::Context),
             },
@@ -764,6 +765,7 @@ impl Desktop {
         } else {
             match tab {
                 Tab::Activity | Tab::Running => self.companion_activity(data, tab),
+                Tab::Review => self.companion_review(window, cx),
                 Tab::Changes => self.companion_changes(data, palette, available),
                 Tab::Context => self.companion_context(data, palette, goal_field),
             }
@@ -771,15 +773,79 @@ impl Desktop {
         let sender = self.sender.clone();
         surface(
             &self.companion.focus,
-            tab,
-            self.companion_running(),
-            full,
-            palette,
+            Surface {
+                selected: tab,
+                running: self.companion_running(),
+                review_count: crate::view::visible(
+                    &self.state.chat.requests,
+                    self.state.connection.revision(),
+                )
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| matches!(item.kind, ui::RequestKind::Review(_)))
+                        .count()
+                }),
+                full,
+                palette,
+            },
             content,
             Rc::new(move |action| {
                 let _ = sender.send(super::Action::Companion(action));
             }),
         )
+    }
+
+    fn companion_review(&mut self, window: &mut Window, cx: &mut App) -> Div {
+        let mut body = column().gap_2().child(title("Review"));
+        let requests = match &self.state.chat.requests {
+            Read::Unavailable => return body.child("Reviews unavailable."),
+            Read::Loading => return body.child("Loading reviews…"),
+            Read::Failed(error) => return body.child(view::safe_text(error)),
+            Read::Ready(requests)
+                if self.state.connection.revision() == Some(requests.revision) =>
+            {
+                requests.clone()
+            }
+            Read::Ready(_) => return body.child("Reviews unavailable."),
+        };
+        let reviews: Vec<_> = requests
+            .value
+            .iter()
+            .filter(|item| matches!(item.kind, ui::RequestKind::Review(_)))
+            .collect();
+        if reviews.is_empty() {
+            return body.child("No pending reviews.");
+        }
+        for item in reviews {
+            let key = gpui_view::RequestKey::new(requests.revision, item);
+            let label = gpui_view::request_label(item);
+            body = body.child(
+                column()
+                    .min_w_0()
+                    .child(
+                        self.button(
+                            format!("review-{}-{}", item.owner_session_id, item.id),
+                            &label,
+                            Some(
+                                self.request
+                                    .as_ref()
+                                    .is_some_and(|editor| editor.key == key),
+                            ),
+                            super::Action::OpenRequest(key),
+                        ),
+                    )
+                    .child(view::display(&item.details)),
+            );
+        }
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.item.kind, ui::RequestKind::Review(_)))
+        {
+            body = body.child(self.request_panel(window, cx));
+        }
+        body
     }
 
     fn companion_activity(&self, data: Option<&Snapshot>, tab: Tab) -> Div {
@@ -2006,12 +2072,17 @@ pub(super) fn layout(
     }
 }
 
-fn surface(
-    focus: &FocusHandle,
+struct Surface {
     selected: Tab,
     running: bool,
+    review_count: Option<usize>,
     full: bool,
     palette: presentation::ShellPalette,
+}
+
+fn surface(
+    focus: &FocusHandle,
+    surface: Surface,
     content: Div,
     action: Rc<dyn Fn(Action)>,
 ) -> gpui::Stateful<Div> {
@@ -2027,16 +2098,23 @@ fn surface(
         .px_2()
         .text_size(px(12.))
         .border_b_1()
-        .border_color(rgb(palette.subtle));
-    for tab in Tab::tabs(running) {
+        .border_color(rgb(surface.palette.subtle));
+    for tab in Tab::tabs(surface.running) {
         let action = action.clone();
         let id = format!("companion-tab-{}", tab.label());
+        let label = if tab == Tab::Review {
+            surface
+                .review_count
+                .map_or_else(|| "Review".to_owned(), |count| format!("Review {count}"))
+        } else {
+            tab.label().to_owned()
+        };
         tabs = tabs.child(
             gpui_view::action_button_with_body(
                 id.clone(),
-                div().min_w_0().truncate().child(tab.label()),
-                tab.label().into(),
-                Some(tab == selected),
+                div().min_w_0().truncate().child(label.clone()),
+                label,
+                Some(tab == surface.selected),
                 Rc::new(move || action(Action::Tab(tab))),
             )
             .debug_selector(|| id)
@@ -2066,7 +2144,7 @@ fn surface(
         .p_0()
         .text_size(px(16.)),
     );
-    let body = if full {
+    let body = if surface.full {
         div()
             .id("companion-tab-content")
             .scene_probe("companion-tab-content")
@@ -2079,11 +2157,10 @@ fn surface(
     } else {
         scroll_panel(
             "companion-tab-content",
-            content
-                .min_w_0()
-                .when(!matches!(selected, Tab::Activity | Tab::Running), |body| {
-                    body.p_3()
-                }),
+            content.min_w_0().when(
+                !matches!(surface.selected, Tab::Activity | Tab::Running),
+                |body| body.p_3(),
+            ),
         )
         .into_any_element()
     };
@@ -2095,9 +2172,9 @@ fn surface(
         .track_focus(focus)
         .occlude()
         .min_h_0()
-        .bg(rgb(palette.chrome))
+        .bg(rgb(surface.palette.chrome))
         .border_l_1()
-        .border_color(rgb(palette.subtle))
+        .border_color(rgb(surface.palette.subtle))
         .child(tabs)
         .child(body)
 }
@@ -2585,10 +2662,13 @@ mod tests {
                     .child(
                         surface(
                             &self.panel.focus,
-                            Tab::Context,
-                            self.running,
-                            false,
-                            presentation::shell_palette("system", false),
+                            Surface {
+                                selected: Tab::Context,
+                                running: self.running,
+                                review_count: Some(0),
+                                full: false,
+                                palette: presentation::shell_palette("system", false),
+                            },
                             column(),
                             Rc::new(move |action| {
                                 seen.borrow_mut().push(match action {
@@ -2614,6 +2694,7 @@ mod tests {
                 false,
                 vec![
                     Some(Tab::Activity),
+                    Some(Tab::Review),
                     Some(Tab::Changes),
                     Some(Tab::Context),
                     None,
@@ -2623,6 +2704,7 @@ mod tests {
                 true,
                 vec![
                     Some(Tab::Activity),
+                    Some(Tab::Review),
                     Some(Tab::Running),
                     Some(Tab::Changes),
                     Some(Tab::Context),
@@ -2642,9 +2724,11 @@ mod tests {
             let header = cx.debug_bounds("companion-tabs").unwrap();
             assert_eq!(header.size.height, px(40.));
             let close = cx.debug_bounds("companion-close").unwrap();
+            assert!(close.right() <= header.right());
             for tab in Tab::tabs(running) {
                 let selector = match tab {
                     Tab::Activity => "companion-tab-Activity",
+                    Tab::Review => "companion-tab-Review",
                     Tab::Running => "companion-tab-Running",
                     Tab::Changes => "companion-tab-Changes",
                     Tab::Context => "companion-tab-Context",

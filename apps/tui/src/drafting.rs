@@ -3995,6 +3995,8 @@ mod tests {
         let mut app = app();
         app.drafting_key(Key::Down, SIZE);
         app.drafting_key(Key::Right, SIZE);
+        app.drafting_key(Key::Right, SIZE);
+        assert_eq!(app.composer.tab, Some(crate::composer::Tab::Shell));
         let shell = |id: &str, status: &str| Shell {
             id: id.into(),
             owner: "ses_palette_keyboard".into(),

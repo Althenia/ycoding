@@ -25,11 +25,19 @@ pub struct Preference {
     pub revision: u64,
 }
 
+pub(super) struct Authority {
+    pub preference: Preference,
+    pub scoped_identity: Option<String>,
+}
+
+pub(super) type ScopeIdentity = Arc<dyn Fn() -> Result<String, Error> + Send + Sync>;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigurationStatus {
     pub ready: bool,
     pub profile: Option<String>,
     pub message: Option<String>,
+    pub consent_binding: Option<LosslessString>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,7 +165,7 @@ pub enum ComputerProblem {
     NotDeletable,
 }
 impl ComputerProblem {
-    fn guidance(self) -> &'static str {
+    pub fn guidance(self) -> &'static str {
         match self {
             Self::Configuration => {
                 "Turn on Dots access with a ready ChatGPT profile to attach this computer."
@@ -308,6 +316,7 @@ pub struct ConfigurationView {
     pub ready: bool,
     pub profile: Option<LosslessString>,
     pub message: Option<LosslessString>,
+    pub consent_binding: Option<LosslessString>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -408,7 +417,10 @@ impl Access {
         }))
     }
     pub fn get(&self) -> Result<Preference, Error> {
-        decode(
+        Ok(self.authority()?.preference)
+    }
+    pub(super) fn authority(&self) -> Result<Authority, Error> {
+        decode_authority(
             resources::get_kv(
                 &self.0.client.snapshot().map_err(|_| Error::Unavailable)?,
                 &KEY.into(),
@@ -420,6 +432,21 @@ impl Access {
         )
     }
     pub async fn set(&self, enabled: bool, expected_revision: u64) -> Result<Preference, Error> {
+        self.update(enabled, expected_revision, None).await
+    }
+    pub(super) async fn grant_scope(
+        &self,
+        expected_revision: u64,
+        identity: ScopeIdentity,
+    ) -> Result<Preference, Error> {
+        self.update(true, expected_revision, Some(identity)).await
+    }
+    async fn update(
+        &self,
+        enabled: bool,
+        expected_revision: u64,
+        identity: Option<ScopeIdentity>,
+    ) -> Result<Preference, Error> {
         if expected_revision > MAX_REVISION {
             return Err(Error::InvalidInput);
         }
@@ -430,14 +457,22 @@ impl Access {
             .client
             .submit_owned(
                 move |tx| {
-                    let current = read_in(tx).map_err(store_error)?;
+                    let authority = read_authority(tx).map_err(store_error)?;
+                    let current = authority.preference;
                     if current.revision != expected_revision {
                         return Err(store_error(Error::Conflict));
                     }
                     if enabled && !(configuration)().map_err(store_error)?.ready {
                         return Err(store_error(Error::Unavailable));
                     }
-                    if current.enabled == enabled {
+                    let scoped_identity = identity
+                        .map(|identity| identity())
+                        .transpose()
+                        .map_err(store_error)?;
+                    if current.enabled == enabled
+                        && (scoped_identity.is_none()
+                            || authority.scoped_identity == scoped_identity)
+                    {
                         return Ok((current, false));
                     }
                     let revision = current
@@ -450,6 +485,10 @@ impl Access {
                         ObjectEncoder::new()
                             .field("enabled", &enabled)
                             .field("revision", &(revision as f64))
+                            .optional(
+                                "scopedIdentity",
+                                &scoped_identity.as_deref().map(LosslessString::from),
+                            )
                             .finish(),
                     )
                     .map_err(|_| store_error(Error::Unavailable))?;
@@ -541,6 +580,74 @@ impl Access {
     pub async fn status(&self) -> Result<Status, Error> {
         let baseline = self.snapshot()?;
         self.observe(None, baseline).await
+    }
+    pub async fn status_with_computer(&self, observed: ComputerStatus) -> Result<Status, Error> {
+        let baseline = self.snapshot()?;
+        self.observe(Some(observed), baseline).await
+    }
+    pub(super) fn scoped_attachment_claim(
+        &self,
+        key: &LosslessString,
+    ) -> Result<Option<String>, Error> {
+        resources::get_kv(&self.0.client.snapshot().map_err(map_store)?, key)
+            .map_err(map_store)?
+            .map(
+                |document| match document.domain().map_err(map_store)?.into_value() {
+                    JsonValue::String(claim) => claim.to_utf8().map_err(|_| Error::Unavailable),
+                    _ => Err(Error::Unavailable),
+                },
+            )
+            .transpose()
+    }
+    pub(super) async fn scoped_attachment(
+        &self,
+        revision: u64,
+        identity: String,
+        key: LosslessString,
+        claim: String,
+        reserve: bool,
+    ) -> Result<bool, Error> {
+        self.0
+            .client
+            .submit(move |tx| {
+                let authority = read_authority(tx).map_err(store_error)?;
+                if authority.preference
+                    != (Preference {
+                        enabled: true,
+                        revision,
+                    })
+                    || authority.scoped_identity.as_ref() != Some(&identity)
+                {
+                    return Err(store_error(Error::Conflict));
+                }
+                let existing = tx.get::<KvTable>(&tuple_key(&[KeyPart::String(&key)]))?;
+                let claim = JsonValue::String(claim.into());
+                if !reserve {
+                    if existing
+                        .map(|row| row.value.domain())
+                        .transpose()?
+                        .is_some_and(|value| value.into_value() == claim)
+                    {
+                        return resources::remove_kv(tx, &key);
+                    }
+                    return Ok(false);
+                }
+                if existing.is_some() {
+                    return Ok(false);
+                }
+                let value = ycoding_schema::domain::Json::new(claim)
+                    .map_err(|_| store_error(Error::Unavailable))?;
+                resources::set_kv(
+                    tx,
+                    &key,
+                    &Document::from_domain(&value)?,
+                    chrono::Utc::now().timestamp_millis(),
+                )?;
+                Ok(true)
+            })
+            .map_err(map_store)?
+            .await
+            .map_err(map_store)
     }
     async fn change(
         &self,
@@ -711,6 +818,7 @@ impl Access {
                 ready: current.ready,
                 profile: display(current.profile.as_deref(), 256),
                 message: display(current.message.as_deref(), 500),
+                consent_binding: current.consent_binding,
             },
             connection: ConnectionStatus {
                 state: state.into(),
@@ -778,7 +886,10 @@ fn display(value: Option<&str>, limit: usize) -> Option<LosslessString> {
 }
 
 pub(crate) fn read_in(tx: &mut Write<'_>) -> Result<Preference, Error> {
-    decode(
+    Ok(read_authority(tx)?.preference)
+}
+fn read_authority(tx: &mut Write<'_>) -> Result<Authority, Error> {
+    decode_authority(
         tx.get::<KvTable>(&tuple_key(&[KeyPart::String(&KEY.into())]))
             .map_err(|_| Error::Unavailable)?
             .map(|row| {
@@ -790,11 +901,14 @@ pub(crate) fn read_in(tx: &mut Write<'_>) -> Result<Preference, Error> {
             .map_err(|_| Error::Unavailable)?,
     )
 }
-fn decode(value: Option<JsonValue>) -> Result<Preference, Error> {
+fn decode_authority(value: Option<JsonValue>) -> Result<Authority, Error> {
     let Some(value) = value else {
-        return Ok(Preference {
-            enabled: false,
-            revision: 0,
+        return Ok(Authority {
+            preference: Preference {
+                enabled: false,
+                revision: 0,
+            },
+            scoped_identity: None,
         });
     };
     let JsonValue::Object(value) = value else {
@@ -812,9 +926,27 @@ fn decode(value: Option<JsonValue>) -> Result<Preference, Error> {
     {
         return Err(Error::Unavailable);
     }
-    Ok(Preference {
-        enabled: *enabled,
-        revision: *revision as u64,
+    let scoped_identity = match value.get(&"scopedIdentity".into()) {
+        None => None,
+        Some(JsonValue::String(hash)) if *enabled => Some(
+            hash.to_utf8()
+                .ok()
+                .filter(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                .ok_or(Error::Unavailable)?,
+        ),
+        _ => return Err(Error::Unavailable),
+    };
+    Ok(Authority {
+        preference: Preference {
+            enabled: *enabled,
+            revision: *revision as u64,
+        },
+        scoped_identity,
     })
 }
 fn store_error(error: Error) -> ycoding_store::Error {
