@@ -11858,7 +11858,6 @@ dependencies = [
  "ycoding-core",
  "ycoding-moq",
  "ycoding-protocol",
- "ycoding-store",
 ]
 
 [[package]]
