@@ -2439,6 +2439,20 @@ pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::St
             spinner: None,
         };
     }
+    if let Some(error) = &app.session_sync_error {
+        return chrome::Status {
+            label: format!("{} · Ctrl+R", terminal::safe(error)),
+            color: WARNING,
+            spinner: None,
+        };
+    }
+    if app.id.is_some() && !app.transcript.info.is_object() {
+        return chrome::Status {
+            label: "Loading session…".into(),
+            color: SUBDUED,
+            spinner: None,
+        };
+    }
     let (label, color, spinner) = if !app.decisions.is_empty() {
         ("? awaiting input", WARNING, None)
     } else if app.transcript.running {
@@ -2467,6 +2481,8 @@ pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::St
             },
             None,
         )
+    } else if app.id.is_some() && !app.fresh {
+        ("Synchronizing session…", SUBDUED, None)
     } else {
         ("ready", SUBDUED, None)
     };

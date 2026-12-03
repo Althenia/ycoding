@@ -84,6 +84,8 @@ struct Fixture {
     active_child: bool,
     follow_live: bool,
     review_form: bool,
+    saved_session: bool,
+    fail_saved_session: bool,
 }
 
 impl Fixture {
@@ -97,6 +99,44 @@ impl Fixture {
         let log = self.logs.get(id);
         if self.stall == Some(name) {
             return None;
+        }
+        if self.saved_session {
+            return match name {
+                "location.get" => Some(Ok(
+                    json!({"data":{"directory":"/synthetic","project":{"id":"global","directory":"/synthetic"}}}),
+                )),
+                "session.snapshot" => {
+                    assert_eq!(
+                        *request,
+                        json!({"params":{"sessionID":ROOT},"query":{"limit":100}})
+                    );
+                    let mut session = session(ROOT);
+                    session["title"] = json!("Saved Neon Session");
+                    session["model"] =
+                        json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"low"});
+                    Some(Ok(json!({"data":{"session":session,"sourceEpoch":SOURCE,
+                        "messages":[{"id":"msg_saved","type":"user","text":"Recover this saved transcript","time":{"created":0}}],
+                        "watermark":{"type":"log.synced","aggregateID":ROOT,"seq":2}}})))
+                }
+                "session.autonomy.get" => {
+                    assert_eq!(*request, json!({"params":{"sessionID":ROOT}}));
+                    Some(Ok(
+                        json!({"data":{"mode":"normal","permissions":"auto","guardrails":"auto","answers":"auto","revision":1,
+                        "effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":false,"guardrailsEnabled":true,"inherited":{}}}}),
+                    ))
+                }
+                "session.pending.list"
+                | "session.todo.list"
+                | "session.guardrail.request.list"
+                | "session.permission.list"
+                | "session.form.list"
+                | "session.question.list"
+                | "session.review.list" => Some(Ok(json!({"data":[]}))),
+                "session.subagent.list" => Some(Ok(
+                    json!({"data":{"data":[],"cursor":{},"summary":{"total":0,"active":0,"running":0,"waiting":0}}}),
+                )),
+                _ => None,
+            };
         }
         if self.review_form {
             let directory = &request["query"]["location"]["directory"];
@@ -387,6 +427,36 @@ impl Peer {
         );
         self.flush();
     }
+
+    fn report_neon_context(&mut self) {
+        let (subscription, scope) = self.public.as_ref().unwrap();
+        let entry = json!({"id":"evt_neon_context","type":"session.diagnostics.updated","created":3000,"sourceEpoch":SOURCE,
+        "data":{"sessionID":ROOT,"diagnostics":{
+            "model":{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"},
+            "context":{"total":42000,"limit":1048576},
+            "tokens":{"uncachedInput":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0},
+            "cache":{"eligible":0,"mechanism":"provider-reported","readReported":false,"writeReported":false}
+        }}});
+        self.connection
+            .enqueue_event(
+                v5::EventRecord {
+                    event_id: "evt_neon_context".into(),
+                    created_ms: 3000,
+                    durable: None,
+                    event: payload("ycoding.v5.PublicEvent", &entry),
+                },
+                EventMetadata {
+                    subscription_id: subscription.clone(),
+                    scope: scope.clone(),
+                    source_epoch: SOURCE.into(),
+                    message_id: None,
+                    priority: v5::PriorityMode::Interactive,
+                },
+                0,
+            )
+            .unwrap();
+        self.flush();
+    }
 }
 
 async fn run(
@@ -407,6 +477,8 @@ async fn run(
     };
     #[cfg(unix)]
     let pending_seen = tokio::sync::Notify::new();
+    #[cfg(unix)]
+    let snapshot_ready = tokio::sync::Notify::new();
     let requests = RefCell::new(Vec::new());
     let peer = async {
         let incoming = listener.accept().await.unwrap();
@@ -440,7 +512,18 @@ async fn run(
             open: BTreeSet::new(),
         };
         let mut sends = Vec::new();
-        while let Incoming::Frame(bytes) = peer.socket.recv().await {
+        let (mut snapshots, mut activity) = (0, 0);
+        loop {
+            #[cfg(unix)]
+            let incoming = tokio::select! {
+                _ = pending_seen.notified(), if fixture.saved_session => return,
+                incoming = peer.socket.recv() => incoming,
+            };
+            #[cfg(not(unix))]
+            let incoming = peer.socket.recv().await;
+            let Incoming::Frame(bytes) = incoming else {
+                break;
+            };
             let token = peer.connection.admit_incoming(bytes.len() as u64).unwrap();
             let frame = ycoding_protocol::decode_strict::<v5::Frame>(&bytes).unwrap();
             let ordinal = frame.delivery_ordinal;
@@ -473,10 +556,35 @@ async fn run(
                         if peer.open.remove(id) {
                             peer.end(id.into());
                         }
+                    } else if fixture.saved_session && name == "session.outstanding" {
+                        assert_eq!(value, json!({"query":{}}));
+                        activity += 1;
+                        if !fixture.fail_saved_session {
+                            peer.report_neon_context();
+                        } else if activity == 1 {
+                            peer.reply(&request, operation, Err(json!({"_tag":"InvalidRequestError","message":"synthetic private detail"})));
+                        } else {
+                            peer.reply(
+                                &request,
+                                operation,
+                                Ok(json!({"data":[],"running":[],"lost":[],"failed":[]})),
+                            );
+                        }
                     } else if let Some(answer) = fixture.handle(name, &value, &mut sends) {
                         #[cfg(unix)]
                         if fixture.review_form && name == "session.form.reply" {
                             pending_seen.notified().await;
+                        }
+                        if fixture.saved_session && name == "session.snapshot" {
+                            snapshots += 1;
+                            if fixture.fail_saved_session && snapshots == 1 {
+                                peer.reply(&request, operation, Err(json!({"_tag":"InvalidRequestError","message":"synthetic private detail"})));
+                                continue;
+                            }
+                            #[cfg(unix)]
+                            if !fixture.fail_saved_session {
+                                snapshot_ready.notified().await;
+                            }
                         }
                         peer.reply(&request, operation, answer);
                     }
@@ -488,6 +596,16 @@ async fn run(
         }
     };
     let command = async {
+        #[cfg(unix)]
+        if fixture.saved_session {
+            return review_terminal::saved_session(
+                address,
+                &snapshot_ready,
+                &pending_seen,
+                fixture.fail_saved_session,
+            )
+            .await;
+        }
         #[cfg(unix)]
         if fixture.review_form {
             return review_terminal::interact(address, &pending_seen).await;

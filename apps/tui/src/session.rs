@@ -86,6 +86,7 @@ pub(crate) struct App {
     pub online: bool,
     reconnect_overlay_at: Option<Instant>,
     pub fresh: bool,
+    pub(crate) session_sync_error: Option<String>,
     pub notice: String,
     pub danger: bool,
     pub paging: bool,
@@ -659,7 +660,9 @@ impl Settlement {
 
 enum Reply {
     FrontendManifest(Location, Option<crate::frontend_extensions::Manifest>),
-    Sync(io::Result<Synchronized>),
+    SyncSnapshot(io::Result<Value>),
+    SyncAutonomy(io::Result<Value>),
+    SyncControls(io::Result<SessionControls>),
     Forms(io::Result<Vec<decision::Pending>>),
     Older(String, io::Result<Value>),
     List(io::Result<Vec<Value>>),
@@ -810,12 +813,23 @@ async fn accounting(client: &Client, id: String, revision: u64) -> Reply {
     Reply::Accounting(id, revision, diagnostics, usage.filter(Value::is_object))
 }
 
-struct Synchronized {
-    snapshot: Value,
-    autonomy: Value,
+struct SessionControls {
     pending: Vec<Value>,
     decisions: Vec<decision::Pending>,
     running: bool,
+}
+
+#[derive(Default)]
+struct SessionSync {
+    autonomy: Option<io::Result<()>>,
+    controls: Option<io::Result<SessionControls>>,
+}
+
+impl SessionSync {
+    fn settlement(&mut self) -> Option<io::Result<SessionControls>> {
+        self.controls.as_ref()?;
+        Some(self.autonomy.take()?.and(self.controls.take()?))
+    }
 }
 
 enum Action {
@@ -1599,6 +1613,7 @@ impl App {
             online: false,
             reconnect_overlay_at: None,
             fresh: false,
+            session_sync_error: None,
             notice: "Connecting".into(),
             danger: false,
             paging: false,
@@ -2322,6 +2337,7 @@ impl App {
         self.clipboard_notice = None;
         self.paging = false;
         self.fresh = false;
+        self.session_sync_error = None;
         self.interrupt = None;
         self.subagents = 0;
     }
@@ -5330,19 +5346,27 @@ impl App {
         }
     }
 
-    fn establish(&mut self, synchronized: Synchronized, epoch: &str, id: &str) -> io::Result<()> {
-        if !matches_location(&synchronized.snapshot["session"], &self.location) {
+    fn establish_snapshot(&mut self, snapshot: Value, epoch: &str, id: &str) -> io::Result<()> {
+        if !matches_location(&snapshot["session"], &self.location) {
             return Err(io::Error::other(
                 "the selected Session does not belong to this Location",
             ));
         }
-        self.transcript.latest(id, epoch, synchronized.snapshot)?;
-        self.transcript.pending = synchronized.pending;
-        self.transcript.running = synchronized.running;
-        crate::actions::apply_autonomy(&mut self.autonomy, synchronized.autonomy);
+        self.transcript.latest(id, epoch, snapshot)?;
+        self.session_sync_error = None;
+        Ok(())
+    }
+
+    fn establish_autonomy(&mut self, autonomy: Value) {
+        crate::actions::apply_autonomy(&mut self.autonomy, autonomy);
         crate::actions::reconcile_goal_draft(self);
+    }
+
+    fn establish_controls(&mut self, controls: SessionControls) {
+        self.transcript.pending = controls.pending;
+        self.transcript.running = controls.running;
         self.decisions.retain(|request| request.location.is_some());
-        self.decisions.extend(synchronized.decisions);
+        self.decisions.extend(controls.decisions);
         if let Some(draft) = &mut self.decision_draft
             && let Some(current) = self
                 .decisions
@@ -5368,7 +5392,6 @@ impl App {
         self.reconcile_receipt(true);
         self.fresh = true;
         crate::composer::invalidate(self);
-        Ok(())
     }
 
     fn reconcile_receipt(&mut self, authoritative: bool) {
@@ -5868,9 +5891,8 @@ async fn snapshot(client: &Client, id: &str, before: Option<&str>) -> io::Result
     Ok(result["data"].take())
 }
 
-async fn synchronize(client: &Client, id: &str) -> io::Result<Synchronized> {
-    let snapshot = snapshot(client, id, None).await?;
-    let (mut pending, decisions, running, mut autonomy) = tokio::try_join!(
+async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
+    let (mut pending, decisions, running) = tokio::try_join!(
         wire::read(
             client,
             "session.pending.list",
@@ -5884,12 +5906,6 @@ async fn synchronize(client: &Client, id: &str) -> io::Result<Synchronized> {
             Scope::Machine,
             json!({"query":{}})
         ),
-        wire::read(
-            client,
-            "session.autonomy.get",
-            Scope::Session(id.into()),
-            json!({"params":{"sessionID":id}})
-        ),
     )?;
     let pending = pending["data"]
         .as_array_mut()
@@ -5900,9 +5916,7 @@ async fn synchronize(client: &Client, id: &str) -> io::Result<Synchronized> {
         .ok_or_else(|| io::Error::other("invalid Session activity list"))?
         .iter()
         .any(|value| value.as_str() == Some(id));
-    Ok(Synchronized {
-        snapshot,
-        autonomy: autonomy["data"].take(),
+    Ok(SessionControls {
         pending,
         decisions,
         running,
@@ -6303,7 +6317,7 @@ async fn connected(
         &mut frontend_specs,
     );
     let mut needs_sync = app.id.is_some();
-    let mut syncing = false;
+    let mut sync: Option<SessionSync> = None;
     let mut buffered = Vec::new();
     let mut listing = false;
     let mut loading_shell: Option<u64> = None;
@@ -6370,6 +6384,25 @@ async fn connected(
     let mut project_read_active = false;
     let mut project_read_due = false;
     loop {
+        if let Some(result) = sync.as_mut().and_then(SessionSync::settlement) {
+            sync = None;
+            match result {
+                Ok(controls) => {
+                    app.establish_controls(controls);
+                    if app.notice == "Synchronizing Session"
+                        || app.notice.starts_with("Connection lost")
+                    {
+                        app.status("Connected", false);
+                    }
+                }
+                Err(error) => app.session_sync_error = Some(error.to_string()),
+            }
+            for event in buffered.drain(..) {
+                if !apply_event(app, &event, &mut needs_sync) {
+                    return Ok(Flow::Lost);
+                }
+            }
+        }
         if project_read_due && !project_read_active {
             project_read_due = false;
             project_read_active = true;
@@ -6657,14 +6690,14 @@ async fn connected(
             needs_forms = false;
         }
         if needs_sync
-            && !syncing
+            && sync.is_none()
             && !app.paging
             && let Some(id) = app.id.clone()
         {
             let client = client.clone();
-            jobs.spawn(async move { Reply::Sync(synchronize(&client, &id).await) });
+            jobs.spawn(async move { Reply::SyncSnapshot(snapshot(&client, &id, None).await) });
             needs_sync = false;
-            syncing = true;
+            sync = Some(SessionSync::default());
             app.fresh = false;
         }
         if app.resume_upload() {
@@ -6788,7 +6821,7 @@ async fn connected(
                 if wire::field(&event,"type")==Some("session.task.updated") {
                     app.composer.dirty = true;
                 }
-                if syncing {
+                if sync.is_some() {
                     let owner=app.id.as_deref();
                     let relevant=if event.get("durable").is_some() {wire::field(&event["durable"],"aggregateID")==owner} else {wire::field(&event["data"],"sessionID")==owner || wire::field(&event["data"],"rootSessionID")==owner};
                     if relevant {
@@ -7047,28 +7080,43 @@ async fn connected(
                         reading_changes=false;
                         app.changes_result(result);
                     }
-                    Reply::Sync(result)=>{
-                        syncing=false;
+                    Reply::SyncSnapshot(result)=>{
                         let Some(id)=app.id.clone() else {return Ok(Flow::Lost);};
                         let epoch=app.epoch.clone();
-                        match result.and_then(|value|app.establish(value,&epoch,&id)) {
+                        match result.and_then(|value|app.establish_snapshot(value,&epoch,&id)) {
                             Ok(())=>{
                                 needs_accounting=true;
+                                {
+                                    let client=client.clone();let id=id.clone();
+                                    jobs.spawn(async move {Reply::SyncControls(session_controls(&client,&id).await)});
+                                }
+                                {
+                                    let client=client.clone();let id=id.clone();
+                                    jobs.spawn(async move {
+                                        Reply::SyncAutonomy(wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await.map(|mut result|result["data"].take()))
+                                    });
+                                }
                                 let client=client.clone();
                                 jobs.spawn(async move {
                                     let result=wire::read(&client,"session.todo.list",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await;
                                     Reply::Todos(id,result)
                                 });
-                                if app.notice=="Synchronizing Session" || app.notice.starts_with("Connection lost") {app.status("Connected",false);}
-                                for event in buffered.drain(..) {
-                                    if !apply_event(app,&event,&mut needs_sync) {return Ok(Flow::Lost);}
-                                }
                             }
                             Err(error)=>{
-                                app.fresh=false;
-                                app.status(format!("{error} · Ctrl+R to refresh"),true);
+                                sync=None;
+                                app.session_sync_error=Some(error.to_string());
                                 buffered.clear();
                             }
+                        }
+                    }
+                    Reply::SyncAutonomy(result)=>{
+                        if let Some(sync)=&mut sync {
+                            sync.autonomy=Some(result.map(|autonomy|app.establish_autonomy(autonomy)));
+                        }
+                    }
+                    Reply::SyncControls(result)=>{
+                        if let Some(sync)=&mut sync {
+                            sync.controls=Some(result);
                         }
                     }
                     Reply::Forms(result)=>{
@@ -7255,8 +7303,8 @@ async fn connected(
                         next_refresh=Instant::now()+Duration::from_secs(10);
                         needs_forms |= !app.forms_fresh && !reading_forms;
                         if app.transcript.running {changes_dirty=true;}
-                        if !app.fresh && app.busy.is_none() {needs_sync|=!syncing;}
-                        if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=!syncing;}
+                        if !app.fresh && app.busy.is_none() {needs_sync|=sync.is_none();}
+                        if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=sync.is_none();}
                         if matches!(app.modal,Modal::Sessions(_)) {
                             let client=client.clone(); let location=app.location.clone();
                             jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
@@ -7363,7 +7411,7 @@ async fn connected(
                             jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
                         },
                         Action::Refresh=>{needs_sync|=app.id.is_some();needs_forms=true;app.forms_fresh=false;}
-                        Action::Older if !app.paging && !syncing && app.fresh=>{
+                        Action::Older if !app.paging && sync.is_none() && app.fresh=>{
                             if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
                                 jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(cursor,result)});
@@ -8000,14 +8048,14 @@ mod tests {
     fn establish_staged_prompt(app: &mut App) {
         let epoch = app.epoch.clone();
         let id = app.id.clone().unwrap();
-        app.establish(Synchronized {
-            snapshot: json!({"sourceEpoch":epoch,"session":{"id":id,"location":{"directory":app.location.directory}},
-                "watermark":{"aggregateID":id,"seq":0},"messages":[]}),
-            autonomy: Value::Null,
+        let snapshot = json!({"sourceEpoch":epoch,"session":{"id":id,"location":{"directory":app.location.directory}},
+            "watermark":{"aggregateID":id,"seq":0},"messages":[]});
+        app.establish_snapshot(snapshot, &epoch, &id).unwrap();
+        app.establish_controls(SessionControls {
             pending: Vec::new(),
             decisions: Vec::new(),
             running: false,
-        }, &epoch, &id).unwrap();
+        });
     }
 
     #[test]
@@ -14589,18 +14637,13 @@ mod tests {
                 "watermark": {"aggregateID": "ses_root", "seq": 1},
                 "messages": [],
             });
-            app.establish(
-                Synchronized {
-                    snapshot,
-                    autonomy: Value::Null,
-                    pending: Vec::new(),
-                    decisions: Vec::new(),
-                    running: false,
-                },
-                "epoch_a",
-                "ses_root",
-            )
-            .unwrap();
+            app.establish_snapshot(snapshot, "epoch_a", "ses_root")
+                .unwrap();
+            app.establish_controls(SessionControls {
+                pending: Vec::new(),
+                decisions: Vec::new(),
+                running: false,
+            });
         };
         let read = |app: &mut App| {
             let Some(Op::Tasks {
