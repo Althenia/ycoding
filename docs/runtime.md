@@ -1033,6 +1033,7 @@ Required answers have no elapsed-time expiry. An unanswered `question`, Form, or
 - Ordinary Forms and Question-service requests are process-local. Interrupting an `ask` waiter or closing its Location settles its request as cancelled or rejected, without an answer. A standalone Form created through `session.form.create` stays pending while its owning Location is alive. Terminal Form state is retained for 10 minutes.
 - A clean shutdown checkpoints pending Forms for bound Sessions. Startup restores them under their original IDs without answering them or reviving their former waiters. Global Forms, settled Forms and Question-service requests are not restored. A durable webhook outbox row cannot restore a request. Consumers must read the native pending list before replying.
 - Task-backed child questions persist their ID, text, data, and waiting state. Restart reconciliation preserves a complete durable question regardless of its age. Only its matching authorized parent answer or human-owned review decision closes it and wakes the child; explicit cancellation remains available. Recovery never replays an uncertain tool or provider attempt.
+- Native Question and Form helper grading shares one 60-second budget across grading stages. Expiry stops grading and preserves the existing answer-mode fallback or required-input behavior.
 - Historical timeout event and tool-output shapes remain readable. New required-answer requests do not emit timeout outcomes or a synthetic instruction to proceed without an answer.
 
 ### Restart safety

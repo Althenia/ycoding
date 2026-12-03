@@ -1208,6 +1208,7 @@ async fn automatic(
     auto_answer: bool,
     cancellation: &Cancellation,
 ) -> Result<Automatic, session_review::Reason> {
+    let deadline = super::assessment_deadline();
     use super::{
         ANSWER_THRESHOLD, Judged, Judgment, graded_question, judge_confident, option_question,
         text_question,
@@ -1262,6 +1263,7 @@ async fn automatic(
             questions,
             cancellation,
             &key,
+            deadline,
         )
         .await
         {
@@ -1333,6 +1335,7 @@ async fn automatic(
                             .collect(),
                         cancellation,
                         &key,
+                        deadline,
                     )
                     .await
                     {

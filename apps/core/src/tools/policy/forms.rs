@@ -1724,10 +1724,11 @@ async fn native(
     cancellation: &Cancellation,
     key: &str,
 ) -> Assessed {
+    let deadline = super::assessment_deadline();
     if assessable(form) {
-        assess(evaluator, form, cancellation, key).await
+        assess(evaluator, form, cancellation, key, deadline).await
     } else {
-        match automatic(evaluator, form, auto_answer, cancellation, key).await {
+        match automatic(evaluator, form, auto_answer, cancellation, key, deadline).await {
             Ok((answer, via, confidence)) => Assessed {
                 answer: Ok(answer),
                 fields: None,
@@ -1774,6 +1775,7 @@ async fn assess(
     form: &form::Info,
     cancellation: &Cancellation,
     key: &str,
+    deadline: tokio::time::Instant,
 ) -> Assessed {
     use ycoding_schema::{JsonObject, session_review::Reason};
     let Ok(session) = SessionId::new(form.session_id.clone()) else {
@@ -1824,6 +1826,7 @@ async fn assess(
                     multiple,
                     key: &call,
                 },
+                deadline,
             )
             .await;
             let entry = recommendation_entry(field_key, &recommended);
@@ -1881,6 +1884,7 @@ async fn assess(
                     vec![question],
                     cancellation,
                     &call,
+                    deadline,
                 )
                 .await
                 {
@@ -1962,6 +1966,7 @@ async fn automatic(
     auto_answer: bool,
     cancellation: &Cancellation,
     key: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<(form::Answer, &'static str, Option<f64>), session_review::Reason> {
     use ycoding_schema::{JsonObject, session_review::Reason};
     let session = SessionId::new(form.session_id.clone()).map_err(|_| Reason::InvalidRequest)?;
@@ -1996,6 +2001,7 @@ async fn automatic(
             questions,
             cancellation,
             key,
+            deadline,
         )
         .await
         .unwrap_or_default()
@@ -2022,6 +2028,7 @@ async fn automatic(
                 .collect(),
             cancellation,
             &format!("{key}:custom"),
+            deadline,
         )
         .await.unwrap_or_default();
         judged.extend(fallback);
