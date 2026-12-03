@@ -475,7 +475,10 @@ impl Local {
         Ok(ceiling)
     }
 
-    pub fn native_mcp_tools(&self, session: &session::Info) -> Result<(agent::Id, BTreeMap<String, crate::tools::registry::Entry>), Error> {
+    pub fn native_mcp_tools(
+        &self,
+        session: &session::Info,
+    ) -> Result<(ycoding_schema::agent::Id, BTreeMap<String, crate::tools::registry::Entry>), Error> {
         let agents = self.0.services.agents.snapshot();
         let agent = agents.resolve(session.agent.as_ref())
             .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;

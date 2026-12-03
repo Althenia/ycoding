@@ -155,16 +155,13 @@ pub async fn list(
             .native_auth_status(&info)
             .await
             .map_err(|_| unavailable())?;
-        let tools = entries
-            .values()
-            .filter_map(|entry| {
-                let tool = entry.tool.mcp().filter(|tool| tool.server() == info.name)?;
-                Some(
-                    raw_json(&tool.mcp_definition().to_string())
-                        .map(|definition| (tool.name().into(), definition)),
-                )
-            })
-            .collect::<Result<JsonObject, _>>()?;
+        let mut tools = JsonObject::new();
+        for tool in entries.values().filter_map(|entry| entry.tool.mcp()) {
+            if tool.server() == info.name {
+                let definition = raw_json(&tool.mcp_definition().to_string())?;
+                tools.insert(tool.name().into(), definition);
+            }
+        }
         let (resources, templates) =
             if request.tools_only != Some(true) && info.status == Status::Connected {
                 composed
