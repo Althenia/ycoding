@@ -186,7 +186,9 @@ fn plan_mcp(feeds: &Feeds, method: &str, params: &Value) -> Result<McpRequest, F
     }
     let (operation, body) = if method == "mcpServer/tool/call" {
         if !params["connectorId"].is_null() {
-            return Err(Fault::invalid("Direct MCP calls do not support connectorId"));
+            return Err(Fault::invalid(
+                "Direct MCP calls do not support connectorId",
+            ));
         }
         let arguments = if params["arguments"].is_null() {
             json!({})
@@ -196,7 +198,10 @@ fn plan_mcp(feeds: &Feeds, method: &str, params: &Value) -> Result<McpRequest, F
         if !arguments.is_object() {
             return Err(Fault::invalid("MCP arguments must be an object"));
         }
-        (McpOperation::Call, json!({"server":field("server")?,"tool":field("tool")?,"arguments":arguments}))
+        (
+            McpOperation::Call,
+            json!({"server":field("server")?,"tool":field("tool")?,"arguments":arguments}),
+        )
     } else {
         let mut body = json!({});
         if let Some(server) = optional("serverName")? {
@@ -218,9 +223,18 @@ fn plan_mcp(feeds: &Feeds, method: &str, params: &Value) -> Result<McpRequest, F
             Some("toolsAndAuthOnly") => body["toolsOnly"] = Value::Bool(true),
             _ => return Err(Fault::invalid("Invalid MCP detail")),
         }
-        (McpOperation::List { connector: optional("connectorId")? }, body)
+        (
+            McpOperation::List {
+                connector: optional("connectorId")?,
+            },
+            body,
+        )
     };
-    Ok(McpRequest { thread, operation, body })
+    Ok(McpRequest {
+        thread,
+        operation,
+        body,
+    })
 }
 
 async fn run_mcp(native: &Native, mut request: McpRequest) -> Result<Value, Fault> {
@@ -240,12 +254,22 @@ async fn run_mcp(native: &Native, mut request: McpRequest) -> Result<Value, Faul
             request.body,
         )
         .await?;
-    if let McpOperation::List { connector: Some(connector) } = request.operation {
-        let servers = response["data"].as_array_mut().ok_or_else(|| Fault::internal("Invalid Runtime MCP server list"))?;
+    if let McpOperation::List {
+        connector: Some(connector),
+    } = request.operation
+    {
+        let servers = response["data"]
+            .as_array_mut()
+            .ok_or_else(|| Fault::internal("Invalid Runtime MCP server list"))?;
         for server in servers {
-            let tools = server["tools"].as_object_mut().ok_or_else(|| Fault::internal("Invalid Runtime MCP tool map"))?;
-            tools.retain(|_, tool| ["connector_id", "connectorId"].iter().any(|key|
-                tool["_meta"][*key].as_str() == Some(connector.as_str())));
+            let tools = server["tools"]
+                .as_object_mut()
+                .ok_or_else(|| Fault::internal("Invalid Runtime MCP tool map"))?;
+            tools.retain(|_, tool| {
+                ["connector_id", "connectorId"]
+                    .iter()
+                    .any(|key| tool["_meta"][*key].as_str() == Some(connector.as_str()))
+            });
         }
     }
     Ok(response)

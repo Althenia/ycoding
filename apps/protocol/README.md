@@ -66,7 +66,7 @@ The runtime adapter registers `Dispatcher::handle_asset::<Q, R, _, _>(name, hand
 
 `native.mcp.list` (4116) and `native.mcp.call` (4117) are private `LOCAL_CLIENT` operations with a `SESSION` outer scope. Both include the same Session ID in `target.sessionID`. `target.expectedDirectory` and `target.expectedProjectID` fence the caller's previously validated Session placement; Runtime resolves the actual placement from storage. The operations are not part of the browser or relay catalog. Their `data` values carry the [local app-server MCP response shapes](../../docs/executor-bridge.md#local-app-server).
 
-`native.mcp.call` is a cancellable mutation. The local connection runs it outside the short mutation queue so a pending review can receive its typed decision; the Session transition serializes it with execution admission. Abandoning the Client call cancels its v5 request. Cancellation releases pending review and dispatch ownership and does not attest to the outcome of an upstream call that has already started.
+`native.mcp.call` is a cancellable mutation. The local connection runs it outside the short mutation queue so a pending review can receive its typed decision. After review, the Session transition serializes dispatch with execution admission and placement changes. Abandoning the Client call cancels its v5 request. Cancellation releases pending review and dispatch ownership and does not attest to the outcome of an upstream call that has already started.
 
 ## Relay and global Form selectors
 

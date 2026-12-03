@@ -5,6 +5,7 @@ use crate::{
         self, AppCall, AppTicket, Event, Service,
         client::{Content, Error as ClientError, ToolResult},
     },
+    session::run_coordinator::Coordinator,
     tools::{
         context::{
             Context,
@@ -310,6 +311,7 @@ impl Call {
         &self,
         args: Value,
         context: DirectLeaf,
+        coordinator: &Coordinator,
         current: impl FnOnce() -> bool + Send,
     ) -> Result<Value, Failure> {
         if !self.accepts_native(&args) {
@@ -337,6 +339,10 @@ impl Call {
         } else {
             None
         };
+        let _transition = coordinator
+            .transition(&context.session_id)
+            .await
+            .map_err(|error| Failure::Defect(error.to_string()))?;
         tokio::select! {
             biased;
             () = context.cancellation.cancelled() => Err(Failure::Cancelled),

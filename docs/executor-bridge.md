@@ -5,7 +5,7 @@ description: Run executor operations against an authenticated local YCoding runt
 status: draft
 tags: [executor, native-client]
 verified: []
-generated: { by: ycoding, at: "2026-12-02T10:05:18Z" }
+generated: { by: ycoding, at: "2026-12-03T11:30:58Z" }
 sources:
   - id: bridge
     resource: repo:///apps/client/src/executor.rs
@@ -76,11 +76,11 @@ Single-answer Questions and managed-child questions with an exact live turn use 
 
 On attach, the app-server reads open decisions from the owning Session and processes live updates already queued before publishing cards. An exact settlement in that batch suppresses the unpublished card; a later settlement resolves the published card. Retained history can close a matching card but does not populate the bounded live settlement cache.
 
-`mcpServerStatus/list` and `mcpServer/tool/call` operate on an attached, bound Session. Both require `threadId`. The server checks the recorded Location and project; `cwd` and `environmentId` cannot select an MCP authority. For a tool call, either spelling of `_meta.thread_id` or `_meta.threadId` must agree with `threadId` if present. The app-server does not forward renderer metadata to the upstream MCP server.
+`mcpServerStatus/list` and `mcpServer/tool/call` operate on an attached, bound Session in the local app-server. They do not expose YCoding's MCP tools to hosted Dots. Both require `threadId`. The server checks the recorded Location and project; `cwd` and `environmentId` cannot select an MCP authority. For a tool call, either spelling of `_meta.thread_id` or `_meta.threadId` must agree with `threadId` if present. The app-server does not forward renderer metadata to the upstream MCP server.
 
 Discovery accepts `serverName`, `connectorId`, `detail` (`full` or `toolsAndAuthOnly`), an opaque `cursor`, and a `limit` from 1 to 100. `connectorId` filters tool metadata and leaves server rows in place even when none of their tools match. The result contains `data` and `nextCursor`; each server includes `tools`, `resources`, `resourceTemplates`, and authentication and runtime status. The HTTP origin excludes user information, path, query, and fragment. Discovery returns neither configured headers nor credentials. `toolsAndAuthOnly` does not read resource inventories. `tools` contains only configured MCP registrations visible to the Session's selected agent, capabilities, and effective permissions. Built-ins and plugin-defined non-MCP tools do not appear in this catalog. Discovery neither asks for permission nor runs a tool.
 
-A direct call accepts the exact `server` and `tool` names and validates `arguments` against the tool's advertised input schema before policy review. Like direct turn input, it requires an idle root Session with no staged revert. A child Session can list its catalog but cannot make direct calls. A call and a Session move cannot change placement or dispatch a tool concurrently. The Session's permission and guardrail policies apply. The caller can answer a pending review on the same connection. A direct invocation has no assistant message or turn. The result carries MCP `content`, and `structuredContent`, `isError`, or `_meta` when the upstream result includes them. A declined review, unavailable tool, or transport failure returns an error, not an empty result.
+A direct call accepts the exact `server` and `tool` names and validates `arguments` against the tool's advertised input schema before policy review. Like direct turn input, it requires an idle root Session with no staged revert. A child Session can list its catalog but cannot make direct calls. The caller can answer a pending permission or guardrail review on the same connection. A Session move cancels a call awaiting review. After review, dispatch rechecks the stored placement and holds it through the upstream call. A direct invocation has no assistant message or turn. The result carries MCP `content`, and `structuredContent`, `isError`, or `_meta` when the upstream result includes them. A declined review, unavailable tool, or transport failure returns an error, not an empty result.
 
 To cancel a pending direct request, send `$/cancelRequest` with its JSON-RPC `id`. Unsubscribing, archiving from the app-server, or closing the connection also cancels its pending calls. Cancellation can stop a pending review, but it cannot undo an upstream operation that already started. The adapter does not retry an uncertain call.
 
@@ -96,7 +96,7 @@ Codex `turn/steer` and `turn/interrupt` require an exact active turn ID; native 
 
 To grant a ChatGPT Dot access to this computer, use **Allow access** in YCoding Desktop or `/dots`. This attaches YCoding’s Dots computer executor, not the local thread-and-turn app-server. The bridge itself does not register a Dot executor. The public Dot setup guide documents desktop-managed local computers, Codex cloud environments, and connected plugins. The Agents API documents self-hosted environments under the OpenAI-hosted harness. Neither source documents selecting a third-party app server as the owner of a Dot thread. Support for that integration is unverified.[^dot][^hosted-harness]
 
-The Dots computer executor does not publish a Session’s YCoding tools as an MCP server. Its environment configuration read carries a working directory and selected configuration keys, not a thread identity. The HTTP call also lacks thread attribution. A working directory or executor connection can serve more than one thread, so neither identifies the Session whose tool catalog or authority applies.[^cca]
+The Dots computer executor does not publish a Session’s YCoding tools as an MCP server. Its environment configuration read carries a working directory and selected configuration keys, not a thread identity. Its HTTP request carries no per-request thread identity. Attribution comes from the connection: if exactly one thread is bound, the request is attributed to it; otherwise the request is unattributed. Neither a working directory nor this connection attribution identifies the exact Session for a hosted MCP request.[^cca]
 
 ## Verification
 

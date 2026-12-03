@@ -143,7 +143,7 @@ impl AppPeer {
         timeout(RPC_TIMEOUT, self.output.write_all(&bytes))
             .await
             .unwrap()
-            .unwrap();
+            .unwrap_or_else(|error| panic!("Could not send {}: {error}", request["method"]));
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Value {
@@ -379,6 +379,7 @@ fn direct_mcp_returns_the_session_catalog_and_invokes_the_exact_permitted_tool()
 async fn direct_mcp_fixture(host: &production_owner::Host) {
     const THREAD: &str = "ses_native_mcp_fixture";
     const CHILD: &str = "ses_native_mcp_fixture_child";
+    const ARCHIVED: &str = "ses_native_mcp_fixture_archived";
     const MOVING: &str = "ses_native_mcp_fixture_moving";
     let root = std::env::temp_dir().join(format!("ycoding-native-mcp-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -403,7 +404,6 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
     let row = fixture_row(THREAD, placement);
     let mut child = fixture_row(CHILD, placement);
     child.parent_id = Some(THREAD.into());
-    let moving = fixture_row(MOVING, placement);
     let worktree = placement.to_owned();
     store
         .submit(move |tx| {
@@ -425,8 +425,7 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
                 },
             )?;
             SessionTable::insert(tx, &row)?;
-            SessionTable::insert(tx, &child)?;
-            SessionTable::insert(tx, &moving)
+            SessionTable::insert(tx, &child)
         })
         .unwrap()
         .await
@@ -660,14 +659,46 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         matches!(&child_input, Err(fault) if fault.code == -32602 && fault.message.contains("root Session")),
         "{child_input:?}"
     );
-    peer.call("thread/archive", json!({"threadId":THREAD}))
+    let create = async |id: &str| {
+        let recorded = observer
+            .call(
+                "session.create",
+                ycoding_client::Scope::Location(ycoding_client::Location {
+                    directory: placement.into(),
+                    workspace_id: None,
+                }),
+                json!({"payload":{"id":id,"location":{"directory":placement},
+                    "model":{"id":"fixture-model","providerID":"openai"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded["id"], id);
+        json!({"sessionID":id,"expectedDirectory":recorded["location"]["directory"],
+            "expectedProjectID":recorded["projectID"]})
+    };
+    peer.close().await;
+    let archived_target = create(ARCHIVED).await;
+    let mut peer = runtime.open(placement).await;
+    peer.call(
+        "thread/resume",
+        json!({"threadId":ARCHIVED,"excludeTurns":true}),
+    )
+    .await;
+    peer.call("thread/archive", json!({"threadId":ARCHIVED}))
         .await;
-    let archived = observer.call("native.mcp.call", ycoding_client::Scope::Session(THREAD.into()),
-        json!({"target":{"sessionID":THREAD,"expectedDirectory":placement,"expectedProjectID":"prj_one"},
-            "server":"fixture","tool":"echo","arguments":{"text":"archived"}})).await.unwrap_err();
+    let archived = observer
+        .call(
+            "native.mcp.call",
+            ycoding_client::Scope::Session(ARCHIVED.into()),
+            json!({"target":archived_target,
+            "server":"fixture","tool":"echo","arguments":{"text":"archived"}}),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(archived.code, -32602);
     assert!(archived.message.contains("lifecycle"), "{archived:?}");
     peer.close().await;
+    let old_target = create(MOVING).await;
     let mut peer = runtime.open(placement).await;
     peer.call(
         "thread/resume",
@@ -675,8 +706,6 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
     )
     .await;
     let scope = ycoding_client::Scope::Session(MOVING.into());
-    let old_target =
-        json!({"sessionID":MOVING,"expectedDirectory":placement,"expectedProjectID":"prj_one"});
     let pending_call = observer.call(
         "native.mcp.call",
         scope.clone(),
@@ -722,10 +751,33 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
     .expect("Session move must settle and cancel a direct call awaiting review");
     assert_eq!(stale_call.unwrap_err().code, -32602);
     let stale_list = observer
-        .call("native.mcp.list", scope, json!({"target":old_target}))
+        .client()
+        .await
+        .unwrap()
+        .call(
+            "native.mcp.list",
+            scope,
+            ycoding_client::from_json(
+                parse_json(&json!({"target":old_target}).to_string()).unwrap(),
+            ),
+        )
         .await
         .unwrap_err();
-    assert!(stale_list.message.contains("placement"), "{stale_list:?}");
+    match stale_list {
+        ycoding_client::Error::Server { type_name, payload } => {
+            assert_eq!(type_name, "ycoding.v5.InvalidRequestError");
+            let payload: Value =
+                serde_json::from_str(&ycoding_core::ycoding_schema::stringify_json(
+                    &ycoding_client::to_json(payload).unwrap(),
+                ))
+                .unwrap();
+            assert!(
+                payload["message"].as_str().unwrap().contains("placement"),
+                "{payload}"
+            );
+        }
+        error => panic!("Expected the runtime to reject stale placement: {error}"),
+    }
     let mut calls: Vec<Value> = fs::read_to_string(log)
         .unwrap()
         .lines()

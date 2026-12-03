@@ -283,11 +283,6 @@ pub async fn call(
         .ok_or_else(|| Failure::Invalid("Invalid MCP arguments".into()))?;
     let core = invocation.core()?;
     target.input_session(&invocation)?;
-    let _transition = core
-        .execution
-        .transition(&target.id)
-        .await
-        .map_err(|_| unavailable())?;
     if core.execution.is_active(&target.id) {
         return Err(Failure::Invalid(
             "Session already has an active execution".into(),
@@ -315,7 +310,7 @@ pub async fn call(
         cancellation: Default::default(),
     };
     let output = call
-        .call_native(arguments, context, || {
+        .call_native(arguments, context, core.execution.coordinator(), || {
             let Ok(current) = target.input_session(&invocation) else {
                 return false;
             };
