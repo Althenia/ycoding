@@ -1,8 +1,14 @@
-use super::{THREAD_SOURCE, catalog, check_fields, flag, limit, native_string, optional, thread};
+use super::{
+    THREAD_SOURCE, catalog, check_fields, check_workspace, flag, limit,
+    lineage::{Ancestry, TaskPages, ancestry},
+    native_string, optional, session_read, thread,
+};
 use crate::{Fault, Runtime};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ycoding_client::Scope;
+
+const PAGE: usize = 50;
 
 pub(super) async fn list<R: Runtime>(
     runtime: &R,
@@ -12,6 +18,7 @@ pub(super) async fn list<R: Runtime>(
     check_fields(
         params,
         &[
+            "ancestorThreadId",
             "archived",
             "currentAccountOnly",
             "cursor",
@@ -20,6 +27,7 @@ pub(super) async fn list<R: Runtime>(
             "includedThreadIds",
             "limit",
             "modelProviders",
+            "parentThreadId",
             "searchTerm",
             "sortDirection",
             "sortKey",
@@ -33,6 +41,14 @@ pub(super) async fn list<R: Runtime>(
         ));
     }
     flag(params, "useStateDbOnly")?;
+    let parent = optional(params, "parentThreadId")?;
+    let ancestor = optional(params, "ancestorThreadId")?;
+    if parent.is_some() && ancestor.is_some() {
+        return Err(Fault::invalid(
+            "parentThreadId and ancestorThreadId are mutually exclusive",
+        ));
+    }
+    let relation = parent.or(ancestor);
     let archived = flag(params, "archived")?;
     let size = limit(params)?;
     let after = optional(params, "cursor")?;
@@ -56,11 +72,12 @@ pub(super) async fn list<R: Runtime>(
             return Err(Fault::invalid("cwd must match the attached workspace"));
         }
     }
-    if optional(params, "sortKey")?.is_some_and(|key| key != "updated_at") {
-        return Err(Fault::unsupported(
-            "Thread inventory supports updated_at sorting",
-        ));
-    }
+    let sort = match optional(params, "sortKey")? {
+        Some("updated_at") => "updated",
+        None | Some("created_at") if relation.is_some() => "created",
+        None => "updated",
+        Some(_) => return Err(Fault::unsupported("Unsupported thread inventory sort key")),
+    };
     let ascending = match optional(params, "sortDirection")? {
         None | Some("desc") => false,
         Some("asc") => true,
@@ -80,11 +97,6 @@ pub(super) async fn list<R: Runtime>(
                 .ok_or_else(|| Fault::invalid("searchTerm must be a string"))
         })
         .transpose()?;
-    if sources.is_some_and(|values| {
-        !values.is_empty() && !values.iter().any(|source| source == THREAD_SOURCE)
-    }) {
-        return Ok(json!({"data":[],"nextCursor":null,"backwardsCursor":null}));
-    }
     let matches_thread = |info: &Value, id: &str| {
         archived != info["time"]["archived"].is_null()
             && included.is_none_or(|values| values.iter().any(|include| include == id))
@@ -95,15 +107,96 @@ pub(super) async fn list<R: Runtime>(
                     .is_some_and(|title| title.to_lowercase().contains(needle))
             })
     };
+    let matches_provider = |info: &Value| {
+        providers.is_none_or(|values| {
+            values.is_empty()
+                || values
+                    .iter()
+                    .any(|provider| provider == &info["model"]["providerID"])
+        })
+    };
+    let mut default = None;
+    if let Some(id) = relation {
+        let root = session_read(runtime, "session.get", id).await?;
+        if root["id"] != id {
+            return Err(Fault::internal("Runtime returned the wrong Session"));
+        }
+        let ancestry = ancestry(runtime, directory, &root).await?;
+        if sources.is_some_and(|values| {
+            !values.is_empty()
+                && !values
+                    .iter()
+                    .any(|source| source == "subAgentThreadSpawn" || source == "subAgent")
+        }) {
+            return Ok(page(Vec::new(), false, false));
+        }
+        let mut entries = Vec::new();
+        for mut entry in descendants(runtime, directory, id, ancestry, ancestor.is_some()).await? {
+            let id = native_string(&entry.info, "id")?;
+            if !matches_thread(&entry.info, id) {
+                continue;
+            }
+            resolve_model(runtime, directory, &mut entry.info, &mut default).await?;
+            if matches_provider(&entry.info) {
+                let time = entry.info["time"][sort]
+                    .as_f64()
+                    .ok_or_else(|| Fault::internal("Runtime returned an invalid timestamp"))?;
+                entries.push((time, entry));
+            }
+        }
+        entries.sort_by(|(left_time, left), (right_time, right)| {
+            let order = left_time.total_cmp(right_time).then_with(|| {
+                left.ancestry
+                    .children
+                    .last()
+                    .cmp(&right.ancestry.children.last())
+            });
+            if ascending { order } else { order.reverse() }
+        });
+        let position = anchor
+            .map(|id| {
+                entries
+                    .iter()
+                    .position(|(_, entry)| entry.info["id"] == id)
+                    .ok_or_else(|| Fault::invalid("Thread cursor is no longer valid"))
+            })
+            .transpose()?;
+        let start = match position {
+            Some(index) if backward => index.saturating_sub(size),
+            Some(index) => index + 1,
+            None => 0,
+        };
+        let end = if backward {
+            position.unwrap_or(0)
+        } else {
+            (start + size).min(entries.len())
+        };
+        let selected = &entries[start..end];
+        let active = activity(runtime, selected.is_empty()).await?;
+        let data = selected
+            .iter()
+            .map(|(_, entry)| {
+                let mut output = thread(&entry.info, directory, &active, Vec::new())?;
+                entry
+                    .ancestry
+                    .project_managed(&entry.info, &entry.role, &mut output)?;
+                Ok(output)
+            })
+            .collect::<Result<Vec<_>, Fault>>()?;
+        return Ok(page(data, end < entries.len(), start > 0));
+    }
+    if sources.is_some_and(|values| {
+        !values.is_empty() && !values.iter().any(|source| source == THREAD_SOURCE)
+    }) {
+        return Ok(page(Vec::new(), false, false));
+    }
     let order = if ascending != backward { "asc" } else { "desc" };
-    const PAGE: usize = 50;
     let base = json!({"directory":directory,"parentID":null,"background":"exclude","order":order,"limit":PAGE});
     let mut query = base.clone();
     let mut seen = BTreeSet::new();
     let mut found = anchor.is_none();
     let mut entries = Vec::new();
     let mut prior = false;
-    let mut default = None;
     loop {
         let mut result = runtime
             .call("session.list", Scope::Machine, json!({"query":query}))
@@ -129,17 +222,8 @@ pub(super) async fn list<R: Runtime>(
             if !matches_thread(&info, id) {
                 continue;
             }
-            if info["model"].is_null() {
-                if default.is_none() {
-                    default = Some(catalog::default_selection(runtime, directory).await?);
-                }
-                info["model"] = default.clone().unwrap_or_default();
-            }
-            if providers.is_some_and(|values| {
-                !values
-                    .iter()
-                    .any(|provider| provider == &info["model"]["providerID"])
-            }) {
+            resolve_model(runtime, directory, &mut info, &mut default).await?;
+            if !matches_provider(&info) {
                 continue;
             }
             if !found {
@@ -171,40 +255,148 @@ pub(super) async fn list<R: Runtime>(
     if backward {
         entries.reverse();
     }
-    let active = if entries.is_empty() {
-        json!({})
-    } else {
-        runtime
-            .call("session.active", Scope::Machine, json!({}))
-            .await?
-    };
+    let active = activity(runtime, entries.is_empty()).await?;
     let data = entries
         .iter()
         .map(|entry| thread(entry, directory, &active, Vec::new()))
         .collect::<Result<Vec<_>, _>>()?;
-    let next = if if backward {
-        prior || anchor.is_some()
+    let preceding = prior || anchor.is_some();
+    let (next, previous) = if backward {
+        (preceding, more)
     } else {
-        more
-    } {
-        data.last()
-            .and_then(|item| item["id"].as_str())
-            .map(|id| format!("next:{id}"))
-    } else {
-        None
+        (more, preceding)
     };
-    let previous = if if backward {
-        more
-    } else {
-        prior || anchor.is_some()
-    } {
-        data.first()
-            .and_then(|item| item["id"].as_str())
-            .map(|id| format!("previous:{id}"))
-    } else {
-        None
-    };
-    Ok(json!({"data":data,"nextCursor":next,"backwardsCursor":previous}))
+    Ok(page(data, next, previous))
+}
+
+fn page(data: Vec<Value>, next: bool, previous: bool) -> Value {
+    let next = data
+        .last()
+        .filter(|_| next)
+        .and_then(|item| item["id"].as_str())
+        .map(|id| format!("next:{id}"));
+    let previous = data
+        .first()
+        .filter(|_| previous)
+        .and_then(|item| item["id"].as_str())
+        .map(|id| format!("previous:{id}"));
+    json!({"data":data,"nextCursor":next,"backwardsCursor":previous})
+}
+
+async fn activity<R: Runtime>(runtime: &R, empty: bool) -> Result<Value, Fault> {
+    if empty {
+        return Ok(json!({}));
+    }
+    runtime
+        .call("session.active", Scope::Machine, json!({}))
+        .await
+}
+
+async fn resolve_model<R: Runtime>(
+    runtime: &R,
+    directory: &str,
+    info: &mut Value,
+    default: &mut Option<Value>,
+) -> Result<(), Fault> {
+    if info["model"].is_null() {
+        if default.is_none() {
+            *default = Some(catalog::default_selection(runtime, directory).await?);
+        }
+        info["model"] = default.clone().unwrap_or_default();
+    }
+    Ok(())
+}
+
+struct Descendant {
+    info: Value,
+    ancestry: Ancestry,
+    role: String,
+}
+
+async fn descendants<R: Runtime>(
+    runtime: &R,
+    directory: &str,
+    id: &str,
+    ancestry: Ancestry,
+    recursive: bool,
+) -> Result<Vec<Descendant>, Fault> {
+    let root = ancestry.root;
+    let mut seen = BTreeSet::from([root.clone()]);
+    seen.extend(ancestry.children.iter().cloned());
+    let mut pending = VecDeque::from([(id.to_owned(), ancestry.children)]);
+    let mut entries = Vec::new();
+    while let Some((parent, path)) = pending.pop_front() {
+        let mut sessions = child_sessions(runtime, directory, &parent).await?;
+        if sessions.is_empty() {
+            continue;
+        }
+        let mut pages = TaskPages::default();
+        while let Some(tasks) = pages.next(runtime, &parent).await? {
+            for task in tasks {
+                let id = native_string(&task, "sessionID")?;
+                let Some(info) = sessions.remove(id) else {
+                    continue;
+                };
+                if !seen.insert(id.to_owned()) {
+                    return Err(Fault::internal("Session ancestry contains a cycle"));
+                }
+                let mut children = path.clone();
+                children.push(id.to_owned());
+                if recursive {
+                    pending.push_back((id.to_owned(), children.clone()));
+                }
+                entries.push(Descendant {
+                    info,
+                    ancestry: Ancestry {
+                        root: root.clone(),
+                        children,
+                    },
+                    role: native_string(&task, "agent")?.to_owned(),
+                });
+            }
+            if sessions.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(entries)
+}
+
+async fn child_sessions<R: Runtime>(
+    runtime: &R,
+    directory: &str,
+    parent: &str,
+) -> Result<BTreeMap<String, Value>, Fault> {
+    let base = json!({"directory":directory,"parentID":parent,"background":"exclude","order":"desc","limit":PAGE});
+    let mut query = base.clone();
+    let mut sessions = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    loop {
+        let mut result = runtime
+            .call("session.list", Scope::Machine, json!({"query":query}))
+            .await?;
+        let batch = result["data"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .ok_or_else(|| Fault::internal("Runtime returned invalid Session inventory"))?;
+        let complete = batch.len() < PAGE || result["cursor"]["next"].is_null();
+        for info in batch {
+            if info["parentID"] == parent && check_workspace(&info, directory).is_ok() {
+                sessions.insert(native_string(&info, "id")?.to_owned(), info);
+            }
+        }
+        if complete {
+            return Ok(sessions);
+        }
+        let cursor = native_string(&result["cursor"], "next")?;
+        if !seen.insert(cursor.to_owned()) {
+            return Err(Fault::internal(
+                "Runtime repeated a thread inventory cursor",
+            ));
+        }
+        query = base.clone();
+        query["cursor"] = json!(cursor);
+    }
 }
 
 fn strings<'a>(params: &'a Value, key: &str) -> Result<Option<&'a [Value]>, Fault> {
