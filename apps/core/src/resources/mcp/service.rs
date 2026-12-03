@@ -426,9 +426,14 @@ impl Service {
         let connection = {
             let state = slot.state.lock().await;
             let view = slot.view.borrow();
-            let mut matches = view.tools.iter().filter(|tool| tool.definition["name"] == name);
+            let mut matches = view
+                .tools
+                .iter()
+                .filter(|tool| tool.definition["name"] == name);
             if state.removed
-                || !matches.next().is_some_and(|tool| tool.definition == *definition)
+                || !matches
+                    .next()
+                    .is_some_and(|tool| tool.definition == *definition)
                 || matches.next().is_some()
             {
                 return Err(Error::NotFound(name.into()));
@@ -440,15 +445,24 @@ impl Service {
         }
         let result = connection.call_tool_response(name, arguments, None).await?;
         super::client::tool_result(&result)?;
-        if result.get("isError").is_some_and(|value| !value.is_boolean()) {
+        if result
+            .get("isError")
+            .is_some_and(|value| !value.is_boolean())
+        {
             return Err(Error::InvalidResult("isError"));
         }
-        Ok(Value::Object(["content", "isError", "structuredContent", "_meta"].into_iter()
-            .filter_map(|key| Some((key.to_owned(), result.get(key)?.clone())))
-            .collect()))
+        Ok(Value::Object(
+            ["content", "isError", "structuredContent", "_meta"]
+                .into_iter()
+                .filter_map(|key| Some((key.to_owned(), result.get(key)?.clone())))
+                .collect(),
+        ))
     }
 
-    pub async fn native_server_resources(&self, name: &str) -> Result<(Vec<Value>, Vec<Value>), Error> {
+    pub async fn native_server_resources(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<Value>, Vec<Value>), Error> {
         let Some(connection) = self.client(name).await? else {
             return Ok((vec![], vec![]));
         };
@@ -459,7 +473,9 @@ impl Service {
         use ycoding_schema::connection::{CredentialKind, CredentialStatus};
         let slot = self.require(&server.name)?;
         let state = slot.state.lock().await;
-        let ServerConfig::Remote(config) = &state.config else { return Ok("unsupported"); };
+        let ServerConfig::Remote(config) = &state.config else {
+            return Ok("unsupported");
+        };
         Ok(match (&server.status, &server.connection) {
             (Status::NeedsAuth | Status::NeedsClientRegistration(_), _) => "notLoggedIn",
             (_, Some(connection::Info::Credential(credential))) if credential.status == Some(CredentialStatus::Connected) => match credential.kind {

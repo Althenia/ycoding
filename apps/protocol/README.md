@@ -62,6 +62,12 @@ ASSET_BULK uses a nonterminal `Result.asset_metadata` (outcome tag 6) and a raw 
 
 The runtime adapter registers `Dispatcher::handle_asset::<Q, R, _, _>(name, handler)` where `Q: Message + Name + Default`, `R: AssetMetadata`, and the asynchronous handler returns `Result<Asset<R>, Failure>`. Registration verifies descriptor request/result types and ASSET_BULK. The connection adapter queues metadata before the raw transfer. Read/materialization reservations, filesystem authorization and domain validation belong to the handler; the protocol does not select files. The runtime asset flow exercises this adapter through `fs.read`.
 
+## Direct local Session MCP
+
+`native.mcp.list` (4116) and `native.mcp.call` (4117) are private `LOCAL_CLIENT` operations with a `SESSION` outer scope. Both include the same Session ID in `target.sessionID`. `target.expectedDirectory` and `target.expectedProjectID` fence the caller's previously validated Session placement; Runtime resolves the actual placement from storage. The operations are not part of the browser or relay catalog. Their `data` values carry the [local app-server MCP response shapes](../../docs/executor-bridge.md#local-app-server).
+
+`native.mcp.call` is a cancellable mutation. The local connection runs it outside the short mutation queue so a pending review can receive its typed decision; the Session transition serializes it with execution admission. Abandoning the Client call cancels its v5 request. Cancellation releases pending review and dispatch ownership and does not attest to the outcome of an upstream call that has already started.
+
 ## Relay and global Form selectors
 
 An established AGENT↔RELAY connection calls `update_relay_interests(snapshot, now_ms)` with each authenticated client's complete snapshot and receives `RelayInterestDelta { added, removed }`. `release_relay_client(client_id, now_ms)` removes only that client. Register backend-accepted identity with `register_relay_interest(session_id, subscription_id, backend_source_epoch, now_ms)` and read it through `relay_subscription_id(session_id)`. Stale or duplicate registration returns an error without closing unrelated interest. Snapshot membership, union size, identities and retained bytes are bounded; the last client release removes the accepted identity. Reconstruction clears them.

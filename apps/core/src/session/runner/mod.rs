@@ -306,6 +306,11 @@ pub struct Refreshed {
     pub generate: Arc<super::generate::Service>,
     pub owner: Arc<dyn Send + Sync>,
 }
+
+pub struct SessionMcpTools {
+    pub agent: ycoding_schema::agent::Id,
+    pub entries: BTreeMap<String, crate::tools::registry::Entry>,
+}
 pub type Refresh =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Refreshed, Error>> + Send>> + Send + Sync>;
 
@@ -460,28 +465,39 @@ struct SelectedModel {
 }
 
 impl Local {
-    fn tool_ceiling(&self, session: &session::Info) -> Result<super::instruction_assembly::Ceiling, Error> {
+    fn tool_ceiling(
+        &self,
+        session: &session::Info,
+    ) -> Result<super::instruction_assembly::Ceiling, Error> {
         let saved = session.permission_ceiling.as_deref().unwrap_or_default();
         let mut ceiling = match &self.0.instructions {
             Some(context) => context.ceiling(&session.id, saved).map_err(|_| {
-                error("instructions", "Session Project access could not be resolved")
+                error(
+                    "instructions",
+                    "Session Project access could not be resolved",
+                )
             })?,
             None => super::instruction_assembly::project_ceiling(saved, false),
         };
-        ceiling.permissions_yolo = super::autonomy::Service::new(self.0.services.store.client.clone())
-            .effective(&session.id)
-            .map_err(|_| error("instructions", "Session autonomy could not be resolved"))?
-            .can_yolo_permission();
+        ceiling.permissions_yolo =
+            super::autonomy::Service::new(self.0.services.store.client.clone())
+                .effective(&session.id)
+                .map_err(|_| error("instructions", "Session autonomy could not be resolved"))?
+                .can_yolo_permission();
         Ok(ceiling)
     }
 
-    pub fn native_mcp_tools(&self, session: &session::Info) -> Result<(agent::Id, BTreeMap<String, crate::tools::registry::Entry>), Error> {
+    pub fn native_mcp_tools(&self, session: &session::Info) -> Result<SessionMcpTools, Error> {
         let agents = self.0.services.agents.snapshot();
-        let agent = agents.resolve(session.agent.as_ref())
+        let agent = agents
+            .resolve(session.agent.as_ref())
             .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
         let ceiling = self.tool_ceiling(session)?;
         let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
-        Ok((agent.name.clone(), self.0.services.tools.mcp_tools(&permissions)))
+        Ok(SessionMcpTools {
+            agent: agent.id.clone(),
+            entries: self.0.services.tools.mcp_tools(&permissions),
+        })
     }
     pub fn new(services: Services) -> Self {
         let providers = services

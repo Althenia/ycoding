@@ -93,7 +93,10 @@ impl Peer {
                 self.phase = Phase::Ready;
             }
             if method == "$/cancelRequest" && self.phase == Phase::Ready {
-                let id = object.get("params").and_then(|params| params.get("id")).unwrap_or(&Value::Null);
+                let id = object
+                    .get("params")
+                    .and_then(|params| params.get("id"))
+                    .unwrap_or(&Value::Null);
                 if id.is_string() || id.is_i64() {
                     return Inbound::Cancel(id.clone());
                 }

@@ -3,7 +3,7 @@ mod production_owner;
 #[path = "../../runtime/tests/support/mod.rs"]
 mod support;
 
-use native_executor::{native::Native, server::serve};
+use native_executor::{Runtime, native::Native, server::serve};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -147,14 +147,23 @@ impl AppPeer {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.begin(method, params).await;
+        self.response(id, method).await
+    }
+
+    async fn begin(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         self.send(json!({"id":id,"method":method,"params":params}))
             .await;
+        id
+    }
+
+    async fn response(&mut self, id: u64, method: &str) -> Value {
         timeout(RPC_TIMEOUT, async {
             loop {
                 let frame = self.frame(method).await;
-                if frame.get("id").is_some() {
+                if frame.get("id").is_some() && frame.get("method").is_none() {
                     assert_eq!(frame["id"], id, "unexpected response to {method}: {frame}");
                     return frame;
                 }
@@ -201,6 +210,34 @@ impl AppPeer {
                 if frame["method"] == method {
                     return frame;
                 }
+                self.notices.push(frame);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {method}; observed {:?}",
+                self.notices
+            )
+        })
+    }
+
+    async fn server_request(&mut self, method: &str) -> Value {
+        if let Some(index) = self
+            .notices
+            .iter()
+            .position(|frame| frame["method"] == method)
+        {
+            return self.notices.remove(index);
+        }
+        timeout(RPC_TIMEOUT, async {
+            loop {
+                let frame = self.frame(method).await;
+                if frame["method"] == method {
+                    assert!(frame["id"].is_string(), "{frame}");
+                    return frame;
+                }
+                assert!(frame.get("method").is_some(), "{frame}");
                 self.notices.push(frame);
             }
         })
@@ -406,7 +443,7 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         json!({
             "mcp":{"servers":{"fixture":{"type":"local","command":["python3",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/mcp_table.py"),table]}}},
-            "permissions":[{"action":"fixture_echo","resource":"*","effect":"allow"},
+            "permissions":[{"action":"fixture_echo","resource":"*","effect":"ask"},
                 {"action":"fixture_hidden","resource":"*","effect":"deny"}]
         })
         .to_string(),
@@ -444,6 +481,27 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
     let mut config = services(LocalAuth::with_password(PASSWORD), false);
     config.core = Some(core);
     let runtime = RuntimeFixture::start_with("mcp-fixture", config, &roots.config).await;
+    let observer = Native::new(runtime.registration.0.clone(), workspace.clone());
+    let wrong_scope = observer
+        .client()
+        .await
+        .unwrap()
+        .call(
+            "native.mcp.list",
+            ycoding_client::Scope::Session(THREAD.into()),
+            ycoding_client::from_json(
+                parse_json(
+                    &json!({"target":{"sessionID":"ses_native_mcp_other",
+            "expectedDirectory":placement,"expectedProjectID":"prj_one"}})
+                    .to_string(),
+                )
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(wrong_scope, Err(ycoding_client::Error::Server { type_name, .. }) if type_name == "ycoding.v5.InvalidRequestError")
+    );
     let mut peer = runtime.open(placement).await;
     peer.call(
         "thread/resume",
@@ -472,9 +530,53 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
             .await;
         assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
     }
-    let actual = peer.call("mcpServer/tool/call", json!({"threadId":THREAD,"server":"fixture",
-        "tool":"echo","arguments":{"text":"fixture"},"_meta":{"thread_id":THREAD,"threadId":THREAD}})).await;
-    assert_eq!(actual, result);
+    let method = "mcpServer/tool/call";
+    let bad_arguments = peer
+        .request(
+            method,
+            json!({"threadId":THREAD,"server":"fixture","tool":"echo","arguments":{"text":7}}),
+        )
+        .await;
+    assert_eq!(bad_arguments["error"]["code"], -32602, "{bad_arguments}");
+    let params = json!({"threadId":THREAD,"server":"fixture",
+        "tool":"echo","arguments":{"text":"fixture"},"_meta":{"thread_id":THREAD,"threadId":THREAD}});
+    let permissions = || {
+        observer.call(
+            "session.permission.list",
+            ycoding_client::Scope::Session(THREAD.into()),
+            json!({"params":{"sessionID":THREAD}}),
+        )
+    };
+    let call = peer.begin(method, params.clone()).await;
+    let first = peer.server_request("mcpServer/elicitation/request").await;
+    assert_eq!(first["params"]["threadId"], THREAD);
+    assert!(first["params"].get("turnId").is_none(), "{first}");
+    let pending = permissions().await.unwrap();
+    assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+    assert_eq!(pending[0]["action"], "fixture_echo");
+    assert!(pending[0]["source"].is_null(), "{pending}");
+    peer.send(json!({"method":"$/cancelRequest","params":{"id":call}}))
+        .await;
+    assert_eq!(peer.response(call, method).await["error"]["code"], -32800);
+    let cancelled = peer.notification("serverRequest/resolved").await;
+    assert_eq!(cancelled["params"]["requestId"], first["id"]);
+    assert_eq!(permissions().await.unwrap(), json!([]));
+    let call = peer.begin(method, params).await;
+    let approval = peer.server_request("mcpServer/elicitation/request").await;
+    assert_ne!(approval["id"], first["id"]);
+    peer.send(
+        json!({"id":approval["id"],"result":{"action":"accept","content":{"choice":"once"}}}),
+    )
+    .await;
+    let actual = peer.response(call, method).await;
+    assert_eq!(actual["result"], result, "{actual}");
+    peer.call("thread/archive", json!({"threadId":THREAD}))
+        .await;
+    let archived = observer.call("native.mcp.call", ycoding_client::Scope::Session(THREAD.into()),
+        json!({"target":{"sessionID":THREAD,"expectedDirectory":placement,"expectedProjectID":"prj_one"},
+            "server":"fixture","tool":"echo","arguments":{"text":"archived"}})).await.unwrap_err();
+    assert_eq!(archived.code, -32602);
+    assert!(archived.message.contains("lifecycle"), "{archived:?}");
     let calls: Vec<Value> = fs::read_to_string(log)
         .unwrap()
         .lines()
@@ -483,7 +585,9 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         .collect();
     assert_eq!(
         calls,
-        [json!({"method":"tools/call","params":{"name":"echo","arguments":{"text":"fixture"}}})]
+        [
+            json!({"method":"tools/call","params":{"name":"echo","arguments":{"text":"fixture"},"_meta":{"progressToken":1}}})
+        ]
     );
     peer.close().await;
     runtime.shutdown().await;

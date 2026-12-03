@@ -329,10 +329,7 @@ impl Driver {
 
     fn dispatch(&mut self, request: v5::Request) {
         let shared = self.shared.clone();
-        let Some(descriptor) = shared
-            .dispatcher
-            .descriptor(request.operation_id)
-        else {
+        let Some(descriptor) = shared.dispatcher.descriptor(request.operation_id) else {
             return self.fail(ProtocolError::Malformed);
         };
         let serialized = descriptor.mutation == v5::MutationClass::Mutation as i32

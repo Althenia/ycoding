@@ -131,33 +131,67 @@ pub async fn serve(
 }
 
 fn plan_mcp(feeds: &Feeds, method: &str, params: &Value) -> Result<(String, bool, Value), Fault> {
-    let field = |key: &str| params[key].as_str().filter(|value| !value.is_empty()).map(str::to_owned)
-        .ok_or_else(|| Fault::invalid(&format!("Invalid or missing {key}")));
-    let optional = |key: &str| if params[key].is_null() { Ok(None) } else { field(key).map(Some) };
+    let field = |key: &str| {
+        params[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| Fault::invalid(&format!("Invalid or missing {key}")))
+    };
+    let optional = |key: &str| {
+        if params[key].is_null() {
+            Ok(None)
+        } else {
+            field(key).map(Some)
+        }
+    };
     let thread = field("threadId")?;
     if !feeds.subscribed(&thread) {
-        return Err(Fault::invalid("Start or resume this thread before using direct MCP"));
+        return Err(Fault::invalid(
+            "Start or resume this thread before using direct MCP",
+        ));
     }
     if !params["environmentId"].is_null() || !params["cwd"].is_null() {
-        return Err(Fault::invalid("Direct MCP uses the stored Session placement"));
+        return Err(Fault::invalid(
+            "Direct MCP uses the stored Session placement",
+        ));
     }
     let meta = &params["_meta"];
-    if !meta.is_null() && (!meta.is_object() || ["thread_id", "threadId"].iter().any(|key| {
-        meta.get(*key).is_some_and(|id| id.as_str() != Some(thread.as_str()))
-    })) {
+    if !meta.is_null()
+        && (!meta.is_object()
+            || ["thread_id", "threadId"].iter().any(|key| {
+                meta.get(*key)
+                    .is_some_and(|id| id.as_str() != Some(thread.as_str()))
+            }))
+    {
         return Err(Fault::invalid("MCP metadata does not match threadId"));
     }
     let call = method == "mcpServer/tool/call";
     let body = if call {
-        let arguments = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
-        if !arguments.is_object() { return Err(Fault::invalid("MCP arguments must be an object")); }
+        let arguments = if params["arguments"].is_null() {
+            json!({})
+        } else {
+            params["arguments"].clone()
+        };
+        if !arguments.is_object() {
+            return Err(Fault::invalid("MCP arguments must be an object"));
+        }
         json!({"server":field("server")?,"tool":field("tool")?,"arguments":arguments})
     } else {
         let mut body = json!({});
-        if let Some(server) = optional("serverName")? { body["server"] = json!(server); }
-        if let Some(cursor) = optional("cursor")? { body["cursor"] = json!(cursor); }
+        if let Some(server) = optional("serverName")? {
+            body["server"] = json!(server);
+        }
+        if let Some(cursor) = optional("cursor")? {
+            body["cursor"] = json!(cursor);
+        }
         if !params["limit"].is_null() {
-            body["limit"] = json!(params["limit"].as_u64().filter(|limit| (1..=100).contains(limit)).ok_or_else(|| Fault::invalid("Invalid MCP page limit"))?);
+            body["limit"] = json!(
+                params["limit"]
+                    .as_u64()
+                    .filter(|limit| (1..=100).contains(limit))
+                    .ok_or_else(|| Fault::invalid("Invalid MCP page limit"))?
+            );
         }
         match optional("detail")?.as_deref() {
             None | Some("full") => {}
@@ -169,13 +203,28 @@ fn plan_mcp(feeds: &Feeds, method: &str, params: &Value) -> Result<(String, bool
     Ok((thread, call, body))
 }
 
-async fn run_mcp(native: &Native, thread: String, call: bool, mut body: Value) -> Result<Value, Fault> {
+async fn run_mcp(
+    native: &Native,
+    thread: String,
+    call: bool,
+    mut body: Value,
+) -> Result<Value, Fault> {
     let info = native.authorize(&thread).await?;
     if !info["time"]["archived"].is_null() {
         return Err(Fault::invalid("Archived threads cannot use direct MCP"));
     }
     body["target"] = json!({"sessionID":thread,"expectedDirectory":info["location"]["directory"],"expectedProjectID":info["projectID"]});
-    native.call(if call { "native.mcp.call" } else { "native.mcp.list" }, ycoding_client::Scope::Session(thread), body).await
+    native
+        .call(
+            if call {
+                "native.mcp.call"
+            } else {
+                "native.mcp.list"
+            },
+            ycoding_client::Scope::Session(thread),
+            body,
+        )
+        .await
 }
 
 async fn dispatch(

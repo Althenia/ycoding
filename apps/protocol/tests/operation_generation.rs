@@ -212,7 +212,7 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 260);
+    assert_eq!(operations.len(), 262);
     for (name, id, roles) in [
         ("incident.report", 2064, &[1, 2, 3][..]),
         ("incident.recent", 2065, &[1, 2, 3][..]),
@@ -230,6 +230,8 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         ("session.turn.start", 4113, &[1][..]),
         ("session.turn.steer", 4114, &[1][..]),
         ("session.turn.interrupt", 4115, &[1][..]),
+        ("native.mcp.list", 4116, &[1][..]),
+        ("native.mcp.call", 4117, &[1][..]),
     ] {
         let operation = operations
             .iter()
@@ -327,7 +329,7 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 151),
+            (vec![1], 153),
             (vec![1, 2, 3], 91),
             (vec![2, 3], 14),
             (vec![2], 4),

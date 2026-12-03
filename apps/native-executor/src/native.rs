@@ -62,10 +62,25 @@ impl Native {
         let response = if op == "native.mcp.call" {
             request.await
         } else {
-            tokio::time::timeout(Duration::from_secs(30), request).await.map_err(|_| {
-                Fault::internal("Runtime deadline elapsed; outcome unknown. Reconcile before retrying.")
-            })?
-        }.map_err(fault)?;
+            tokio::time::timeout(Duration::from_secs(30), request)
+                .await
+                .map_err(|_| {
+                    Fault::internal(
+                        "Runtime deadline elapsed; outcome unknown. Reconcile before retrying.",
+                    )
+                })?
+        }
+        .map_err(|error| {
+            if op.starts_with("native.mcp.")
+                && let ycoding_client::Error::Server { type_name, payload } = &error
+                && type_name == "ycoding.v5.InvalidRequestError"
+                && let Ok(payload) = value(payload.clone())
+                && let Some(message) = payload["message"].as_str()
+            {
+                return Fault::invalid(message);
+            }
+            fault(error)
+        })?;
         if op == "session.attachment.read" {
             return attachment(response);
         }
