@@ -112,6 +112,8 @@ struct Work {
     cancellation: code_mode::Cancellation,
     progress_error: Mutex<Option<Error>>,
     usage: Mutex<Option<JsonValue>>,
+    context_breakdown:
+        std::sync::OnceLock<ycoding_schema::session_cache_diagnostics::ContextBreakdown>,
     latest_usage: Mutex<Option<llm::Usage>>,
     abandoned_usage: Mutex<AttemptUsage>,
     prior_route_usage: AttemptUsage,
@@ -145,6 +147,7 @@ impl Work {
             cancellation: code_mode::Cancellation::default(),
             progress_error: Mutex::new(None),
             usage: Mutex::new(None),
+            context_breakdown: std::sync::OnceLock::new(),
             latest_usage: Mutex::new(None),
             abandoned_usage: Mutex::new(AttemptUsage::default()),
             prior_route_usage: AttemptUsage::default(),
@@ -375,6 +378,7 @@ impl AttemptUsage {
     fn fields(self, encoder: ObjectEncoder) -> ObjectEncoder {
         encoder
             .field("cost", &self.cost.unwrap_or_default())
+            .optional("costReported", &self.cost.is_none().then_some(false))
             .field("tokens", &self.tokens())
     }
 }
@@ -5041,9 +5045,12 @@ fn with_usage(
     let totals = work
         .prior_route_usage
         .add(work.request_usage(settlement.usage.as_ref(), costs));
+    let (used, limit) = diagnostics::context(request, settlement);
     totals
         .fields(encoder)
-        .optional("contextLimit", &request.model.defaults.context_limit)
+        .optional("contextLimit", &limit)
+        .optional("contextUsed", &used)
+        .optional("contextBreakdown", &work.context_breakdown.get().cloned())
         .field(
             "providerCache",
             &cache_diagnostics::provider_cache(
@@ -5358,6 +5365,40 @@ fn without_continuation(request: &llm::Request) -> llm::Request {
 mod tests {
     use super::{ai_error, retains_disabled_tool_definitions};
     use ycoding_ai::provider_error::{Error, Reason};
+
+    #[test]
+    fn subscription_context_uses_only_the_matching_route_sample() {
+        use ycoding_ai::llm::{Finish, FinishReason, Request, Usage};
+        use ycoding_ai::route::Route;
+        use ycoding_schema::parse_json;
+
+        let metadata = parse_json(
+            r#"{"claude":{"context":{"used":0}},"antigravity":{"context":{"used":15,"size":80}}}"#,
+        )
+        .unwrap();
+        for (id, used, limit) in [("claude-agent", 0, 100), ("antigravity-acp", 15, 80)] {
+            let mut route = Route::openai_responses();
+            route.id = id.into();
+            let mut model = route.model("fixture");
+            model.defaults.context_limit = Some(100.0);
+            let request = Request::new(model);
+            let mut finish = Finish {
+                reason: FinishReason::Stop,
+                usage: Some(Usage {
+                    total_tokens: Some(1000.0),
+                    ..Default::default()
+                }),
+                provider_metadata: Some(metadata.clone()),
+            };
+            let counts = |finish: &Finish| {
+                let (used, size) = super::diagnostics::context(&request, finish);
+                (used.map(|value| value.get()), size.map(|value| value.get()))
+            };
+            assert_eq!(counts(&finish), (Some(used), Some(limit)));
+            finish.provider_metadata = None;
+            assert_eq!(counts(&finish), (None, Some(100)));
+        }
+    }
 
     #[test]
     fn disabled_tool_definitions_are_retained_only_on_listed_routes() {

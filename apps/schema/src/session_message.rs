@@ -191,6 +191,7 @@ pub struct SnapshotRange {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Diagnostics {
     pub context_limit: Option<NonNegativeInt>,
+    pub context_used: Option<NonNegativeInt>,
     pub context_breakdown: Option<session_cache_diagnostics::ContextBreakdown>,
     pub provider_cache: Option<session_cache_diagnostics::ProviderCache>,
 }
@@ -839,6 +840,7 @@ impl DomainDecode for Diagnostics {
         let o = ObjectDecoder::new(v, p)?;
         Ok(Self {
             context_limit: o.optional("contextLimit")?,
+            context_used: o.optional("contextUsed")?,
             context_breakdown: o.optional("contextBreakdown")?,
             provider_cache: o.optional("providerCache")?,
         })
@@ -848,6 +850,7 @@ impl DomainEncode for Diagnostics {
     fn encode(&self) -> JsonValue {
         ObjectEncoder::new()
             .optional("contextLimit", &self.context_limit)
+            .optional("contextUsed", &self.context_used)
             .optional("contextBreakdown", &self.context_breakdown)
             .optional("providerCache", &self.provider_cache)
             .finish()

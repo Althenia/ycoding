@@ -216,6 +216,39 @@ async fn claude_acp_preserves_current_text_through_followups_and_reopen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_acp_accounts_final_usage_without_counting_placeholders_or_thinking_twice() {
+    let mut fixture = Fixture::start().await;
+    fixture.enroll(PROFILE, "fixture-primary").await;
+    for (scenario, output, thinking) in [
+        ("thinking_usage", "2", "2"),
+        ("zero_thinking_usage", "4", "0"),
+        ("result_usage", "11", "0"),
+        ("placeholder_usage", "0", "0"),
+    ] {
+        let session = fixture.create().await;
+        let mut events = fixture.events(&session).await;
+        fixture.select_initial(&session).await;
+        fixture.scenario(scenario);
+        fixture
+            .prompt(&session, &format!("msg_claude_{scenario}"), ".")
+            .await;
+        let outcome = collect(&mut events, "session.execution.succeeded").await;
+        let [step] = outcome
+            .iter()
+            .filter(|event| event_type(event) == "session.step.ended")
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("one step settlement");
+        let tokens = field(data(step), "tokens");
+        assert_eq!(field(tokens, "input"), &json("7"));
+        assert_eq!(field(tokens, "cache"), &json(r#"{"read":3,"write":2}"#));
+        assert_eq!(field(tokens, "output"), &json(output), "{scenario}");
+        assert_eq!(field(tokens, "reasoning"), &json(thinking), "{scenario}");
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_acp_requires_verified_subscription_and_exact_option_receipts() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -330,6 +363,10 @@ async fn claude_acp_failed_turns_do_not_replay_or_publish_success() {
         ),
         (
             "inconsistent_stops",
+            "did not return a consistent response stream",
+        ),
+        (
+            "cancelled_after_max_tokens",
             "did not return a consistent response stream",
         ),
     ] {

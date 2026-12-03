@@ -134,7 +134,9 @@ fn provider_acp_fixture() {
                     continue;
                 }
                 let server = server.as_ref().expect("no negotiated MCP relay");
-                if claude && matches!(prompt, [part] if string(field(part, "text")) == ".") {
+                if current == "route five workers" {
+                    relay = Some(exercise_mcp(server, &mut out, &mut lines, claude, true));
+                } else if claude && matches!(prompt, [part] if string(field(part, "text")) == ".") {
                     assert_eq!(model, "claude-haiku-5-5");
                     assert_eq!(thought, "low");
                     assert!(explicit_mode);
@@ -143,14 +145,14 @@ fn provider_acp_fixture() {
                 } else if claude {
                     assert!(has("Current user request:") && has("run Claude fixture tools"));
                     assert!(has("dispatching"));
-                    relay = Some(exercise_mcp(server, &mut out, &mut lines, true));
+                    relay = Some(exercise_mcp(server, &mut out, &mut lines, true, false));
                 } else if current.ends_with("fresh fixture steer") {
                     chunk(&mut out, "fresh answer");
                 } else {
                     assert!(has("run fixture tools"));
                     chunk(&mut out, "dispatching ");
                     gate("turn-gate");
-                    relay = Some(exercise_mcp(server, &mut out, &mut lines, false));
+                    relay = Some(exercise_mcp(server, &mut out, &mut lines, false, false));
                     gate("finish-gate");
                     chunk(&mut out, "complete");
                 }
@@ -247,11 +249,11 @@ fn agy_allow(
     out: &mut impl Write,
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
     id: u32,
-    skill: &str,
+    name: &str,
+    arguments: &str,
 ) {
-    let arguments = format!(r#"{{"toolSummary":"Load a synthetic skill","id":"{skill}"}}"#);
     let call = format!(
-        r#""toolCallId":"agy-fixture-{id}","name":"mcp_ycoding_skill","args":{arguments},"status":"pending","kind":"other","title":"Run mcp_ycoding_skill","rawInput":{arguments}"#
+        r#""toolCallId":"agy-fixture-{id}","name":"mcp_ycoding_{name}","args":{arguments},"status":"pending","kind":"other","title":"Run YCoding tool","rawInput":{arguments}"#
     );
     update(out, &format!(r#"{{"sessionUpdate":"tool_call",{call}}}"#));
     send(
@@ -328,7 +330,7 @@ fn sdk_text(out: &mut impl Write, text: &str) {
     );
 }
 
-fn sdk_tool(out: &mut impl Write, message: u32, alias: &str, skill: &str, id: &str) {
+fn sdk_tool(out: &mut impl Write, message: u32, alias: &str, arguments: &str, id: &str) {
     start_message(out, &format!("msg_tool_{message}"));
     sdk_event(
         out,
@@ -336,8 +338,8 @@ fn sdk_tool(out: &mut impl Write, message: u32, alias: &str, skill: &str, id: &s
             r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"{id}","name":"mcp__ycoding__{alias}","input":{{}}}}}}"#
         ),
     );
-    let argument = format!(r#""{skill}"}}"#);
-    for fragment in [r#"{"id":"#, &argument] {
+    let (first, rest) = arguments.split_at(arguments.find(':').unwrap() + 1);
+    for fragment in [first, rest] {
         sdk_event(
             out,
             &format!(
@@ -361,6 +363,7 @@ fn exercise_mcp(
     out: &mut impl Write,
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
     claude: bool,
+    delegate: bool,
 ) -> Child {
     assert_eq!(string(field(server, "name")), "ycoding");
     let mut relay = Command::new(string(field(server, "command")))
@@ -426,6 +429,49 @@ fn exercise_mcp(
     assert!(!names.contains_key("write"));
     let inventory = std::env::temp_dir().join("tool-inventory");
     let listed = names.keys().copied().collect::<Vec<_>>().join("\n");
+    if delegate {
+        if claude {
+            sdk_init(out);
+        }
+        let tool = names["subagent"];
+        for id in 3..8 {
+            let arguments = format!(
+                r#"{{"agent":"worker","description":"Worker {id}","prompt":"Offline child {id}"}}"#
+            );
+            let meta = if claude {
+                let native = format!("toolu_worker_{id}");
+                sdk_tool(out, id, tool, &arguments, &native);
+                format!(r#", "_meta":{{"claudecode/toolUseId":"{native}"}}"#)
+            } else {
+                agy_allow(out, lines, id, tool, &arguments);
+                String::new()
+            };
+            let result = request(
+                &mut input,
+                id,
+                "tools/call",
+                &format!(r#"{{"name":"{tool}","arguments":{arguments}{meta}}}"#),
+            );
+            assert!(
+                stringify_json(&result).contains("Subagent launched (id: ses_"),
+                "expected native child receipt: {}",
+                stringify_json(&result)
+            );
+        }
+        if claude {
+            start_message(out, "final");
+            sdk_text(out, "routed five workers");
+            end_message(out, "end_turn");
+            sdk(
+                out,
+                r#"{"type":"result","subtype":"success","is_error":false}"#,
+            );
+        } else {
+            chunk(out, "routed five workers");
+        }
+        relay.stdin = Some(input);
+        return relay;
+    }
     if claude {
         assert_eq!(std::fs::read_to_string(inventory).unwrap(), listed);
         sdk_init(out);
@@ -447,12 +493,18 @@ fn exercise_mcp(
         (4, "acp-denied", "toolu_fixture_denied", true),
     ] {
         let parameters = if claude {
-            sdk_tool(out, id, tool, skill, native_id);
+            sdk_tool(out, id, tool, &format!(r#"{{"id":"{skill}"}}"#), native_id);
             format!(
                 r#"{{"name":"{tool}","arguments":{{"id":"{skill}"}},"_meta":{{"claudecode/toolUseId":"{native_id}"}}}}"#
             )
         } else {
-            agy_allow(out, lines, id, skill);
+            agy_allow(
+                out,
+                lines,
+                id,
+                tool,
+                &format!(r#"{{"toolSummary":"Load a synthetic skill","id":"{skill}"}}"#),
+            );
             format!(
                 r#"{{"name":"{tool}","arguments":{{"id":"{skill}"}},"_meta":{{"antigravity.google/artifacts_dir":"/synthetic/artifacts","antigravity.google/conversation_id":"fixture","antigravity.google/root_conversation_id":"fixture","progressToken":{id}}}}}"#
             )

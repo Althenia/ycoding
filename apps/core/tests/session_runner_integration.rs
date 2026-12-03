@@ -4699,6 +4699,106 @@ async fn provider_cache_diagnostics_separate_unreported_telemetry_from_a_reporte
 }
 
 #[tokio::test]
+async fn settled_diagnostics_preserve_capacity_and_breakdown_after_reload() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, _requests, server) = server(vec![CACHED_ZERO]).await;
+    let services = snapshot_services(&store, &endpoint, registry(), Arc::new(WallClock));
+    let generation = services.generation.clone();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let reopened = Service::new(store.client());
+    let diagnostics = reopened
+        .diagnostics(&id, None, &generation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(diagnostics.context.total.get(), 5);
+    assert_eq!(diagnostics.context.limit.unwrap().get(), 128000);
+    assert_eq!(diagnostics.cache.hit_ratio, Some(0.0));
+    assert!(
+        diagnostics
+            .context_breakdown
+            .as_ref()
+            .is_some_and(|breakdown| breakdown.user.get() > 0)
+    );
+    let window = reopened.snapshot(&id, 100, None, &generation).unwrap();
+    assert!(window.messages.iter().any(|message| matches!(message,
+        session_message::Info::Assistant(assistant) if assistant.diagnostics.as_ref()
+            .and_then(|details| details.context_breakdown.as_ref()) == diagnostics.context_breakdown.as_ref())));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unpriced_step_keeps_usage_without_live_or_reloaded_cost_estimates() {
+    use ycoding_core::event_feed::{Data, Payload, Scope};
+    use ycoding_store::{IndexOrder, TableSpec, resources};
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, _requests, server) = server(vec![TEXT]).await;
+    let services = snapshot_services(&store, &endpoint, registry(), Arc::new(WallClock));
+    let generation = services.generation.clone();
+    let id = session::Id::new("ses_one").unwrap();
+    let scoped = services
+        .events
+        .subscribe(Scope::Session(id.clone()), None, || {})
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    coordinator.run(&id).await.unwrap();
+    let live = std::iter::from_fn(|| scoped.next().unwrap())
+        .find_map(|item| match &item.payload {
+            Payload::Ephemeral(event) => match &event.data {
+                Data::SessionDiagnosticsUpdated(updated) => Some(updated.diagnostics.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let reloaded = Service::new(store.client())
+        .diagnostics(&id, None, &generation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (live.context.total.get(), reloaded.context.total.get()),
+        (5, 5)
+    );
+    assert!(reloaded.requests.as_ref().unwrap().cost.is_none());
+    assert_eq!((live.estimated_cost, reloaded.estimated_cost), (None, None));
+    let assistant = last_assistant(&service);
+    assert!(assistant.cost.is_none());
+    assert!(assistant.tokens.is_some());
+    let requests = resources::requests(
+        &store.snapshot().unwrap(),
+        id.as_lossless(),
+        IndexOrder::Descending,
+        None,
+        2,
+    )
+    .unwrap();
+    assert_eq!(requests.len(), 1);
+    let key = resources::RequestTable::primary_key(&requests[0].record);
+    assert!(
+        store
+            .client()
+            .submit(move |tx| resources::RequestTable::delete(tx, &key))
+            .unwrap()
+            .await
+            .unwrap()
+    );
+    let expired = Service::new(store.client())
+        .diagnostics(&id, None, &generation)
+        .unwrap()
+        .unwrap();
+    assert!(expired.estimated_cost.is_none());
+    assert_eq!(expired.context.total.get(), 5);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn one_hour_cache_writes_bill_at_twice_input_and_impossible_metadata_keeps_the_five_minute_rate()
  {
     let store = support::store();
@@ -4828,6 +4928,14 @@ async fn dropped_response_body_retries_and_replaces_partial_reasoning() {
     let recorded = records[0].tokens.domain().unwrap();
     assert_eq!(recorded.input.get(), 10.0);
     assert_eq!(recorded.output.get(), 7.0);
+    let id = session::Id::new("ses_one").unwrap();
+    let generation = ycoding_core::generation_activity::Service::new(0, 0);
+    let diagnostics = Service::new(store.client())
+        .diagnostics(&id, None, &generation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(diagnostics.context.total.get(), 5);
+    assert_eq!(diagnostics.context.remaining.unwrap().get(), 127995);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }

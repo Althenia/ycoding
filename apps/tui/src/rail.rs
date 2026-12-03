@@ -1,7 +1,7 @@
 use crate::{
     chrome::{BAND, ERROR, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::style,
-    session::App,
+    session::{App, context_estimate_prefix},
     terminal::{self, Ink, Line},
     wire::field,
 };
@@ -652,15 +652,6 @@ fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool) {
 
 fn context(builder: &mut Builder, app: &App, expanded: bool) {
     let diagnostics = app.diagnostics.as_ref().filter(|value| value.is_object());
-    let usage = app
-        .usage
-        .as_ref()
-        .filter(|value| value.is_object())
-        .or_else(|| {
-            diagnostics
-                .map(|value| &value["requests"])
-                .filter(|value| value.is_object())
-        });
     let hit = diagnostics
         .filter(|value| value["cache"]["readReported"] == true)
         .and_then(|value| value["cache"]["hitRatio"].as_f64())
@@ -669,7 +660,11 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     let summary = diagnostics.map(|value| {
         let mut parts = Vec::new();
         if let Some(percent) = value["context"]["percent"].as_f64() {
-            parts.push(format!("{}%", number(percent)));
+            parts.push(format!(
+                "{}{}%",
+                context_estimate_prefix(value),
+                number(percent)
+            ));
         }
         if let Some(hit) = hit {
             parts.push(format!("{}% hit", number(hit)));
@@ -706,7 +701,12 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         }
         let context = &value["context"];
         let text = match (context["total"].as_f64(), context["limit"].as_f64()) {
-            (Some(total), Some(limit)) => format!("{} / {}", grouped(total), grouped(limit)),
+            (Some(total), Some(limit)) => format!(
+                "{}{} / {}",
+                context_estimate_prefix(value),
+                grouped(total),
+                grouped(limit)
+            ),
             _ => "unreported".to_owned(),
         };
         builder.row("Context", &text, TEXT);
@@ -729,21 +729,20 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         };
         builder.row("Speed", &text, TEXT);
     }
-    if usage.is_some() || diagnostics.is_some() || app.transcript.info.is_object() {
+    if let Some(usage) = app.usage_summary()
+        && let Some(total) = usage["cost"].as_f64()
+    {
         builder.blank();
-        builder.subheading("SPEND");
-        let models = usage
-            .and_then(|value| value["models"].as_array())
-            .map_or(&[][..], Vec::as_slice);
+        builder.subheading("ESTIMATED COST");
+        let models = usage["models"].as_array().map_or(&[][..], Vec::as_slice);
         for entry in models {
-            let value = money(entry["cost"].as_f64().unwrap_or(0.0));
+            let Some(cost) = entry["cost"].as_f64() else {
+                continue;
+            };
+            let value = money(cost);
             let label = fit(&spend_label(&entry["model"]), value.width());
             builder.row(&label, &value, TEXT);
         }
-        let total = match usage {
-            Some(usage) => usage["cost"].as_f64().unwrap_or(0.0),
-            None => app.transcript.info["cost"].as_f64().unwrap_or(0.0),
-        };
         builder.row("Total", &money(total), TEXT);
     }
     if let Some(value) = diagnostics {

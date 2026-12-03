@@ -1,4 +1,5 @@
-use ycoding_core::session::store::Service;
+use ycoding_ai::llm;
+use ycoding_core::session::{cache_diagnostics, store::Service};
 use ycoding_schema::{parse_json, session, session_message};
 use ycoding_store::{
     Store,
@@ -71,7 +72,7 @@ fn setup() -> (Store, Service) {
     (store, service)
 }
 
-fn total(service: &Service, boundary: Option<&str>) -> Option<(i64, f64)> {
+fn total(service: &Service, boundary: Option<&str>) -> Option<(i64, Option<f64>)> {
     service
         .diagnostics(
             &id("ses_one"),
@@ -79,7 +80,39 @@ fn total(service: &Service, boundary: Option<&str>) -> Option<(i64, f64)> {
             &ycoding_core::generation_activity::Service::new(0, 0),
         )
         .unwrap()
-        .map(|info| (info.context.total.get(), info.estimated_cost.unwrap().get()))
+        .map(|info| {
+            (
+                info.context.total.get(),
+                info.estimated_cost.map(|cost| cost.get()),
+            )
+        })
+}
+
+#[test]
+fn subscription_routes_preserve_cache_reporting_without_claiming_local_cache_controls() {
+    for (route, provider) in [
+        ("claude-agent", "anthropic"),
+        ("antigravity-acp", "antigravity"),
+    ] {
+        for (read, write) in [
+            (None, None),
+            (Some(0.0), None),
+            (None, Some(0.0)),
+            (Some(30.0), Some(10.0)),
+        ] {
+            let usage = llm::Usage {
+                cache_read_input_tokens: read,
+                cache_write_input_tokens: write,
+                ..Default::default()
+            };
+            let reported = cache_diagnostics::reported(route, provider, Some(&usage));
+            assert_eq!(
+                (reported.mechanism, reported.read, reported.write),
+                ("provider-reported", read.is_some(), write.is_some()),
+                "{route}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -90,7 +123,11 @@ fn antigravity_cost_distinguishes_missing_and_zero() {
         "msg_missing_cost",
         "assistant",
         0,
-        &assistant(&measured(10, None, None), "antigravity", "gemini-4-neon"),
+        &assistant(
+            &measured(10, None, Some(r#"{"contextLimit":100,"contextUsed":20}"#)),
+            "antigravity",
+            "gemini-4-neon",
+        ),
     );
     let activity = ycoding_core::generation_activity::Service::new(0, 0);
     assert_eq!(
@@ -107,7 +144,11 @@ fn antigravity_cost_distinguishes_missing_and_zero() {
         "assistant",
         1,
         &assistant(
-            &measured(10, Some("0"), None),
+            &measured(
+                10,
+                Some("0"),
+                Some(r#"{"contextLimit":100,"contextUsed":20}"#),
+            ),
             "antigravity",
             "gemini-4-neon",
         ),
@@ -122,6 +163,58 @@ fn antigravity_cost_distinguishes_missing_and_zero() {
             .get(),
         0.0
     );
+}
+
+#[test]
+fn subscription_context_does_not_treat_prompt_totals_as_window_occupancy() {
+    for (provider, model, used) in [
+        ("antigravity", "gemini-4-neon", 0),
+        ("anthropic", "claude-sonnet-5-5", 16),
+    ] {
+        let (store, service) = setup();
+        let details = format!(
+            r#"{{"contextLimit":100,"contextUsed":{used},"providerCache":{{"mechanism":"provider-reported","readReported":false,"writeReported":false}}}}"#
+        );
+        put(
+            &store,
+            "msg_sampled",
+            "assistant",
+            0,
+            &assistant(&measured(1000, None, Some(&details)), provider, model),
+        );
+        let activity = ycoding_core::generation_activity::Service::new(0, 0);
+        let sampled = service
+            .diagnostics(&id("ses_one"), None, &activity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sampled.context.total.get(), used, "{provider}");
+        assert_eq!(sampled.context.remaining.unwrap().get(), 100 - used);
+        assert_eq!(sampled.tokens.uncached_input.get(), 1000);
+        put(
+            &store,
+            "msg_unsampled",
+            "assistant",
+            1,
+            &assistant(
+                &measured(
+                    1000,
+                    None,
+                    Some(
+                        r#"{"contextLimit":100,"providerCache":{"mechanism":"provider-reported","readReported":false,"writeReported":false}}"#,
+                    ),
+                ),
+                provider,
+                model,
+            ),
+        );
+        assert!(
+            service
+                .diagnostics(&id("ses_one"), None, &activity)
+                .unwrap()
+                .is_none(),
+            "{provider}"
+        );
+    }
 }
 
 #[test]
@@ -168,7 +261,7 @@ fn selects_the_latest_measured_assistant_before_the_boundary() {
     assert_eq!(info.context.percent, Some(20.0));
     assert_eq!(info.estimated_cost.unwrap().get(), 0.25);
     assert_eq!(info.tokens.uncached_input.get(), 10);
-    assert_eq!(total(&service, None), Some((109, 0.0)));
+    assert_eq!(total(&service, None), Some((109, None)));
     assert!(
         service
             .diagnostics(
@@ -196,7 +289,7 @@ fn bounds_compaction_and_missing_measurements() {
         )
     };
     put(&store, "msg_before", "assistant", 0, &plain(true));
-    assert_eq!(total(&service, None), Some((17, 0.0)));
+    assert_eq!(total(&service, None), Some((17, None)));
 
     compaction(1, &store);
     assert_eq!(total(&service, None), None);
@@ -212,9 +305,9 @@ fn bounds_compaction_and_missing_measurements() {
             &plain(false),
         );
     }
-    assert_eq!(total(&service, None), Some((17, 0.0)));
+    assert_eq!(total(&service, None), Some((17, None)));
     assert_eq!(total(&service, Some("msg_after")), None);
-    assert_eq!(total(&service, Some("msg_unmeasured_29")), Some((17, 0.0)));
+    assert_eq!(total(&service, Some("msg_unmeasured_29")), Some((17, None)));
 }
 
 #[test]

@@ -114,7 +114,7 @@ Anti-references: web dashboards, cards with shadows, rounded pills, icon fonts, 
 - Preserve text and keyboard operation when color, width, or history residency limits presentation (`test/file-change-summary.test.tsx`, `test/session-transcript-boundary.test.tsx`).
 - Center dialogs over a dimmed view and keep the underlying screen visible around the panel at practical terminal sizes. Inset headings, search, group labels, row text, and footer hints. A selected row can fill the panel width. Use the painted rectangle for scrolling and pointer targets, and keep controls reachable when the dialog body scrolls.
 - In the model picker, show one row per provider and model ID, including distinct service variants. Keep Recent in usage order and group the remaining All Models by provider. Show verified context size on the model row and keep account profiles in the separate selection step. Preserve the model name when space is tight.
-- Show the context breakdown's Last Activity from terminal Session activity, or `—` before any terminal Step or run (`test/cli/tui/context-breakdown.test.tsx`).
+- Show the context breakdown's Last Activity from terminal Session activity, or `—` before any terminal Step or run (`test/cli/tui/context-breakdown.test.tsx`). Prefix the Claude subscription's last-message context estimate with `~`. The Context dialog shows `—` for unreported context usage, step cache counts, and cumulative estimated cost. A reported zero stays visible. The Context rail and worker composer show known cumulative cost estimates, not subscription charges.
 
 ## Rules
 

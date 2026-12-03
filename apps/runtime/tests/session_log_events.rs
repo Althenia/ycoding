@@ -34,7 +34,7 @@ use ycoding_core::{
     tools::registry::Registry,
     ycoding_schema::{
         DomainDecode, DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder,
-        parse_json, session, session_event,
+        parse_json, session, session_event, session_message,
     },
     ycoding_store::{
         KeyPart,
@@ -955,6 +955,51 @@ fn projected_data(entry: &Entry, session: &str) -> (u32, String, Vec<u8>) {
         Kind::Value77(item) => data!(77, item, SessionLogItemValue77Data),
         other => panic!("unexpected branch {other:?}"),
     }
+}
+
+#[test]
+fn context_occupancy_round_trips_through_existing_wire_metadata() {
+    for (kind, settlement) in [
+        ("session.step.ended", r#""finish":"stop""#),
+        (
+            "session.step.failed",
+            r#""error":{"type":"stream","message":"failure"}"#,
+        ),
+    ] {
+        let event = format!(
+            r#"{{"sessionID":"ses_context","assistantMessageID":"msg_context",{settlement},"cost":0,"tokens":{{"input":100,"output":2,"reasoning":0,"cache":{{"read":0,"write":0}}}},"contextLimit":100,"contextUsed":0}}"#
+        );
+        let entry = dots_entry(1, "ses_context", kind, &event);
+        let record = log::record(
+            &entry,
+            &session::Id::new("ses_context").unwrap(),
+            &"source-context".into(),
+        )
+        .unwrap();
+        let decoded = decode_strict::<v5::SessionLogItem>(&record.item.encode_to_vec()).unwrap();
+        let (key, value) = match decoded.kind.unwrap() {
+            v5::session_log_item::Kind::Value31(item) => {
+                let [entry] = item.metadata.unwrap().entries.try_into().unwrap();
+                (entry.key, entry.value)
+            }
+            v5::session_log_item::Kind::Value32(item) => {
+                let [entry] = item.metadata.unwrap().entries.try_into().unwrap();
+                (entry.key, entry.value)
+            }
+            _ => panic!("expected terminal step"),
+        };
+        assert_eq!(units(&key), "ycoding.contextUsed");
+        assert_eq!(value, convert::json_to_value(&JsonValue::Number(0.0)));
+    }
+    let assistant = session_message::Info::decode(&parse_json(r#"{"id":"msg_context","type":"assistant","agent":"build","model":{"providerID":"antigravity","id":"gemini-4-neon"},"time":{"created":1,"completed":2},"content":[],"diagnostics":{"contextLimit":100,"contextUsed":0}}"#).unwrap()).unwrap();
+    let wire = message::message(&assistant).unwrap().encode_to_vec();
+    let decoded = decode_strict::<v5::SessionMessageInfo>(&wire).unwrap();
+    let Some(v5::session_message_info::Kind::Value8(assistant)) = decoded.kind else {
+        panic!("expected assistant");
+    };
+    let [entry] = assistant.metadata.unwrap().entries.try_into().unwrap();
+    assert_eq!(units(&entry.key), "ycoding.contextUsed");
+    assert_eq!(entry.value, convert::json_to_value(&JsonValue::Number(0.0)));
 }
 
 #[test]

@@ -8,6 +8,7 @@ pub(super) fn invalid() -> Error {
 }
 
 pub(super) struct Call {
+    message_id: String,
     pub name: String,
     pub input: Value,
     pub fragments: Vec<String>,
@@ -28,6 +29,7 @@ struct Message {
     id: String,
     blocks: BTreeMap<u64, Block>,
     usage: serde_json::Map<String, Value>,
+    thinking_tokens: Option<u64>,
     stop: Option<String>,
     streamed: bool,
 }
@@ -40,6 +42,12 @@ pub(super) struct Stream {
     calls: BTreeMap<String, Call>,
     text: String,
     usage: BTreeMap<String, u64>,
+    thinking_tokens: Option<u64>,
+    thinking_unreported: bool,
+    context_used: Option<u64>,
+    earlier_output: u64,
+    earlier_output_unreported: bool,
+    output_unreported: bool,
     stop: Option<String>,
     initialized: bool,
     result: bool,
@@ -164,6 +172,17 @@ impl Stream {
                 if self.completed.is_empty() {
                     return Err(invalid());
                 }
+                if self.output_unreported {
+                    let observed = self.usage.remove("output_tokens").unwrap_or_default();
+                    if !self.earlier_output_unreported
+                        && let Some(remaining) = frame["usage"]["output_tokens"]
+                            .as_u64()
+                            .and_then(|total| total.checked_sub(self.earlier_output))
+                        && remaining >= observed
+                    {
+                        self.usage.insert("output_tokens".into(), remaining);
+                    }
+                }
                 self.result = true;
             }
             _ => return Err(invalid()),
@@ -183,6 +202,7 @@ impl Stream {
         receipt: &Value,
         tools: &BTreeMap<String, String>,
     ) -> Result<(), Error> {
+        let message_id = required(receipt, "id")?;
         for part in receipt["content"].as_array().ok_or_else(invalid)? {
             if part["type"] != "tool_use" {
                 continue;
@@ -191,7 +211,9 @@ impl Stream {
             let Some(call) = self.calls.get_mut(id) else {
                 continue;
             };
-            if tools.get(required(part, "name")?) != Some(&call.name) || !part["input"].is_object()
+            if call.message_id != message_id
+                || tools.get(required(part, "name")?) != Some(&call.name)
+                || !part["input"].is_object()
             {
                 return Err(invalid());
             }
@@ -251,6 +273,7 @@ impl Stream {
                             .insert(
                                 block.id,
                                 Call {
+                                    message_id: message.id.clone(),
                                     name,
                                     input,
                                     fragments: block.fragments,
@@ -265,6 +288,30 @@ impl Stream {
                 _ => {}
             }
         }
+        self.output_unreported |= message
+            .usage
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .is_none();
+        self.thinking_unreported |= message.thinking_tokens.is_none();
+        if let Some(tokens) = message.thinking_tokens {
+            self.thinking_tokens = Some(
+                self.thinking_tokens
+                    .unwrap_or_default()
+                    .checked_add(tokens)
+                    .ok_or_else(invalid)?,
+            );
+        }
+        self.context_used = [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "output_tokens",
+        ]
+        .into_iter()
+        .try_fold(0u64, |sum, key| {
+            sum.checked_add(message.usage.get(key)?.as_u64()?)
+        });
         for (key, value) in message.usage {
             if let Some(value) = value.as_u64() {
                 let total = self.usage.entry(key).or_default();
@@ -313,21 +360,48 @@ impl Stream {
                 .map(|delta| json!({"kind":"tool-delta","id":id,"name":name,"delta":delta})),
         );
         output.push(json!({"kind":"tool-end","id":id,"name":name}));
-        output.push(json!({"stop":"tool_use","text":std::mem::take(&mut self.text),"usage":std::mem::take(&mut self.usage),"calls":[{"id":id,"name":name,"input":call.input}]}));
+        if std::mem::take(&mut self.output_unreported) {
+            self.usage.remove("output_tokens");
+            self.earlier_output_unreported = true;
+        } else if let Some(tokens) = self.usage.get("output_tokens") {
+            self.earlier_output = self
+                .earlier_output
+                .checked_add(*tokens)
+                .ok_or_else(invalid)?;
+        }
+        let usage = self.take_usage();
+        output.push(json!({"stop":"tool_use","text":std::mem::take(&mut self.text),"usage":usage,"contextUsed":self.context_used.take(),"calls":[{"id":id,"name":name,"input":call.input}]}));
         Ok(output)
     }
 
-    pub fn finish(self, reason: &str) -> Result<Value, Error> {
+    fn take_usage(&mut self) -> Value {
+        let mut usage = json!(std::mem::take(&mut self.usage));
+        let incomplete = std::mem::take(&mut self.thinking_unreported);
+        if let Some(tokens) = self.thinking_tokens.take() {
+            usage["output_tokens_details"] = json!({"thinking_tokens":tokens});
+            if incomplete {
+                usage["output_may_include_unreported_reasoning"] = json!(true);
+            }
+        }
+        usage
+    }
+
+    pub fn finish(mut self, reason: &str) -> Result<Value, Error> {
         if !self.result || self.message.is_some() {
             return Err(invalid());
         }
         let stop = match (reason, self.stop.as_deref()) {
-            ("max_tokens", _) | (_, Some("max_tokens")) => "max_tokens",
+            ("max_tokens", None | Some("max_tokens")) | ("end_turn", Some("max_tokens")) => {
+                "max_tokens"
+            }
             ("end_turn", Some("stop_sequence")) => "stop_sequence",
             ("end_turn", None | Some("end_turn")) => "end_turn",
             _ => return Err(invalid()),
         };
-        Ok(json!({"stop":stop,"text":self.text,"usage":self.usage,"calls":[]}))
+        let usage = self.take_usage();
+        Ok(
+            json!({"stop":stop,"text":self.text,"usage":usage,"contextUsed":self.context_used,"calls":[]}),
+        )
     }
 }
 
@@ -494,10 +568,13 @@ fn rejected_field(message: &Value, status: Option<u64>) -> Option<&'static str> 
 
 impl Message {
     fn new(id: &str, receipt: &Value, streamed: bool) -> Self {
+        let mut usage = receipt["usage"].as_object().cloned().unwrap_or_default();
+        usage.remove("output_tokens");
         Self {
             id: id.to_owned(),
             blocks: BTreeMap::new(),
-            usage: receipt["usage"].as_object().cloned().unwrap_or_default(),
+            usage,
+            thinking_tokens: None,
             stop: receipt["stop_reason"].as_str().map(str::to_owned),
             streamed,
         }
@@ -511,11 +588,23 @@ impl Message {
     ) -> Result<(), Error> {
         let kind = required(event, "type")?;
         if kind == "message_delta" {
+            let stop = event["delta"]["stop_reason"].as_str();
             if let Some(usage) = event["usage"].as_object() {
-                self.usage.extend(usage.clone());
+                self.usage.extend(
+                    usage
+                        .iter()
+                        .filter(|(key, _)| *key != "output_tokens" || stop.is_some())
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
             }
-            if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+            if let Some(reason) = stop {
                 self.stop = Some(reason.to_owned());
+                let usage = &event["usage"];
+                self.thinking_tokens = usage["output_tokens_details"]["thinking_tokens"]
+                    .as_u64()
+                    .zip(usage["output_tokens"].as_u64())
+                    .filter(|(thinking, output)| thinking <= output)
+                    .map(|(thinking, _)| thinking);
             }
             return Ok(());
         }
@@ -564,7 +653,7 @@ impl Message {
         output: &mut Vec<Value>,
     ) -> Result<(), Error> {
         if let Some(usage) = receipt["usage"].as_object() {
-            for (key, value) in usage {
+            for (key, value) in usage.iter().filter(|(key, _)| *key != "output_tokens") {
                 self.usage
                     .entry(key.clone())
                     .or_insert_with(|| value.clone());

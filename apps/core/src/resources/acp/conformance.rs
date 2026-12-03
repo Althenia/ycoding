@@ -1,4 +1,6 @@
-use super::{AcpProtocol, Bridge, Client, PromptOutcome, finish_prompt, pump, send_prompt};
+use super::{
+    AcpProtocol, Bridge, Client, PromptOutcome, PromptResponse, finish_prompt, pump, send_prompt,
+};
 use agent_client_protocol::v1::schema;
 use agent_client_protocol::{ByteStreams, schema::ProtocolVersion};
 use serde_json::{Value, json};
@@ -218,13 +220,14 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
         let PromptOutcome::Finished {
             text,
             reasoning,
-            reason,
+            response,
+            context,
         } = result.unwrap()
         else {
             panic!("prompt unexpectedly requested a tool");
         };
         assert!(!reasoning);
-        let result = finish_prompt(&tx, text, reasoning, reason.unwrap()).await;
+        let result = finish_prompt(&tx, text, reasoning, response.unwrap(), context).await;
         let frames = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|part| {
                 serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&part.unwrap()))
@@ -315,6 +318,14 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
     let agent = async {
         let request = peer.read().await;
         peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"future_experimental_update","payload":123}}})).await;
+        for (session_id, used, size) in [
+            ("fixture-session", json!(20), 100000),
+            ("fixture-session", json!(99), 110000),
+            ("other-session", json!(300), 130000),
+            ("fixture-session", json!(-1), 140000),
+        ] {
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":{"sessionUpdate":"usage_update","used":used,"size":size}}})).await;
+        }
         for (kind, text) in [
             ("agent_thought_chunk", "plan "),
             ("agent_thought_chunk", "step"),
@@ -342,22 +353,35 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
     let PromptOutcome::Finished {
         text,
         reasoning,
-        reason,
+        response,
+        context,
     } = result.unwrap()
     else {
         panic!("prompt unexpectedly requested a tool");
     };
-    finish_prompt(&tx, text, reasoning, reason.unwrap())
+    finish_prompt(&tx, text, reasoning, response.unwrap(), context)
         .await
         .unwrap();
     let parts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
         .map(Result::unwrap)
         .collect();
     let mut parser = AcpProtocol.parser(&llm::Request::new(Route::openai_chat().model("fixture")));
-    for part in &parts {
-        parser.push(part).unwrap();
-    }
+    let events = parts
+        .iter()
+        .flat_map(|part| parser.push(part).unwrap())
+        .collect::<Vec<_>>();
     parser.finish().unwrap();
+    let Some(llm::Event::Finish(settlement)) = events.last() else {
+        panic!("expected ACP finish event");
+    };
+    assert_eq!(settlement.usage, None);
+    assert_eq!(
+        settlement.provider_metadata,
+        Some(
+            ycoding_schema::parse_json(r#"{"antigravity":{"context":{"used":99,"size":110000}}}"#)
+                .unwrap()
+        )
+    );
     let frames: Vec<Value> = parts
         .iter()
         .map(|part| serde_json::from_str(&ycoding_schema::stringify_json(part)).unwrap())
@@ -378,7 +402,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
             json!({"type":"text-start","id":"text"}),
             json!({"type":"text-delta","id":"text","delta":"world"}),
             json!({"type":"text-end","id":"text"}),
-            json!({"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{},"outputTokens":{}}}),
+            json!({"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{},"outputTokens":{}},"providerMetadata":{"antigravity":{"context":{"used":99,"size":110000}}}}),
         ]
     );
     client.close().await.unwrap();
@@ -641,6 +665,20 @@ async fn v1_pump_declines_native_agent_tools_and_keeps_the_turn() {
             peer.read().await,
             json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
         );
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":8,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"native-2","name":"invoke_subagent"},
+                "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"},{"optionId":"always-deny","name":"Always deny","kind":"reject_always"}]
+            }
+        })).await;
+        let declined = peer.read().await;
+        assert_eq!(declined["id"], 8);
+        assert_eq!(declined["error"]["code"], -32800);
+        assert!(declined.get("result").is_none());
         peer.respond(&request, json!({"stopReason":"end_turn"}))
             .await;
     };
@@ -659,7 +697,10 @@ async fn v1_pump_declines_native_agent_tools_and_keeps_the_turn() {
     assert!(matches!(
         result,
         Ok(PromptOutcome::Finished {
-            reason: Ok(schema::StopReason::EndTurn),
+            response: Ok(PromptResponse {
+                stop_reason: schema::StopReason::EndTurn,
+                ..
+            }),
             ..
         })
     ));

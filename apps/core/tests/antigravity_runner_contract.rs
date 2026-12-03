@@ -20,6 +20,16 @@ mod runner {
             .replace(
                 "    case \"$line\" in *'\"text\":\".\"'*|*'Current user request:\\n.\"'*|*'\\\"text\\\":\\\".\\\"'*) ;; *) exit 9 ;; esac",
                 "    printf '%s\\n' \"$line\" >> \"$marker_dir/prompts\"",
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+                r#"    case "$line" in
+    *'Third question'*) usage=',"usage":{"inputTokens":-1,"cachedReadTokens":20,"outputTokens":8,"totalTokens":108}' ;;
+    *'Follow-up question'*) usage='' ;;
+    *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":108}' ;;
+    *) exit 9 ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"%s}}\n' "$id" "$usage" ;;"#,
             );
         assert!(script.contains("$marker_dir/prompts"));
         let executable = fixture.write("agy", &script);
@@ -177,6 +187,35 @@ mod runner {
             );
         }
         assert_eq!(launches(), 2);
+        let requests = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(),
+            id.as_lossless(),
+            ycoding_store::IndexOrder::Ascending,
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| {
+                    let row = &request.record;
+                    let usage = row.tokens.domain().unwrap();
+                    (
+                        usage.input.get(),
+                        usage.output.get(),
+                        usage.reasoning.get(),
+                        usage.cache.read.get(),
+                        row.cache_read_reported,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (80.0, 5.0, 3.0, 20.0, Some(1)),
+                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 0.0, 0.0, 0.0, Some(0))
+            ]
+        );
         let prompts = std::fs::read_to_string(fixture.0.join("prompts")).unwrap();
         let prompts: Vec<serde_json::Value> = prompts
             .lines()

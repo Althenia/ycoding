@@ -13,10 +13,8 @@ pub struct Reported {
 pub fn reported(route_id: &str, provider_id: &str, usage: Option<&llm::Usage>) -> Reported {
     let read = usage.and_then(|usage| usage.cache_read_input_tokens);
     let write = usage.and_then(|usage| usage.cache_write_input_tokens);
-    let cached =
-        read.is_some_and(|tokens| tokens > 0.0) || write.is_some_and(|tokens| tokens > 0.0);
     Reported {
-        mechanism: mechanism(route_id, provider_id, cached),
+        mechanism: mechanism(route_id, provider_id, read.is_some() || write.is_some()),
         read: read.is_some(),
         write: write.is_some(),
     }
@@ -31,7 +29,16 @@ pub fn provider_cache(route_id: &str, provider_id: &str, usage: Option<&llm::Usa
         .finish()
 }
 
-fn mechanism(route_id: &str, provider_id: &str, cached: bool) -> &'static str {
+pub(super) fn subscription_context(route_id: &str) -> bool {
+    matches!(route_id, "claude-agent" | "antigravity-acp")
+}
+
+pub(super) fn requires_context_sample(provider_id: &str, mechanism: Option<&str>) -> bool {
+    provider_id == "antigravity"
+        || (provider_id == "anthropic" && mechanism == Some("provider-reported"))
+}
+
+pub(super) fn mechanism(route_id: &str, provider_id: &str, reported: bool) -> &'static str {
     match route_id {
         "anthropic-messages"
         | "google-vertex-messages"
@@ -63,22 +70,30 @@ fn mechanism(route_id: &str, provider_id: &str, cached: bool) -> &'static str {
         | "google-vertex-gemini"
         | "ai-sdk:@ai-sdk/google"
         | "ai-sdk:@ai-sdk/google-vertex" => "gemini-prefix-cache",
-        "ai-sdk:cursor-opencode-provider" | "runpod-ollama" | "runpod-vllm" => "provider-reported",
+        "claude-agent"
+        | "antigravity-acp"
+        | "ai-sdk:cursor-opencode-provider"
+        | "runpod-ollama"
+        | "runpod-vllm" => "provider-reported",
         "unknown" => match provider_id {
             "openai" | "azure" | "github-copilot" | "ycoding" | "meta" => "openai-prefix-cache",
             "openrouter" => "openrouter-cache-control",
             "anthropic" => "anthropic-cache-control",
             "amazon-bedrock" => "bedrock-cache-point",
             "google" | "google-vertex" => "gemini-prefix-cache",
-            "cursor" => "provider-reported",
-            _ => observed(cached),
+            "cursor" | "antigravity" => "provider-reported",
+            _ => observed(reported),
         },
-        _ => observed(cached),
+        _ => observed(reported),
     }
 }
 
-fn observed(cached: bool) -> &'static str {
-    if cached { "provider-reported" } else { "none" }
+fn observed(reported: bool) -> &'static str {
+    if reported {
+        "provider-reported"
+    } else {
+        "none"
+    }
 }
 
 const SECOND_NS: i64 = 1_000_000_000;

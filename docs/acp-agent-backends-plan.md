@@ -1,79 +1,30 @@
-# ACP agent backends — implementation plan
+# Execution contract for subscription providers
 
-Working plan for making Agent Client Protocol (ACP) agents first-class YCoding execution backends. This is a delivery-tracking artifact, not a product guide; `docs/configuration.md`, `docs/runtime.md` and `specs/` describe current behavior and change only when a phase lands.
+## Required boundary
 
-## Starting point (verified 2026-12-03)
+YCoding selects the model and account, assembles each request, decides which capabilities it offers, and processes model output in the active Session. An inference-only provider must stop at a structured tool request and wait for YCoding to issue the next inference request. The provider must not dispatch its own tools, start children, rewrite the Session's context, or continue inference independently. The wire protocol need not resemble Responses.
 
-- Claude (`claude-agent-acp` 0.114.0 + Claude Code 2.1.335) and Antigravity (`agy acp` 1.5.22) both complete subscription turns when driven directly with YCoding's launch settings. The failures users see come from YCoding, not the agents.
-- Two unrelated implementations wrap ACP as an `llm::Model`: `resources/auth/claude/{sdk,stream,adapter}.rs` (consumes the private `_claude/sdkMessage` raw stream) and `resources/acp/language.rs` (consumes standard `session/update`). Antigravity discovery runs client-side in the TUI; web does not offer Antigravity.
-- `acp::client::Client` kills the connection when 128 queued notifications are not yet drained. Claude emits two notifications per streamed token, so a long fast reply can abort a turn.
-- No ACP session identity is persisted. After a runtime restart the conversation is replayed as labeled text.
-- Only text and reasoning updates are translated. `tool_call`, `tool_call_update`, `plan`, `usage_update`, mode/config/command updates are dropped. `session/request_permission` is auto-answered `allow_once` for relayed YCoding tools only; `fs/*` and `terminal/*` answer `method_not_found`.
-- Antigravity steps record empty usage although `session/prompt` returns authoritative token usage for both agents.
+A tool callback is a narrower contract: the downstream program suspends a tool call, YCoding executes or rejects it, and YCoding's runner decides whether to return the result. Once it receives the result, the program can run its own inference loop. Do not offer that route as an inference-only provider. Tool previews, plans, terminal updates and nested transcripts are not YCoding tool executions or child Sessions.
 
-## Target design
+## Available interfaces
 
-### One engine, per-agent descriptors
+| Interface | Who controls execution? | Account boundary |
+|---|---|---|
+| Anthropic Messages with client tools | YCoding supplies the message history and tool definitions, consumes the stream and decides whether to send another request. | Claude Platform authentication. A Claude Code subscription login is not an API credential for this integration. |
+| Claude Code via the Agent SDK, headless CLI or Claude Agent ACP | Claude Code runs the inner loop. The ACP route can override the system prompt, disable built-in tools and expose YCoding tools through MCP. The raw SDK stream supplies model output and call IDs, not a client-controlled next-inference operation. | The official CLI owns the selected subscription profile. Anthropic requires prior approval for third-party products offering Claude.ai sign-in or rate limits. Successful CLI authentication is not that approval. |
+| Gemini API with client function calling | YCoding can supply the declarations, receive the function call and issue the next request with the result. | Google API-key or cloud-project authentication; this does not spend an Antigravity CLI subscription. |
+| Antigravity CLI via ACP or headless streaming | `agy` runs the inner loop. Its ACP extension accepts appended instructions. Its permission requests and client MCP calls allow YCoding to gate its **own** executions. The CLI sandbox and an empty workspace are not proof that every native operation has been disabled. Headless structured output describes the final result; it does not transfer control over intervening calls. | The CLI owns the ambient login. The YCoding subscription route checks the reported tier and prohibits personal credit fallback. |
+| Antigravity custom agents, hooks and SDK | Tool allowlists restrict the agent; hooks can gate actions. Neither establishes that the caller owns each inference. The documented custom agent allowlist retains `send_message`. | The SDK documents Gemini API keys and Vertex project credentials, not the CLI's Pro/Ultra entitlement for raw inference. |
 
-`resources/acp` owns a single engine. An agent is described by a `Definition`:
+## Harness responsibilities
 
-| Field | Claude | Antigravity | Generic (config) |
-| --- | --- | --- | --- |
-| launch | `claude-agent-acp`, env `CLAUDE_CONFIG_DIR=<data>/claude-profiles/<profile>` | `agy … acp --sandbox` | `command`, `args`, `env` |
-| account | named profile (directory per profile) | ambient `agy` login, no profile | none / ambient |
-| subscription check | `auth/status` account plan, not "Claude API" | `_meta.antigravity.tier` Pro/Ultra | none |
-| system prompt | `systemPrompt` override capability | `_meta.antigravity.systemPrompt.append` | prompt preamble |
-| native tools | disabled (`tools: []`) — YCoding tools via MCP | denied by settings — YCoding tools via MCP | agent-owned; permissions routed to YCoding |
+| Capability | YCoding boundary | Limit of the subscription bridge |
+|---|---|---|
+| Context, instructions, Cue & Recall, Harness², memory and compaction | The Session runner builds the request from projected history and enabled resources; it owns retrieval, instruction changes, compaction checkpoints and adaptation. | A provider can keep its own context and run its own context management. Reusing a connection does not prove its internal context matches the Session. |
+| Tool inventory, discovery, skills and subagents | Use the same permission-filtered tool registry as the native model routes, including code-mode discovery where configured. `skill` loads YCoding resources; `subagent` runs native preflight and launches a durable child under its configured route and family cap. | The model must make a matching MCP call. A downstream tool report, skill announcement or child ID alone cannot cause any of these actions. |
+| Permissions, steering, cancellation and settlement | The runner checks the Session and call, applies permissions and guardrails, records the outcome and owns the next Step. Client disconnect does not transfer that authority. | Returning a result unblocks the original provider prompt. The next internal model request is not independently addressable. Instruction or steering changes cannot be assumed to reach a suspended inner loop. |
+| Usage and cache | Attribute counters to the selected model and the reporting interval. Keep incremental and aggregate counters distinct. Retain compatible sessions and send only new input on follow-ups. | A session reuse assertion measures neither a provider cache hit nor a subscription charge. Prompt-wide totals do not establish current context occupancy; missing metrics cannot be inferred from text length or a subscription plan. |
 
-Provider-specific code is limited to these hooks. Everything else — connection, negotiation, configuration options, prompt streaming, cancellation, permission routing, event translation, usage — is shared.
+A subscription qualifies for full ownership only with a supported, authorized interface that both excludes overlapping execution and exposes a caller-controlled result/continuation boundary. [Google's terms, section 6](https://antigravity.google/terms/), permit supported customization of the unmodified harness but prohibit using it as a raw model proxy for an external agent loop or inference backend. A Pro or Ultra login does not authorize that design. Do not extract CLI credentials, silently switch to an API account, or synthesize a continuation boundary by cancelling a prompt and replaying a tool result as user text.
 
-The user journey is identical for every agent: connect → status check → model/effort discovery → select → run → recover. The only difference is whether connecting creates a named profile (Claude) or links the ambient CLI login (Antigravity).
-
-### Execution unit
-
-An ACP prompt turn spans one or more YCoding Steps. A Step ends when the agent calls a YCoding tool through the MCP relay (YCoding executes it through its normal permission, guardrail and event pipeline; the next Step resumes the same ACP prompt with the result) or when the prompt settles. This keeps the existing Step invariants (one durable Step record per model-visible span, exactly one terminal Step event).
-
-ACP updates map onto existing durable events:
-
-| ACP update | YCoding event |
-| --- | --- |
-| `agent_message_chunk` / `agent_thought_chunk` | `session.text.*` / `session.reasoning.*` |
-| `tool_call` / `tool_call_update` for agent-internal tools | `session.tool.*` with `executed: true` (provider-executed part); diffs and terminal output in `structured` |
-| `tool_call` for a relayed YCoding tool | the relay's own call (no duplicate part) |
-| `plan` | `todo.updated` / `session_todo` |
-| `usage_update.size` | context capacity observation |
-| `session/prompt` `usage` | Step tokens (authoritative); cost unpriced for subscriptions |
-| `config_option_update`, `current_mode_update` | selection confirmation |
-
-`session/request_permission` for agent-internal tools routes to `Permissions`/`Guardrails` with the action derived from the ACP tool kind; relayed YCoding tools keep the current exact-match pre-approval because YCoding gates them at execution.
-
-### Durable agent-session mapping
-
-A durable `session.agent-session.bound` fact records `{agent, externalSessionID, accountIdentity, fingerprint}`. While the fingerprint (agent, account generation, model, effort, system prompt and tool declarations) matches and the agent advertises `session/resume` or `session/load`, a restarted runtime resumes the external session instead of replaying history. Compaction, revert, fork, model or account change start a new external session with a labeled history replay. An interrupted prompt is never re-sent.
-
-### Generic agents
-
-`acp.agents.<id>` configuration declares `name`, `command`, `args`, `env` and optional `native_tools`. Generic agents run in the Session Location with every permission request routed to YCoding, and YCoding implements the `fs/*` and `terminal/*` client capabilities through its own file and shell services.
-
-## Phases
-
-1. **Engine and reliability.**
-   - Done: byte-bounded ACP inbox (bursts no longer drop the connection).
-   - Done: Antigravity reuses its ACP session and process across turns, like Claude; launch review once per connection; bounded parking (32 idle, 30 minutes).
-   - Done: live subscription smoke tests (`native_acp_antigravity_subscription_read_smoke`, `native_acp_claude_subscription_read_smoke`) with a follow-up turn that must recall the first.
-   - Done: Antigravity declines permission requests for its own tools (one-time rejection) instead of failing the turn; native tools never get YCoding authority. Routing agent-owned tools through `Permissions`/`Guardrails` belongs to generic agents (phase 5), whose tools act in the Location through `fs/*` and `terminal/*`.
-   - Next: record agent-internal tool calls as provider-executed tool parts.
-   - Next: one engine for Claude and Antigravity over standard `session/update`.
-2. **Honest usage.** Let `session.step.ended` carry unreported token counts (today they are required finite numbers), then record ACP `session/prompt` usage (an unstable, session-cumulative extension in the Rust SDK) on the Step that settles the prompt and leave intermediate tool-round Steps unreported. Never record zeros for missing data.
-3. **Durable mapping and resume.** Persist the external session binding; resume or load after restart without replay; graceful close of parked sessions on runtime shutdown; process failure recovery.
-4. **Catalog and connect parity.** Antigravity models from the server catalog like Claude profiles; one connect journey in TUI, web and desktop (Antigravity links the ambient `agy` login, Claude creates a named profile); remove TUI-side Antigravity discovery.
-5. **Generic agents.** `acp.agents` configuration, `fs/*` and `terminal/*` client capabilities, isolation.
-6. **Rich events.** Plans, commands, modes, configuration options, subagent activity, compaction notices.
-7. **Orchestration.** ACP models as subagents and team members; concurrency, cancellation and process-lifetime tests; latency and memory measurements.
-
-## Known provider limitations
-
-- ACP v2 is unstable in the Rust SDK (`unstable_protocol_v2`); YCoding negotiates v1.
-- `agy` has no configuration-directory variable: one ambient login per OS user.
-- `agy` uses neither `fs/*` nor `terminal/*`; its tools run inside the agent sandbox.
-- Claude Agent ACP routes its native tools through Claude Code; YCoding disables them and supplies its own over MCP.
+References: [ACP tool call semantics](https://agentclientprotocol.com/protocol/tool-calls), [Claude Agent ACP](https://github.com/agentclientprotocol/claude-agent-acp), [Anthropic SDK comparison and authorization](https://platform.claude.com/docs/en/agent-sdk/overview), [Antigravity ACP](https://antigravity.google/docs/cli/acp/), [custom agent controls](https://antigravity.google/docs/build-plugins/), [Antigravity SDK authentication](https://antigravity.google/docs/sdk/overview/).

@@ -907,8 +907,10 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("assistantMessageID", false),
             ("finish", false),
             ("cost", false),
+            ("costReported", true),
             ("tokens", false),
             ("contextLimit", true),
+            ("contextUsed", true),
             ("contextBreakdown", true),
             ("providerCache", true),
             ("snapshot", true),
@@ -919,8 +921,10 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("assistantMessageID", false),
             ("error", false),
             ("cost", true),
+            ("costReported", true),
             ("tokens", true),
             ("contextLimit", true),
+            ("contextUsed", true),
             ("contextBreakdown", true),
             ("providerCache", true),
             ("snapshot", true),
@@ -1439,7 +1443,10 @@ fn validate_event_field(
         ("session.step.ended" | "session.step.failed", "tokens") => {
             validate_as::<crate::token_usage::Info>(value, path)
         }
-        ("session.step.ended" | "session.step.failed", "contextLimit") => {
+        ("session.step.ended" | "session.step.failed", "costReported") => {
+            validate_as::<bool>(value, path)
+        }
+        ("session.step.ended" | "session.step.failed", "contextLimit" | "contextUsed") => {
             validate_as::<crate::schema::NonNegativeInt>(value, path)
         }
         ("session.step.ended" | "session.step.failed", "contextBreakdown") => {

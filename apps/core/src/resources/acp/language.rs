@@ -1,7 +1,8 @@
-use super::{
-    Connected, Error, Host, Selection,
-    client::{Client, Incoming},
-};
+#[cfg(unix)]
+use super::client::{Client, Incoming, PromptResponse};
+use super::{Connected, Error, Host, Selection};
+#[cfg(unix)]
+use agent_client_protocol::JsonRpcMessage;
 use agent_client_protocol::v1::schema;
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -17,8 +18,8 @@ use ycoding_schema::JsonValue;
 #[cfg(unix)]
 use crate::resources::provider_mcp::{Bridge, Proposal};
 
-type Prompt =
-    Pin<Box<dyn Future<Output = agent_client_protocol::Result<schema::PromptResponse>> + Send>>;
+#[cfg(unix)]
+type Prompt = Pin<Box<dyn Future<Output = agent_client_protocol::Result<PromptResponse>> + Send>>;
 #[cfg(unix)]
 #[derive(Default)]
 struct Permissions {
@@ -81,11 +82,13 @@ enum PromptOutcome {
         reasoning: bool,
         id: String,
         proposal: Proposal,
+        context: Option<(u64, u64)>,
     },
     Finished {
         text: bool,
         reasoning: bool,
-        reason: Result<schema::StopReason, ycoding_ai::Error>,
+        response: Result<PromptResponse, ycoding_ai::Error>,
+        context: Option<(u64, u64)>,
     },
 }
 
@@ -139,6 +142,7 @@ struct Live {
     tools: Value,
     system: String,
     system_updates: Vec<String>,
+    deferred_context: bool,
     selection: Vec<(String, String)>,
     capacity: i64,
 }
@@ -359,7 +363,10 @@ async fn run(
                 previous.cancel().await;
                 return Err(error);
             }
-            Ok(Resume::Tool(result)) => {
+            Ok(Resume::Tool {
+                result,
+                deferred_context,
+            }) => {
                 let delivered = previous
                     .pending
                     .take()
@@ -368,6 +375,7 @@ async fn run(
                     previous.cancel().await;
                     return Err(failed("pending tool call ended before delivery"));
                 }
+                previous.deferred_context |= deferred_context;
                 Some(previous)
             }
             Ok(Resume::Turn(text)) => {
@@ -510,6 +518,7 @@ async fn run(
             tools: Value::Array(tools.clone()),
             system: system.clone(),
             system_updates: system_updates.clone(),
+            deferred_context: false,
             selection: selection.options.clone(),
             capacity,
         }
@@ -532,6 +541,7 @@ async fn run(
             reasoning,
             id,
             proposal,
+            context,
         }) => {
             let call = json!({"type":"tool-call","toolCallId":id,"toolName":proposal.name,"input":proposal.arguments.to_string()});
             live.pending = Some((id, proposal));
@@ -541,7 +551,7 @@ async fn run(
             let sent = async {
                 close_blocks(sender, text, reasoning).await?;
                 emit(sender, call).await?;
-                finish(sender, false, false, "tool-calls").await
+                finish(sender, "tool-calls", None, context).await
             }
             .await;
             if let Err(error) = sent {
@@ -555,14 +565,15 @@ async fn run(
         Ok(PromptOutcome::Finished {
             text,
             reasoning,
-            reason: Ok(reason),
-        }) if reason != schema::StopReason::Cancelled => {
+            response: Ok(response),
+            context,
+        }) if response.stop_reason != schema::StopReason::Cancelled => {
             // The ACP session stays open for the next user turn; only the settled prompt ends.
             live.prompt = None;
             live.history = history;
             live.system_updates = system_updates;
             *slot = Some(live);
-            let finished = finish_prompt(sender, text, reasoning, reason).await;
+            let finished = finish_prompt(sender, text, reasoning, response, context).await;
             if finished.is_err()
                 && let Some(live) = slot.take()
             {
@@ -573,11 +584,12 @@ async fn run(
         Ok(PromptOutcome::Finished {
             text,
             reasoning,
-            reason,
+            response,
+            context,
         }) => {
             live.prompt = None;
             live.cancel().await;
-            finish_prompt(sender, text, reasoning, reason?).await
+            finish_prompt(sender, text, reasoning, response?, context).await
         }
         Err(error) => {
             live.cancel().await;
@@ -601,22 +613,24 @@ fn send_prompt(
 
 #[cfg(unix)]
 fn prompt_text(client: &Client, session: &schema::SessionId, text: String) -> Prompt {
-    Box::pin(
-        client
-            .connection
-            .send_request(schema::PromptRequest::new(
-                session.clone(),
-                vec![schema::ContentBlock::from(text)],
-            ))
-            .block_task(),
-    )
+    let request =
+        schema::PromptRequest::new(session.clone(), vec![schema::ContentBlock::from(text)]);
+    let request = match request.to_untyped_message() {
+        Ok(request) => request,
+        Err(error) => return Box::pin(std::future::ready(Err(error))),
+    };
+    let response = client.connection.send_request(request).block_task();
+    Box::pin(async move { Ok(serde_json::from_value(response.await?)?) })
 }
 
 /// How a parked ACP session continues with the current request.
 #[cfg(unix)]
 enum Resume {
     /// Deliver the pending YCoding tool result to the prompt that requested it.
-    Tool(Result<Value, String>),
+    Tool {
+        result: Result<Value, String>,
+        deferred_context: bool,
+    },
     /// Start the next prompt on the same session with only the new user text.
     Turn(String),
     /// The conversation diverged from the session (edit, revert, compaction, changed
@@ -646,26 +660,34 @@ fn resume(
         && previous.selection == selection.options
         && history.starts_with(&previous.history);
     let tail = history.get(previous.history.len()..).unwrap_or_default();
-    if let Some((call_id, pending)) = &previous.pending {
-        if !matches {
-            return Err(failed("continuation did not match the pending request"));
-        }
-        if !tail.iter().any(|entry| entry["role"] == "tool") {
-            return Ok(Resume::Fresh("the pending tool call was abandoned"));
-        }
-        return tool_result(tail, call_id, &pending.name).map(Resume::Tool);
-    }
-    if previous.connection.client.is_closed() {
-        return Ok(Resume::Fresh("the agent connection ended"));
-    }
-    if !matches || system_updates.len() != previous.system_updates.len() {
-        return Ok(Resume::Fresh("the conversation changed"));
-    }
     let before = previous
         .history
         .iter()
         .filter(|message| message["role"] == "user")
         .count();
+    let new_system_updates = system_updates.len() != previous.system_updates.len();
+    if let Some((call_id, pending)) = &previous.pending {
+        if !matches {
+            return Err(failed("continuation did not match the pending request"));
+        }
+        if current_user_inputs.iter().any(|&index| index >= before) {
+            return Err(failed("a new user steer superseded the pending prompt"));
+        }
+        if !tail.iter().any(|entry| entry["role"] == "tool") {
+            return Ok(Resume::Fresh("the pending tool call was abandoned"));
+        }
+        return Ok(Resume::Tool {
+            result: tool_result(tail, call_id, &pending.name)?,
+            deferred_context: new_system_updates
+                || tail.iter().any(|entry| entry["role"] == "user"),
+        });
+    }
+    if previous.connection.client.is_closed() {
+        return Ok(Resume::Fresh("the agent connection ended"));
+    }
+    if !matches || new_system_updates || previous.deferred_context {
+        return Ok(Resume::Fresh("the conversation changed"));
+    }
     let mut index = before;
     let mut current = Vec::new();
     for message in tail {
@@ -804,13 +826,16 @@ async fn close_blocks(
 
 #[cfg(unix)]
 async fn finish(
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
-    text: bool,
-    reasoning: bool,
+    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
     reason: &str,
+    usage: Option<Value>,
+    context: Option<(u64, u64)>,
 ) -> Result<(), ycoding_ai::Error> {
-    close_blocks(sender, text, reasoning).await?;
-    emit(sender, json!({"type":"finish","finishReason":{"unified":reason},"usage":{"inputTokens":{},"outputTokens":{}}})).await
+    let mut frame = json!({"type":"finish","finishReason":{"unified":reason},"usage":usage.unwrap_or_else(|| json!({"inputTokens":{},"outputTokens":{}}))});
+    if let Some((used, size)) = context {
+        frame["providerMetadata"] = json!({"antigravity":{"context":{"used":used,"size":size}}});
+    }
+    emit(sender, frame).await
 }
 
 #[cfg(unix)]
@@ -818,9 +843,10 @@ async fn finish_prompt(
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
     text: bool,
     reasoning: bool,
-    reason: schema::StopReason,
+    response: PromptResponse,
+    context: Option<(u64, u64)>,
 ) -> Result<(), ycoding_ai::Error> {
-    let reason = match reason {
+    let reason = match response.stop_reason {
         schema::StopReason::EndTurn => "stop",
         schema::StopReason::MaxTokens | schema::StopReason::MaxTurnRequests => "length",
         schema::StopReason::Refusal => "content-filter",
@@ -831,7 +857,38 @@ async fn finish_prompt(
             ));
         }
     };
-    finish(sender, text, reasoning, reason).await
+    close_blocks(sender, text, reasoning).await?;
+    finish(sender, reason, prompt_usage(&response.usage), context).await
+}
+
+#[cfg(unix)]
+const MAX_TOKEN_COUNT: u64 = (1 << 53) - 1;
+
+#[cfg(unix)]
+fn token_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&value| value <= MAX_TOKEN_COUNT)
+}
+
+#[cfg(unix)]
+fn prompt_usage(usage: &Value) -> Option<Value> {
+    let optional = |key| match usage.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => token_count(value).map(Some),
+    };
+    let uncached = token_count(&usage["inputTokens"])?;
+    let output = token_count(&usage["outputTokens"])?;
+    let read = optional("cachedReadTokens")?;
+    let write = optional("cachedWriteTokens")?;
+    let reasoning = optional("thoughtTokens")?;
+    let _ = optional("totalTokens")?;
+    let input = uncached + read.unwrap_or(0) + write.unwrap_or(0);
+    if input + output > MAX_TOKEN_COUNT || reasoning.is_some_and(|count| count > output) {
+        return None;
+    }
+    Some(json!({
+        "inputTokens":{"total":input,"noCache":uncached,"cacheRead":read,"cacheWrite":write},
+        "outputTokens":{"total":output,"reasoning":reasoning}
+    }))
 }
 
 #[cfg(unix)]
@@ -875,6 +932,7 @@ async fn pump(
         |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
     let mut text = false;
     let mut reasoning = false;
+    let mut context = None;
     loop {
         tokio::select! {
             biased;
@@ -886,6 +944,15 @@ async fn pump(
                     let Some(kind) = message.params["update"]["sessionUpdate"].as_str() else {
                         continue;
                     };
+                    if kind == "usage_update" {
+                        let update = &message.params["update"];
+                        if let Some(sample) = token_count(&update["used"])
+                            .zip(token_count(&update["size"]).filter(|&size| size > 0))
+                        {
+                            context = Some(sample);
+                        }
+                        continue;
+                    }
                     if !matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
                         continue;
                     }
@@ -930,8 +997,13 @@ async fn pump(
                     // they never receive YCoding authority; declining lets the agent continue with
                     // the tools YCoding relays.
                     if !request["toolCall"]["name"].as_str().is_some_and(|name| name.starts_with("mcp_ycoding_")) {
-                        let option = ["reject_once", "reject_always"].iter().find_map(|kind| request["options"].as_array()?.iter().find(|option| option["kind"] == *kind)?["optionId"].as_str()).ok_or_else(|| failed("missing permission rejection option"))?;
-                        (*responder).respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed("could not send permission response"))?;
+                        let option = request["options"].as_array()
+                            .and_then(|options| options.iter().find(|option| option["kind"] == "reject_once"))
+                            .and_then(|option| option["optionId"].as_str());
+                        match option {
+                            Some(option) => (*responder).respond(json!({"outcome":{"outcome":"selected","optionId":option}})),
+                            None => (*responder).respond_with_error(agent_client_protocol::Error::request_cancelled()),
+                        }.map_err(|_| failed("could not send permission response"))?;
                         continue;
                     }
                     let (id, name, args) = permission_call(&request["toolCall"], tools).ok_or_else(|| failed("invalid tool permission request"))?;
@@ -952,16 +1024,16 @@ async fn pump(
                         &proposal.arguments,
                     )
                     .ok_or_else(|| failed("tool call did not match a permission request"))?;
-                return Ok(PromptOutcome::Tool { text, reasoning, id, proposal });
+                return Ok(PromptOutcome::Tool { text, reasoning, id, proposal, context });
             },
             response = &mut *prompt => {
-                let reason = response.map_err(|_| failed("prompt was rejected")).and_then(|response| {
+                let response = response.map_err(|_| failed("prompt was rejected")).and_then(|response| {
                     if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
                         return Err(failed("prompt ended before permitted tools ran"));
                     }
-                    Ok(response.stop_reason)
+                    Ok(response)
                 });
-                return Ok(PromptOutcome::Finished { text, reasoning, reason });
+                return Ok(PromptOutcome::Finished { text, reasoning, response, context });
             }
         }
     }

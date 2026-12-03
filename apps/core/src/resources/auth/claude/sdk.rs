@@ -69,6 +69,7 @@ struct Native {
     version: String,
     initialized: bool,
     turn: Option<Turn>,
+    observations: Vec<String>,
 }
 
 struct Turn {
@@ -421,9 +422,21 @@ impl AgentAttempt {
             if previous.fingerprint == fingerprint {
                 let mut native = previous.native;
                 if let Some(turn) = native.turn.as_mut() {
-                    if let Err(error) = turn.resume(tail, &native.tools) {
-                        native.close(true).await;
-                        return Err(error);
+                    let first_new_user = previous
+                        .history
+                        .iter()
+                        .filter(|entry| entry["role"] == "user")
+                        .count();
+                    let has_steer = input
+                        .current_user_inputs
+                        .iter()
+                        .any(|index| *index >= first_new_user);
+                    match turn.resume(tail, has_steer, &native.tools) {
+                        Ok(observations) => native.observations.extend(observations),
+                        Err(error) => {
+                            native.close(true).await;
+                            return Err(error);
+                        }
                     }
                 } else {
                     native.begin(user_prompt(tail).ok_or_else(incompatible)?);
@@ -608,13 +621,19 @@ impl AgentAttempt {
             version: binding.version.clone(),
             initialized: false,
             turn: None,
+            observations: Vec::new(),
         })
     }
 }
 
 impl Native {
     fn begin(&mut self, prompt: String) {
-        let prompt = if prompt
+        let prompt = if !self.observations.is_empty() {
+            format!(
+                "YCoding observations since the previous prompt:\n{}\n\nCurrent user request:\n{prompt}",
+                std::mem::take(&mut self.observations).join("\n\n")
+            )
+        } else if prompt
             .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
             .starts_with('/')
         {
@@ -726,14 +745,24 @@ impl Native {
 }
 
 impl Turn {
-    fn resume(&mut self, tail: &[Value], tools: &BTreeMap<String, String>) -> Result<(), AiError> {
+    fn resume(
+        &mut self,
+        tail: &[Value],
+        has_steer: bool,
+        tools: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, AiError> {
         let invalid = || {
             AiError::invalid(
                 "Claude Code continuation did not contain the matching YCoding tool result",
             )
         };
         let call = self.awaiting.take().ok_or_else(invalid)?;
-        let [entry] = tail else {
+        if has_steer {
+            return Err(AiError::invalid(
+                "Claude Code cannot accept a steer while a YCoding tool result is pending",
+            ));
+        }
+        let [entry, trailing @ ..] = tail else {
             return Err(invalid());
         };
         if entry["role"] != "tool" {
@@ -746,14 +775,26 @@ impl Turn {
         else {
             return Err(invalid());
         };
-        if result["id"].as_str() != call.native_tool_use_id.as_deref()
-            || result["name"].as_str()
-                != tools
-                    .get(&format!("{PREFIX}{}", call.name))
-                    .map(String::as_str)
+        let id = call.native_tool_use_id.as_deref().ok_or_else(invalid)?;
+        let name = tools
+            .get(&format!("{PREFIX}{}", call.name))
+            .ok_or_else(invalid)?;
+        if result["id"].as_str() != Some(id)
+            || result["name"].as_str() != Some(name)
+            || call.cancelled.is_cancelled()
         {
             return Err(invalid());
         }
+        let observations = trailing
+            .iter()
+            .map(|entry| {
+                (entry["role"] == "user")
+                    .then(|| entry["text"].as_str())
+                    .flatten()
+                    .map(str::to_owned)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(invalid)?;
         let text = result["text"].as_str().ok_or_else(invalid)?.to_owned();
         let error = result["error"].as_bool().ok_or_else(invalid)?;
         call.reply
@@ -762,7 +803,8 @@ impl Turn {
             } else {
                 Ok(Value::String(text))
             })
-            .map_err(|_| AiError::output("Claude Code closed the admitted tool request"))
+            .map_err(|_| AiError::output("Claude Code closed the admitted tool request"))?;
+        Ok(observations)
     }
 }
 
@@ -1104,17 +1146,22 @@ impl StreamParser for AgentResult {
             return Err(invalid());
         }
         let usage = field(event, "usage").and_then(|usage| {
-            let tokens = |name| match field(usage, name) {
+            let tokens = |usage, name| match field(usage, name) {
                 Some(JsonValue::Number(value)) => {
                     (*value >= 0.0 && value.is_finite() && value.fract() == 0.0).then_some(*value)
                 }
                 _ => None,
             };
-            let input = tokens("input_tokens");
-            let read = tokens("cache_read_input_tokens");
-            let write = tokens("cache_creation_input_tokens");
-            let output = tokens("output_tokens");
-            if [input, read, write, output].iter().all(Option::is_none) {
+            let input = tokens(usage, "input_tokens");
+            let read = tokens(usage, "cache_read_input_tokens");
+            let write = tokens(usage, "cache_creation_input_tokens");
+            let output = tokens(usage, "output_tokens");
+            let thinking = field(usage, "output_tokens_details")
+                .and_then(|details| tokens(details, "thinking_tokens"));
+            if [input, read, write, output, thinking]
+                .iter()
+                .all(Option::is_none)
+            {
                 return None;
             }
             let input_total =
@@ -1125,6 +1172,11 @@ impl StreamParser for AgentResult {
                 output_tokens: output,
                 cache_read_input_tokens: read,
                 cache_write_input_tokens: write,
+                reasoning_tokens: thinking,
+                output_may_include_unreported_reasoning: (thinking.is_none()
+                    || field(usage, "output_may_include_unreported_reasoning")
+                        == Some(&JsonValue::Bool(true)))
+                .then_some(true),
                 ..Default::default()
             })
         });
@@ -1132,7 +1184,14 @@ impl StreamParser for AgentResult {
         let finish = Finish {
             reason,
             usage,
-            provider_metadata: None,
+            provider_metadata: field(event, "contextUsed")
+                .filter(|value| matches!(value, JsonValue::Number(_)))
+                .map(|used| {
+                    object(&[(
+                        "claude",
+                        object(&[("context", object(&[("used", used.clone())]))]),
+                    )])
+                }),
         };
         events.push(Event::StepFinish {
             index: 0.0,

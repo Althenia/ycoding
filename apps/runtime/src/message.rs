@@ -638,13 +638,26 @@ fn assistant_item(json: J) -> R<v5::SessionMessageAssistantContentItem> {
 
 fn assistant(json: J) -> R<v5::SessionMessageAssistant> {
     let time = json.field("time")?;
+    let mut metadata = metadata!(
+        json,
+        SessionMessageAssistantMetadata,
+        SessionMessageAssistantMetadataEntry
+    );
+    if let Some(used) = json
+        .opt("diagnostics")
+        .and_then(|details| details.opt("contextUsed"))
+    {
+        let entries = &mut metadata.get_or_insert_with(Default::default).entries;
+        let key = wire(&"ycoding.contextUsed".into());
+        entries.retain(|entry| entry.key != key);
+        entries.push(v5::SessionMessageAssistantMetadataEntry {
+            key,
+            value: json_to_value(used.0),
+        });
+    }
     Ok(v5::SessionMessageAssistant {
         id: text(json, "id")?,
-        metadata: metadata!(
-            json,
-            SessionMessageAssistantMetadata,
-            SessionMessageAssistantMetadataEntry
-        ),
+        metadata,
         time: v5::SessionMessageAssistantTime {
             created: number(time, "created")?,
             completed: opt_number(time, "completed")?,

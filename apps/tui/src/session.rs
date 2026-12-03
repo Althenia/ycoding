@@ -872,7 +872,29 @@ pub(crate) fn selection_copy_key(key: &Key, macos: bool) -> bool {
         || matches!(key, Key::Chord(name, mods) if name == "c" && (mods.ctrl || (macos && (mods.command || mods.alt))))
 }
 
+pub(crate) fn context_estimate_prefix(diagnostics: &Value) -> &'static str {
+    if diagnostics["model"]["providerID"] == "anthropic"
+        && diagnostics["cache"]["mechanism"] == "provider-reported"
+    {
+        "~"
+    } else {
+        ""
+    }
+}
+
 impl App {
+    pub(crate) fn usage_summary(&self) -> Option<&Value> {
+        self.usage
+            .as_ref()
+            .filter(|value| value.is_object())
+            .or_else(|| {
+                self.diagnostics
+                    .as_ref()
+                    .map(|value| &value["requests"])
+                    .filter(|value| value.is_object())
+            })
+    }
+
     pub(crate) fn backend_epoch(&self) -> &str {
         &self.epoch
     }
@@ -6688,7 +6710,7 @@ async fn connected(
                             }
                             needs_accounting=true;
                         }
-                        Some("session.step.ended"|"session.revert.staged"|"session.revert.cleared"|"session.compaction.ended")=>needs_accounting=true,
+                        Some("session.step.ended"|"session.step.failed"|"session.revert.staged"|"session.revert.cleared"|"session.compaction.ended")=>needs_accounting=true,
                         Some("todo.updated")=>if let Some(todos)=event["data"]["todos"].as_array() {app.todos=todos.clone();},
                         _=>{}
                     }
@@ -12616,6 +12638,62 @@ mod tests {
         assert!(text.contains("1,000"));
         app.edit(Key::Escape, (100, 40));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn context_breakdown_renders_only_reported_cache_and_cost() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.transcript.info = json!({"cost":0,"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}});
+        app.diagnostics = Some(
+            json!({"model":{"providerID":"antigravity","id":"gemini-4-neon"},"context":{"total":120,"limit":1000,"percent":12},"tokens":{"uncachedInput":100,"output":20,"reasoning":0,"cacheRead":0,"cacheWrite":0},"cache":{"readReported":true,"writeReported":false,"hitRatio":0}}),
+        );
+        app.usage = Some(
+            json!({"logical":1,"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}),
+        );
+        app.run(Command::Context, 100);
+        let render = |app: &App| {
+            view::frame(app, (100, 40))
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = render(&app);
+        assert!(
+            text.lines()
+                .any(|row| row.contains("Cache read") && row.contains(" 0")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|row| row.contains("Cache write") && row.contains("—")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|row| row.contains("Estimated total cost") && row.contains("—")),
+            "{text}"
+        );
+        app.usage.as_mut().unwrap()["cost"] = json!(0);
+        assert!(
+            render(&app)
+                .lines()
+                .any(|row| row.contains("Estimated total cost") && row.contains("$0.00"))
+        );
+        app.diagnostics.as_mut().unwrap()["model"]["providerID"] = json!("anthropic");
+        app.diagnostics.as_mut().unwrap()["cache"]["mechanism"] = json!("provider-reported");
+        assert!(
+            render(&app)
+                .lines()
+                .any(|row| row.contains("Total tokens") && row.contains("~120"))
+        );
     }
 
     #[test]

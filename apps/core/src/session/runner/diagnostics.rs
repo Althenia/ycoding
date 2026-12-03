@@ -31,49 +31,40 @@ impl Local {
         let recording = recording
             .as_ref()
             .ok_or_else(|| error("stream", "Step has no request recording"))?;
+        if work.context_breakdown.get().is_none() {
+            let _ = work.context_breakdown.set(context_breakdown(request)?);
+        }
+        let (context_used, context_limit) = context(request, settlement);
+        if cache_diagnostics::subscription_context(&request.model.route.id)
+            && context_used.is_none()
+        {
+            return Ok(());
+        }
         let tokens = usage::tokens(settlement.usage.as_ref());
         let timing = self
             .timing(work, settlement.usage.as_ref())?
             .map(|value| Timing::decode(&value))
             .transpose()
             .map_err(projector::record_error)?;
-        let breakdown = context_pressure::breakdown(context_pressure::Usage {
-            system: &request.system,
-            tools: &request.tools,
-            messages: &request.messages,
-        });
-        let count = |value| NonNegativeInt::new(value).map_err(projector::record_error);
         let mut diagnostics = diagnostics::calculate(diagnostics::Calculation {
             model: recording.tracked.begin.model.clone(),
             tokens: token_usage::Info::decode(&tokens).map_err(projector::record_error)?,
-            estimated_cost: usage::estimated_cost(
-                &recording.costs,
-                &tokens,
-                usage::one_hour_cache_writes(settlement.usage.as_ref()),
-            )
-            .or_else(|| {
-                (recording.tracked.begin.model.provider_id.0.as_str() != Some("antigravity"))
-                    .then_some(0.0)
-            })
-            .map(Usd::new)
-            .transpose()
-            .map_err(projector::record_error)?,
-            context_limit: request
-                .model
-                .defaults
-                .context_limit
-                .map(|limit| NonNegativeInt::decode(&JsonValue::Number(limit)))
+            estimated_cost: settlement
+                .usage
+                .as_ref()
+                .and_then(|report| {
+                    usage::estimated_cost(
+                        &recording.costs,
+                        &tokens,
+                        usage::one_hour_cache_writes(Some(report)),
+                    )
+                })
+                .map(Usd::new)
                 .transpose()
                 .map_err(projector::record_error)?,
-            context_breakdown: Some(ContextBreakdown {
-                system: count(breakdown.system)?,
-                tools: count(breakdown.tools)?,
-                user: count(breakdown.user)?,
-                assistant: count(breakdown.assistant)?,
-                reasoning: count(breakdown.reasoning)?,
-                tool_calls: count(breakdown.tool_calls)?,
-                other: count(breakdown.other)?,
-            }),
+            context_used,
+            context_limit,
+            context_breakdown: work.context_breakdown.get().cloned(),
             provider_cache: Some(
                 ProviderCache::decode(&cache_diagnostics::provider_cache(
                     &request.model.route.id,
@@ -108,4 +99,71 @@ impl Local {
             )
             .map_err(|message| error("stream", &message))
     }
+}
+
+pub(super) fn context(
+    request: &llm::Request,
+    settlement: &llm::Finish,
+) -> (Option<NonNegativeInt>, Option<NonNegativeInt>) {
+    let count = |value| NonNegativeInt::decode(&JsonValue::Number(value)).ok();
+    let limit = request
+        .model
+        .defaults
+        .context_limit
+        .and_then(count)
+        .filter(|value| value.get() > 0);
+    if cache_diagnostics::subscription_context(&request.model.route.id) {
+        use crate::resources::catalog::field;
+        let antigravity = request.model.route.id == "antigravity-acp";
+        let key = if antigravity { "antigravity" } else { "claude" };
+        let sample = settlement
+            .provider_metadata
+            .as_ref()
+            .and_then(|metadata| field(metadata, key))
+            .and_then(|metadata| field(metadata, "context"));
+        let read = |key| {
+            sample
+                .and_then(|sample| field(sample, key))
+                .and_then(|value| NonNegativeInt::decode(value).ok())
+        };
+        let used = read("used");
+        if !antigravity {
+            return (used, limit);
+        }
+        if let (Some(used), Some(size)) = (used, read("size").filter(|size| size.get() > 0)) {
+            return (Some(used), Some(size));
+        }
+        return (None, limit);
+    }
+    let used = settlement
+        .usage
+        .as_ref()
+        .and_then(|usage| {
+            usage.total_tokens.or_else(|| {
+                usage
+                    .input_tokens
+                    .zip(usage.output_tokens)
+                    .map(|(input, output)| input + output)
+            })
+        })
+        .and_then(count);
+    (used, limit)
+}
+
+fn context_breakdown(request: &llm::Request) -> Result<ContextBreakdown, ycoding_store::Error> {
+    let breakdown = context_pressure::breakdown(context_pressure::Usage {
+        system: &request.system,
+        tools: &request.tools,
+        messages: &request.messages,
+    });
+    let count = |value| NonNegativeInt::new(value).map_err(projector::record_error);
+    Ok(ContextBreakdown {
+        system: count(breakdown.system)?,
+        tools: count(breakdown.tools)?,
+        user: count(breakdown.user)?,
+        assistant: count(breakdown.assistant)?,
+        reasoning: count(breakdown.reasoning)?,
+        tool_calls: count(breakdown.tool_calls)?,
+        other: count(breakdown.other)?,
+    })
 }

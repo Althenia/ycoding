@@ -249,7 +249,45 @@ test("step diagnostics omit the hit ratio when no prompt tokens were reported", 
   const model = { providerID: "openai", id: "model-a" }
   const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
   const ended = apply(started, "session.step.ended", { assistantMessageID: "msg_a", tokens: { input: 0, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }, contextLimit: 100 })
-  expect(ended.contextWindow?.stepDiagnostics).toEqual({ uncachedInput: 0, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 })
+  expect(ended.contextWindow?.stepDiagnostics).toEqual({ uncachedInput: 0, output: 5, reasoning: 0 })
+})
+
+test("subscription context preserves unknown cache counters across live, terminal, and snapshot reads", () => {
+  for (const model of [{ providerID: "anthropic", id: "claude-sonnet-5-5" }, { providerID: "antigravity", id: "gemini-4-neon" }]) {
+    const tokens = { input: 15, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }
+    const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
+    for (const readReported of [false, true]) {
+      const providerCache = { mechanism: "provider-reported", readReported, writeReported: false }
+      const expected = { uncachedInput: 15, output: 5, reasoning: 0, ...(readReported ? { cacheRead: 0, hitRatio: 0 } : {}) }
+      const live = apply(started, "session.diagnostics.updated", { sessionID: "ses_a", diagnostics: {
+        model, context: { total: 20, limit: 100 }, tokens: { uncachedInput: 15, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        cache: { ...providerCache, eligible: 15, ...(readReported ? { hitRatio: 0 } : {}) },
+      } })
+      const metadata = { "ycoding.contextUsed": 20 }
+      const ended = applySessionEvent(live, { ...event("session.step.ended", { assistantMessageID: "msg_a", tokens, contextLimit: 100, providerCache }), metadata }, 1)
+      const snapshot = readSnapshot({ messages: [{ id: "msg_a", type: "assistant", model, tokens, metadata, diagnostics: { contextLimit: 100, providerCache }, time: { created: 1, completed: 2 } }] })
+      for (const view of [live, ended, snapshot]) expect(view?.contextWindow?.stepDiagnostics).toEqual(expected)
+    }
+  }
+})
+
+test("subscription context displays measured occupancy instead of prompt-wide tokens", () => {
+  const tokens = { input: 1000, output: 50, reasoning: 5, cache: { read: 30, write: 0 } }
+  const metadata = (used?: number) => used === undefined ? undefined : { "ycoding.contextUsed": used }
+  const providerCache = { mechanism: "provider-reported", readReported: true, writeReported: false }
+  for (const model of [{ providerID: "antigravity", id: "gemini-4-neon" }, { providerID: "anthropic", id: "claude-sonnet-5-5" }]) {
+    const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
+    const ended = (view: SessionView, id: string, used?: number) => applySessionEvent(view, { ...event("session.step.ended", { assistantMessageID: id, tokens, contextLimit: 100, providerCache }), metadata: metadata(used) }, 1)
+    const assistant = (id: string, used?: number) => ({ id, type: "assistant", model, tokens, metadata: metadata(used), diagnostics: { contextLimit: 100, providerCache }, time: { created: 1, completed: 2 } })
+    for (const used of [0, 45]) {
+      for (const view of [ended(started, "msg_a", used), readSnapshot({ messages: [assistant("msg_a", used)] })]) expect(view?.contextWindow).toMatchObject({ used, limit: 100 })
+    }
+    const completed = ended(started, "msg_a", 45)
+    const next = apply(completed, "session.step.started", { assistantMessageID: "msg_b", model })
+    expect(ended(next, "msg_b").contextWindow).toBeUndefined()
+    expect(readSnapshot({ messages: [assistant("msg_a", 45), assistant("msg_b")] })?.contextWindow).toBeUndefined()
+    expect(contextWindowDisplay(ended(started, "msg_a", 0), model)?.tokens).toBe(model.providerID === "anthropic" ? "~0 / 100 tokens" : "0 / 100 tokens")
+  }
 })
 
 test("durable step outcomes project reported context and preserve it when counts are unavailable", () => {
@@ -259,17 +297,17 @@ test("durable step outcomes project reported context and preserve it when counts
   for (const type of ["session.step.ended", "session.step.failed"]) {
     const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
     const completed = apply(started, type, { assistantMessageID: "msg_a", tokens, contextLimit: 100, contextBreakdown: breakdown })
-    expect(completed.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, cacheWrite: 0, hitRatio: 1 / 16 } })
+    expect(completed.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, hitRatio: 1 / 16 } })
     const noCounts = apply(completed, type, { assistantMessageID: "msg_a" })
     expect(noCounts.contextWindow).toEqual(completed.contextWindow)
     const zero = apply(completed, type, { assistantMessageID: "msg_a", tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, contextLimit: 100 })
     expect(zero.contextWindow).toEqual(completed.contextWindow)
     const next = apply(completed, "session.step.ended", { assistantMessageID: "msg_a", tokens, contextLimit: 200 })
-    expect(next.contextWindow).toEqual({ model, used: 20, limit: 200, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, cacheWrite: 0, hitRatio: 1 / 16 } })
+    expect(next.contextWindow).toEqual({ model, used: 20, limit: 200, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, hitRatio: 1 / 16 } })
   }
   const selected = apply(createSessionView("ses_a"), "session.model.selected", { model })
   const fallback = apply(selected, "session.step.ended", { assistantMessageID: "msg_b", tokens, contextLimit: 100, contextBreakdown: breakdown })
-  expect(fallback.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, cacheWrite: 0, hitRatio: 1 / 16 } })
+  expect(fallback.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, hitRatio: 1 / 16 } })
 })
 
 test("tracks live execution and part timings for the transcript and status bar", () => {
@@ -348,7 +386,7 @@ test("projects the per-category context breakdown from snapshot and live diagnos
   const snapshot = readSnapshot({ session: { model: selected }, messages: [{ id: "msg_current", type: "assistant", agent: "build", model: selected,
     content: [], tokens: { input: 60_000, output: 10_000, reasoning: 2_000, cache: { read: 2_000, write: 0 } },
     diagnostics: { contextLimit: 258_000, contextBreakdown: breakdown }, time: { created: 3, completed: 4 } }] })
-  expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, breakdown, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, cacheWrite: 0, hitRatio: 2_000 / 62_000 } })
+  expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, breakdown, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, hitRatio: 2_000 / 62_000 } })
 
   const diagnostics = (contextBreakdown: unknown) => ({
     model: selected, context: { total: 74_000, limit: 258_000 }, contextBreakdown,
@@ -1047,7 +1085,7 @@ describe("snapshot readers", () => {
     const snapshot = readSnapshot({ session: { model: selected }, messages: [assistant],
       generationSpeed: { latest: sample, recent: [sample] } })
     expect(snapshot?.generationSpeed).toEqual({ latest: sample, recent: [sample] })
-    expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, cacheWrite: 0, hitRatio: 2_000 / 62_000 } })
+    expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, hitRatio: 2_000 / 62_000 } })
     expect(generationSpeedDisplay({ ...createSessionView("ses_a"), generationSpeed: snapshot?.generationSpeed }, selected))
       .toMatchObject({ label: "6,000 tok/s" })
     expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: snapshot?.contextWindow }, selected))
@@ -1056,7 +1094,6 @@ describe("snapshot readers", () => {
       { ...selected, variant: "low" })?.label).toBe("6,000 tok/s")
     expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: snapshot?.contextWindow },
       { ...selected, variant: "low" })).toBeUndefined()
-    expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: { model: selected, used: 0, limit: 258_000 } }, selected)).toBeUndefined()
     expect(generationSpeedDisplay(createSessionView("ses_a"), selected)).toBeUndefined()
     expect(readSnapshot({ session: { model: selected }, messages: [assistant],
       generationSpeed: { latest: { ...sample, tokensPerSecond: 0 }, recent: [sample] } })?.generationSpeed).toBeUndefined()

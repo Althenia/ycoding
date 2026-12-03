@@ -424,12 +424,6 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
     if !worker(app) || worker_question(app).is_some() {
         return Vec::new();
     }
-    let Some(cost) = app.transcript.info["cost"]
-        .as_f64()
-        .filter(|cost| cost.is_finite() && *cost >= 0.0)
-    else {
-        return Vec::new();
-    };
     let mut values = Vec::new();
     if let Some(diagnostics) = &app.diagnostics {
         let context = &diagnostics["context"];
@@ -463,7 +457,15 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             }
         }
     }
-    values.push(("Spent", format!("${cost:.2}")));
+    if let Some(cost) = app
+        .usage_summary()
+        .and_then(|summary| summary["cost"].as_f64())
+    {
+        values.push(("Est. cost", format!("${cost:.2}")));
+    }
+    if values.is_empty() {
+        return Vec::new();
+    }
     let width = width.max(1);
     let mut groups: Vec<Vec<(&str, String, usize)>> = Vec::new();
     for (label, value) in values {
@@ -2132,6 +2134,7 @@ mod tests {
     fn child_economics_spreads_aligned_columns() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
+        app.usage = Some(json!({"cost":1.25}));
         app.diagnostics = Some(
             json!({"context":{"total":500000,"limit":1000000},"cache":{"hitRatio":0.5,"readReported":true,"writeReported":true},"tokens":{"cacheRead":60,"cacheWrite":10}}),
         );
@@ -2142,9 +2145,9 @@ mod tests {
         let cache = labels.find("Cache hit").unwrap();
         assert_eq!(context, values.find("500k / 1M").unwrap());
         assert_eq!(cache, values.find("50%").unwrap());
-        let spent = labels.find("Spent").unwrap();
+        let spent = labels.find("Est. cost").unwrap();
         assert_eq!(spent, values.find("$1.25").unwrap());
-        assert!(cache > 14 && spent + "Spent".len() == 120, "{labels:?}");
+        assert!(cache > 14 && spent + "Est. cost".len() == 120, "{labels:?}");
     }
 
     #[test]
@@ -2248,6 +2251,7 @@ mod tests {
     fn child_economics_compacts_large_token_counts() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
+        app.usage = Some(json!({"cost":1.25}));
         app.diagnostics = Some(
             json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":true},"tokens":{"cacheRead":12500,"cacheWrite":999}}),
         );
@@ -2306,6 +2310,7 @@ mod tests {
     fn worker_view_displays_reported_economics() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
+        app.usage = Some(json!({"cost":1.25}));
         app.diagnostics = Some(
             json!({"context":{"total":120,"limit":1000,"percent":12},"cache":{"hitRatio":0.5,"readReported":true,"writeReported":true},"tokens":{"cacheRead":60,"cacheWrite":10}}),
         );
@@ -2325,7 +2330,7 @@ mod tests {
             "60",
             "Writes",
             "10",
-            "Spent",
+            "Est. cost",
             "$1.25",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");

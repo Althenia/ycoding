@@ -429,20 +429,23 @@ fn update_assistant(
     match event.event_type.as_str() {
         Some("session.step.ended" | "session.step.failed") => {
             assistant.time.completed = Some(time);
-            if event.event_type.as_str() == Some("session.step.failed") {
+            let failed = event.event_type.as_str() == Some("session.step.failed");
+            if failed {
                 assistant.finish = Some(ycoding_schema::llm::FinishReason::decode(&JsonValue::String("error".into())).map_err(record_error)?);
                 assistant.error = object.optional("error").map_err(record_error)?;
                 assistant.retry = None;
-                let cost = object.optional("cost").map_err(record_error)?;
-                let tokens = object.optional("tokens").map_err(record_error)?;
-                if cost.is_some() && tokens.is_some() { assistant.cost = cost; assistant.tokens = tokens; }
             } else {
                 assistant.finish = object.optional("finish").map_err(record_error)?;
-                assistant.cost = object.optional("cost").map_err(record_error)?;
-                assistant.tokens = object.optional("tokens").map_err(record_error)?;
             }
-            let diagnostics = session_message::Diagnostics { context_limit: object.optional("contextLimit").map_err(record_error)?, context_breakdown: object.optional("contextBreakdown").map_err(record_error)?, provider_cache: object.optional("providerCache").map_err(record_error)? };
-            assistant.diagnostics = (diagnostics.context_limit.is_some() || diagnostics.context_breakdown.is_some() || diagnostics.provider_cache.is_some()).then_some(diagnostics);
+            let cost = object.optional("cost").map_err(record_error)?;
+            let tokens = object.optional("tokens").map_err(record_error)?;
+            if !failed || (cost.is_some() && tokens.is_some()) {
+                let reported: Option<bool> = object.optional("costReported").map_err(record_error)?;
+                assistant.cost = cost.filter(|_| reported != Some(false));
+                assistant.tokens = tokens;
+            }
+            let diagnostics = session_message::Diagnostics { context_limit: object.optional("contextLimit").map_err(record_error)?, context_used: object.optional("contextUsed").map_err(record_error)?, context_breakdown: object.optional("contextBreakdown").map_err(record_error)?, provider_cache: object.optional("providerCache").map_err(record_error)? };
+            assistant.diagnostics = (diagnostics.context_limit.is_some() || diagnostics.context_used.is_some() || diagnostics.context_breakdown.is_some() || diagnostics.provider_cache.is_some()).then_some(diagnostics);
             let end = object.optional("snapshot").map_err(record_error)?;
             let files = object.optional("files").map_err(record_error)?;
             if end.is_some() || files.is_some() {

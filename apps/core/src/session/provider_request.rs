@@ -269,11 +269,11 @@ pub(crate) fn recent_steps_in(
     Ok(records)
 }
 
-pub(crate) fn newest_request_of(
+pub(crate) fn newest_step_of(
     snapshot: &Snapshot,
     id: &session::Id,
     assistant: &LosslessString,
-) -> Result<Option<i64>, Error> {
+) -> Result<Option<Request>, Error> {
     let mut after = None;
     loop {
         let page = ycoding_store::resources::requests(
@@ -287,11 +287,11 @@ pub(crate) fn newest_request_of(
             return Ok(None);
         };
         after = Some(last.cursor.clone());
-        if let Some(entry) = page
-            .iter()
-            .find(|entry| entry.record.assistant_message_id.as_ref() == Some(assistant))
-        {
-            return Ok(Some(entry.record.request));
+        if let Some(entry) = page.into_iter().find(|entry| {
+            entry.record.source.as_str() == Some("step")
+                && entry.record.assistant_message_id.as_ref() == Some(assistant)
+        }) {
+            return Ok(Some(entry.record));
         }
         std::thread::yield_now();
     }

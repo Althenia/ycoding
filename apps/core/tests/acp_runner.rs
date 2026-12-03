@@ -32,6 +32,8 @@ use ycoding_schema::{
     DomainDecode, JsonObject, model::Ref, parse_json, permission, project_id::ProjectId, session,
 };
 
+#[path = "session_support/checkpoint.rs"]
+mod checkpoint;
 #[path = "filesystem_fixture.rs"]
 #[allow(dead_code)]
 mod filesystem_fixture;
@@ -40,6 +42,28 @@ mod support;
 
 #[tokio::test]
 async fn interrupting_a_parked_acp_prompt_cancels_only_its_own_session() {
+    parked_acp_prompt(ParkedInput::None).await;
+}
+
+#[tokio::test]
+async fn a_new_steer_cancels_parked_acp_before_delivering_the_tool_result() {
+    parked_acp_prompt(ParkedInput::Steer).await;
+}
+
+#[tokio::test]
+async fn parked_acp_delivers_tool_results_and_carries_context_into_the_next_user_prompt() {
+    for source in ["team-view", "session-state"] {
+        parked_acp_prompt(ParkedInput::Observation(source)).await;
+    }
+}
+
+enum ParkedInput {
+    None,
+    Steer,
+    Observation(&'static str),
+}
+
+async fn parked_acp_prompt(input: ParkedInput) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let fixture = filesystem_fixture::Fixture::new();
         let executable = fixture.write("agent", format!("#!/bin/sh\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nexec '{}' --ignored --exact acp_wire_agent --nocapture 1>&2\n", std::env::current_exe().unwrap().display()));
@@ -117,9 +141,45 @@ async fn interrupting_a_parked_acp_prompt_cancels_only_its_own_session() {
         assert!(matches!(first.await.unwrap(), Err(Error::Interrupted(InterruptReason::User))));
         assert_eq!(fs::read_to_string(fixture.0.join("cancelled")).unwrap(), "cancel acknowledged and session closed\n");
         assert!(!second.is_finished());
+        match input {
+            ParkedInput::None => {}
+            ParkedInput::Steer => checkpoint::admit(&service, "ses_two", "msg_steer", "Stop and replace the previous directive", 5).await,
+            ParkedInput::Observation(source) => checkpoint::publish(&service, "ses_two", "session.context.observed.1", 5, &format!(r#", "source": "{source}", "text": "Synthetic parked context""#)).await,
+        }
         release.notify_one();
-        second.await.unwrap().unwrap();
+        let result = second.await.unwrap();
+        if matches!(input, ParkedInput::Steer) {
+            assert!(matches!(result, Err(Error::Runner(ref error)) if error.message.as_str().is_some_and(|message| message.contains("steer"))), "unexpected result for promoted steer: {result:?}");
+            assert_eq!(fs::read_to_string(fixture.0.join("sibling")).unwrap(), "cancel acknowledged and session closed\n");
+            assert!(!fixture.0.join("followup").exists());
+            coordinator.shutdown().await.unwrap();
+            return;
+        }
+        result.unwrap();
         assert_eq!(fs::read_to_string(fixture.0.join("sibling")).unwrap(), "tool result received\n");
+        let requests = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(), two.as_lossless(), ycoding_store::IndexOrder::Ascending, None, 10,
+        ).unwrap();
+        assert_eq!(requests.len(), 2);
+        let [initial, final_request] = requests.as_slice() else { unreachable!() };
+        let initial = initial.record.tokens.domain().unwrap();
+        assert_eq!((initial.input.get(), initial.cache.read.get(), initial.output.get()), (0.0, 0.0, 0.0));
+        let usage = final_request.record.tokens.domain().unwrap();
+        assert_eq!((usage.input.get(), usage.cache.read.get(), usage.output.get(), usage.reasoning.get()), (160.0, 40.0, 10.0, 6.0));
+        assert_eq!(final_request.record.cache_read_reported, Some(1));
+        if let ParkedInput::Observation(source) = input {
+            let followup = format!("Follow-up at {directory}");
+            checkpoint::admit(&service, "ses_two", "msg_followup", &followup, 6).await;
+            coordinator.run(&two).await.unwrap();
+            let sent: Value = serde_json::from_str(&fs::read_to_string(fixture.0.join("followup")).unwrap()).unwrap();
+            let (history, current) = sent["prompt"].as_str().unwrap().split_once("\n\nCurrent user request:\n").expect("deferred context requires a fresh ACP Session for the next user prompt");
+            assert_eq!(current, followup);
+            match source {
+                "team-view" => assert!(history.contains("Synthetic parked context")),
+                "session-state" => assert!(sent["system"].as_str().unwrap().contains("Synthetic parked context")),
+                _ => unreachable!(),
+            }
+        }
         coordinator.shutdown().await.unwrap();
     }).await.unwrap();
 }
@@ -133,6 +193,7 @@ fn acp_wire_agent() {
     let mut pending = None;
     let mut marker = None;
     let mut connection = None;
+    let mut system = Value::Null;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let params = &request["params"];
@@ -142,6 +203,7 @@ fn acp_wire_agent() {
             }
             Some("session/new") => {
                 mcp = params["mcpServers"].as_array().unwrap().first().cloned();
+                system = params["_meta"]["antigravity"]["systemPrompt"]["append"].clone();
                 json!({"sessionId":if mcp.is_some() {"active"} else {"capacity"},"_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}})
             }
             Some("session/set_config_option") => {
@@ -165,6 +227,25 @@ fn acp_wire_agent() {
             Some("session/prompt") => {
                 assert_eq!(params["sessionId"], "active");
                 let text = params["prompt"][0]["text"].as_str().unwrap();
+                if let Some(directory) = text
+                    .rsplit_once("Follow-up at ")
+                    .map(|(_, directory)| directory)
+                {
+                    fs::write(
+                        Path::new(directory).join("followup"),
+                        json!({"prompt":text,"system":system}).to_string(),
+                    )
+                    .unwrap();
+                    write_json(
+                        &mut out,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Follow-up complete"}}}}),
+                    );
+                    write_json(
+                        &mut out,
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"end_turn"}}),
+                    );
+                    continue;
+                }
                 let (identity, directory) = text.split_once(" fixture at ").unwrap();
                 marker = Some(Path::new(directory).join(identity));
                 write_json(
@@ -176,7 +257,6 @@ fn acp_wire_agent() {
             }
             Some("session/cancel") => {
                 assert_eq!(params["sessionId"], "active");
-                assert_eq!(marker.as_ref().unwrap().file_name().unwrap(), "cancelled");
                 write_json(
                     &mut out,
                     json!({"jsonrpc":"2.0","id":pending.take().unwrap(),"result":{"stopReason":"cancelled"}}),
@@ -223,21 +303,34 @@ fn acp_wire_agent() {
                     json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture_wait","arguments":{}}}),
                 );
                 if marker.as_ref().unwrap().file_name().unwrap() == "sibling" {
-                    line.clear();
-                    input.read_line(&mut line).unwrap();
-                    let response: Value = serde_json::from_str(&line).unwrap();
-                    assert_eq!(response["id"], 2);
-                    assert_ne!(response["result"]["isError"], true);
-                    write_json(
-                        &mut out,
-                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sibling finished"}}}}),
-                    );
-                    write_json(
-                        &mut out,
-                        json!({"jsonrpc":"2.0","id":pending.take().unwrap(),"result":{"stopReason":"end_turn"}}),
-                    );
-                    // A settled turn parks the ACP session for the next turn instead of closing it.
-                    fs::write(marker.as_ref().unwrap(), "tool result received\n").unwrap();
+                    let mut output = out.try_clone().unwrap();
+                    let path = marker.clone().unwrap();
+                    let id = pending.clone().unwrap();
+                    std::thread::spawn(move || {
+                        line.clear();
+                        if input.read_line(&mut line).unwrap() == 0 {
+                            return;
+                        }
+                        let response: Value = serde_json::from_str(&line).unwrap();
+                        assert_eq!(response["id"], 2);
+                        if response.get("result").is_none() || response["result"]["isError"] == true
+                        {
+                            return;
+                        }
+                        fs::write(path, "tool result received\n").unwrap();
+                        write_json(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sibling finished"}}}}),
+                        );
+                        write_json(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"usage_update","used":99,"size":100000}}}),
+                        );
+                        write_json(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"inputTokens":160,"cachedReadTokens":40,"cachedWriteTokens":0,"outputTokens":16,"thoughtTokens":6,"totalTokens":216}}}),
+                        );
+                    });
                 }
                 connection = Some(socket);
                 continue;

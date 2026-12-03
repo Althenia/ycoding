@@ -82,8 +82,8 @@ export const contextBreakdownCategories = [
   ["other", "Other"],
 ] as const
 
-export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead: number; readonly cacheWrite: number; readonly hitRatio?: number }
-type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
+export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead?: number; readonly cacheWrite?: number; readonly hitRatio?: number }
+type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly estimated?: true; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
 
 const positiveInteger = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 
@@ -132,29 +132,39 @@ export function readContextBreakdown(value: unknown): ContextBreakdownView | und
 
 function readContextWindow(model: unknown, used: unknown, limit: unknown, breakdown?: unknown): ContextWindowView | undefined {
   const selected = readModelRef(model)
-  const total = positiveInteger(used)
   const cap = positiveInteger(limit)
-  if (!selected || total === undefined || cap === undefined) return undefined
+  if (!selected || !nonNegativeInteger(used) || cap === undefined) return undefined
   const parsed = readContextBreakdown(breakdown)
-  return { model: selected, used: total, limit: cap, ...(parsed === undefined ? {} : { breakdown: parsed }) }
+  return { model: selected, used, limit: cap, ...(parsed === undefined ? {} : { breakdown: parsed }) }
+}
+
+function readStepUsage(uncachedInput: unknown, output: unknown, reasoning: unknown, cacheRead: unknown, cacheWrite: unknown, flags: unknown) {
+  const isCount = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+  if (!isCount(uncachedInput) || !isCount(output) || !isCount(reasoning) || !isCount(cacheRead) || !isCount(cacheWrite)) return undefined
+  const read = isRecord(flags) && typeof flags.readReported === "boolean" ? flags.readReported : cacheRead > 0
+  const write = isRecord(flags) && typeof flags.writeReported === "boolean" ? flags.writeReported : cacheWrite > 0
+  const eligible = uncachedInput + cacheRead + cacheWrite
+  const stepDiagnostics: StepDiagnosticsView = { uncachedInput, output, reasoning, ...(read ? { cacheRead } : {}), ...(write ? { cacheWrite } : {}),
+    ...(read && eligible > 0 ? { hitRatio: cacheRead / eligible } : {}) }
+  return { total: eligible + output + reasoning, stepDiagnostics }
 }
 
 function readAssistantContext(value: unknown): ContextWindowView | undefined {
   if (!isRecord(value) || !isRecord(value.tokens) || !isRecord(value.tokens.cache)) return undefined
-  const isCount = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0
-  const uncachedInput = value.tokens.input
-  const output = value.tokens.output
-  const reasoning = value.tokens.reasoning
-  const cacheRead = value.tokens.cache.read
-  const cacheWrite = value.tokens.cache.write
-  if (!isCount(uncachedInput) || !isCount(output) || !isCount(reasoning) || !isCount(cacheRead) || !isCount(cacheWrite)) return undefined
-  const window = readContextWindow(value.model, uncachedInput + output + reasoning + cacheRead + cacheWrite,
-    isRecord(value.diagnostics) ? value.diagnostics.contextLimit : undefined,
-    isRecord(value.diagnostics) ? value.diagnostics.contextBreakdown : undefined)
-  if (!window) return undefined
-  const promptTokens = uncachedInput + cacheRead + cacheWrite
-  return { ...window, stepDiagnostics: { uncachedInput, output, reasoning, cacheRead, cacheWrite, ...(promptTokens > 0 ? { hitRatio: cacheRead / promptTokens } : {}) } }
+  const diagnostics = isRecord(value.diagnostics) ? value.diagnostics : undefined
+  const usage = readStepUsage(value.tokens.input, value.tokens.output, value.tokens.reasoning,
+    value.tokens.cache.read, value.tokens.cache.write, diagnostics?.providerCache)
+  if (!usage) return undefined
+  const model = readModelRef(value.model)
+  const estimated = claudeContextEstimate(model, diagnostics?.providerCache)
+  const total = recordField(value.metadata)?.["ycoding.contextUsed"] ??
+    (model?.providerID === "antigravity" || estimated ? undefined : positiveInteger(usage.total))
+  const window = readContextWindow(value.model, total, diagnostics?.contextLimit, diagnostics?.contextBreakdown)
+  return window && { ...window, ...(estimated ? { estimated: true } : {}), stepDiagnostics: usage.stepDiagnostics }
 }
+
+const claudeContextEstimate = (model: ModelRefView | undefined, cache: unknown) =>
+  model?.providerID === "anthropic" && recordField(cache)?.mechanism === "provider-reported"
 
 const sameModel = (left: ModelRefView | undefined, right: ModelRefView | undefined) =>
   left !== undefined && right !== undefined && left.providerID === right.providerID && left.id === right.id &&
@@ -181,16 +191,16 @@ const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maxi
 
 export function contextWindowDisplay(view: SessionView | undefined, selected: ModelRefView | undefined) {
   const context = view?.contextWindow
-  if (!context || !sameModel(context.model, selected) || context.used <= 0 || context.limit <= 0) return undefined
+  if (!context || !sameModel(context.model, selected) || context.used < 0 || context.limit <= 0) return undefined
   const usedPercent = Math.round(context.used / context.limit * 100)
-  if (usedPercent <= 0) return undefined
+  const usedTokens = `${context.estimated ? "~" : ""}${compactTokens.format(context.used)}`
   return {
     usedPercent,
     leftPercent: Math.max(0, 100 - usedPercent),
     fraction: context.used / context.limit,
-    usedTokens: compactTokens.format(context.used),
+    usedTokens,
     capacityTokens: compactTokens.format(context.limit),
-    tokens: `${compactTokens.format(context.used)} / ${compactTokens.format(context.limit)} tokens`,
+    tokens: `${usedTokens} / ${compactTokens.format(context.limit)} tokens`,
   }
 }
 
@@ -1135,8 +1145,13 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.diagnostics.updated": {
       if (stringField(data.sessionID) !== view.id || !isRecord(data.diagnostics)) return view
       const context = isRecord(data.diagnostics.context) ? data.diagnostics.context : undefined
+      const window = readContextWindow(data.diagnostics.model, context?.total, context?.limit, data.diagnostics.contextBreakdown)
+      const tokens = isRecord(data.diagnostics.tokens) ? data.diagnostics.tokens : undefined
+      const stepDiagnostics = tokens && readStepUsage(tokens.uncachedInput, tokens.output, tokens.reasoning,
+        tokens.cacheRead, tokens.cacheWrite, data.diagnostics.cache)?.stepDiagnostics
+      const estimated = window && claudeContextEstimate(window.model, data.diagnostics.cache)
       return { ...view, generationSpeed: readGenerationSpeed(data.diagnostics.generationSpeed),
-        contextWindow: readContextWindow(data.diagnostics.model, context?.total, context?.limit, data.diagnostics.contextBreakdown), updatedAt: now }
+        contextWindow: window && { ...window, ...(estimated ? { estimated: true } : {}), ...(stepDiagnostics ? { stepDiagnostics } : {}) }, updatedAt: now }
     }
     case "session.execution.started":
       return { ...clearAssistantRetry(view), status: "running", executionStarted: now, updatedAt: now }
@@ -1202,8 +1217,10 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       const id = stringField(data.assistantMessageID)
       const assistant = next.messages.find((item) => item.id === id && item.kind === "assistant")
       const model = (assistant?.kind === "assistant" ? assistant.model : undefined) ?? next.model
-      const contextWindow = readAssistantContext({ model, tokens: data.tokens, diagnostics: { contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown } })
-      return { ...next, ...(contextWindow === undefined ? {} : { contextWindow }), activeAt }
+      const contextWindow = readAssistantContext({ model, tokens: data.tokens, metadata: event.metadata, diagnostics: {
+        contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown, providerCache: data.providerCache } })
+      const subscription = model?.providerID === "antigravity" || claudeContextEstimate(model, data.providerCache)
+      return { ...next, ...(contextWindow === undefined && !subscription ? {} : { contextWindow }), activeAt }
     }
     case "session.text.started":
       return withTextPart(view, data, now, (part) => part)

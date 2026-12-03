@@ -5146,6 +5146,13 @@ mod tests {
     }
 
     #[test]
+    fn usage_details_exclude_only_reported_reasoning_from_output() {
+        let lines = details_lines(&json!({"tokens":{"input":1,"output":18,"reasoning":2,"cache":{"read":0,"write":0}}}), "model");
+        assert!(lines.iter().any(|(line, _)| line.contains("Output (excluding reported reasoning) 18")));
+        assert!(lines.iter().any(|(line, _)| line == "Reported reasoning 2"));
+    }
+
+    #[test]
     fn usage_dashboard_reads_the_native_machine_scope() {
         let location = Location {
             directory: "/checkout".into(),

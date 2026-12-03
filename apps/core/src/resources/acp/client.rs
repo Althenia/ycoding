@@ -125,6 +125,15 @@ pub(crate) struct Client {
     task: Option<JoinHandle<agent_client_protocol::Result<()>>>,
 }
 
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PromptResponse {
+    pub stop_reason: v1::schema::StopReason,
+    #[serde(default)]
+    pub usage: serde_json::Value,
+}
+
 impl Client {
     pub async fn open(
         transport: impl ConnectTo<Role> + 'static,
@@ -265,11 +274,10 @@ impl Client {
     }
 
     #[cfg(unix)]
-    pub async fn cancel_prompt(
+    pub(super) async fn cancel_prompt(
         &mut self,
         session: &v1::schema::SessionId,
-        mut prompt: impl Future<Output = agent_client_protocol::Result<v1::schema::PromptResponse>>
-        + Unpin,
+        mut prompt: impl Future<Output = agent_client_protocol::Result<PromptResponse>> + Unpin,
     ) -> agent_client_protocol::Result<()> {
         self.connection
             .send_notification(v1::schema::CancelNotification::new(session.clone()))?;

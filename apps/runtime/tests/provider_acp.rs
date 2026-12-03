@@ -53,6 +53,113 @@ async fn native_acp_claude_subscription_read_smoke() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_subscription_tools_route_configured_children_through_the_session_runner() {
+    timeout(Duration::from_secs(90), routed_children(CLAUDE, "Claude"))
+        .await
+        .expect("Claude routing timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_subscription_tools_route_configured_children_through_the_session_runner() {
+    timeout(
+        Duration::from_secs(90),
+        routed_children(MODEL, "Antigravity"),
+    )
+    .await
+    .expect("Antigravity routing timed out");
+}
+
+async fn routed_children(selection: &str, provider: &str) {
+    let directory = launcher::Directory::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (requests, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = tokio::sync::watch::channel(false);
+    let router = axum::Router::new().route("/chat/completions", axum::routing::post(move |body: axum::body::Bytes| {
+        let mut wait = wait.clone();
+        let request = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
+        requests.send(request).unwrap();
+        async move {
+            wait.wait_for(|released| *released).await.unwrap();
+            ([("content-type", "text/event-stream")], "data: {\"id\":\"child\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Child complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut runtime, _, client, location, _) = start(&directory, Some(&endpoint)).await;
+    let created = call(
+        &client,
+        "session.create",
+        location,
+        &format!(
+            r#"{{"payload":{{"title":"Routing","location":{{"directory":{}}}}}}}"#,
+            quoted(directory.0.join("project").to_str().unwrap())
+        ),
+    )
+    .await;
+    let session = launcher::string(field(&created, "data"), "id");
+    switch_fixture_model(&client, &session, selection, provider).await;
+    let mut events = subscribe(&client, &session).await;
+    prompt(&client, &session, "msg_workers", "route five workers").await;
+    next(&mut events, "session.execution.succeeded", None, true).await;
+    let history = log(&client, &session, None).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| kind(event) == Some("session.tool.success"))
+            .count(),
+        5
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|event| kind(event) == Some("session.step.rerouted"))
+    );
+    let mut child_prompts = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        let request = incoming.recv().await.unwrap();
+        assert_eq!(launcher::string(&request, "model"), "gpt-6.2-sol-fast");
+        let messages = stringify_json(field(&request, "messages"));
+        let child = (3..8)
+            .find(|id| messages.contains(&format!("Offline child {id}")))
+            .unwrap();
+        assert!(child_prompts.insert(child));
+    }
+    let page = call(
+        &client,
+        "session.subagent.list",
+        Scope::Session(session.clone()),
+        &format!(r#"{{"params":{{"parentID":"{session}"}},"query":{{}}}}"#),
+    )
+    .await;
+    let tasks = array(field(field(&page, "data"), "data"));
+    assert_eq!(tasks.len(), 5);
+    let mut children = std::collections::BTreeSet::new();
+    let mut terminal = Vec::new();
+    for task in tasks {
+        let id = launcher::string(task, "sessionID");
+        assert!(children.insert(id.clone()));
+        assert_eq!(launcher::string(task, "parentID"), session);
+        assert_eq!(launcher::string(task, "agent"), "worker");
+        assert_eq!(
+            field(task, "model"),
+            &parse_json(r#"{"providerID":"openai","id":"gpt-6.2-sol-fast"}"#).unwrap()
+        );
+        terminal.push(subscribe(&client, &id).await);
+    }
+    release.send(true).unwrap();
+    for child in &mut terminal {
+        next(child, "session.execution.succeeded", None, true).await;
+    }
+    drop(terminal);
+    drop(events);
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
 #[cfg(target_os = "macos")]
 async fn subscription_smoke() {
     let profile = std::env::var("YCODING_TEST_ACP_PROFILE")
@@ -222,16 +329,15 @@ fn assert_compiled_runtime(pid: u32) {
     );
 }
 
-async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
+async fn start(
+    directory: &launcher::Directory,
+    child_endpoint: Option<&str>,
+) -> (launcher::Runtime, String, Client, Scope, String) {
     let project = directory.0.join("project");
     let bin = directory.0.join("bin");
     std::fs::create_dir(&project).unwrap();
     std::fs::create_dir(&bin).unwrap();
     std::fs::create_dir(directory.0.join("tmp")).unwrap();
-    let gate = UnixListener::bind(directory.0.join("tmp/turn-gate")).unwrap();
-    let finish = UnixListener::bind(directory.0.join("tmp/finish-gate")).unwrap();
-    let claude_gate = UnixListener::bind(directory.0.join("tmp/claude-gate")).unwrap();
-    let claude_finish = UnixListener::bind(directory.0.join("tmp/claude-finish")).unwrap();
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_str().unwrap().replace('\'', "'\\''");
     let adapter = bin.join("agy");
@@ -291,12 +397,29 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
       "model_fallbacks":{"anthropic/claude-haiku-5-5":["antigravity/gemini-4-neon#low"]},
       "permissions":[
         {"action":"shell","resource":"*","effect":"allow"},
+        {"action":"subagent","resource":"worker","effect":"allow"},
         {"action":"skill","resource":"acp-sample","effect":"allow"},
         {"action":"skill","resource":"acp-second","effect":"allow"},
         {"action":"skill","resource":"acp-denied","effect":"deny"},
         {"action":"edit","resource":"*","effect":"deny"}
       ]
     }"#;
+    let mut configuration = parse_json(configuration).unwrap();
+    if let Some(endpoint) = child_endpoint {
+        let JsonValue::Object(fields) = &mut configuration else {
+            unreachable!()
+        };
+        fields.insert(
+            "model_fallbacks".into(),
+            JsonValue::Object(Default::default()),
+        );
+        fields.insert(
+            "guardrails".into(),
+            parse_json(r#"{"max_concurrent_subagents":5}"#).unwrap(),
+        );
+        fields.insert("agents".into(), parse_json(r#"{"worker":{"mode":"subagent","description":"Offline routing check","model":"openai/gpt-6.2-sol-fast"}}"#).unwrap());
+        fields.insert("providers".into(), parse_json(&format!(r#"{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"synthetic-only","baseURL":{}}},"models":{{"gpt-6.2-sol-fast":{{"name":"Synthetic Sol Fast","limit":{{"context":128000,"output":8192}},"capabilities":{{"tools":true,"input":["text"],"output":["text"]}}}}}}}}}}"#,quoted(endpoint))).unwrap());
+    }
     let mut command = directory.command("0.1.0", "dev");
     command
         .current_dir(&project)
@@ -309,20 +432,46 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         .env("YCODING_CLAUDE_AGENT_ACP", &claude_adapter)
         .env("YCODING_MODELS_PATH", &catalog)
         .env("YCODING_PASSWORD", PASSWORD)
-        .env("YCODING_CONFIG_CONTENT", configuration);
-    let mut runtime = launcher::Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
+        .env("YCODING_CONFIG_CONTENT", stringify_json(&configuration));
+    let runtime = launcher::Runtime::spawn(command, &["serve", "--stdio", "--port", "0"]);
     let ready = parse_json(&runtime.ready()).unwrap();
     let url = launcher::string(&ready, "url");
     let connect = || Client::connect(Endpoint::explicit(&url, Some(PASSWORD.into())).unwrap());
     let client = connect().await.unwrap();
-    let location = quoted(project.to_str().unwrap());
     let location_scope = Scope::Location(Location {
         directory: project.display().to_string(),
         workspace_id: None,
     });
+    let mut updates = client
+        .subscribe(
+            "event.subscribe",
+            Scope::Global,
+            payload(r#"{"scope":{"global":{}}}"#),
+        )
+        .await
+        .unwrap();
     let attempt = call(&client, "integration.oauth.connect", location_scope.clone(), r#"{"params":{"integrationID":"anthropic"},"query":{},"payload":{"methodID":"claude-code","inputs":{},"label":"ACP fixture"}}"#).await;
     let attempt = launcher::string(field(&attempt, "data"), "attemptID");
     call(&client, "integration.oauth.complete", location_scope.clone(), &format!(r#"{{"params":{{"integrationID":"anthropic","attemptID":{}}},"query":{{}},"payload":{{"code":"synthetic-acp-code"}}}}"#, quoted(&attempt))).await;
+    next(&mut updates, "integration.connection.updated", None, true).await;
+    call(
+        &client,
+        "provider.refresh",
+        location_scope.clone(),
+        r#"{"query":{}}"#,
+    )
+    .await;
+    (runtime, url, client, location_scope, attempt)
+}
+
+async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
+    let (mut runtime, url, client, location_scope, attempt) = start(directory, None).await;
+    let connect = || Client::connect(Endpoint::explicit(&url, Some(PASSWORD.into())).unwrap());
+    let location = quoted(directory.0.join("project").to_str().unwrap());
+    let gate = UnixListener::bind(directory.0.join("tmp/turn-gate")).unwrap();
+    let finish = UnixListener::bind(directory.0.join("tmp/finish-gate")).unwrap();
+    let claude_gate = UnixListener::bind(directory.0.join("tmp/claude-gate")).unwrap();
+    let claude_finish = UnixListener::bind(directory.0.join("tmp/claude-finish")).unwrap();
     let created = call(
         &client,
         "session.create",
@@ -680,7 +829,7 @@ async fn switch_fixture_model(client: &Client, session: &str, model: &str, provi
             (message == Some(reason.to_string().as_str())).then_some(category)
         })
         .unwrap_or("unclassified server rejection");
-        panic!("offline {provider} model selection failed: {category}");
+        panic!("offline {provider} model selection failed: {category}: {message:?}");
     }
     panic!("offline {provider} model selection did not settle");
 }

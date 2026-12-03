@@ -293,8 +293,13 @@ fn acp_peer() {
                     );
                     held = submitted.clone();
                     continue;
-                } else if scenario == "normal" && prompt == "." && turns == 1 {
-                    stream_first(&mut out, &id, &message);
+                } else if matches!(
+                    scenario.as_str(),
+                    "normal" | "thinking_usage" | "zero_thinking_usage"
+                ) && prompt == "."
+                    && turns == 1
+                {
+                    stream_first(&mut out, &id, &message, &scenario);
                 } else {
                     let stream_model = if scenario == "different_stream_model" {
                         "claude-foreign-model"
@@ -308,18 +313,24 @@ fn acp_peer() {
                     } else {
                         (
                             "fixture answer",
-                            if scenario == "inconsistent_stops" {
-                                "tool_use"
-                            } else {
-                                "end_turn"
+                            match scenario.as_str() {
+                                "inconsistent_stops" => "tool_use",
+                                "cancelled_after_max_tokens" => "max_tokens",
+                                _ => "end_turn",
                             },
                         )
+                    };
+                    let usage = if matches!(scenario.as_str(), "result_usage" | "placeholder_usage")
+                    {
+                        r#", "usage":{"input_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":1}"#
+                    } else {
+                        ""
                     };
                     sdk(
                         &mut out,
                         &id,
                         &format!(
-                            r#"{{"type":"assistant","message":{{"id":"{message}","model":"{stream_model}","stop_reason":"{stop}","content":[{{"type":"text","text":"{answer}"}}]}}}}"#
+                            r#"{{"type":"assistant","message":{{"id":"{message}","model":"{stream_model}","stop_reason":"{stop}","content":[{{"type":"text","text":"{answer}"}}]{usage}}}}}"#
                         ),
                     );
                 }
@@ -327,10 +338,20 @@ fn acp_peer() {
                     sdk(
                         &mut out,
                         &id,
-                        r#"{"type":"result","subtype":"success","is_error":false}"#,
+                        if scenario == "result_usage" {
+                            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":11},"modelUsage":{"claude-haiku-5-5":{"outputTokens":99}}}"#
+                        } else {
+                            r#"{"type":"result","subtype":"success","is_error":false}"#
+                        },
                     );
                 }
-                let reason = if turns == 2 { "max_tokens" } else { "end_turn" };
+                let reason = if scenario == "cancelled_after_max_tokens" {
+                    "cancelled"
+                } else if turns == 2 {
+                    "max_tokens"
+                } else {
+                    "end_turn"
+                };
                 format!(r#"{{"stopReason":"{reason}"}}"#)
             }
             "session/cancel" => {
@@ -356,7 +377,7 @@ fn acp_peer() {
     }
 }
 
-fn stream_first(out: &mut impl Write, id: &str, message: &str) {
+fn stream_first(out: &mut impl Write, id: &str, message: &str, scenario: &str) {
     event(
         out,
         id,
@@ -373,11 +394,26 @@ fn stream_first(out: &mut impl Write, id: &str, message: &str) {
         r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first "}}"#,
         r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}"#,
         r#"{"type":"content_block_stop","index":1}"#,
-        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
-        r#"{"type":"message_stop"}"#,
     ] {
         event(out, id, frame);
     }
+    let usage = match scenario {
+        "thinking_usage" => {
+            r#"{"output_tokens":4,"input_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens_details":{"thinking_tokens":2}}"#
+        }
+        "zero_thinking_usage" => {
+            r#"{"output_tokens":4,"output_tokens_details":{"thinking_tokens":0}}"#
+        }
+        _ => r#"{"output_tokens":4}"#,
+    };
+    event(
+        out,
+        id,
+        &format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{usage}}}"#
+        ),
+    );
+    event(out, id, r#"{"type":"message_stop"}"#);
     sdk(
         out,
         id,

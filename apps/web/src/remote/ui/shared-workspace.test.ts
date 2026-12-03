@@ -10,6 +10,15 @@ import { SharedActivityBar, SharedDeliveryStatus, SharedListColumn, SharedSessio
 import { readStylesheet } from "../../styles/css-rules"
 import { Icon, type IconName } from "../../ui/icon"
 
+test("context diagnostics omit unknown cache counters and show a reported zero", () => {
+  const html = renderToString(() => createComponent(SharedContextBreakdownPanel, {
+    used: "20", capacity: "100", stepDiagnostics: { uncachedInput: 15, output: 5, reasoning: 0, cacheRead: 0, hitRatio: 0 },
+  }))
+  expect(html).toContain("Cache read</dt><dd>0</dd>")
+  expect(html).toContain("0.0%</dd>")
+  expect(html).not.toContain("Cache write")
+})
+
 const withWindow = <T>(render: () => T): T => {
   const host = globalThis as { window?: unknown }
   const previous = host.window

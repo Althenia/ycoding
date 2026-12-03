@@ -30,6 +30,16 @@ pub fn record(
     let event = &entry.event.0;
     let encoded = event.data.encode();
     let data = J(&encoded);
+    let mut metadata = event.metadata.clone();
+    if matches!(
+        event.event_type.as_str(),
+        Some("session.step.ended" | "session.step.failed")
+    ) && let Some(used) = data.opt("contextUsed")
+    {
+        metadata
+            .get_or_insert_with(Default::default)
+            .insert("ycoding.contextUsed".into(), used.0.clone());
+    }
     let seq = u64::try_from(entry.seq).map_err(|_| Unrepresentable("event seq"))?;
     let version = u32::try_from(entry.version).map_err(|_| Unrepresentable("event version"))?;
     let expected = match event.event_type.as_str() {
@@ -78,7 +88,7 @@ pub fn record(
             output.durable.aggregate_id = wire(session.as_lossless());
             output.durable.seq = seq;
             output.durable.version = entry.version;
-            if let Some(metadata) = &event.metadata {
+            if let Some(metadata) = &metadata {
                 let entries = &mut output.metadata.insert(Default::default()).entries;
                 for (key, value) in metadata.iter() {
                     entries.push(Default::default());

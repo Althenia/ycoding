@@ -1,7 +1,7 @@
 use crate::{
     chrome,
     launch::VERSION,
-    session::{App, Modal},
+    session::{App, Modal, context_estimate_prefix},
     terminal::{self, Frame, Hit, Ink, Line},
     transcript::{Anchor, HISTORY_STATUS},
     wire::field,
@@ -1916,35 +1916,31 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     number(&diagnostics["context"]["limit"])
                 ),
                 format!(
-                    "Total tokens            {}",
+                    "Total tokens            {}{}",
+                    context_estimate_prefix(diagnostics),
                     number(&diagnostics["context"]["total"])
                 ),
                 format!(
                     "Usage                   {}",
                     diagnostics["context"]["percent"]
                         .as_f64()
-                        .map_or("—".into(), |n| format!("{n}%"))
+                        .map_or("—".into(), |n| format!(
+                            "{}{n}%",
+                            context_estimate_prefix(diagnostics)
+                        ))
                 ),
             ];
-            let tokens = if diagnostics["tokens"].is_object() {
-                &diagnostics["tokens"]
-            } else {
-                &info["tokens"]
-            };
-            for (label, key, fallback) in [
-                ("Input", "uncachedInput", "input"),
-                ("Output", "output", "output"),
-                ("Reasoning", "reasoning", "reasoning"),
-                ("Cache read", "cacheRead", ""),
-                ("Cache write", "cacheWrite", ""),
+            for (label, key, reported) in [
+                ("Input", "uncachedInput", None),
+                ("Output", "output", None),
+                ("Reasoning", "reasoning", None),
+                ("Cache read", "cacheRead", Some("readReported")),
+                ("Cache write", "cacheWrite", Some("writeReported")),
             ] {
-                let value = if fallback.is_empty() && !diagnostics["tokens"].is_object() {
-                    &tokens["cache"][if key == "cacheRead" { "read" } else { "write" }]
-                } else if diagnostics["tokens"].is_object() {
-                    &tokens[key]
-                } else {
-                    &tokens[fallback]
-                };
+                let value = reported
+                    .is_none_or(|field| diagnostics["cache"][field] == true)
+                    .then(|| &diagnostics["tokens"][key])
+                    .unwrap_or(&Value::Null);
                 rows.push(format!("{label:23} {}", number(value)));
             }
             for kind in ["user", "assistant"] {
@@ -1963,13 +1959,9 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     }
                 ));
             }
-            let cost = app
-                .usage
-                .as_ref()
-                .and_then(|value| value["cost"].as_f64())
-                .or_else(|| info["cost"].as_f64());
+            let cost = app.usage_summary().and_then(|value| value["cost"].as_f64());
             rows.push(format!(
-                "Total cost              {}",
+                "Estimated total cost    {}",
                 cost.map_or("—".into(), |n| format!("${n:.2}"))
             ));
             for (label, key) in [

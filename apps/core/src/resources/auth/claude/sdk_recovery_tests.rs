@@ -40,10 +40,30 @@ async fn cancellation_retires_the_slot_and_waits_for_its_active_owner() {
 #[tokio::test]
 async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
     let tools = BTreeMap::from([("mcp__ycoding__tool_0".into(), "read".into())]);
-    for (id, name, expected) in [
-        ("toolu_same", "read", true),
-        ("toolu_other", "read", false),
-        ("toolu_same", "write", false),
+    for (id, name, trailing, has_steer, expected) in [
+        ("toolu_same", "read", None, false, true),
+        (
+            "toolu_same",
+            "read",
+            Some("TeamView observation"),
+            false,
+            true,
+        ),
+        ("toolu_same", "read", Some("User steer"), true, false),
+        (
+            "toolu_other",
+            "read",
+            Some("TeamView observation"),
+            false,
+            false,
+        ),
+        (
+            "toolu_same",
+            "write",
+            Some("TeamView observation"),
+            false,
+            false,
+        ),
     ] {
         let (reply, received) = oneshot::channel();
         let mut turn = Turn {
@@ -59,16 +79,21 @@ async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
                 cancelled: CancellationToken::new(),
             }),
         };
-        let tail = [
+        let mut tail = vec![
             json!({"role":"tool","results":[{"id":id,"name":name,"text":"fixture","error":false}]}),
         ];
-        assert_eq!(turn.resume(&tail, &tools).is_ok(), expected);
+        if let Some(text) = trailing {
+            tail.push(json!({"role":"user","text":text}));
+        }
+        let result = turn.resume(&tail, has_steer, &tools);
+        assert_eq!(result.is_ok(), expected);
         if expected {
+            assert_eq!(result.unwrap(), trailing.into_iter().collect::<Vec<_>>());
             assert_eq!(received.await.unwrap().unwrap(), json!("fixture"));
         } else {
             assert!(received.await.is_err());
         }
-        assert!(turn.resume(&tail, &tools).is_err());
+        assert!(turn.resume(&tail, has_steer, &tools).is_err());
         turn.request.abort();
     }
 }
@@ -302,6 +327,22 @@ fn claude_stream_keeps_literal_fragments_and_only_admits_the_matching_tool() {
             )
             .is_err()
     );
+    for event in [
+        json!({"type":"message_start","message":{"id":"msg_continue","model":"claude-test","usage":{"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"continued"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+    ] {
+        stream_frame(&mut stream, raw(event));
+    }
+    stream_frame(
+        &mut stream,
+        json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":8}}),
+    );
+    let finished = stream.finish("end_turn").unwrap();
+    assert_eq!(finished["usage"], json!({"output_tokens":5}));
+    assert!(finished["contextUsed"].is_null());
 }
 
 #[test]
@@ -330,6 +371,75 @@ fn empty_tool_inputs_require_a_matching_receipt() {
         .admit("toolu_empty", "mcp__ycoding__tool_0", &json!({}), &tools)
         .unwrap();
     assert_eq!(frames.last().unwrap()["calls"][0]["input"], json!({}));
+}
+
+#[test]
+fn a_claude_segment_can_have_inclusive_output_without_a_complete_thinking_breakdown() {
+    let mut stream = Stream::new(true);
+    for (id, input, read, write, output, details) in [
+        ("msg_reported", 8, 5, 4, 4, json!({"thinking_tokens":2})),
+        ("msg_unreported", 5, 2, 1, 3, json!({"thinking_tokens":5})),
+    ] {
+        for event in [
+            json!({"type":"message_start","message":{"id":id,"model":"claude-test","usage":{"input_tokens":input,"cache_read_input_tokens":read,"cache_creation_input_tokens":write,"output_tokens":1,"output_tokens_details":{"thinking_tokens":1}}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"fixture"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":output,"output_tokens_details":details}}),
+            json!({"type":"message_stop"}),
+        ] {
+            stream_frame(&mut stream, json!({"type":"stream_event","event":event}));
+        }
+    }
+    stream_frame(
+        &mut stream,
+        json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":7,"output_tokens_details":{"thinking_tokens":7}}}),
+    );
+    let frame = stream.finish("end_turn").unwrap();
+    let events = AgentResult::default()
+        .push(&ycoding_schema::parse_json(&frame.to_string()).unwrap())
+        .unwrap();
+    let Some(Event::Finish(Finish {
+        usage: Some(usage),
+        provider_metadata,
+        ..
+    })) = events.last()
+    else {
+        panic!("expected settled Claude usage");
+    };
+    assert_eq!(usage.input_tokens, Some(25.0));
+    assert_eq!(usage.output_tokens, Some(7.0));
+    assert_eq!(usage.reasoning_tokens, Some(2.0));
+    assert_eq!(usage.output_may_include_unreported_reasoning, Some(true));
+    assert_eq!(
+        provider_metadata.as_ref(),
+        Some(&ycoding_schema::parse_json(r#"{"claude":{"context":{"used":11}}}"#).unwrap())
+    );
+}
+
+#[test]
+fn a_late_tool_receipt_cannot_confirm_a_call_from_another_message() {
+    let mut stream = Stream::new(true);
+    let tools = BTreeMap::from([("mcp__ycoding__tool_0".into(), "read".into())]);
+    stream_frame(
+        &mut stream,
+        json!({"type":"assistant","message":{"id":"msg_prior","model":"claude-test","content":[{"type":"text","text":"prior"}]}}),
+    );
+    for event in [
+        json!({"type":"message_start","message":{"id":"msg_tool","model":"claude-test"}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_pending","name":"mcp__ycoding__tool_0","input":{}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+        json!({"type":"message_stop"}),
+    ] {
+        stream_frame(&mut stream, json!({"type":"stream_event","event":event}));
+    }
+    let receipt = json!({"type":"assistant","message":{"id":"msg_prior","model":"claude-test","content":[{"type":"tool_use","id":"toolu_pending","name":"mcp__ycoding__tool_0","input":{}}]}});
+    assert!(
+        stream
+            .raw(&receipt, "claude-test", "2.1.334", &tools)
+            .is_err()
+    );
+    assert!(!stream.matches("toolu_pending", "mcp__ycoding__tool_0", &json!({}), &tools));
 }
 
 #[test]

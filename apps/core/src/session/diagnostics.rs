@@ -114,18 +114,34 @@ pub(crate) fn read(
     let model: model::Ref = object
         .field("model")
         .map_err(super::projector::record_error)?;
-    let estimated_cost = object
+    let context_used = diagnostics.as_ref().and_then(|value| value.context_used);
+    let provider_cache = diagnostics
+        .as_ref()
+        .and_then(|value| value.provider_cache.as_ref());
+    if context_used.is_none()
+        && super::cache_diagnostics::requires_context_sample(
+            model.provider_id.0.as_str().unwrap_or_default(),
+            provider_cache.and_then(|cache| cache.mechanism.0.as_str()),
+        )
+    {
+        return Ok(None);
+    }
+    let mut estimated_cost: Option<money::Usd> = object
         .optional("cost")
         .map_err(super::projector::record_error)?;
-    let estimated_cost = if model.provider_id.0.as_str() == Some("antigravity") {
-        estimated_cost
-    } else {
-        Some(estimated_cost.unwrap_or_else(money::Usd::zero))
-    };
+    if estimated_cost
+        .as_ref()
+        .is_some_and(|cost| cost.get() == 0.0)
+        && let Some(record) = super::provider_request::newest_step_of(snapshot, id, &assistant.id)?
+        && record.cost.is_none()
+    {
+        estimated_cost = None;
+    }
     let mut diagnostics = calculate(Calculation {
         model,
         tokens,
         estimated_cost,
+        context_used,
         context_limit: diagnostics.as_ref().and_then(|value| value.context_limit),
         context_breakdown: diagnostics
             .as_ref()
@@ -196,9 +212,9 @@ fn recent_speed(
     }
     .unwrap_or_else(|| measured.clone());
     let before = boundary
-        .map(|_| super::provider_request::newest_request_of(snapshot, id, assistant))
+        .map(|_| super::provider_request::newest_step_of(snapshot, id, assistant))
         .transpose()?
-        .map(|request| request.map_or(1, |request| request + 1));
+        .map(|request| request.map_or(1, |request| request.request + 1));
     let mut records =
         super::provider_request::recent_steps_in(snapshot, id, Some(&selected), before)?;
     records.push((selected, None));
@@ -236,6 +252,7 @@ pub(crate) struct Calculation {
     pub model: model::Ref,
     pub tokens: token_usage::Info,
     pub estimated_cost: Option<money::Usd>,
+    pub context_used: Option<NonNegativeInt>,
     pub context_limit: Option<NonNegativeInt>,
     pub context_breakdown: Option<cache_diagnostics::ContextBreakdown>,
     pub provider_cache: Option<cache_diagnostics::ProviderCache>,
@@ -323,8 +340,10 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
     let reasoning = input.tokens.reasoning.get().max(0.0);
     let cache_read = input.tokens.cache.read.get().max(0.0);
     let cache_write = input.tokens.cache.write.get().max(0.0);
-    let total = uncached_input + output + reasoning + cache_read + cache_write;
     let eligible = uncached_input + cache_read + cache_write;
+    let total = input
+        .context_used
+        .map_or(eligible + output + reasoning, |used| used.get() as f64);
     let limit = input
         .context_limit
         .map(NonNegativeInt::get)
@@ -340,7 +359,12 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
     let mechanism = input.provider_cache.map_or_else(
         || {
             cache_diagnostics::Mechanism(
-                unknown_route_mechanism(&input.model, cache_read, cache_write).into(),
+                super::cache_diagnostics::mechanism(
+                    "unknown",
+                    input.model.provider_id.0.as_str().unwrap_or_default(),
+                    read_reported || write_reported,
+                )
+                .into(),
             )
         },
         |cache| cache.mechanism,
@@ -388,17 +412,4 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
 
 fn count_i64(value: i64) -> Result<NonNegativeInt, Error> {
     NonNegativeInt::new(value).map_err(super::projector::record_error)
-}
-
-fn unknown_route_mechanism(model: &model::Ref, cache_read: f64, cache_write: f64) -> &'static str {
-    match model.provider_id.0.as_str() {
-        Some("openai" | "azure" | "github-copilot" | "ycoding" | "meta") => "openai-prefix-cache",
-        Some("openrouter") => "openrouter-cache-control",
-        Some("anthropic") => "anthropic-cache-control",
-        Some("amazon-bedrock") => "bedrock-cache-point",
-        Some("google" | "google-vertex") => "gemini-prefix-cache",
-        Some("cursor") => "provider-reported",
-        _ if cache_read > 0.0 || cache_write > 0.0 => "provider-reported",
-        _ => "none",
-    }
 }
