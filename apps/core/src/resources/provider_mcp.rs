@@ -10,32 +10,32 @@ use rmcp::{
 #[cfg(unix)]
 use std::{
     collections::{BTreeMap, HashSet},
-    io,
     os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+use tokio::sync::{mpsc, oneshot};
 #[cfg(unix)]
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
     net::UnixListener,
-    sync::{mpsc, oneshot, watch},
+    sync::watch,
     task::JoinHandle,
 };
-#[cfg(unix)]
 use ycoding_ai::llm::ToolDefinition;
 
-#[cfg(unix)]
 pub struct Relay {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
 }
 
-#[cfg(unix)]
 pub struct Proposal {
     pub id: String,
     pub native_tool_use_id: Option<String>,
@@ -45,11 +45,12 @@ pub struct Proposal {
     pub reply: oneshot::Sender<Result<serde_json::Value, String>>,
 }
 
-#[cfg(unix)]
 pub struct Bridge {
     relay: Relay,
     proposals: mpsc::Receiver<Proposal>,
+    #[cfg(unix)]
     task: JoinHandle<()>,
+    #[cfg(unix)]
     directory: PathBuf,
 }
 
@@ -274,8 +275,8 @@ impl ServerHandler for Handler {
     }
 }
 
-#[cfg(unix)]
 impl Bridge {
+    #[cfg(unix)]
     pub fn open(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
         let mut tools = BTreeMap::new();
         let mut validators = BTreeMap::new();
@@ -396,6 +397,14 @@ impl Bridge {
         })
     }
 
+    #[cfg(not(unix))]
+    pub fn open(_: &[ToolDefinition], _: &Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The provider MCP relay requires Unix sockets",
+        ))
+    }
+
     pub fn relay(&self) -> &Relay {
         &self.relay
     }
@@ -416,6 +425,15 @@ impl Drop for Bridge {
         let _ = std::fs::remove_file(self.directory.join("bridge.sock"));
         let _ = std::fs::remove_dir(&self.directory);
     }
+}
+
+#[cfg(all(test, not(unix)))]
+#[test]
+fn provider_relay_requires_unix_sockets() {
+    assert!(matches!(
+        Bridge::open(&[], Path::new("ycoding-runtime")),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported
+    ));
 }
 
 #[cfg(all(test, unix))]
