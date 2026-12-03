@@ -985,7 +985,7 @@ mod tests {
         let mut failures = Vec::new();
         for (name, size, autonomy, setup, skip) in cases {
             let mut app = app(autonomy);
-            app.transcript.info["cost"] = json!(0);
+            app.usage = Some(json!({"cost": 0}));
             setup(&mut app);
             let frame = view::session_frame(&app, size, "local", None, &hints, 0);
             let actual = encode(&frame, (0, 0, size.0, size.1));
@@ -1074,7 +1074,7 @@ mod tests {
         let mut failures = Vec::new();
         for (name, size, setup, skip) in cases {
             let mut app = app(view_of("manual", "manual", "manual", false));
-            app.transcript.info["cost"] = json!(0);
+            app.usage = Some(json!({"cost": 0}));
             setup(&mut app);
             let frame = view::session_frame(&app, size, "local", None, &hints, 0);
             let actual = encode(&frame, (0, 0, size.0, size.1));
@@ -1155,7 +1155,7 @@ mod tests {
         let mut failures = Vec::new();
         for (name, size, text, selected) in cases {
             let mut app = app(view_of("manual", "manual", "manual", false));
-            app.transcript.info["cost"] = json!(0);
+            app.usage = Some(json!({"cost": 0}));
             app.draft.insert(text);
             let mut frame = view::session_frame(&app, size, "local", None, &hints, 0);
             let main = match crate::rail::placement(&app, size.0) {
