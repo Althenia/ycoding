@@ -460,6 +460,29 @@ struct SelectedModel {
 }
 
 impl Local {
+    fn tool_ceiling(&self, session: &session::Info) -> Result<super::instruction_assembly::Ceiling, Error> {
+        let saved = session.permission_ceiling.as_deref().unwrap_or_default();
+        let mut ceiling = match &self.0.instructions {
+            Some(context) => context.ceiling(&session.id, saved).map_err(|_| {
+                error("instructions", "Session Project access could not be resolved")
+            })?,
+            None => super::instruction_assembly::project_ceiling(saved, false),
+        };
+        ceiling.permissions_yolo = super::autonomy::Service::new(self.0.services.store.client.clone())
+            .effective(&session.id)
+            .map_err(|_| error("instructions", "Session autonomy could not be resolved"))?
+            .can_yolo_permission();
+        Ok(ceiling)
+    }
+
+    pub fn native_mcp_tools(&self, session: &session::Info) -> Result<(agent::Id, BTreeMap<String, crate::tools::registry::Entry>), Error> {
+        let agents = self.0.services.agents.snapshot();
+        let agent = agents.resolve(session.agent.as_ref())
+            .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+        let ceiling = self.tool_ceiling(session)?;
+        let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
+        Ok((agent.name.clone(), self.0.services.tools.mcp_tools(&permissions)))
+    }
     pub fn new(services: Services) -> Self {
         let providers = services
             .auth
@@ -1491,20 +1514,7 @@ impl Local {
                     .collect(),
             ])
             .map_err(|_| error("instructions", "Instruction source keys are duplicated"))?;
-            let saved_ceiling = session.permission_ceiling.as_deref().unwrap_or_default();
-            let mut ceiling = match &local.0.instructions {
-                Some(context) => context.ceiling(&session.id, saved_ceiling).map_err(|_| {
-                    error(
-                        "instructions",
-                        "Session Project access could not be resolved",
-                    )
-                })?,
-                None => super::instruction_assembly::project_ceiling(saved_ceiling, false),
-            };
-            ceiling.permissions_yolo = super::autonomy::Service::new(services.store.client.clone())
-                .effective(&session.id)
-                .map_err(|_| error("instructions", "Session autonomy could not be resolved"))?
-                .can_yolo_permission();
+            let ceiling = local.tool_ceiling(&session)?;
             let sources = match &local.0.instructions {
                 Some(context) => context
                     .sources(sources, agent, &ceiling)

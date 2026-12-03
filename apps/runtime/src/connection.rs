@@ -329,13 +329,14 @@ impl Driver {
 
     fn dispatch(&mut self, request: v5::Request) {
         let shared = self.shared.clone();
-        let Some(mutation) = shared
+        let Some(descriptor) = shared
             .dispatcher
             .descriptor(request.operation_id)
-            .map(|descriptor| descriptor.mutation == v5::MutationClass::Mutation as i32)
         else {
             return self.fail(ProtocolError::Malformed);
         };
+        let serialized = descriptor.mutation == v5::MutationClass::Mutation as i32
+            && descriptor.diagnostic_name != "native.mcp.call";
         let lane = match &request.scope.target {
             Some(v5::scope::Target::Session(id)) => Some(id.clone()),
             _ => None,
@@ -368,7 +369,7 @@ impl Driver {
                 let _ = completions.send((request_id, result)).await;
             }
         };
-        let abort = if mutation {
+        let abort = if serialized {
             self.lanes.submit(lane, Box::pin(job));
             None
         } else {
@@ -381,7 +382,7 @@ impl Driver {
             .insert(request_id, Inflight { cancelled, abort });
     }
 
-    fn cancel(&mut self, target: &v5::cancel::Target, mutation: bool) {
+    fn cancel(&mut self, target: &v5::cancel::Target, _mutation: bool) {
         self.transfers.retain(|transfer| match target {
             v5::cancel::Target::RequestId(id) => &transfer.bulk.request_id != id,
             v5::cancel::Target::TransferId(id) => &transfer.transfer_id != id,
@@ -395,7 +396,7 @@ impl Driver {
             return;
         };
         inflight.cancelled.store(true, Ordering::Release);
-        if !mutation && let Some(abort) = inflight.abort {
+        if let Some(abort) = inflight.abort {
             abort.abort();
         }
     }

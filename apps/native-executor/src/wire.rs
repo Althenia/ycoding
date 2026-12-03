@@ -13,6 +13,7 @@ pub enum Inbound {
         id: Value,
         result: Result<Value, Value>,
     },
+    Cancel(Value),
     Ignore,
 }
 
@@ -90,6 +91,12 @@ impl Peer {
         let Some(id) = id else {
             if method == "initialized" && self.phase == Phase::Negotiated {
                 self.phase = Phase::Ready;
+            }
+            if method == "$/cancelRequest" && self.phase == Phase::Ready {
+                let id = object.get("params").and_then(|params| params.get("id")).unwrap_or(&Value::Null);
+                if id.is_string() || id.is_i64() {
+                    return Inbound::Cancel(id.clone());
+                }
             }
             return Inbound::Ignore;
         };

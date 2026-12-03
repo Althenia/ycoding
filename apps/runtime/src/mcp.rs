@@ -8,6 +8,8 @@ use ycoding_core::resources::mcp::{Service, client::Error};
 use ycoding_core::ycoding_schema::{LosslessString, parse_json, session_message};
 use ycoding_protocol::v5;
 
+mod native;
+
 pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("mcp.add", add)?;
     dispatcher.handle("mcp.configure", crate::config_ops::configure_mcp)?;
@@ -17,6 +19,8 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     dispatcher.handle("mcp.remove", remove)?;
     dispatcher.handle("mcp.resource.catalog", resource_catalog)?;
     dispatcher.handle("mcp.app.view", app_view)?;
+    dispatcher.handle("native.mcp.list", native::list)?;
+    dispatcher.handle("native.mcp.call", native::call)?;
     Ok(())
 }
 

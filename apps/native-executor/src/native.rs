@@ -58,15 +58,14 @@ impl Native {
     }
     async fn raw(&self, op: &'static str, scope: Scope, body: Value) -> Result<Value, Fault> {
         let client = self.client().await?;
-        let response = tokio::time::timeout(
-            Duration::from_secs(30),
-            client.call(op, scope, domain(&body)?),
-        )
-        .await
-        .map_err(|_| {
-            Fault::internal("Runtime deadline elapsed; outcome unknown. Reconcile before retrying.")
-        })?
-        .map_err(fault)?;
+        let request = client.call(op, scope, domain(&body)?);
+        let response = if op == "native.mcp.call" {
+            request.await
+        } else {
+            tokio::time::timeout(Duration::from_secs(30), request).await.map_err(|_| {
+                Fault::internal("Runtime deadline elapsed; outcome unknown. Reconcile before retrying.")
+            })?
+        }.map_err(fault)?;
         if op == "session.attachment.read" {
             return attachment(response);
         }

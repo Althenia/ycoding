@@ -414,6 +414,67 @@ impl Service {
             .call_tool(name, args, signal)
             .await
     }
+    pub(crate) async fn call_registered_tool(
+        &self,
+        server: &str,
+        name: &str,
+        definition: &Value,
+        arguments: Value,
+        current: impl FnOnce() -> bool,
+    ) -> Result<Value, Error> {
+        let slot = self.require(server)?;
+        let connection = {
+            let state = slot.state.lock().await;
+            let view = slot.view.borrow();
+            let mut matches = view.tools.iter().filter(|tool| tool.definition["name"] == name);
+            if state.removed
+                || !matches.next().is_some_and(|tool| tool.definition == *definition)
+                || matches.next().is_some()
+            {
+                return Err(Error::NotFound(name.into()));
+            }
+            state.client.clone().ok_or(Error::Closed)?
+        };
+        if !current() {
+            return Err(Error::Cancelled);
+        }
+        let result = connection.call_tool_response(name, arguments, None).await?;
+        super::client::tool_result(&result)?;
+        if result.get("isError").is_some_and(|value| !value.is_boolean()) {
+            return Err(Error::InvalidResult("isError"));
+        }
+        Ok(Value::Object(["content", "isError", "structuredContent", "_meta"].into_iter()
+            .filter_map(|key| Some((key.to_owned(), result.get(key)?.clone())))
+            .collect()))
+    }
+
+    pub async fn native_server_resources(&self, name: &str) -> Result<(Vec<Value>, Vec<Value>), Error> {
+        let Some(connection) = self.client(name).await? else {
+            return Ok((vec![], vec![]));
+        };
+        tokio::try_join!(connection.resources(), connection.resource_templates())
+    }
+
+    pub async fn native_auth_status(&self, server: &ServerInfo) -> Result<&'static str, Error> {
+        use ycoding_schema::connection::{CredentialKind, CredentialStatus};
+        let slot = self.require(&server.name)?;
+        let state = slot.state.lock().await;
+        let ServerConfig::Remote(config) = &state.config else { return Ok("unsupported"); };
+        Ok(match (&server.status, &server.connection) {
+            (Status::NeedsAuth | Status::NeedsClientRegistration(_), _) => "notLoggedIn",
+            (_, Some(connection::Info::Credential(credential))) if credential.status == Some(CredentialStatus::Connected) => match credential.kind {
+                Some(CredentialKind::Oauth) => "oAuth",
+                Some(CredentialKind::Key) => "bearerToken",
+                None => "unknown",
+            },
+            (_, _) if config.headers.as_ref().is_some_and(|headers| headers.iter().any(|(name, value)| {
+                name.to_utf8().is_ok_and(|name| name.eq_ignore_ascii_case("authorization"))
+                    && matches!(value, ycoding_schema::JsonValue::String(value) if value.as_str().is_some_and(|value| value.starts_with("Bearer ")))
+            })) && server.status == Status::Connected => "bearerToken",
+            (_, _) if matches!(&config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)) => "unsupported",
+            _ => "unknown",
+        })
+    }
     pub(crate) fn begin_app_call(&self, context: &Context) -> Option<Ticket> {
         if context.invocation_id.is_some() || self.0.closed.load(Ordering::Acquire) {
             return None;

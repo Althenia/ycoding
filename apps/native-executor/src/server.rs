@@ -1,5 +1,5 @@
 use crate::{
-    Fault,
+    Fault, Runtime,
     decisions::Decisions,
     feeds::Feeds,
     lifecycle,
@@ -8,11 +8,13 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::task::{AbortHandle, JoinSet};
 
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -27,6 +29,8 @@ pub async fn serve(
     let mut bytes = Vec::new();
     let mut peer = Peer::new(home);
     let mut feeds = Feeds::default();
+    let mut mcp_jobs = JoinSet::new();
+    let mut mcp_requests = HashMap::<String, (String, bool, AbortHandle)>::new();
     loop {
         let messages = tokio::select! {
             line=read_frame(&mut input,&mut bytes)=>{
@@ -36,21 +40,74 @@ pub async fn serve(
                     Err(_)=>vec![wire::error(&Value::Null,Fault{code:-32700,message:"Parse error".into()})],
                     Ok(frame)=>match peer.receive(frame){
                         Inbound::Ignore=>Vec::new(),Inbound::Send(frame)=>vec![frame],
+                        Inbound::Cancel(id)=> {
+                            if let Some((_, _, job)) = mcp_requests.remove(&id.to_string()) {
+                                job.abort();
+                                vec![wire::error(&id, Fault{code:-32800,message:"MCP request cancelled; an already dispatched tool may have settled".into()})]
+                            } else { vec![] }
+                        },
                         Inbound::Answer{id,result}=>{
                             let response=match result{Ok(result)=>json!({"id":id,"result":result}),Err(error)=>json!({"id":id,"error":error})};
                             match feeds.decisions.reply(native.as_ref(),&feeds.projection,&id,&response).await {Ok(frames)=>frames,Err(err)=>vec![diagnostic(err)]}
                         },
-                        Inbound::Call{id,method,params}=>match dispatch(&mut feeds,&native,workspace,&method,&params).await {
+                        Inbound::Call{id,..} if mcp_requests.contains_key(&id.to_string()) => {
+                            vec![wire::error(&Value::Null,Fault::invalid("Request ID is already active"))]
+                        },
+                        Inbound::Call{id,method,params} if matches!(method.as_str(), "mcpServerStatus/list" | "mcpServer/tool/call") => {
+                            match plan_mcp(&feeds, &method, &params) {
+                                Ok((thread, call, body)) if mcp_jobs.len() < 16 && (!call || !mcp_requests.values().any(|(active, mutation, _)| *mutation && active == &thread)) => {
+                                    let native = native.clone();
+                                    let key = id.to_string();
+                                    let task_thread = thread.clone();
+                                    let job = mcp_jobs.spawn(async move {
+                                        let result = run_mcp(&native, task_thread, call, body).await;
+                                        (id, result)
+                                    });
+                                    mcp_requests.insert(key, (thread, call, job));
+                                    vec![]
+                                }
+                                Ok(_) => vec![wire::error(&id, Fault::invalid("A direct MCP call is already active or the connection is busy"))],
+                                Err(err) => vec![wire::error(&id, err)],
+                            }
+                        },
+                        Inbound::Call{id,method,params}=> {
+                            let thread = params["threadId"].as_str();
+                            if matches!(method.as_str(), "thread/unsubscribe" | "thread/archive") {
+                                let targets = mcp_requests.iter().filter(|(_, (owner, _, _))| Some(owner.as_str()) == thread).map(|(key, _)| key.clone()).collect::<Vec<_>>();
+                                for key in targets {
+                                    if let Some((_, _, job)) = mcp_requests.remove(&key) {
+                                        job.abort();
+                                        let id = serde_json::from_str(&key)?;
+                                        write_frame(&mut output, &wire::error(&id, Fault {code:-32800,message:"MCP request cancelled by thread lifecycle".into()})).await?;
+                                    }
+                                }
+                            }
+                            if matches!(method.as_str(), "turn/start" | "turn/steer" | "thread/resume" | "thread/unarchive")
+                                && mcp_requests.values().any(|(owner, call, _)| *call && Some(owner.as_str()) == thread) {
+                                vec![wire::error(&id, Fault::invalid("Wait for the direct MCP call to settle or cancel it first"))]
+                            } else { match dispatch(&mut feeds,&native,workspace,&method,&params).await {
                             Ok((result,notices))=>{
                                 write_frame(&mut output,&json!({"id":id,"result":result})).await?;
                                 notices
                             },
                             Err(e)=>vec![wire::error(&id,e)],
-                        }
+                        }} }
                     }
                 })
             }
             Some(event)=feeds.receive.recv()=> feeds.update(&native,event).await,
+            Some(joined)=mcp_jobs.join_next_with_id()=> {
+                match joined {
+                    Ok((job, (id, result))) if mcp_requests.get(&id.to_string()).is_some_and(|(_, _, active)| active.id() == job) => {
+                        mcp_requests.remove(&id.to_string());
+                        let frame = match result { Ok(result) => json!({"id":id,"result":result}), Err(err) => wire::error(&id, err) };
+                        write_frame(&mut output, &frame).await?;
+                    }
+                    Err(err) if err.is_panic() => return Err(io::Error::other("Direct MCP task failed")),
+                    _ => {}
+                }
+                continue;
+            },
         };
         let messages = match messages {
             Ok(frames) => feeds.before_publish(&native, frames).await,
@@ -71,6 +128,54 @@ pub async fn serve(
             }
         }
     }
+}
+
+fn plan_mcp(feeds: &Feeds, method: &str, params: &Value) -> Result<(String, bool, Value), Fault> {
+    let field = |key: &str| params[key].as_str().filter(|value| !value.is_empty()).map(str::to_owned)
+        .ok_or_else(|| Fault::invalid(&format!("Invalid or missing {key}")));
+    let optional = |key: &str| if params[key].is_null() { Ok(None) } else { field(key).map(Some) };
+    let thread = field("threadId")?;
+    if !feeds.subscribed(&thread) {
+        return Err(Fault::invalid("Start or resume this thread before using direct MCP"));
+    }
+    if !params["environmentId"].is_null() || !params["cwd"].is_null() {
+        return Err(Fault::invalid("Direct MCP uses the stored Session placement"));
+    }
+    let meta = &params["_meta"];
+    if !meta.is_null() && (!meta.is_object() || ["thread_id", "threadId"].iter().any(|key| {
+        meta.get(*key).is_some_and(|id| id.as_str() != Some(thread.as_str()))
+    })) {
+        return Err(Fault::invalid("MCP metadata does not match threadId"));
+    }
+    let call = method == "mcpServer/tool/call";
+    let body = if call {
+        let arguments = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
+        if !arguments.is_object() { return Err(Fault::invalid("MCP arguments must be an object")); }
+        json!({"server":field("server")?,"tool":field("tool")?,"arguments":arguments})
+    } else {
+        let mut body = json!({});
+        if let Some(server) = optional("serverName")? { body["server"] = json!(server); }
+        if let Some(cursor) = optional("cursor")? { body["cursor"] = json!(cursor); }
+        if !params["limit"].is_null() {
+            body["limit"] = json!(params["limit"].as_u64().filter(|limit| (1..=100).contains(limit)).ok_or_else(|| Fault::invalid("Invalid MCP page limit"))?);
+        }
+        match optional("detail")?.as_deref() {
+            None | Some("full") => {}
+            Some("toolsAndAuthOnly") => body["toolsOnly"] = Value::Bool(true),
+            _ => return Err(Fault::invalid("Invalid MCP detail")),
+        }
+        body
+    };
+    Ok((thread, call, body))
+}
+
+async fn run_mcp(native: &Native, thread: String, call: bool, mut body: Value) -> Result<Value, Fault> {
+    let info = native.authorize(&thread).await?;
+    if !info["time"]["archived"].is_null() {
+        return Err(Fault::invalid("Archived threads cannot use direct MCP"));
+    }
+    body["target"] = json!({"sessionID":thread,"expectedDirectory":info["location"]["directory"],"expectedProjectID":info["projectID"]});
+    native.call(if call { "native.mcp.call" } else { "native.mcp.list" }, ycoding_client::Scope::Session(thread), body).await
 }
 
 async fn dispatch(

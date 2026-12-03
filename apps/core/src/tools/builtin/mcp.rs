@@ -6,10 +6,11 @@ use crate::{
         client::{Content, Error as ClientError, ToolResult},
     },
     tools::{
-        context::{Context, policy::LeafPolicy},
-        registry::{
-            DynamicTool, Failure, Options, Registration, RegistrationError, Registry, Tool,
+        context::{
+            Context,
+            policy::{DirectLeaf, LeafPolicy},
         },
+        registry::{Failure, Options, Registration, RegistrationError, Registry, Tool, ToolFuture},
     },
 };
 use serde_json::{Map, Value, json};
@@ -19,8 +20,11 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
 };
-use tokio::{sync::broadcast::error::RecvError, task::JoinHandle};
-use ycoding_ai::llm::ToolOutput;
+use tokio::{
+    sync::{broadcast::error::RecvError, watch},
+    task::JoinHandle,
+};
+use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
     JsonObject, JsonValue, LosslessString,
     llm::{ToolContent, ToolFileContent, ToolTextContent},
@@ -53,7 +57,7 @@ pub enum Error {
     Registration(RegistrationError),
 }
 
-pub struct McpTools(JoinHandle<Result<(), Error>>);
+pub struct McpTools(JoinHandle<Result<(), Error>>, watch::Receiver<bool>);
 
 impl McpTools {
     pub fn start(
@@ -63,19 +67,29 @@ impl McpTools {
         background: Option<Background>,
     ) -> Self {
         let mut events = service.subscribe();
-        Self(tokio::spawn(async move {
-            let mut current = None;
-            reconcile(&service, &registry, &policy, &background, &mut current).await?;
-            loop {
-                match events.recv().await {
-                    Ok(Event::ToolsChanged(_)) | Err(RecvError::Lagged(_)) => {
-                        reconcile(&service, &registry, &policy, &background, &mut current).await?
+        let (ready, readiness) = watch::channel(false);
+        Self(
+            tokio::spawn(async move {
+                let mut current = None;
+                reconcile(&service, &registry, &policy, &background, &mut current).await?;
+                ready.send_replace(true);
+                loop {
+                    match events.recv().await {
+                        Ok(Event::ToolsChanged(_)) | Err(RecvError::Lagged(_)) => {
+                            reconcile(&service, &registry, &policy, &background, &mut current)
+                                .await?
+                        }
+                        Ok(_) => {}
+                        Err(RecvError::Closed) => return Ok(()),
                     }
-                    Ok(_) => {}
-                    Err(RecvError::Closed) => return Ok(()),
                 }
-            }
-        }))
+            }),
+            readiness,
+        )
+    }
+
+    pub fn readiness(&self) -> watch::Receiver<bool> {
+        self.1.clone()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -118,31 +132,13 @@ async fn reconcile(
             tool: name.into(),
             action: action(&tool.server, name),
             backgroundable: mcp::backgroundable(name),
+            definition: tool.definition.clone(),
+            native_input: mcp::output_schema::compile(&tool.definition["inputSchema"]).ok(),
         });
         let group = groups
             .entry(tool.server.clone())
             .or_insert_with(|| (Vec::new(), tool.codemode != Some(false)));
-        group.0.push((
-            name.into(),
-            Arc::new(DynamicTool::new(
-                description(
-                    &tool.definition,
-                    call.backgroundable && background.is_some(),
-                ),
-                input_schema(
-                    &tool.definition,
-                    call.backgroundable && background.is_some(),
-                ),
-                tool.definition
-                    .get("outputSchema")
-                    .and_then(|schema| parse_json(&schema.to_string()).ok()),
-                Some(call.action.clone()),
-                move |input, context| {
-                    let call = call.clone();
-                    Box::pin(async move { call.run(input, context).await })
-                },
-            )),
-        ));
+        group.0.push((name.into(), call));
     }
     let next = registry
         .register_batch(
@@ -200,7 +196,7 @@ fn input_schema(definition: &Value, background: bool) -> JsonValue {
     parse_json(&Value::Object(schema).to_string()).unwrap_or(JsonValue::Null)
 }
 
-struct Call {
+pub struct Call {
     service: Arc<Service>,
     policy: Arc<LeafPolicy>,
     background: Option<Background>,
@@ -208,45 +204,152 @@ struct Call {
     tool: String,
     action: String,
     backgroundable: bool,
+    definition: Value,
+    native_input: Option<jsonschema::Validator>,
 }
 
 type CallResult = Result<(ToolResult, Option<AppCall>), ClientError>;
 
+impl Tool for Call {
+    fn definition(&self, name: &str) -> ToolDefinition {
+        let background = self.backgroundable && self.background.is_some();
+        ToolDefinition {
+            name: name.into(),
+            description: description(&self.definition, background).into(),
+            input_schema: input_schema(&self.definition, background),
+            output_schema: self
+                .definition
+                .get("outputSchema")
+                .and_then(|schema| parse_json(&schema.to_string()).ok()),
+            cache: None,
+            metadata: None,
+            native: None,
+        }
+    }
+
+    fn permission(&self) -> Option<&str> {
+        Some(&self.action)
+    }
+
+    fn mcp(&self) -> Option<&Call> {
+        self.native_input.as_ref().map(|_| self)
+    }
+
+    fn settle(&self, input: JsonValue, context: Context) -> ToolFuture<'_> {
+        Box::pin(self.run(input, context))
+    }
+}
+
 impl Call {
-    async fn run(&self, input: JsonValue, context: Context) -> Result<ToolOutput, Failure> {
-        let ticket = self.service.begin_app_call(&context);
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+    pub fn name(&self) -> &str {
+        &self.tool
+    }
+    pub fn mcp_definition(&self) -> &Value {
+        &self.definition
+    }
+
+    pub fn accepts_native(&self, args: &Value) -> bool {
+        args.is_object()
+            && self
+                .native_input
+                .as_ref()
+                .is_some_and(|schema| schema.is_valid(args))
+    }
+
+    async fn authorize(&self, context: &Context) -> Result<(), Failure> {
         self.policy
             .assert(
-                &context,
+                context,
                 &self.action,
                 vec!["*".into()],
                 vec!["*".into()],
                 Some(JsonObject::new()),
             )
             .await
-            .map_err(|error| self.unable(error))?;
-        let (args, background) = arguments(&input)?;
-        let reservation = if self.backgroundable {
-            let keys = args
-                .keys()
-                .map(|key| JsonValue::String(key.as_str().into()))
-                .collect();
-            let mut metadata = JsonObject::new();
-            metadata.insert("arguments".into(), JsonValue::Array(keys));
+            .map_err(|error| self.unable(error))
+    }
+
+    async fn reserve(
+        &self,
+        context: &Context,
+        args: &Map<String, Value>,
+    ) -> Result<Option<Reservation>, Failure> {
+        Ok(if self.backgroundable {
+            let (resources, metadata) = self.guardrail_request(args);
             Some(
                 self.policy
-                    .reserve(
-                        &context,
-                        "mcp_execute",
-                        vec![format!("{}/{}", self.server, self.tool).into()],
-                        Some(metadata),
-                    )
+                    .reserve(context, "mcp_execute", resources, metadata)
                     .await
                     .map_err(|error| self.unable(error))?,
             )
         } else {
             None
+        })
+    }
+
+    fn guardrail_request(
+        &self,
+        args: &Map<String, Value>,
+    ) -> (Vec<LosslessString>, Option<JsonObject>) {
+        let keys = args
+            .keys()
+            .map(|key| JsonValue::String(key.as_str().into()))
+            .collect();
+        let mut metadata = JsonObject::new();
+        metadata.insert("arguments".into(), JsonValue::Array(keys));
+        (
+            vec![format!("{}/{}", self.server, self.tool).into()],
+            Some(metadata),
+        )
+    }
+
+    pub async fn call_native(
+        &self,
+        args: Value,
+        context: DirectLeaf,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<Value, Failure> {
+        if !self.accepts_native(&args) {
+            return Err(Failure::message(
+                "MCP arguments do not match the tool input schema",
+            ));
+        }
+        self.policy
+            .assert_direct(
+                &context,
+                &self.action,
+                vec!["*".into()],
+                vec!["*".into()],
+                Some(JsonObject::new()),
+            )
+            .await?;
+        let _reservation = if self.backgroundable {
+            let (resources, metadata) =
+                self.guardrail_request(args.as_object().expect("validated MCP arguments"));
+            Some(
+                self.policy
+                    .reserve_direct(&context, "mcp_execute", resources, metadata)
+                    .await?,
+            )
+        } else {
+            None
         };
+        tokio::select! {
+            biased;
+            () = context.cancellation.cancelled() => Err(Failure::Cancelled),
+            result = self.service.call_registered_tool(&self.server, &self.tool, &self.definition, args, current) =>
+                result.map_err(|error| match error { ClientError::Cancelled => Failure::Cancelled, _ => Failure::message(failure_text(&error)) }),
+        }
+    }
+
+    async fn run(&self, input: JsonValue, context: Context) -> Result<ToolOutput, Failure> {
+        let ticket = self.service.begin_app_call(&context);
+        self.authorize(&context).await?;
+        let (args, background) = arguments(&input)?;
+        let reservation = self.reserve(&context, &args).await?;
         if let Some(hosted) = &self.background {
             return self
                 .hosted(hosted, args, background, reservation, &context, ticket)

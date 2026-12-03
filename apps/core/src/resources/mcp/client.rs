@@ -1367,3 +1367,7 @@ pub fn tool_result(result: &Value) -> Result<ToolResult, Error> {
         content,
     })
 }
+
+pub fn native_arguments(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw).ok().filter(Value::is_object)
+}

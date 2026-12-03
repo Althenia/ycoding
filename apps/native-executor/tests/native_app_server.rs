@@ -1,3 +1,5 @@
+#[path = "../../runtime/tests/support/production_owner.rs"]
+mod production_owner;
 #[path = "../../runtime/tests/support/mod.rs"]
 mod support;
 
@@ -16,10 +18,14 @@ use tokio::{
     time::timeout,
 };
 use ycoding_core::{
+    resources::{catalog::models_dev, config},
     ycoding_schema::{parse_json, session::Id, session_pending},
-    ycoding_store::session::{self, MessageTable, SessionTable},
+    ycoding_store::{
+        Metadata, Options, Store, native, project,
+        session::{self, MessageTable, SessionTable},
+    },
 };
-use ycoding_runtime::{LocalAuth, Server, standard};
+use ycoding_runtime::{Core, LocalAuth, Production, Server, Services, standard};
 
 const PASSWORD: &str = "native-app-server-fixture";
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,12 +49,18 @@ struct RuntimeFixture {
 
 impl RuntimeFixture {
     async fn start(label: &str) -> Self {
-        let config = services(LocalAuth::with_password(PASSWORD), true);
+        Self::start_with(
+            label,
+            services(LocalAuth::with_password(PASSWORD), true),
+            &world().global_config,
+        )
+        .await
+    }
+
+    async fn start_with(label: &str, config: Services, home: &std::path::Path) -> Self {
         let identity = config.identity.clone();
         let server = start(config, standard().unwrap()).await;
-        let path = world()
-            .global_config
-            .join(format!("native-app-{label}.json"));
+        let path = home.join(format!("native-app-{label}.json"));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -77,7 +89,8 @@ impl RuntimeFixture {
 
     async fn open(&self, workspace: &str) -> AppPeer {
         let workspace = PathBuf::from(workspace);
-        let home = world().global_config.clone();
+        let home = self.registration.0.parent().unwrap().to_owned();
+        let expected_home = home.clone();
         let native = Arc::new(Native::new(self.registration.0.clone(), workspace.clone()));
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(client);
@@ -103,7 +116,7 @@ impl RuntimeFixture {
                 .unwrap()
                 .starts_with("ycoding-native-executor/")
         );
-        assert_eq!(result["codexHome"], json!(world().global_config));
+        assert_eq!(result["codexHome"], json!(expected_home));
         assert_eq!(result["platformFamily"], std::env::consts::FAMILY);
         assert_eq!(result["platformOs"], std::env::consts::OS);
         peer.send(json!({"method":"initialized"})).await;
@@ -304,6 +317,222 @@ fn assert_conversation(thread: &Value) {
         tool["contentItems"],
         json!([{"type":"inputText","text":"fixture data"}])
     );
+}
+
+#[test]
+fn direct_mcp_returns_the_session_catalog_and_invokes_the_exact_permitted_tool() {
+    const ISOLATED: &str = "YCODING_TEST_NATIVE_MCP_FIXTURE";
+    if std::env::var_os(ISOLATED).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env(ISOLATED, "1")
+                .args([
+                    "--exact",
+                    "direct_mcp_returns_the_session_catalog_and_invokes_the_exact_permitted_tool"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    production_owner::run(|host| Box::pin(direct_mcp_fixture(host)));
+}
+
+async fn direct_mcp_fixture(host: &production_owner::Host) {
+    const THREAD: &str = "ses_native_mcp_fixture";
+    let root = std::env::temp_dir().join(format!("ycoding-native-mcp-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let roots = config::Roots::development(&root).unwrap();
+    roots.initialize().unwrap();
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let placement = workspace.to_str().unwrap();
+    let store = host.retain(
+        Store::initialize(
+            root.join("core.redb"),
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([37; 16], 1),
+        )
+        .unwrap(),
+        Some(&root),
+    );
+    let row = fixture_row(THREAD, placement);
+    let worktree = placement.to_owned();
+    store
+        .submit(move |tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: row.project_id.clone(),
+                    worktree: worktree.into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(tx, &row)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let table = root.join("table.json");
+    let log = root.join("mcp.log");
+    let definition = |name| {
+        json!({"name":name,"description":"Echo fixture","inputSchema":{
+        "type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}})
+    };
+    let echo = definition("echo");
+    let result = json!({"content":[{"type":"text","text":"from MCP"}],"structuredContent":{"echo":"fixture"},"isError":false});
+    fs::write(
+        &table,
+        json!({"capabilities":{"tools":{}},"log":log,
+        "responses":{"tools/list":{"":{"tools":[echo,definition("hidden")]}}},
+        "calls":{"echo":{"result":result}}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("ycoding.json"),
+        json!({
+            "mcp":{"servers":{"fixture":{"type":"local","command":["python3",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/mcp_table.py"),table]}}},
+            "permissions":[{"action":"fixture_echo","resource":"*","effect":"allow"},
+                {"action":"fixture_hidden","resource":"*","effect":"deny"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let core = Core::production(
+        &host.owner,
+        store,
+        Production {
+            analytics: roots.data.join("analytics"),
+            configuration: config::LoadOptions {
+                directory: workspace.clone(),
+                roots: roots.clone(),
+                project: true,
+                file: None,
+                content: None,
+                env: Default::default(),
+            },
+            catalog: models_dev::Options {
+                source: "https://example.invalid".into(),
+                cache: roots.cache.join("catalog.json"),
+                file: None,
+                bundled: Some(parse_json("{}").unwrap()),
+                fetch: false,
+                user_agent: "fixture".into(),
+            },
+            cursor: None,
+            steer: None,
+            ripgrep: "rg".into(),
+            meeting: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mut config = services(LocalAuth::with_password(PASSWORD), false);
+    config.core = Some(core);
+    let runtime = RuntimeFixture::start_with("mcp-fixture", config, &roots.config).await;
+    let mut peer = runtime.open(placement).await;
+    peer.call(
+        "thread/resume",
+        json!({"threadId":THREAD,"excludeTurns":true}),
+    )
+    .await;
+    let status = peer
+        .call(
+            "mcpServerStatus/list",
+            json!({"threadId":THREAD,
+        "serverName":"fixture","detail":"toolsAndAuthOnly","limit":100}),
+        )
+        .await;
+    assert_eq!(status["data"].as_array().unwrap().len(), 1, "{status}");
+    assert_eq!(status["data"][0]["name"], "fixture");
+    assert_eq!(status["data"][0]["tools"], json!({"echo":echo}));
+    assert_eq!(status["data"][0]["resources"], json!([]));
+    assert_eq!(status["nextCursor"], Value::Null);
+    for tool in ["hidden", "read", "missing"] {
+        let rejected = peer
+            .request(
+                "mcpServer/tool/call",
+                json!({"threadId":THREAD,
+            "server":"fixture","tool":tool,"arguments":{"text":"forbidden"}}),
+            )
+            .await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    }
+    let actual = peer.call("mcpServer/tool/call", json!({"threadId":THREAD,"server":"fixture",
+        "tool":"echo","arguments":{"text":"fixture"},"_meta":{"thread_id":THREAD,"threadId":THREAD}})).await;
+    assert_eq!(actual, result);
+    let calls: Vec<Value> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|frame: &Value| frame["method"] == "tools/call")
+        .collect();
+    assert_eq!(
+        calls,
+        [json!({"method":"tools/call","params":{"name":"echo","arguments":{"text":"fixture"}}})]
+    );
+    peer.close().await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_mcp_requires_the_same_live_session_in_every_selector() {
+    const THREAD: &str = "ses_native_app_mcp";
+    const FOREIGN: &str = "ses_native_app_mcp_foreign";
+    world()
+        .store
+        .submit(|tx| {
+            SessionTable::insert(tx, &fixture_row(THREAD, WORKSPACE))?;
+            SessionTable::insert(tx, &fixture_row(FOREIGN, RUNNER_WORKSPACE))?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let runtime = RuntimeFixture::start("mcp-scope").await;
+    let mut peer = runtime.open(WORKSPACE).await;
+    for (method, params) in [
+        ("mcpServerStatus/list", json!({"threadId":FOREIGN})),
+        ("mcpServerStatus/list", json!({"cwd":WORKSPACE})),
+        (
+            "mcpServer/tool/call",
+            json!({"threadId":THREAD,"server":"fixture","tool":"echo"}),
+        ),
+    ] {
+        let rejected = peer.request(method, params).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        assert!(rejected.get("result").is_none());
+    }
+    peer.call(
+        "thread/resume",
+        json!({"threadId":THREAD,"excludeTurns":true}),
+    )
+    .await;
+    let rejected = peer
+        .request(
+            "mcpServer/tool/call",
+            json!({"threadId":THREAD,"server":"fixture","tool":"echo",
+                "_meta":{"thread_id":FOREIGN,"threadId":THREAD}}),
+        )
+        .await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert!(rejected.get("result").is_none());
+    peer.close().await;
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

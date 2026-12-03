@@ -42,6 +42,9 @@ pub trait Tool: Send + Sync {
     fn code_path(&self) -> Option<&LosslessString> {
         None
     }
+    fn mcp(&self) -> Option<&super::builtin::mcp::Call> {
+        None
+    }
     fn validate_output(&self, _output: &ToolOutput) -> Result<(), Failure> {
         Ok(())
     }
@@ -497,6 +500,12 @@ impl Registry {
     pub fn available(&self, permissions: &[permission::Rule]) -> BTreeSet<String> {
         let (direct, codemode) = self.select(permissions);
         direct.into_keys().chain(codemode.into_keys()).collect()
+    }
+    pub fn mcp_tools(&self, permissions: &[permission::Rule]) -> BTreeMap<String, Entry> {
+        let (mut entries, codemode) = self.select(permissions);
+        entries.extend(codemode);
+        entries.retain(|_, entry| entry.tool.mcp().is_some());
+        entries
     }
     fn select(
         &self,

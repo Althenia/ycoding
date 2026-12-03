@@ -7,7 +7,7 @@ pub mod configuration;
 mod http;
 pub mod instructions;
 pub mod oauth;
-mod output_schema;
+pub(crate) mod output_schema;
 mod service;
 pub mod skills;
 mod stdio;
