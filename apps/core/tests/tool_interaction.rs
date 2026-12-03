@@ -43,6 +43,26 @@ impl Driver for Chrome {
         })
     }
 }
+#[test]
+fn interaction_advertises_computer_for_routine_macos_control() {
+    let fixture = ToolFixture::new();
+    let interaction = Interaction {
+        authority: Authority::new(Options::default()),
+        paths: fixture.paths(),
+        policy: fixture.policy.clone(),
+    };
+    let definition = interaction.definition("interaction");
+    let description = definition.description.as_str().unwrap();
+    fixture.cleanup();
+
+    assert!(description.starts_with("Use `computer` for routine macOS desktop control."));
+    assert!(description.contains("explicitly requests a native window grant"));
+    assert!(description.contains("Request confirmation for an exact irreversible action"));
+    let schema = stringify_json(&definition.input_schema);
+    assert!(schema.contains("Interaction.Request"));
+    assert!(schema.contains("macos"));
+}
+
 #[tokio::test]
 async fn tool_consent_permissions_pauses_and_fences_match_the_public_contract() {
     let fixture = ToolFixture::new();
