@@ -430,6 +430,11 @@ impl Bridge {
         ))
     }
 
+    #[cfg(not(unix))]
+    pub fn open_for_claude(definitions: &[ToolDefinition], runtime: &Path) -> io::Result<Self> {
+        Self::open(definitions, runtime)
+    }
+
     pub fn relay(&self) -> &Relay {
         &self.relay
     }
