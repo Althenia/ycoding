@@ -1,6 +1,7 @@
 use super::{
     Error, Source,
     adapter::{Adapter, Binding, PREFIX},
+    bridge,
     stream::{Stream, invalid},
 };
 use crate::resources::catalog::object;
@@ -30,8 +31,23 @@ pub(crate) const PACKAGE: &str = "@ycoding-ai/ai/providers/claude-agent";
 
 #[derive(Clone)]
 pub(crate) struct Sdk {
-    adapter: Adapter,
+    adapter: Backend,
     sessions: Arc<Mutex<BTreeMap<ycoding_schema::LosslessString, SessionSlot>>>,
+}
+
+#[derive(Clone)]
+enum Backend {
+    Sdk(bridge::Adapter),
+    Acp(Adapter),
+}
+
+impl Backend {
+    async fn bind(&self, source: &Source, selected: &credential::Info) -> Result<Binding, Error> {
+        match self {
+            Self::Sdk(adapter) => adapter.bind(source, selected).await,
+            Self::Acp(adapter) => adapter.bind(source, selected).await,
+        }
+    }
 }
 
 type SessionSlot = Arc<Slot>;
@@ -63,13 +79,29 @@ struct Session {
 }
 
 struct Native {
-    session: super::adapter::Session,
+    connection: Connection,
     bridge: Option<provider_mcp::Bridge>,
     tools: BTreeMap<String, String>,
     version: String,
     initialized: bool,
-    turn: Option<Turn>,
+    turn: Option<Active>,
     observations: Vec<String>,
+}
+
+enum Connection {
+    Sdk(bridge::Session),
+    Acp(super::adapter::Session),
+}
+
+enum Active {
+    Sdk(SdkStep),
+    Acp(Turn),
+}
+
+struct SdkStep {
+    stream: Stream,
+    calls: VecDeque<(String, String, Value)>,
+    awaiting: Option<(String, String)>,
 }
 
 struct Turn {
@@ -81,8 +113,12 @@ struct Turn {
 
 impl Sdk {
     pub(super) fn locate(env: &BTreeMap<String, String>) -> Result<Self, &'static str> {
+        let adapter = match bridge::Adapter::locate(env)? {
+            Some(adapter) => Backend::Sdk(adapter),
+            None => Backend::Acp(Adapter::locate(env)?),
+        };
         Ok(Self {
-            adapter: Adapter::locate(env)?,
+            adapter,
             sessions: Default::default(),
         })
     }
@@ -157,24 +193,47 @@ impl Sdk {
     ) -> Result<(), Error> {
         let model = info.model_id.as_str().ok_or(Error::ClaudeCliIncompatible)?;
         let policy = host.policy.clone().ok_or(Error::ClaudeCliIncompatible)?;
-        let runtime = std::env::current_exe().map_err(|_| Error::ClaudeCliIncompatible)?;
         let binding = self
             .adapter
             .bind(host.accounts.cli_source(), selected)
             .await?;
-        self.adapter
-            .open(
-                &binding,
-                model,
-                effort(info),
-                None,
-                None,
-                Vec::new(),
-                (context, policy, runtime),
-            )
-            .await?
-            .close(false)
-            .await?;
+        match &self.adapter {
+            Backend::Sdk(adapter) => {
+                adapter
+                    .open(
+                        &binding,
+                        bridge::Open {
+                            model: Some(model),
+                            effort: effort(info),
+                            system: None,
+                            output_tokens: None,
+                            tools: &[],
+                            resume: None,
+                        },
+                        context,
+                        &policy,
+                    )
+                    .await?
+                    .close(false)
+                    .await?;
+            }
+            Backend::Acp(adapter) => {
+                let runtime = std::env::current_exe().map_err(|_| Error::ClaudeCliIncompatible)?;
+                adapter
+                    .open(
+                        &binding,
+                        model,
+                        effort(info),
+                        None,
+                        None,
+                        Vec::new(),
+                        (context, policy, runtime),
+                    )
+                    .await?
+                    .close(false)
+                    .await?;
+            }
+        }
         host.credentials
             .current_account(selected)
             .map_err(|_| Error::Rejected)?;
@@ -189,9 +248,17 @@ impl Sdk {
     ) -> Result<Vec<model::Info>, Error> {
         let binding = self.adapter.bind(source, selected).await?;
         tokio::time::timeout(Duration::from_secs(30), async {
-            let options = self.adapter.discover(&binding).await?;
+            let native = matches!(self.adapter, Backend::Sdk(_));
+            let options = match &self.adapter {
+                Backend::Sdk(adapter) => adapter.discover(&binding).await?,
+                Backend::Acp(adapter) => adapter.discover(&binding).await?,
+            };
             let mut discovered = BTreeMap::new();
-            let inventory = config_values(&options, "model");
+            let inventory = if native {
+                options.as_array().map(Vec::as_slice).unwrap_or_default()
+            } else {
+                config_values(&options, "model")
+            };
             for row in inventory {
                 let Some(value) = row["value"].as_str().filter(|value| *value != "default") else {
                     continue;
@@ -201,8 +268,12 @@ impl Sdk {
                         .iter()
                         .filter(|model| model.id == model.model_id && model.limit.context.get() > 0)
                 };
-                let exact = eligible().find(|model| model.model_id.as_str() == Some(value));
+                let resolved = row["resolvedModel"].as_str().unwrap_or(value);
+                let exact = eligible().find(|model| model.model_id.as_str() == Some(resolved));
                 let candidate = || {
+                    if native {
+                        return None;
+                    }
                     let name = row["name"].as_str().map(model_label)?;
                     if inventory
                         .iter()
@@ -231,13 +302,26 @@ impl Sdk {
                 info.capabilities.tools = true;
                 info.capabilities.input = vec!["text".into()];
                 info.capabilities.output = vec!["text".into()];
-                info.variants = (exact.is_some()
-                    && config_option(&options, "model")["currentValue"] == value)
-                    .then(|| config_values(&options, "effort"))
+                let variants = if native {
+                    row["supportedEffortLevels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                } else if exact.is_some()
+                    && config_option(&options, "model")["currentValue"] == value
+                {
+                    config_values(&options, "effort")
+                        .iter()
+                        .filter_map(|row| row["value"].as_str())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                info.variants = variants
                     .into_iter()
-                    .flatten()
-                    .filter_map(|row| {
-                        let effort = row["value"].as_str()?;
+                    .filter_map(|effort| {
                         if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
                             return None;
                         }
@@ -260,7 +344,7 @@ impl Sdk {
             Ok(discovered.into_values().collect())
         })
         .await
-        .map_err(|_| Error::ClaudeAgent("Claude Agent ACP did not discover models in time"))?
+        .map_err(|_| Error::ClaudeAgent("Claude Agent did not discover models in time"))?
     }
 }
 
@@ -421,7 +505,11 @@ impl AgentAttempt {
             };
             if previous.fingerprint == fingerprint {
                 let mut native = previous.native;
-                if let Some(turn) = native.turn.as_mut() {
+                if self.credentials.current_account(&selected).is_err() {
+                    native.close(true).await;
+                    return Err(credential_error());
+                }
+                if native.turn.is_some() {
                     let first_new_user = previous
                         .history
                         .iter()
@@ -431,7 +519,7 @@ impl AgentAttempt {
                         .current_user_inputs
                         .iter()
                         .any(|index| *index >= first_new_user);
-                    match turn.resume(tail, has_steer, &native.tools) {
+                    match native.resume(tail, has_steer).await {
                         Ok(observations) => native.observations.extend(observations),
                         Err(error) => {
                             native.close(true).await;
@@ -439,7 +527,9 @@ impl AgentAttempt {
                         }
                     }
                 } else {
-                    native.begin(user_prompt(tail).ok_or_else(incompatible)?);
+                    native
+                        .begin(user_prompt(tail).ok_or_else(incompatible)?)
+                        .await?;
                 }
                 Some(native)
             } else {
@@ -467,6 +557,13 @@ impl AgentAttempt {
         let mut native = if let Some(native) = current {
             native
         } else {
+            if matches!(self.sdk.adapter, Backend::Sdk(_))
+                && history.iter().any(|message| message["role"] != "user")
+            {
+                return Err(AiError::invalid(
+                    "Claude Agent SDK cannot resume this transcript without its matching live session",
+                ));
+            }
             let prompt = crate::resources::acp::current_user_prompt(
                 &history,
                 &input.current_user_inputs,
@@ -480,7 +577,7 @@ impl AgentAttempt {
             self.credentials
                 .current_account(&selected)
                 .map_err(|_| credential_error())?;
-            native.begin(prompt);
+            native.begin(prompt).await?;
             native
         };
         let operation = async {
@@ -556,17 +653,57 @@ impl AgentAttempt {
             let description = tool["description"].as_str().ok_or_else(invalid)?;
             let alias = format!("tool_{index}");
             tools.insert(format!("{PREFIX}{alias}"), name.to_owned());
-            definitions.push(llm::ToolDefinition {
-                name: alias.into(),
-                description: format!("{name}: {description}").into(),
-                input_schema: ycoding_schema::parse_json(&tool["inputSchema"].to_string())
-                    .map_err(|_| invalid())?,
-                output_schema: None,
-                cache: None,
-                metadata: None,
-                native: None,
-            });
+            definitions.push(json!({"name":alias,"description":format!("{name}: {description}"),"inputSchema":tool["inputSchema"]}));
         }
+        let context = self.context.as_ref().ok_or_else(invalid)?;
+        let policy = self.policy.as_ref().ok_or_else(invalid)?;
+        let system = envelope["system"].as_str();
+        let output_tokens = envelope["outputTokens"].as_str();
+        let adapter = match &self.sdk.adapter {
+            Backend::Sdk(adapter) => {
+                let session = adapter
+                    .open(
+                        binding,
+                        bridge::Open {
+                            model: Some(&self.resolved),
+                            effort: self.effort.as_deref(),
+                            system,
+                            output_tokens,
+                            tools: &definitions,
+                            resume: None,
+                        },
+                        context,
+                        policy,
+                    )
+                    .await
+                    .map_err(cli_error)?;
+                return Ok(Native {
+                    connection: Connection::Sdk(session),
+                    bridge: None,
+                    tools,
+                    version: binding.version.clone(),
+                    initialized: false,
+                    turn: None,
+                    observations: Vec::new(),
+                });
+            }
+            Backend::Acp(adapter) => adapter,
+        };
+        let definitions = definitions
+            .iter()
+            .map(|tool| {
+                Ok(llm::ToolDefinition {
+                    name: tool["name"].as_str().ok_or_else(invalid)?.into(),
+                    description: tool["description"].as_str().ok_or_else(invalid)?.into(),
+                    input_schema: ycoding_schema::parse_json(&tool["inputSchema"].to_string())
+                        .map_err(|_| invalid())?,
+                    output_schema: None,
+                    cache: None,
+                    metadata: None,
+                    native: None,
+                })
+            })
+            .collect::<Result<Vec<_>, AiError>>()?;
         let runtime = std::env::current_exe()
             .map_err(|_| AiError::output("YCoding runtime executable is unavailable"))?;
         let bridge = if definitions.is_empty() {
@@ -595,27 +732,20 @@ impl AgentAttempt {
             })
             .into_iter()
             .collect();
-        let launch = (
-            self.context.as_ref().ok_or_else(invalid)?,
-            self.policy.clone().ok_or_else(invalid)?,
-            runtime,
-        );
-        let session = self
-            .sdk
-            .adapter
+        let session = adapter
             .open(
                 binding,
                 &self.resolved,
                 self.effort.as_deref(),
-                envelope["system"].as_str(),
-                envelope["outputTokens"].as_str(),
+                system,
+                output_tokens,
                 mcp,
-                launch,
+                (context, policy.clone(), runtime),
             )
             .await
             .map_err(cli_error)?;
         Ok(Native {
-            session,
+            connection: Connection::Acp(session),
             bridge,
             tools,
             version: binding.version.clone(),
@@ -627,7 +757,7 @@ impl AgentAttempt {
 }
 
 impl Native {
-    fn begin(&mut self, prompt: String) {
+    async fn begin(&mut self, prompt: String) -> Result<(), AiError> {
         let prompt = if !self.observations.is_empty() {
             format!(
                 "YCoding observations since the previous prompt:\n{}\n\nCurrent user request:\n{prompt}",
@@ -641,17 +771,43 @@ impl Native {
         } else {
             prompt
         };
-        let request = self.session.prompt(prompt);
-        self.turn = Some(Turn {
-            request: tokio::spawn(request),
-            stream: Stream::new(self.initialized),
-            proposals: VecDeque::new(),
-            awaiting: None,
+        self.turn = Some(match &mut self.connection {
+            Connection::Sdk(session) => {
+                session.prompt(prompt).await.map_err(cli_error)?;
+                Active::Sdk(SdkStep {
+                    stream: Stream::native(self.initialized),
+                    calls: VecDeque::new(),
+                    awaiting: None,
+                })
+            }
+            Connection::Acp(session) => Active::Acp(Turn {
+                request: tokio::spawn(session.prompt(prompt)),
+                stream: Stream::new(self.initialized),
+                proposals: VecDeque::new(),
+                awaiting: None,
+            }),
         });
+        Ok(())
     }
 
     async fn advance(&mut self, model: &str) -> Result<Vec<Value>, AiError> {
-        let turn = self.turn.as_mut().ok_or_else(invalid)?;
+        if let (Connection::Sdk(session), Some(Active::Sdk(step))) =
+            (&mut self.connection, &mut self.turn)
+        {
+            let (frames, ended) = step
+                .advance(session, model, &self.version, &self.tools)
+                .await?;
+            if ended {
+                self.turn = None;
+                self.initialized = true;
+            }
+            return Ok(frames);
+        }
+        let (Connection::Acp(session), Some(Active::Acp(turn))) =
+            (&mut self.connection, &mut self.turn)
+        else {
+            return Err(invalid());
+        };
         if turn.awaiting.is_some() {
             return Err(invalid());
         }
@@ -699,7 +855,7 @@ impl Native {
             }
             tokio::select! {
                 biased;
-                next = self.session.next() => {
+                next = session.next() => {
                     if let Some(frame) = next.map_err(cli_error)? {
                         let frames = turn.stream.raw(&frame, model, &self.version, &self.tools)?;
                         if !frames.is_empty() { return Ok(frames); }
@@ -713,7 +869,7 @@ impl Native {
                     })?;
                     let response = serde_json::to_value(response).map_err(|_| invalid())?;
                     let reason = response["stopReason"].as_str().ok_or_else(invalid)?;
-                    let mut turn = self.turn.take().ok_or_else(invalid)?;
+                    let Some(Active::Acp(mut turn)) = self.turn.take() else { return Err(invalid()); };
                     for proposal in turn.proposals.drain(..) {
                         let _ = proposal.reply.send(Err("Unbound Claude Code tool call".into()));
                     }
@@ -737,10 +893,98 @@ impl Native {
     }
 
     async fn close(mut self, interrupt: bool) {
-        if let Some(turn) = self.turn.take() {
+        if let Some(Active::Acp(turn)) = self.turn.take() {
             turn.request.abort();
         }
-        let _ = self.session.close(interrupt).await;
+        let _ = match self.connection {
+            Connection::Acp(session) => session.close(interrupt).await,
+            Connection::Sdk(session) => session.close(interrupt).await,
+        };
+    }
+
+    async fn resume(&mut self, tail: &[Value], has_steer: bool) -> Result<Vec<String>, AiError> {
+        match (&mut self.connection, &mut self.turn) {
+            (Connection::Sdk(session), Some(Active::Sdk(step))) => {
+                let (id, name) = step.awaiting.take().ok_or_else(invalid)?;
+                let (text, error, observations) = tool_continuation(tail, has_steer, &id, &name)?;
+                session
+                    .tool_result(&id, text, error)
+                    .await
+                    .map_err(cli_error)?;
+                Ok(observations)
+            }
+            (Connection::Acp(_), Some(Active::Acp(turn))) => {
+                turn.resume(tail, has_steer, &self.tools)
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
+impl SdkStep {
+    async fn advance(
+        &mut self,
+        session: &mut bridge::Session,
+        model: &str,
+        version: &str,
+        tools: &BTreeMap<String, String>,
+    ) -> Result<(Vec<Value>, bool), AiError> {
+        if self.awaiting.is_some() {
+            return Err(invalid());
+        }
+        loop {
+            if self.calls.iter().any(|(id, name, args)| {
+                self.stream.knows_call(id) && !self.stream.matches(id, name, args, tools)
+            }) {
+                return Err(invalid());
+            }
+            if let Some(index) = self
+                .calls
+                .iter()
+                .position(|(id, name, args)| self.stream.matches(id, name, args, tools))
+            {
+                let (id, name, args) = self.calls.remove(index).ok_or_else(invalid)?;
+                let frames = self.stream.admit(&id, &name, &args, tools)?;
+                self.awaiting = Some((id, tools.get(&name).ok_or_else(invalid)?.clone()));
+                return Ok((frames, false));
+            }
+            match session.next().await.map_err(cli_error)? {
+                bridge::Frame::Event { message } => {
+                    let mut frames = self.stream.raw(&message, model, version, tools)?;
+                    if message["type"] == "result" {
+                        if !self.calls.is_empty() || self.stream.has_pending_calls() {
+                            return Err(invalid());
+                        }
+                        let stop = message["stop_reason"].as_str().ok_or_else(invalid)?;
+                        frames.push(std::mem::take(&mut self.stream).finish(stop)?);
+                        return Ok((frames, true));
+                    }
+                    if !frames.is_empty() {
+                        return Ok((frames, false));
+                    }
+                }
+                bridge::Frame::Tool {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    if id.is_empty()
+                        || id.len() > 128
+                        || !tools.contains_key(&name)
+                        || !arguments.is_object()
+                        || self.calls.len() >= 32
+                        || self.calls.iter().any(|(queued, ..)| queued == &id)
+                    {
+                        return Err(invalid());
+                    }
+                    let frames = self.stream.prepare_callback(tools)?;
+                    self.calls.push_back((id, name, arguments));
+                    if !frames.is_empty() {
+                        return Ok((frames, false));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -751,61 +995,71 @@ impl Turn {
         has_steer: bool,
         tools: &BTreeMap<String, String>,
     ) -> Result<Vec<String>, AiError> {
-        let invalid = || {
-            AiError::invalid(
-                "Claude Code continuation did not contain the matching YCoding tool result",
-            )
-        };
         let call = self.awaiting.take().ok_or_else(invalid)?;
-        if has_steer {
-            return Err(AiError::invalid(
-                "Claude Code cannot accept a steer while a YCoding tool result is pending",
-            ));
-        }
-        let [entry, trailing @ ..] = tail else {
-            return Err(invalid());
-        };
-        if entry["role"] != "tool" {
-            return Err(invalid());
-        }
-        let [result] = entry["results"]
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(invalid)?
-        else {
-            return Err(invalid());
-        };
         let id = call.native_tool_use_id.as_deref().ok_or_else(invalid)?;
         let name = tools
             .get(&format!("{PREFIX}{}", call.name))
             .ok_or_else(invalid)?;
-        if result["id"].as_str() != Some(id)
-            || result["name"].as_str() != Some(name)
-            || call.cancelled.is_cancelled()
-        {
+        if call.cancelled.is_cancelled() {
             return Err(invalid());
         }
-        let observations = trailing
-            .iter()
-            .map(|entry| {
-                (entry["role"] == "user")
-                    .then(|| entry["text"].as_str())
-                    .flatten()
-                    .map(str::to_owned)
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(invalid)?;
-        let text = result["text"].as_str().ok_or_else(invalid)?.to_owned();
-        let error = result["error"].as_bool().ok_or_else(invalid)?;
+        let (text, error, observations) = tool_continuation(tail, has_steer, id, name)?;
         call.reply
             .send(if error {
-                Err(text)
+                Err(text.to_owned())
             } else {
-                Ok(Value::String(text))
+                Ok(Value::String(text.to_owned()))
             })
             .map_err(|_| AiError::output("Claude Code closed the admitted tool request"))?;
         Ok(observations)
     }
+}
+
+fn tool_continuation<'a>(
+    tail: &'a [Value],
+    has_steer: bool,
+    id: &str,
+    name: &str,
+) -> Result<(&'a str, bool, Vec<String>), AiError> {
+    let invalid = || {
+        AiError::invalid(
+            "Claude Code continuation did not contain the matching YCoding tool result",
+        )
+    };
+    if has_steer {
+        return Err(AiError::invalid(
+            "Claude Code cannot accept a steer while a YCoding tool result is pending",
+        ));
+    }
+    let [entry, trailing @ ..] = tail else {
+        return Err(invalid());
+    };
+    if entry["role"] != "tool" {
+        return Err(invalid());
+    }
+    let [result] = entry["results"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    if result["id"].as_str() != Some(id) || result["name"].as_str() != Some(name) {
+        return Err(invalid());
+    }
+    let observations = trailing
+        .iter()
+        .map(|entry| {
+            (entry["role"] == "user")
+                .then(|| entry["text"].as_str())
+                .flatten()
+                .map(str::to_owned)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    let text = result["text"].as_str().ok_or_else(invalid)?;
+    let error = result["error"].as_bool().ok_or_else(invalid)?;
+    Ok((text, error, observations))
 }
 
 async fn publish(

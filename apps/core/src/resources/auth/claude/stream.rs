@@ -51,12 +51,21 @@ pub(super) struct Stream {
     stop: Option<String>,
     initialized: bool,
     result: bool,
+    sdk: bool,
 }
 
 impl Stream {
     pub fn new(initialized: bool) -> Self {
         Self {
             initialized,
+            ..Self::default()
+        }
+    }
+
+    pub fn native(initialized: bool) -> Self {
+        Self {
+            initialized,
+            sdk: true,
             ..Self::default()
         }
     }
@@ -85,7 +94,7 @@ impl Stream {
                             "Claude Code did not use the selected subscription",
                         ));
                     }
-                    if frame["permissionMode"] != "default" {
+                    if frame["permissionMode"] != if self.sdk { "dontAsk" } else { "default" } {
                         return Err(Error::output(
                             "Claude Code changed its tool permission mode",
                         ));
@@ -108,6 +117,11 @@ impl Stream {
                     | "model_changed",
                 ) => {
                     return Err(Error::output("Claude Code changed the selected model"));
+                }
+                Some("compact_boundary") if self.sdk => {
+                    return Err(Error::output(
+                        "Claude Code compacted the YCoding transcript",
+                    ));
                 }
                 _ => {}
             },
@@ -337,6 +351,25 @@ impl Stream {
 
     pub fn knows_call(&self, id: &str) -> bool {
         self.calls.get(id).is_some_and(|call| call.confirmed)
+    }
+
+    pub fn has_pending_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    pub fn prepare_callback(
+        &mut self,
+        tools: &BTreeMap<String, String>,
+    ) -> Result<Vec<Value>, Error> {
+        let mut output = Vec::new();
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|message| !message.streamed)
+        {
+            self.settle(tools, &mut output)?;
+        }
+        Ok(output)
     }
 
     pub fn admit(

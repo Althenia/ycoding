@@ -10,6 +10,225 @@ const SUBSCRIPTION: &str = r#"{"state":"authenticated","accounts":[{"id":"fixtur
 const API_KEY: &str = r#"{"state":"authenticated","accounts":[{"id":"fixture-api","label":"Anthropic API key","active":true,"_meta":{"claudeCode":{"kind":"apiKey"}}}]}"#;
 
 #[test]
+#[ignore = "invoked only as the native runtime's synthetic Claude bridge"]
+fn bridge_peer() {
+    let temp = std::env::temp_dir();
+    let scenario = scenario(&temp);
+    let marker = temp.join("claude-fixture-failure");
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = fs::write(&marker, info.to_string());
+    }));
+    let profile = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").unwrap());
+    let ownership = fs::read_to_string(profile.join("synthetic-login")).unwrap();
+    assert!(std::env::var_os("ANTHROPIC_API_KEY").is_none());
+    let mut records = File::options()
+        .create(true)
+        .append(true)
+        .open(temp.join("claude-trace.jsonl"))
+        .unwrap();
+    let mut out = wire_output();
+    let id = format!("fixture-bridge-{}", std::process::id());
+    let mut turns = 0;
+    for line in io::stdin().lock().lines() {
+        let request = line.unwrap();
+        writeln!(
+            records,
+            r#"{{"connection":"{id}","profile":{},"scenario":{},"wire":{request}}}"#,
+            quoted(&ownership),
+            quoted(&scenario)
+        )
+        .unwrap();
+        let request = json(&request);
+        match text(field(&request, "type")) {
+            "open" => {
+                let model = optional(&request, "model").map(text).unwrap_or(ANTHROPIC);
+                let effort = optional(&request, "effort").map(text).unwrap_or("low");
+                let account = match scenario.as_str() {
+                    "adapter_api_key" => {
+                        r#"{"subscriptionType":"max","tokenSource":"api_key","apiProvider":"firstParty"}"#
+                    }
+                    "adapter_unknown_auth" => {
+                        r#"{"subscriptionType":"max","tokenSource":"unknown","apiProvider":"firstParty"}"#
+                    }
+                    _ => {
+                        r#"{"subscriptionType":"max","tokenSource":"claude.ai","apiProvider":"firstParty"}"#
+                    }
+                };
+                if scenario == "adapter_auth_required" {
+                    send(&mut out, r#"{"type":"error","kind":"authentication"}"#);
+                    continue;
+                }
+                let model = if scenario == "different_model" {
+                    "claude-foreign-model"
+                } else {
+                    model
+                };
+                let effort = if scenario == "different_effort" {
+                    "medium"
+                } else {
+                    effort
+                };
+                send(
+                    &mut out,
+                    &format!(
+                        r#"{{"type":"ready","version":"2.1.328","account":{account},"models":[{{"value":"{ANTHROPIC}","displayName":"Claude Haiku 5.5","resolvedModel":"{ANTHROPIC}","supportedEffortLevels":["low","medium","high"],"contextWindow":200000}}],"sessionId":"{id}","model":{},"effort":{}}}"#,
+                        quoted(model),
+                        quoted(effort)
+                    ),
+                );
+            }
+            "prompt" => {
+                turns += 1;
+                let prompt = text(field(&request, "text"));
+                let api_key = if scenario == "different_stream_identity" {
+                    "user"
+                } else {
+                    "none"
+                };
+                let model = if scenario == "different_stream_model" {
+                    "claude-foreign-model"
+                } else {
+                    ANTHROPIC
+                };
+                let mode = if scenario == "different_stream_mode" {
+                    "acceptEdits"
+                } else {
+                    "dontAsk"
+                };
+                let tools = if scenario == "unexpected_native_tool" {
+                    r#"["Bash"]"#
+                } else {
+                    "[]"
+                };
+                bridge_event(
+                    &mut out,
+                    &id,
+                    &format!(
+                        r#"{{"type":"system","subtype":"init","model":"{model}","claude_code_version":"2.1.328","apiKeySource":"{api_key}","permissionMode":"{mode}","tools":{tools}}}"#
+                    ),
+                );
+                if scenario == "unmatched_tool" {
+                    send(
+                        &mut out,
+                        r#"{"type":"tool","id":"foreign-call","name":"foreign-tool","arguments":{}}"#,
+                    );
+                    continue;
+                }
+                if scenario == "rpc_auth_required" || scenario == "rpc_failure" {
+                    let kind = if scenario == "rpc_auth_required" {
+                        "authentication"
+                    } else {
+                        "protocol"
+                    };
+                    send(&mut out, &format!(r#"{{"type":"error","kind":"{kind}"}}"#));
+                    continue;
+                }
+                if prompt == "cancel this turn" {
+                    bridge_event(
+                        &mut out,
+                        &id,
+                        r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
+                    );
+                    bridge_event(
+                        &mut out,
+                        &id,
+                        r#"{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pending"}}}"#,
+                    );
+                    continue;
+                }
+                let answer = if prompt.starts_with("Previous YCoding conversation,") {
+                    "reopened answer"
+                } else if turns == 2 {
+                    "follow-up answer"
+                } else if prompt == "."
+                    && matches!(
+                        scenario.as_str(),
+                        "normal" | "thinking_usage" | "zero_thinking_usage"
+                    )
+                {
+                    "first answer"
+                } else {
+                    "fixture answer"
+                };
+                let stop = if turns == 2 { "max_tokens" } else { "end_turn" };
+                if answer == "first answer" {
+                    let frames = [
+                        format!(r#"{{"type":"message_start","message":{{"id":"msg_fixture_{turns}","model":"{model}","usage":{{"input_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":1}}}}}}"#),
+                        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#.into(),
+                        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"synthetic reasoning"}}"#.into(),
+                        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"synthetic-signature"}}"#.into(),
+                        r#"{"type":"content_block_stop","index":0}"#.into(),
+                        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#.into(),
+                        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first "}}"#.into(),
+                        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}"#.into(),
+                        r#"{"type":"content_block_stop","index":1}"#.into(),
+                        format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"end_turn"}},"usage":{}}}"#, match scenario.as_str() {
+                            "thinking_usage" => r#"{"output_tokens":4,"output_tokens_details":{"thinking_tokens":2}}"#,
+                            "zero_thinking_usage" => r#"{"output_tokens":4,"output_tokens_details":{"thinking_tokens":0}}"#,
+                            _ => r#"{"output_tokens":4}"#,
+                        }),
+                        r#"{"type":"message_stop"}"#.into(),
+                    ];
+                    for frame in frames {
+                        bridge_event(
+                            &mut out,
+                            &id,
+                            &format!(
+                                r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{frame}}}"#
+                            ),
+                        );
+                    }
+                    bridge_event(
+                        &mut out,
+                        &id,
+                        &format!(
+                            r#"{{"type":"assistant","message":{{"id":"msg_fixture_{turns}","model":"{model}","stop_reason":"end_turn","content":[{{"type":"thinking","thinking":"synthetic reasoning","signature":"synthetic-signature"}},{{"type":"text","text":"first answer"}}]}}}}"#
+                        ),
+                    );
+                } else {
+                    bridge_event(
+                        &mut out,
+                        &id,
+                        &format!(
+                            r#"{{"type":"assistant","message":{{"id":"msg_fixture_{turns}","model":"{model}","stop_reason":"{stop}","content":[{{"type":"text","text":{}}}]}}}}"#,
+                            quoted(answer)
+                        ),
+                    );
+                }
+                if scenario != "missing_raw_result" {
+                    let usage = if scenario == "result_usage" {
+                        r#", "usage":{"input_tokens":7,"cache_read_input_tokens":3,"cache_creation_input_tokens":2,"output_tokens":11}"#
+                    } else {
+                        ""
+                    };
+                    bridge_event(
+                        &mut out,
+                        &id,
+                        &format!(
+                            r#"{{"type":"result","subtype":"success","is_error":false,"stop_reason":"{stop}"{usage}}}"#
+                        ),
+                    );
+                }
+            }
+            "close" => break,
+            other => panic!("unexpected bridge message: {other}"),
+        }
+    }
+}
+
+fn bridge_event(out: &mut impl Write, id: &str, message: &str) {
+    let fields = message.strip_prefix('{').unwrap();
+    send(
+        out,
+        &format!(
+            r#"{{"type":"event","message":{{"session_id":{},{} }}"#,
+            quoted(id),
+            fields
+        ),
+    );
+}
+
+#[test]
 #[ignore = "invoked only as the native runtime's synthetic Claude CLI"]
 fn cli_peer() {
     let mut out = wire_output();
