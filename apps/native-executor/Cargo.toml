@@ -16,5 +16,6 @@ ycoding-schema = { path = "../schema" }
 prost.workspace = true
 tokio-tungstenite.workspace = true
 ycoding-core = { path = "../core" }
+ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }
 ycoding-runtime = { path = "../runtime" }
