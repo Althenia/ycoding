@@ -1,6 +1,6 @@
 #[path = "launcher/clean_store.rs"]
 mod clean_store;
-#[path = "../../store/tests/common/mod.rs"]
+#[path = "../../store/tests/common/historical.rs"]
 mod historical_store;
 #[path = "support/launcher_service.rs"]
 mod launcher;
@@ -17,6 +17,7 @@ use std::{
     net::TcpStream,
     process::Command,
 };
+use ycoding_core::ycoding_store::{IndexDefinition, TableDeclaration};
 use ycoding_runtime::launch::{
     LaunchError, Parsed, default_service_port, parse_launch, service_filename, sha1_hex,
 };
