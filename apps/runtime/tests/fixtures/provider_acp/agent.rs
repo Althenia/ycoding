@@ -135,6 +135,22 @@ fn provider_acp_fixture() {
                 let [part] = prompt else { panic!("expected one ACP text block") };
                 let submitted = string(field(part, "text"));
                 let current = submitted.split_once("\n\nCurrent user request:\n").map_or(submitted, |(_, current)| current);
+                if !claude && current == "recover fixture output limit" {
+                    let first = match File::options().write(true).create_new(true).open(std::env::temp_dir().join("agy-empty-response")) {
+                        Ok(_) => true,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                        Err(error) => panic!("could not record the fixture response: {error}"),
+                    };
+                    let stop = if first {
+                        "max_tokens"
+                    } else {
+                        chunk(&mut out, "recovered fixture answer");
+                        "end_turn"
+                    };
+                    let id = stringify_json(field(&input, "id"));
+                    send(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"{stop}"}}}}"#));
+                    continue;
+                }
                 if !claude && current == "interrupt fixture turn" {
                     chunk(&mut out, "waiting");
                     continue;
