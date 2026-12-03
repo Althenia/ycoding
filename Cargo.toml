@@ -8,6 +8,7 @@ members = [
   "apps/core",
   "apps/runtime",
   "apps/client",
+  "apps/native-executor",
   "apps/moq",
   "apps/tui",
   "apps/desktop",

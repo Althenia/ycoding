@@ -9,7 +9,7 @@ use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, Write,
     session::{
         self as tables, Admission, ContextStateTable, EventTable, MessageTable, NewEvent, Pending,
-        PendingTable,
+        PendingTable, SessionTable,
     },
     tuple_key,
 };
@@ -86,23 +86,7 @@ impl Service {
                 {
                     return Ok(false);
                 }
-                super::projector::append(
-                    tx,
-                    &NewEvent {
-                        id: super::projector::random_event_id()?.as_lossless().clone(),
-                        aggregate_id: id.clone(),
-                        created: now,
-                        type_: match control {
-                            Control::Remove => "session.input.withdrawn.1",
-                            Control::Steer => "session.input.steered.1",
-                        }
-                        .into(),
-                        data: ObjectEncoder::new()
-                            .field("sessionID", &id)
-                            .field("inputID", &input_id)
-                            .finish(),
-                    },
-                )?;
+                super::projector::append(tx, &control_event(&pending, control, now)?)?;
                 Ok(true)
             })?
             .await
@@ -415,7 +399,7 @@ impl Service {
             message: "Session not found",
         })?;
         let user = matches!(request.input, session_pending::Message::User(_));
-        if user {
+        if user && !matches!(&admission, Some(CheckedAdmission::AppTurn { .. })) {
             super::revert::commit(self, &session, request.created).await?;
         }
         let id = request.session_id.clone();
@@ -461,6 +445,11 @@ impl Service {
                 Some(CheckedAdmission::Coordination(admission)) => {
                     admit_coordination_in(tx, request, &caused_by, &admission)
                 }
+                Some(CheckedAdmission::AppTurn {
+                    turn,
+                    directory,
+                    start,
+                }) => admit_app_turn_in(tx, &request, &caused_by, &turn, &directory, start),
                 None => admit_in(tx, &request, &caused_by),
             })?
             .await
@@ -515,6 +504,122 @@ pub(crate) fn admit_in(
 pub(crate) enum CheckedAdmission {
     Native(Box<crate::dots::Admission>),
     Coordination(Box<crate::coordination::Admission>),
+    AppTurn {
+        turn: session_message::Id,
+        directory: ycoding_schema::LosslessString,
+        start: bool,
+    },
+}
+
+fn admit_app_turn_in(
+    tx: &mut Write<'_>,
+    request: &Request,
+    caused_by: &Option<usage_anchor::Ref>,
+    turn: &session_message::Id,
+    directory: &ycoding_schema::LosslessString,
+    start: bool,
+) -> Result<(Pending, bool), Error> {
+    let reject = || Error::Domain {
+        kind: "app_turn_conflict",
+        message: "Turn input no longer owns the Session inbox",
+    };
+    let prefix = key(request.session_id.as_lossless());
+    let Some(row) = tx.get::<SessionTable>(&prefix)? else {
+        return Err(tx.reject(reject()));
+    };
+    if row.directory != *directory
+        || row.workspace_id.is_some()
+        || row.parent_id.is_some()
+        || row.scope.as_str() != Some("bound")
+        || row.time_archived.is_some()
+        || row.revert.is_some()
+    {
+        return Err(tx.reject(reject()));
+    }
+    if start
+        && !tx
+            .index_range::<PendingTable>(
+                "session_pending_session_admitted_seq_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 1,
+                },
+            )?
+            .is_empty()
+    {
+        return Err(tx.reject(reject()));
+    }
+    let (pending, fresh) = admit_in(tx, request, caused_by)?;
+    if !fresh && (start || request.id == *turn || !belongs_to_app_turn(&pending, turn)?) {
+        return Err(tx.reject(reject()));
+    }
+    Ok((pending, fresh))
+}
+
+pub(crate) fn withdraw_app_turn_in(
+    tx: &mut Write<'_>,
+    id: &ycoding_schema::LosslessString,
+    turn: &session_message::Id,
+    now: i64,
+) -> Result<(), Error> {
+    let prefix = key(id);
+    let mut after = None;
+    loop {
+        let rows = tx.index_range::<PendingTable>(
+            "session_pending_session_admitted_seq_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: 128,
+            },
+        )?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        after = rows.last().map(|row| row.cursor.clone());
+        for row in rows {
+            if belongs_to_app_turn(&row.record, turn)? {
+                super::projector::append(tx, &control_event(&row.record, Control::Remove, now)?)?;
+            }
+        }
+    }
+}
+
+fn belongs_to_app_turn(pending: &Pending, turn: &session_message::Id) -> Result<bool, Error> {
+    if pending.type_.as_str() != Some("user") {
+        return Ok(false);
+    }
+    let user =
+        session_pending::UserData::decode(&pending.data).map_err(super::projector::record_error)?;
+    Ok(user
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(&"appServerTurnID".into()))
+        == Some(&turn.encode()))
+}
+
+fn control_event(pending: &Pending, control: Control, now: i64) -> Result<NewEvent, Error> {
+    Ok(NewEvent {
+        id: super::projector::random_event_id()?.as_lossless().clone(),
+        aggregate_id: pending.session_id.clone(),
+        created: now,
+        type_: match control {
+            Control::Remove => "session.input.withdrawn.1",
+            Control::Steer => "session.input.steered.1",
+        }
+        .into(),
+        data: ObjectEncoder::new()
+            .field("sessionID", &pending.session_id)
+            .field("inputID", &pending.id)
+            .finish(),
+    })
 }
 
 pub(crate) fn validate_coordination_in(
@@ -604,7 +709,13 @@ fn admit_coordination_in(
     {
         if !matches!(
             key.as_str(),
-            Some("sharedContext" | "nativeSource" | "inputOrigin" | "coordination")
+            Some(
+                "sharedContext"
+                    | "nativeSource"
+                    | "inputOrigin"
+                    | "coordination"
+                    | "appServerTurnID"
+            )
         ) {
             metadata.insert(key.clone(), value.clone());
         }

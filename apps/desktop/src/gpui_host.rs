@@ -2739,10 +2739,17 @@ impl Desktop {
         } else {
             change
         };
+        let (title, accept) = match &change {
+            ui::SystemChange::DotsAccess(change) => {
+                let label = management::dots_access_label(change);
+                (format!("{label} for Dots?"), label)
+            }
+            _ => ("Confirm system action".into(), "Confirm"),
+        };
         self.prompt(
-            "Confirm system action",
+            &title,
             &management::prompt(&change),
-            &["Cancel", "Confirm"],
+            &["Cancel", accept],
             window,
             cx,
             move |root, _, _| {
@@ -2761,11 +2768,13 @@ impl Desktop {
                                 .as_ref()
                                 == Some(&change)
                     }
-                    ui::SystemChange::DotsSet { .. } => {
+                    ui::SystemChange::DotsAccess(access) => {
                         root.system == Some(management::Tab::Dots)
-                            && current.and_then(management::dots_change).as_ref() == Some(&change)
+                            && current.is_some_and(|view| {
+                                management::dots_access_actions(view).contains(access)
+                            })
                     }
-                    ui::SystemChange::DotsComputer { .. } => {
+                    ui::SystemChange::DotsComputer(_) => {
                         root.system == Some(management::Tab::Dots)
                             && current
                                 .is_some_and(|view| management::dots_computer_allows(view, &change))
@@ -2789,6 +2798,9 @@ impl Desktop {
                         source,
                         change,
                     });
+                } else if matches!(change, ui::SystemChange::DotsAccess(_)) {
+                    root.notice =
+                        Some("The Dots status changed. Refresh it before trying again.".into());
                 }
             },
         );
@@ -3034,11 +3046,21 @@ impl Desktop {
                 .aria_label("Commands"),
             )
             .when(state.connection.revision().is_some(), |header| {
-                header.child(
-                    self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
-                        .flex_none()
-                        .aria_label("Refresh"),
-                )
+                header
+                    .child(
+                        self.button(
+                            "dots-access",
+                            "Dots access",
+                            None,
+                            Action::System(management::Tab::Dots),
+                        )
+                        .flex_none(),
+                    )
+                    .child(
+                        self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
+                            .flex_none()
+                            .aria_label("Refresh"),
+                    )
             });
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)

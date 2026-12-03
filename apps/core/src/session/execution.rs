@@ -232,6 +232,88 @@ impl Execution {
             .await
     }
 
+    pub async fn admit_app_turn(
+        &self,
+        request: Request,
+        directory: LosslessString,
+        expected: Option<session_message::Id>,
+    ) -> Outcome {
+        let id = request.session_id.clone();
+        let start = expected.is_none();
+        let turn = expected.unwrap_or_else(|| request.id.clone());
+        let admission = async {
+            self.app_turn_workspace(&id, &directory)?;
+            recovery_gate(&self.store, &id)?;
+            self.prompt_checked(
+                request,
+                Some(false),
+                autonomy::Origin::User,
+                Some(super::pending::CheckedAdmission::AppTurn {
+                    turn: turn.clone(),
+                    directory: directory.clone(),
+                    start,
+                }),
+                None,
+                None,
+            )
+            .await
+            .map(|_| ())
+        };
+        if start {
+            self.coordinator
+                .start_turn(
+                    &id,
+                    &turn,
+                    || self.app_turn_workspace(&id, &directory),
+                    admission,
+                )
+                .await
+        } else {
+            self.coordinator.steer_turn(&id, &turn, admission).await
+        }
+    }
+
+    pub async fn interrupt_app_turn(
+        &self,
+        id: &session::Id,
+        directory: &LosslessString,
+        turn: &session_message::Id,
+    ) -> Outcome {
+        self.coordinator
+            .interrupt_turn(
+                id,
+                turn,
+                || self.app_turn_workspace(id, directory),
+                || {
+                    self.successors
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .request_stop(id);
+                },
+            )
+            .await
+    }
+
+    fn app_turn_workspace(&self, id: &session::Id, directory: &LosslessString) -> Outcome {
+        self.require(id)?;
+        let info = self
+            .store
+            .get(id)?
+            .ok_or_else(|| Error::TurnConflict("Thread no longer exists"))?;
+        if info.location.directory.as_lossless() != directory
+            || info.location.workspace_id.is_some()
+            || info.parent_id.is_some()
+            || info.scope != session::Scope::Bound
+            || info.time.archived.is_some()
+            || info.revert.is_some()
+        {
+            return Err(Error::TurnConflict(
+                "Turn control requires an unarchived root Session in the attached workspace without a staged revert",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn prompt_with_origin(
         &self,
         request: Request,
@@ -377,6 +459,7 @@ impl Execution {
                             | "inputOrigin"
                             | "coordination"
                             | "remoteMcp"
+                            | "appServerTurnID"
                     )
                 ) {
                     admitted.insert(key.clone(), value.clone());
@@ -398,6 +481,9 @@ impl Execution {
                 && let Some(source) = native.source()
             {
                 admitted.insert("nativeSource".into(), source.encode());
+            }
+            if let Some(super::pending::CheckedAdmission::AppTurn { turn, .. }) = &admission {
+                admitted.insert("appServerTurnID".into(), turn.encode());
             }
             user.data.metadata = Some(admitted);
         }
@@ -1043,6 +1129,10 @@ async fn lifecycle(
     terminal: Option<Terminal>,
 ) -> Result<(), ycoding_store::Error> {
     let mut data = ObjectEncoder::new().field("sessionID", id);
+    let turn = Execution::global().and_then(|execution| execution.coordinator.app_turn(id));
+    if let Some(turn) = &turn {
+        data = data.field("appServerTurnID", turn);
+    }
     let type_ = match &terminal {
         None => "session.execution.started.1",
         Some(Terminal::Succeeded) => "session.execution.succeeded.1",
@@ -1070,9 +1160,13 @@ async fn lifecycle(
         data: data.finish(),
     };
     let clear_suspended = !matches!(terminal, Some(Terminal::Interrupted(_)));
+    let withdraw = matches!(terminal, Some(Terminal::Interrupted(InterruptReason::User)));
     store
         .client
         .submit(move |tx| {
+            if withdraw && let Some(turn) = &turn {
+                super::pending::withdraw_app_turn_in(tx, &event.aggregate_id, turn, event.created)?;
+            }
             if clear_suspended
                 && let Some(mut row) = tx
                     .get::<ycoding_store::session::SessionTable>(&super::key(&event.aggregate_id))?

@@ -322,12 +322,14 @@ impl Host {
         self.0.options.access.attach_transport(transport)
     }
     pub fn configuration(&self) -> Result<Configuration, Error> {
-        let next = self.0.options.access.get().and_then(|preference| {
-            resolve_configuration(
-                preference,
-                &self.0.options.global,
-                &self.0.options.credentials,
-            )
+        let next = self.0.options.access.authority().and_then(|authority| {
+            let resolved = self.resolve_configuration(authority.preference)?;
+            if let Some(identity) = authority.scoped_identity
+                && scoped_identity(&resolved).as_ref() != Some(&identity)
+            {
+                return Ok(Configuration::Disabled);
+            }
+            Ok(resolved)
         });
         let current = next.as_ref().cloned().unwrap_or(Configuration::Disabled);
         let (retire, listeners, result) = {
@@ -362,6 +364,91 @@ impl Host {
             listener();
         }
         next.map(|_| result)
+    }
+    fn resolve_configuration(
+        &self,
+        preference: access::Preference,
+    ) -> Result<Configuration, Error> {
+        resolve_configuration(
+            preference,
+            &self.0.options.global,
+            &self.0.options.credentials,
+        )
+    }
+    pub async fn grant_scoped(
+        &self,
+        expected_revision: u64,
+        expected_profile: &str,
+        expected_binding: &str,
+    ) -> Result<Configuration, Error> {
+        let access = self.access();
+        if access.get()?.revision != expected_revision {
+            return Err(Error::Conflict);
+        }
+        let candidate = access::Preference {
+            enabled: true,
+            revision: expected_revision,
+        };
+        let initial = self.resolve_configuration(candidate)?;
+        let Configuration::Enabled { profile, .. } = &initial else {
+            return Err(Error::Unavailable);
+        };
+        if profile != expected_profile {
+            return Err(Error::Conflict);
+        }
+        let identity = scoped_identity(&initial).ok_or(Error::Unavailable)?;
+        if identity != expected_binding {
+            return Err(Error::Conflict);
+        }
+        let host = self.clone();
+        let check = Arc::new(move || {
+            if host
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .closed
+            {
+                return Err(Error::Unavailable);
+            }
+            if host.resolve_configuration(candidate)? != initial {
+                return Err(Error::Conflict);
+            }
+            Ok(identity.clone())
+        });
+        let receipt = access.grant_scope(expected_revision, check.clone()).await?;
+        let expected_identity = check()?;
+        let selected = self.configuration()?;
+        if !matches!(&selected, Configuration::Enabled { access_revision, .. } if *access_revision == receipt.revision)
+            || scoped_identity(&selected).as_ref() != Some(&expected_identity)
+            || !self.is_scoped(&selected)?
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(selected)
+    }
+    pub fn is_scoped(&self, expected: &Configuration) -> Result<bool, Error> {
+        let Configuration::Enabled {
+            access_revision, ..
+        } = expected
+        else {
+            return Err(Error::Conflict);
+        };
+        let authority = self.access().authority()?;
+        if authority.preference
+            != (access::Preference {
+                enabled: true,
+                revision: *access_revision,
+            })
+            || self.configuration()? != *expected
+        {
+            return Err(Error::Conflict);
+        }
+        match authority.scoped_identity {
+            None => Ok(false),
+            Some(identity) if scoped_identity(expected).as_ref() == Some(&identity) => Ok(true),
+            Some(_) => Err(Error::Conflict),
+        }
     }
     pub async fn credential(
         &self,
@@ -498,16 +585,20 @@ pub fn configuration_status(
         global,
         credentials,
     )?;
+    let consent_binding =
+        scoped_identity(&selected).map(|identity| LosslessString::from(identity.as_str()));
     Ok(match selected {
         Configuration::Enabled { profile, .. } => access::ConfigurationStatus {
             ready: true,
             profile: Some(profile),
             message: None,
+            consent_binding,
         },
         Configuration::Disabled => access::ConfigurationStatus {
             ready: false,
             profile: None,
             message: Some("Select one named ChatGPT profile in global Dots configuration.".into()),
+            consent_binding: None,
         },
     })
 }
@@ -549,6 +640,27 @@ fn resolve_configuration(
         account_id,
         account_generation: selected.account_generation(),
     })
+}
+pub(super) fn scoped_identity(binding: &Configuration) -> Option<String> {
+    let Configuration::Enabled {
+        profile,
+        credential_id,
+        account_id,
+        account_generation,
+        ..
+    } = binding
+    else {
+        return None;
+    };
+    let value = ycoding_schema::ObjectEncoder::new()
+        .field("profile", profile.as_str())
+        .field("credential", credential_id.as_str())
+        .field("account", account_id.as_str())
+        .field("generation", account_generation.to_string().as_str())
+        .finish();
+    Some(crate::session::prompt_cache::sha256(
+        &ycoding_schema::stringify_json(&value),
+    ))
 }
 fn identity(value: &str) -> bool {
     !access::trim_units(&value.encode_utf16().collect::<Vec<_>>()).is_empty() && value.len() <= 256

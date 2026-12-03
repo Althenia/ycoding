@@ -20,6 +20,7 @@ fn pairing_copy_requires_current_revision_and_session() {
             sections: Default::default(),
             notices: vec![],
             dots_attachment: None,
+            dots_consent_binding: None,
             pairing: Some(ui::Pairing {
                 secret: "synthetic".into(),
                 expires_at: 42,

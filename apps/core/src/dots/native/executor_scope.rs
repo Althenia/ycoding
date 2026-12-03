@@ -152,6 +152,7 @@ impl Drop for Opening<'_> {
 
 struct Inner {
     host: Host,
+    expected: Configuration,
     services: Arc<dyn ScopeServices>,
     library: Option<Arc<dyn LibraryProvider>>,
     environment_id: String,
@@ -166,6 +167,7 @@ pub(crate) struct ExecutorScopes(Arc<Inner>);
 
 pub fn executor_scopes(
     host: Host,
+    expected: Configuration,
     services: Arc<dyn ScopeServices>,
     library: Option<Arc<dyn LibraryProvider>>,
     environment_id: String,
@@ -174,6 +176,7 @@ pub fn executor_scopes(
 ) -> Result<Arc<dyn ScopeProvider>, ExecutorError> {
     Ok(Arc::new(ExecutorScopes::new(
         host,
+        expected,
         services,
         library,
         environment_id,
@@ -206,6 +209,7 @@ fn is_directory(path: &str) -> bool {
 impl ExecutorScopes {
     pub(crate) fn new(
         host: Host,
+        expected: Configuration,
         services: Arc<dyn ScopeServices>,
         library: Option<Arc<dyn LibraryProvider>>,
         environment_id: String,
@@ -220,6 +224,7 @@ impl ExecutorScopes {
         }
         Ok(Self(Arc::new(Inner {
             host,
+            expected,
             services,
             library,
             environment_id,
@@ -297,7 +302,11 @@ impl ExecutorScopes {
 
     fn current_configuration(&self) -> Result<Configuration, ExecutorError> {
         match self.0.host.configuration() {
-            Ok(configuration @ Configuration::Enabled { .. }) => Ok(configuration),
+            Ok(configuration @ Configuration::Enabled { .. })
+                if self.0.expected == configuration =>
+            {
+                Ok(configuration)
+            }
             _ => Err(scope_unavailable()),
         }
     }

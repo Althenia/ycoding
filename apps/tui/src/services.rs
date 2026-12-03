@@ -26,13 +26,16 @@ pub(crate) const DOCS: &str = "https://ycoding.althenia.app/docs";
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(45);
 const BROWSER_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const DOTS_TIMEOUT: Duration = Duration::from_secs(30);
-const ATTACH_TIMEOUT: Duration = Duration::from_secs(90);
+const DOTS_WRITE_TIMEOUT: Duration = Duration::from_secs(90);
+const DOTS_REFRESH: Duration = Duration::from_secs(2);
 const KEEP_AWAKE: &str = "Keep machine awake";
 const REMOTE_HINT: &str =
     "Run `ycoding service set hostname 0.0.0.0` to access the service remotely.";
 
 pub(crate) struct State {
     isolated_browser_serial: u64,
+    dots_serial: u64,
+    dots_write: Option<u64>,
     browser_start_cancel: Option<(BrowserOrigin, Instant)>,
     pub keep_awake: Option<Value>,
     pub remote: RemoteState,
@@ -51,6 +54,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             isolated_browser_serial: 0,
+            dots_serial: 0,
+            dots_write: None,
             browser_start_cancel: None,
             keep_awake: None,
             remote: RemoteState::default(),
@@ -702,21 +707,75 @@ fn validated_isolated_browser_url(value: &str) -> Option<String> {
 
 #[derive(Default)]
 pub(crate) struct Dots {
-    pub list: List,
-    pub status: Option<Value>,
-    pub ready: bool,
-    pub pending: bool,
-    pub failure: Option<String>,
-    pub attach_failure: Option<String>,
-    pub detach_failure: Option<String>,
-    pub confirm: Option<(Confirm, List)>,
-    pub target: Option<Value>,
+    list: List,
+    status: Option<Value>,
+    ready: bool,
+    request: Option<u64>,
+    refresh_at: Option<Instant>,
+    failure: Option<String>,
+    write_failure: Option<String>,
+    confirm: Option<(Option<DotsOp>, crate::confirm::Confirm)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Confirm {
-    Attach,
-    Detach,
+#[derive(Debug, PartialEq)]
+pub(crate) enum DotsOp {
+    Read,
+    Allow {
+        revision: u64,
+        profile: String,
+        binding: String,
+    },
+    Revoke(u64),
+    Detach(Value),
+}
+
+impl Dots {
+    fn request(&mut self, state: &mut State, op: DotsOp) -> Request {
+        state.dots_serial += 1;
+        let serial = state.dots_serial;
+        self.request = Some(serial);
+        if op != DotsOp::Read {
+            state.dots_write = Some(serial);
+            self.ready = false;
+            self.write_failure = None;
+        }
+        Request::Dots(serial, op)
+    }
+}
+
+pub(crate) fn dots_due(app: &mut App) -> Option<Request> {
+    if !app.online || app.services.dots_write.is_some() {
+        return None;
+    }
+    let dots = current_dots(&mut app.modal)?;
+    if dots.request.is_some() || dots.refresh_at.is_some_and(|at| Instant::now() < at) {
+        return None;
+    }
+    Some(dots.request(&mut app.services, DotsOp::Read))
+}
+
+pub(crate) fn dots_disconnected(app: &mut App) {
+    let writing = app.services.dots_write.take().is_some();
+    if let Some(dots) = current_dots(&mut app.modal) {
+        if writing {
+            dots.write_failure =
+                Some("Connection lost. Check the reported status before trying again.".into());
+        }
+        dots.request = None;
+        dots.refresh_at = None;
+        dots.ready = false;
+        dots.confirm = None;
+    }
+}
+
+fn current_dots(modal: &mut Modal) -> Option<&mut Dots> {
+    let Modal::Service(dialog) = modal else {
+        return None;
+    };
+    match dialog.as_mut() {
+        Dialog::Dots(dots) => Some(dots),
+        _ => None,
+    }
 }
 
 pub(crate) enum Pair {
@@ -741,10 +800,7 @@ pub(crate) enum Request {
     Remote(u64, Option<bool>),
     Telemetry,
     Diagnostics,
-    DotsGet,
-    DotsSet(bool, u64),
-    DotsAttach(Option<Value>),
-    DotsDetach(Option<Value>),
+    Dots(u64, DotsOp),
     Server,
     Connect(crate::connect::Request),
 }
@@ -759,11 +815,7 @@ pub(crate) enum Response {
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
-    Dots(
-        Option<Confirm>,
-        Option<Result<Value, String>>,
-        Result<Value, String>,
-    ),
+    Dots(u64, Option<Result<Value, String>>, Result<Value, String>),
     Server(Result<Value, String>),
     Connect(crate::connect::Response),
 }
@@ -832,7 +884,15 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
             },
             Vec::new(),
         ),
-        Command::Dots => (Dialog::Dots(Box::default()), vec![Request::DotsGet]),
+        Command::Dots => {
+            let mut dots = Box::<Dots>::default();
+            let requests = if app.online && app.services.dots_write.is_none() {
+                vec![dots.request(&mut app.services, DotsOp::Read)]
+            } else {
+                Vec::new()
+            };
+            (Dialog::Dots(dots), requests)
+        }
         Command::Pair => (Dialog::Pair(Pair::Loading), vec![Request::Server]),
         Command::Connect => (
             Dialog::Connect(Box::new(crate::connect::Connect {
@@ -1322,60 +1382,39 @@ fn debug_items(app: &App, date: &str, copied: bool) -> Vec<Item> {
     items
 }
 
-fn dots_action(dots: &Dots) -> &'static str {
-    if dots
-        .status
-        .as_ref()
-        .is_some_and(|status| status["access"]["enabled"] == true)
-    {
-        "Disconnect"
-    } else {
-        "Connect"
+fn allow(status: &Value, revision: u64) -> Option<DotsOp> {
+    let configuration = &status["configuration"];
+    if configuration["ready"] != true {
+        return None;
     }
+    Some(DotsOp::Allow {
+        revision,
+        profile: wire::field(configuration, "profile")?.to_owned(),
+        binding: wire::field(configuration, "consentBinding")?.to_owned(),
+    })
 }
 
-fn can_toggle(dots: &Dots, online: bool) -> bool {
-    online
-        && dots.ready
-        && !dots.pending
-        && dots.status.as_ref().is_some_and(|status| {
-            status["access"]["enabled"] == true || status["configuration"]["ready"] == true
-        })
-}
-
-fn computer(dots: &Dots, state: &str, online: bool) -> bool {
-    online
-        && !dots.pending
-        && dots.failure.is_none()
-        && dots.status.as_ref().is_some_and(|status| {
-            status["access"]["enabled"] == true && status["computer"]["state"] == state
-        })
-}
-
-fn dots_items(dots: &Dots, online: bool) -> (Vec<Item>, Vec<&'static str>) {
+fn dots_items(dots: &Dots, online: bool, writing: bool) -> (Vec<Item>, Vec<Option<DotsOp>>) {
     let status = dots.status.as_ref();
     let unreported = |value: Option<&str>| value.unwrap_or("Unreported").to_owned();
-    let enabled = status.is_some_and(|status| status["access"]["enabled"] == true);
+    let enabled = status.and_then(|status| status["access"]["enabled"].as_bool());
     let computer_value = status
-        .filter(|_| enabled)
         .map(|status| &status["computer"])
         .filter(|computer| computer.is_object());
     let mut details = vec![
-        "All existing and future eligible Sessions on this backend.".to_owned(),
-        "Disconnect does not interrupt admitted work.".to_owned(),
         format!(
             "Access: {}",
-            match status {
-                Some(_) if enabled => "On",
-                Some(_) => "Off",
+            match enabled {
+                Some(true) => "On",
+                Some(false) => "Off",
                 None => "Unreported",
             }
         ),
         format!(
             "Configuration: {}",
-            match status {
-                Some(status) if status["configuration"]["ready"] == true => "Ready",
-                Some(_) => "Not ready",
+            match status.and_then(|status| status["configuration"]["ready"].as_bool()) {
+                Some(true) => "Ready",
+                Some(false) => "Not ready",
                 None => "Unreported",
             }
         ),
@@ -1388,20 +1427,34 @@ fn dots_items(dots: &Dots, online: bool) -> (Vec<Item>, Vec<&'static str>) {
             unreported(status.and_then(|status| wire::field(&status["connection"], "hostname")))
         ),
     ];
-    if let Some(name) = status.and_then(|status| wire::field(&status["connection"], "name")) {
-        details.push(format!("Name: {name}"));
-    }
-    if let Some(computer) = computer_value {
-        if let Some(name) = wire::field(computer, "name") {
-            details.push(format!("Executor name: {name}"));
+    let reported = status.and_then(|status| wire::field(&status["connection"], "state"));
+    details.push(format!(
+        "Connection: {}{}",
+        reported.map_or_else(
+            || "Unreported".to_owned(),
+            |state| {
+                let mut chars = state.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default()
+            }
+        ),
+        if status.is_some() && !dots.ready {
+            " (last reported)"
+        } else {
+            ""
         }
+    ));
+    if let Some(computer) = computer_value {
         details.push(format!(
             "Executor: {}",
             match computer["state"].as_str() {
                 Some("attached") => "Attached",
                 Some("detached") => "Not attached",
                 Some("unavailable") => "Unavailable",
-                _ => "Removed",
+                Some("removed") => "Removed",
+                _ => "Unreported",
             }
         ));
         if let Some(readiness) = computer["readiness"].as_str() {
@@ -1419,6 +1472,22 @@ fn dots_items(dots: &Dots, online: bool) -> (Vec<Item>, Vec<&'static str>) {
                 "Usable for Dot threads: {}",
                 if usable { "Yes" } else { "No" }
             ));
+        }
+    } else {
+        details.push("Executor: Unreported".into());
+    }
+    if let Some(failure) = &dots.write_failure {
+        details.push(format!("Dots change not confirmed: {failure}"));
+    }
+    if let Some(failure) = &dots.failure {
+        details.push(format!("Status unavailable: {failure}"));
+    }
+    if let Some(name) = status.and_then(|status| wire::field(&status["connection"], "name")) {
+        details.push(format!("Name: {name}"));
+    }
+    if let Some(computer) = computer_value {
+        if let Some(name) = wire::field(computer, "name") {
+            details.push(format!("Executor name: {name}"));
         }
         if let Some(environment) = computer["dotEnvironment"].as_object() {
             let mut parts = vec![
@@ -1448,25 +1517,6 @@ fn dots_items(dots: &Dots, online: bool) -> (Vec<Item>, Vec<&'static str>) {
             details.push(message.to_owned());
         }
     }
-    let reported = status.and_then(|status| wire::field(&status["connection"], "state"));
-    details.push(format!(
-        "Connection: {}{}",
-        reported.map_or_else(
-            || "Unreported".to_owned(),
-            |state| {
-                let mut chars = state.chars();
-                chars
-                    .next()
-                    .map(|first| first.to_uppercase().chain(chars).collect())
-                    .unwrap_or_default()
-            }
-        ),
-        if status.is_some() && !dots.ready && !dots.pending {
-            " (last reported)"
-        } else {
-            ""
-        }
-    ));
     if !online {
         details.push("Backend disconnected. Reconnect to refresh status.".into());
     }
@@ -1475,79 +1525,74 @@ fn dots_items(dots: &Dots, online: bool) -> (Vec<Item>, Vec<&'static str>) {
             details.push(message.to_owned());
         }
     }
-    if let Some(failure) = &dots.attach_failure {
-        details.push(format!("Could not use this computer: {failure}"));
-    }
-    if let Some(failure) = &dots.detach_failure {
-        details.push(format!("Could not detach this computer: {failure}"));
-    }
-    if let Some(failure) = &dots.failure {
-        details.push(format!("Status unavailable: {failure}"));
-        details.push("Press r to refresh.".into());
-    }
+    details.extend([
+        "All existing and future eligible Sessions on this backend.".into(),
+        "Revoking access does not interrupt admitted work.".into(),
+    ]);
     let main = Item {
-        description: if dots.pending {
+        description: if writing {
             Some("Updating access…".into())
         } else if !dots.ready {
             Some("Waiting for current status".into())
         } else {
             None
         },
-        ..item(if status.is_some() {
-            dots_action(dots)
-        } else {
-            "Dots access unavailable"
+        ..item(match enabled {
+            Some(true) => "Revoke access",
+            Some(false) => "Allow access",
+            None => "Dots access unavailable",
         })
         .details(details)
     };
     let mut items = vec![main];
-    let mut values = vec!["access"];
-    if computer(dots, "detached", online) {
-        items.push(item("Use this computer for Dot threads").describe("Asks to confirm first"));
-        values.push("attach");
-    }
-    if computer(dots, "attached", online) {
-        items.push(item("Detach this computer from Dot threads").describe("Asks to confirm first"));
-        values.push("detach");
-    }
-    (items, values)
-}
-
-fn confirm_items(confirm: Confirm) -> Vec<Item> {
-    match confirm {
-        Confirm::Attach => vec![
-            item("Use this computer").details(vec![
-                "Other computers stay connected. Choose which computer runs a Dot thread in ChatGPT."
-                    .into(),
-            ]),
-            item("Cancel"),
-        ],
-        Confirm::Detach => vec![
-            item("Detach this computer").details(vec![
-                "This computer will stop running Dot threads. Other computers stay connected."
-                    .into(),
-            ]),
-            item("Cancel"),
-        ],
-    }
-}
-
-fn confirm_title(confirm: Confirm) -> &'static str {
-    match confirm {
-        Confirm::Attach => "Use this computer for Dot threads?",
-        Confirm::Detach => "Detach this computer from Dot threads?",
-    }
-}
-
-fn dots_footer(dots: &Dots, online: bool) -> String {
-    format!(
-        "{}r refresh · esc close",
-        if can_toggle(dots, online) {
-            format!("enter {} · ", dots_action(dots).to_lowercase())
-        } else {
-            String::new()
+    let mut operations = vec![None];
+    if let Some((status, revision)) = status
+        .filter(|_| online && dots.ready && !writing)
+        .and_then(|status| Some((status, status["access"]["revision"].as_u64()?)))
+    {
+        match enabled {
+            Some(false) => operations[0] = allow(status, revision),
+            Some(true) => {
+                operations[0] = Some(DotsOp::Revoke(revision));
+                if status["computer"]["state"] == "detached"
+                    && let Some(op) = allow(status, revision)
+                {
+                    items.push(item("Use this computer for Dot threads"));
+                    operations.push(Some(op));
+                }
+                if status["computer"]["state"] == "attached"
+                    && let Some(target) = status["computer"].get("target").filter(|v| v.is_object())
+                {
+                    items.push(item("Detach this computer from Dot threads"));
+                    operations.push(Some(DotsOp::Detach(target.clone())));
+                }
+            }
+            None => {}
         }
-    )
+    }
+    (items, operations)
+}
+
+fn dots_confirmation(op: &DotsOp) -> Option<crate::confirm::Confirm> {
+    let (title, label, message) = match op {
+        DotsOp::Allow { profile, .. } => (
+            "Allow Dots access?",
+            "Allow access",
+            format!(
+                "Use this computer for Dot threads. Access covers all existing and future eligible Sessions on this backend. Dot threads can read local files and run commands under YCoding permissions. Other computers stay connected. OpenAI profile: {profile}."
+            ),
+        ),
+        DotsOp::Detach(_) => (
+            "Detach this computer from Dot threads?",
+            "Detach this computer",
+            "This computer will stop running Dot threads. Other computers stay connected.".into(),
+        ),
+        _ => return None,
+    };
+    let mut confirm = crate::confirm::Confirm::new(title, label, message);
+    confirm.confirm = false;
+    confirm.preserve = true;
+    Some(confirm)
 }
 
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
@@ -1737,7 +1782,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 Outcome::None => (true, Next::None),
             }
         }
-        Dialog::Dots(dots) => dots_key(app.online, dots, key, size),
+        Dialog::Dots(dots) => dots_key(app.online, &mut app.services, dots, key, size),
         Dialog::Pair(pair) => pair_key(&app.services.info, pair, key, size),
         Dialog::Connect(connect) => crate::connect::key(app, connect, key, size),
     }
@@ -1753,104 +1798,54 @@ fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
     }
 }
 
-fn dots_key(online: bool, dots: &mut Dots, key: Key, size: (usize, usize)) -> (bool, Next) {
-    if let Some((confirm, list)) = &mut dots.confirm {
-        let confirm = *confirm;
-        let items = confirm_items(confirm);
-        let spec = Spec {
-            filter: false,
-            ..spec(confirm_title(confirm), &items)
+fn dots_key(
+    online: bool,
+    state: &mut State,
+    dots: &mut Dots,
+    key: Key,
+    size: (usize, usize),
+) -> (bool, Next) {
+    let writing = state.dots_write.is_some();
+    let (items, mut operations) = dots_items(dots, online, writing);
+    if let Some((_, confirm)) = &mut dots.confirm {
+        let Some(accepted) = confirm.key_at(&key, size) else {
+            return (true, Next::None);
         };
-        return match list.key(key, &spec, size) {
-            Outcome::Close => (false, Next::None),
-            Outcome::Submit(0) => {
-                dots.confirm = None;
-                let target = dots.target.take();
-                if !computer(
-                    dots,
-                    if confirm == Confirm::Attach {
-                        "detached"
-                    } else {
-                        "attached"
-                    },
-                    online,
-                ) {
-                    return (true, Next::None);
-                }
-                dots.pending = true;
-                dots.ready = false;
-                match confirm {
-                    Confirm::Attach => dots.attach_failure = None,
-                    Confirm::Detach => dots.detach_failure = None,
-                }
-                (
-                    true,
-                    Next::Requests(vec![match confirm {
-                        Confirm::Attach => Request::DotsAttach(target),
-                        Confirm::Detach => Request::DotsDetach(target),
-                    }]),
-                )
-            }
-            Outcome::Submit(_) => {
-                dots.confirm = None;
-                (true, Next::None)
-            }
-            Outcome::None => (true, Next::None),
-        };
+        let (op, _) = dots.confirm.take().expect("visible Dots confirmation");
+        if accepted
+            && let Some(op) = op
+            && operations.iter().flatten().any(|current| *current == op)
+        {
+            return (true, Next::Requests(vec![dots.request(state, op)]));
+        }
+        return (true, Next::None);
     }
-    let (items, values) = dots_items(dots, online);
-    let locked = !can_toggle(dots, online)
-        && !computer(dots, "detached", online)
-        && !computer(dots, "attached", online);
     if key == Key::Char('r') {
-        if dots.pending || !online {
+        if writing || !online || dots.request.is_some() {
             return (true, Next::None);
         }
-        return (true, Next::Requests(vec![Request::DotsGet]));
+        return (
+            true,
+            Next::Requests(vec![dots.request(state, DotsOp::Read)]),
+        );
     }
     let spec = Spec {
         filter: false,
-        locked,
+        locked: operations.iter().all(Option::is_none),
         ..spec("Dots connection", &items)
     };
     match dots.list.key(key, &spec, size) {
         Outcome::Close => (false, Next::None),
-        Outcome::Submit(at) => match values[at] {
-            "attach" | "detach" => {
-                let confirm = if values[at] == "attach" {
-                    Confirm::Attach
-                } else {
-                    Confirm::Detach
-                };
-                match confirm {
-                    Confirm::Attach => dots.attach_failure = None,
-                    Confirm::Detach => dots.detach_failure = None,
-                }
-                dots.target = dots
-                    .status
-                    .as_ref()
-                    .map(|status| status["computer"]["target"].clone())
-                    .filter(|target| !target.is_null());
-                dots.confirm = Some((confirm, List::default()));
-                (true, Next::None)
+        Outcome::Submit(at) => {
+            let Some(op) = operations[at].take() else {
+                return (true, Next::None);
+            };
+            if let Some(confirm) = dots_confirmation(&op) {
+                dots.confirm = Some((Some(op), confirm));
+                return (true, Next::None);
             }
-            _ => {
-                if !can_toggle(dots, online) {
-                    return (true, Next::None);
-                }
-                let Some(status) = &dots.status else {
-                    return (true, Next::None);
-                };
-                let enabled = status["access"]["enabled"] != true;
-                let revision = status["access"]["revision"].as_u64().unwrap_or_default();
-                dots.pending = true;
-                dots.ready = false;
-                (
-                    true,
-                    Next::Requests(vec![Request::DotsSet(enabled, revision)]),
-                )
-            }
-        },
+            (true, Next::Requests(vec![dots.request(state, op)]))
+        }
         Outcome::None => (true, Next::None),
     }
 }
@@ -1875,23 +1870,22 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
             crate::listing::panel(&spec, list, size)
         }
         Dialog::Dots(dots) => {
-            if let Some((confirm, list)) = &dots.confirm {
-                let items = confirm_items(*confirm);
-                let spec = Spec {
-                    filter: false,
-                    footer: crate::listing::hint("enter choose · esc close"),
-                    ..spec(confirm_title(*confirm), &items)
-                };
-                return crate::listing::panel(&spec, list, size);
+            if let Some((_, confirm)) = &dots.confirm {
+                return confirm.panel(size).0;
             }
-            let (items, _) = dots_items(dots, app.online);
-            let locked = !can_toggle(dots, app.online)
-                && !computer(dots, "detached", app.online)
-                && !computer(dots, "attached", app.online);
+            let writing = app.services.dots_write.is_some();
+            let (items, operations) = dots_items(dots, app.online, writing);
+            let locked = operations.iter().all(Option::is_none);
             let spec = Spec {
                 filter: false,
                 locked,
-                footer: crate::listing::hint(&dots_footer(dots, app.online)),
+                footer: crate::listing::hint(if writing || !app.online {
+                    "esc close"
+                } else if locked {
+                    "r refresh · esc close"
+                } else {
+                    "enter choose · r refresh · esc close"
+                }),
                 ..spec("Dots connection", &items)
             };
             crate::listing::panel(&spec, &dots.list, size)
@@ -2217,59 +2211,56 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             )
             .await,
         )),
-        Request::DotsGet => Response::Dots(None, None, data(machine("dots.get", json!({})).await)),
-        Request::DotsSet(enabled, revision) => {
-            let changed = data(
-                machine(
-                    "dots.set",
-                    json!({"payload":{"enabled":enabled,"expectedRevision":revision}}),
-                )
-                .await,
-            );
-            let current = data(machine("dots.get", json!({})).await);
-            Response::Dots(None, Some(changed), current)
-        }
-        Request::DotsAttach(target) => {
-            let mut payload = json!({"replaceOthers":false});
-            if let Some(target) = target {
-                payload["expectedTarget"] = target;
-            }
-            let changed = data(
-                call(
-                    client,
-                    "dots.attach",
-                    Scope::Machine,
-                    json!({"payload":payload}),
-                    ATTACH_TIMEOUT,
-                )
-                .await,
-            );
-            let current = data(machine("dots.get", json!({})).await);
-            Response::Dots(Some(Confirm::Attach), Some(changed), current)
-        }
-        Request::DotsDetach(target) => {
-            let mut payload = json!({});
-            if let Some(target) = target {
-                payload["expectedTarget"] = target;
-            }
-            let changed = data(
-                call(
-                    client,
-                    "dots.detach",
-                    Scope::Machine,
-                    json!({"payload":payload}),
-                    ATTACH_TIMEOUT,
-                )
-                .await,
-            );
-            let current = data(machine("dots.get", json!({})).await);
-            Response::Dots(Some(Confirm::Detach), Some(changed), current)
+        Request::Dots(serial, op) => {
+            perform_dots(serial, op, |operation, scope, input, limit| async move {
+                data(call(client, operation, scope, input, limit).await)
+            })
+            .await
         }
         Request::Server => Response::Server(machine("server.get", json!({})).await),
         Request::Connect(request) => {
             Response::Connect(crate::connect::perform(client, location, request).await)
         }
     }
+}
+
+async fn perform_dots<F>(
+    serial: u64,
+    op: DotsOp,
+    mut call: impl FnMut(&'static str, Scope, Value, Duration) -> F,
+) -> Response
+where
+    F: std::future::Future<Output = Result<Value, String>>,
+{
+    let request = match op {
+        DotsOp::Read => None,
+        DotsOp::Allow {
+            revision,
+            profile,
+            binding,
+        } => Some((
+            "dots.allow",
+            json!({"expectedRevision":revision,"expectedProfile":profile,"expectedBinding":binding}),
+            DOTS_WRITE_TIMEOUT,
+        )),
+        DotsOp::Revoke(revision) => Some((
+            "dots.set",
+            json!({"enabled":false,"expectedRevision":revision}),
+            DOTS_TIMEOUT,
+        )),
+        DotsOp::Detach(target) => Some((
+            "dots.detach",
+            json!({"expectedTarget":target}),
+            DOTS_WRITE_TIMEOUT,
+        )),
+    };
+    let changed = if let Some((operation, payload, limit)) = request {
+        Some(call(operation, Scope::Machine, json!({"payload":payload}), limit).await)
+    } else {
+        None
+    };
+    let current = call("dots.get", Scope::Machine, json!({}), DOTS_TIMEOUT).await;
+    Response::Dots(serial, changed, current)
 }
 
 async fn isolated_browser_status(
@@ -2501,37 +2492,51 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                 app.services.diagnostics = list;
             }
         }
-        Response::Dots(confirm, changed, current) => {
+        Response::Dots(serial, changed, current) => {
+            if app.services.dots_write == Some(serial) {
+                app.services.dots_write = None;
+            }
             let online = app.online;
-            let Modal::Service(dialog) = &mut app.modal else {
-                return None;
-            };
-            let Dialog::Dots(dots) = dialog.as_mut() else {
-                return None;
-            };
+            let dots = current_dots(&mut app.modal).filter(|dots| dots.request == Some(serial))?;
+            dots.request = None;
+            dots.refresh_at = Some(Instant::now() + DOTS_REFRESH);
             let mut failed = None;
-            if let Some(Err(message)) = &changed {
-                match confirm {
-                    Some(Confirm::Attach) => dots.attach_failure = Some(message.clone()),
-                    Some(Confirm::Detach) => dots.detach_failure = Some(message.clone()),
-                    None => dots.failure = Some(message.clone()),
-                }
-                failed = Some(message.clone());
-            }
-            if let Some(Ok(next)) = changed {
-                accept(dots, next);
-            }
-            match current {
-                Ok(next) if online => accept(dots, next),
-                Ok(_) => {}
-                Err(message) => {
-                    dots.ready = false;
-                    if failed.is_none() {
-                        dots.failure = Some(message);
+            if let Some(result) = changed {
+                match result {
+                    Ok(next) => dots.status = Some(next),
+                    Err(message) => {
+                        dots.write_failure = Some(message.clone());
+                        failed = Some(message);
                     }
                 }
             }
-            dots.pending = false;
+            match current {
+                Ok(next) if online => {
+                    dots.status = Some(next);
+                    dots.ready = true;
+                    dots.failure = None;
+                }
+                Ok(_) => dots.ready = false,
+                Err(message) => {
+                    dots.ready = false;
+                    dots.failure = Some(message);
+                }
+            }
+            let (_, operations) = dots_items(dots, online, false);
+            if dots.list.selected >= operations.len() {
+                dots.list = List::default();
+            }
+            if let Some((op, confirm)) = &mut dots.confirm
+                && op
+                    .as_ref()
+                    .is_some_and(|op| !operations.iter().flatten().any(|current| current == op))
+            {
+                *op = None;
+                confirm.message = "Status changed. Review access before confirming again.".into();
+                confirm.label = "Review status".into();
+                confirm.confirm = false;
+                confirm.scroll = 0;
+            }
             if let Some(message) = failed {
                 toast(app, Variant::Error, None, message, 5000);
             }
@@ -2562,22 +2567,6 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
     None
 }
 
-fn accept(dots: &mut Dots, next: Value) {
-    let revision = |status: &Value| status["access"]["revision"].as_u64().unwrap_or_default();
-    if dots
-        .status
-        .as_ref()
-        .is_some_and(|current| revision(&next) < revision(current))
-    {
-        dots.failure = Some("Dots access changed. Refresh to read the current state.".into());
-        dots.ready = false;
-        return;
-    }
-    dots.failure = None;
-    dots.ready = true;
-    dots.status = Some(next);
-}
-
 fn iso(ms: u64) -> String {
     let (year, month, day, hour, minute, second, milli) = crate::usage::civil(ms as f64);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
@@ -2594,9 +2583,9 @@ pub(crate) fn palette_status(app: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, BrowserOrigin, BrowserStatus, Command, Dialog, Info, Key, Location, Modal, Next,
-        Request, Response, Value, decode_isolated_browser_status, dialog, encode_qr, json, key,
-        open, palette_status, panel, settle, wire,
+        App, BrowserOrigin, BrowserStatus, Command, Dialog, DotsOp, Info, Key, Location, Modal,
+        Next, Request, Response, Value, decode_isolated_browser_status, dialog, encode_qr, json,
+        key, open, palette_status, panel, settle, wire,
     };
     use crate::{
         launch::Selection,
@@ -3456,16 +3445,26 @@ mod tests {
         open_in(app(), command, size)
     }
 
-    fn dots(status: Value) -> Response {
-        Response::Dots(None, None, Ok(status))
+    fn dots_serial(app: &mut App) -> u64 {
+        super::current_dots(&mut app.modal)
+            .unwrap()
+            .request
+            .unwrap()
     }
+
+    fn report_dots(app: &mut App, status: Value) {
+        let serial = dots_serial(app);
+        settle(app, Response::Dots(serial, None, Ok(status)));
+    }
+
+    const BINDING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     fn unready() -> Value {
         json!({"access": {"enabled": false, "revision": 0}, "configuration": {"ready": false}, "connection": {"state": "unavailable"}})
     }
 
     fn ready() -> Value {
-        json!({"access": {"enabled": true, "revision": 2}, "configuration": {"ready": true, "profile": "work"}, "connection": {"state": "connected", "hostname": "devbox"}, "computer": {"state": "detached", "name": "devbox", "readiness": "connected", "usableForTasks": false}})
+        json!({"access": {"enabled": true, "revision": 2}, "configuration": {"ready": true, "profile": "work", "consentBinding": BINDING}, "connection": {"state": "connected", "hostname": "devbox"}, "computer": {"state": "detached", "name": "devbox", "readiness": "connected", "usableForTasks": false}})
     }
 
     fn integrations() -> Response {
@@ -3493,7 +3492,7 @@ mod tests {
             assert!(render(&opened(Command::Status, size), size).contains("Status"));
             assert!(render(&opened(Command::Settings, size), size).contains("Settings"));
             let mut app = opened(Command::Dots, size);
-            settle(&mut app, dots(unready()));
+            report_dots(&mut app, unready());
             assert!(render(&app, size).contains("Configuration: Not ready"));
             let mut app = opened(Command::Connect, size);
             settle(&mut app, integrations());
@@ -3517,10 +3516,10 @@ mod tests {
         );
         assert!(render(&app, SIZE).contains("Scroll speed"));
         let mut app = opened(Command::Dots, SIZE);
-        settle(&mut app, dots(ready()));
+        report_dots(&mut app, ready());
         assert!(render(&app, SIZE).contains("Profile: work"));
         keys(&mut app, &[Key::Down, Key::Enter], SIZE);
-        assert!(render(&app, SIZE).contains("Use this computer"));
+        assert!(render(&app, SIZE).contains("Allow Dots access?"));
         assert!(render(&connect(&[Key::Enter]), SIZE).contains("ChatGPT Plus/Pro"));
         assert!(
             render(&connect(&[Key::Down, Key::Enter]), SIZE).contains("Replace key for default")
@@ -3675,18 +3674,257 @@ mod tests {
     }
 
     #[test]
+    fn dots_allow_journey_requires_one_explicit_consent() {
+        let size = (80, 24);
+        let mut app = opened(Command::Dots, size);
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        let mut status = ready();
+        status["access"] = json!({"enabled":false,"revision":12});
+        status["connection"] = json!({"state":"unavailable","hostname":"devbox"});
+        status["computer"] = Value::Null;
+        report_dots(&mut app, status.clone());
+        assert!(render(&app, size).contains("Access: Off"));
+        assert!(
+            matches!(key(&mut app, Key::Enter, size), Next::None),
+            "opening consent must not grant access"
+        );
+        let screen = render(&app, size);
+        let screen = screen
+            .lines()
+            .filter_map(|line| line.strip_prefix('|'))
+            .flat_map(str::split_whitespace)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for text in [
+            "Allow Dots access?",
+            "this computer",
+            "existing and future eligible Sessions",
+            "read local files and run commands under YCoding permissions",
+            "Other computers stay connected",
+            "Cancel",
+            "Allow access",
+        ] {
+            assert!(screen.contains(text), "missing {text}: {screen}");
+        }
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(render(&app, size).contains("Access: Off"));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
+        assert!(render(&app, size).contains("Access: Off"));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(matches!(key(&mut app, Key::Down, size), Next::None));
+        assert!(matches!(
+            key(&mut app, Key::Enter, size),
+            Next::Requests(requests) if matches!(requests.as_slice(),
+                [Request::Dots(_, DotsOp::Allow {revision: 12, profile, binding})]
+                if profile == "work" && binding == BINDING)
+        ));
+        assert!(render(&app, size).contains("Access: Off"));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(matches!(key(&mut app, Key::Char('r'), size), Next::None));
+        let serial = dots_serial(&mut app);
+        status["access"] = json!({"enabled":true,"revision":13});
+        status["connection"]["state"] = json!("connecting");
+        status["computer"] =
+            json!({"state":"attached","readiness":"offline","usableForTasks":false});
+        settle(
+            &mut app,
+            Response::Dots(serial, Some(Ok(status.clone())), Ok(status)),
+        );
+        let screen = render(&app, size);
+        for text in [
+            "Access: On",
+            "Executor: Attached",
+            "Connection: Connecting",
+            "Cloud readiness: Offline",
+            "Usable for Dot threads: No",
+        ] {
+            assert!(screen.contains(text), "missing {text}: {screen}");
+        }
+        assert!(!screen.contains("Use this computer for Dot threads"));
+        assert!(!screen.contains(BINDING));
+    }
+
+    #[test]
+    fn dots_access_requires_a_reported_revision_and_profile_but_can_be_revoked_when_unavailable() {
+        let mut app = opened(Command::Dots, SIZE);
+        let mut missing_profile = unready();
+        missing_profile["configuration"]["ready"] = json!(true);
+        missing_profile["configuration"]["consentBinding"] = json!(BINDING);
+        report_dots(&mut app, missing_profile);
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+
+        assert!(matches!(
+            key(&mut app, Key::Char('r'), SIZE),
+            Next::Requests(_)
+        ));
+        let mut missing_binding = ready();
+        missing_binding["access"] = json!({"enabled":false,"revision":2});
+        missing_binding["configuration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("consentBinding");
+        report_dots(&mut app, missing_binding);
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+
+        assert!(matches!(
+            key(&mut app, Key::Char('r'), SIZE),
+            Next::Requests(_)
+        ));
+        let mut missing_revision = ready();
+        missing_revision["access"] = json!({"enabled":true});
+        report_dots(&mut app, missing_revision);
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+
+        assert!(matches!(
+            key(&mut app, Key::Char('r'), SIZE),
+            Next::Requests(_)
+        ));
+        let mut unavailable = unready();
+        unavailable["access"] = json!({"enabled":true,"revision":6});
+        unavailable["computer"] = json!({"state":"unavailable"});
+        report_dots(&mut app, unavailable);
+        let screen = render(&app, SIZE);
+        assert!(screen.contains("Revoke access"));
+        assert!(screen.contains("Access: On"));
+        assert!(screen.contains("Connection: Unavailable"));
+        assert!(matches!(
+            &key(&mut app, Key::Enter, SIZE),
+            Next::Requests(requests) if matches!(requests[..], [Request::Dots(_, DotsOp::Revoke(6))])
+        ));
+    }
+
+    #[test]
+    fn dots_consent_cannot_be_reused_after_a_binding_change_or_disconnect() {
+        let mut app = opened(Command::Dots, SIZE);
+        report_dots(&mut app, ready());
+        assert!(matches!(
+            key(&mut app, Key::Char('r'), SIZE),
+            Next::Requests(_)
+        ));
+        let old_read = dots_serial(&mut app);
+        keys(&mut app, &[Key::Down, Key::Enter, Key::Down], SIZE);
+        assert!(render(&app, SIZE).contains("Allow Dots access?"));
+        let mut changed = ready();
+        let binding = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        changed["configuration"]["consentBinding"] = json!(binding);
+        report_dots(&mut app, changed.clone());
+        assert!(render(&app, SIZE).contains("Status changed."));
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        assert!(!render(&app, SIZE).contains("Allow Dots access?"));
+
+        keys(&mut app, &[Key::Enter, Key::Down], SIZE);
+        assert!(render(&app, SIZE).contains("Allow Dots access?"));
+        super::dots_disconnected(&mut app);
+        app.online = false;
+        assert!(super::dots_due(&mut app).is_none());
+        app.online = true;
+        assert!(matches!(
+            super::dots_due(&mut app),
+            Some(Request::Dots(_, DotsOp::Read))
+        ));
+        settle(&mut app, Response::Dots(old_read, None, Ok(ready())));
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+        report_dots(&mut app, changed);
+        keys(&mut app, &[Key::Enter, Key::Down], SIZE);
+        assert!(matches!(
+            key(&mut app, Key::Enter, SIZE),
+            Next::Requests(requests) if matches!(requests.as_slice(),
+                [Request::Dots(_, DotsOp::Allow {revision: 2, profile, binding: received})]
+                if profile == "work" && received == binding)
+        ));
+        let write = dots_serial(&mut app);
+        assert!(matches!(key(&mut app, Key::Escape, SIZE), Next::None));
+        assert!(
+            matches!(open(&mut app, Command::Dots), Next::Requests(requests) if requests.is_empty())
+        );
+        assert!(super::dots_due(&mut app).is_none());
+        settle(
+            &mut app,
+            Response::Dots(write, Some(Err("Not confirmed".into())), Ok(ready())),
+        );
+        assert!(matches!(
+            super::dots_due(&mut app),
+            Some(Request::Dots(_, DotsOp::Read))
+        ));
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
+    }
+
+    #[tokio::test]
+    async fn dots_mutations_send_one_machine_request_and_refresh_after_settlement() {
+        for (op, name, input, limit, result) in [
+            (
+                DotsOp::Allow {
+                    revision: 2,
+                    profile: "work".into(),
+                    binding: BINDING.into(),
+                },
+                "dots.allow",
+                json!({"payload":{"expectedRevision":2,"expectedProfile":"work","expectedBinding":BINDING}}),
+                super::DOTS_WRITE_TIMEOUT,
+                Err("dots.allow timed out".to_owned()),
+            ),
+            (
+                DotsOp::Revoke(2),
+                "dots.set",
+                json!({"payload":{"enabled":false,"expectedRevision":2}}),
+                super::DOTS_TIMEOUT,
+                Ok(unready()),
+            ),
+        ] {
+            let mut expected = [
+                (name, input, limit, result.clone()),
+                ("dots.get", json!({}), super::DOTS_TIMEOUT, Ok(unready())),
+            ]
+            .into_iter();
+            let response = super::perform_dots(7, op, |name, scope, input, limit| {
+                let (expected_name, expected_input, expected_limit, reply) =
+                    expected.next().expect("unexpected request");
+                assert_eq!(
+                    (name, &scope, &input, limit),
+                    (
+                        expected_name,
+                        &super::Scope::Machine,
+                        &expected_input,
+                        expected_limit
+                    )
+                );
+                let descriptor = ycoding_protocol::OPERATIONS
+                    .iter()
+                    .find(|operation| operation.diagnostic_name == name)
+                    .unwrap();
+                assert!(
+                    ycoding_protocol::domain_json::encode(
+                        &descriptor.request_type,
+                        &wire::encode(input),
+                        4096
+                    )
+                    .is_ok()
+                );
+                std::future::ready(reply)
+            })
+            .await;
+            assert!(expected.next().is_none());
+            assert!(
+                matches!(response, Response::Dots(7, Some(changed), Ok(status)) if changed == result && status == unready())
+            );
+        }
+    }
+
+    #[test]
     fn dots_toggle_waits_for_readiness_and_sends_the_revision() {
         let mut app = opened(Command::Dots, SIZE);
         assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::None));
-        settle(&mut app, dots(ready()));
+        report_dots(&mut app, ready());
         assert!(matches!(
             &key(&mut app, Key::Enter, SIZE),
-            Next::Requests(requests) if matches!(requests[..], [Request::DotsSet(false, 2)])
+            Next::Requests(requests) if matches!(requests[..], [Request::Dots(_, DotsOp::Revoke(2))])
         ));
         assert!(matches!(key(&mut app, Key::Char('r'), SIZE), Next::None));
+        let serial = dots_serial(&mut app);
         settle(
             &mut app,
-            Response::Dots(None, Some(Err("Revision conflict".into())), Ok(ready())),
+            Response::Dots(serial, Some(Err("Revision conflict".into())), Ok(ready())),
         );
         assert_eq!(
             app.actions
@@ -3697,7 +3935,7 @@ mod tests {
         );
         assert!(matches!(
             &key(&mut app, Key::Char('r'), SIZE),
-            Next::Requests(requests) if matches!(requests[..], [Request::DotsGet])
+            Next::Requests(requests) if matches!(requests[..], [Request::Dots(_, DotsOp::Read)])
         ));
         key(&mut app, Key::Escape, SIZE);
         assert!(matches!(app.modal, Modal::None));

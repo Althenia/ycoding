@@ -172,6 +172,7 @@ async fn supervisor_shutdown_awaits_its_follower_and_retains_a_join_failure() {
         stop,
         completion: completion.shared(),
         connection: Arc::new(Mutex::new(super::ConnectionObservation::new())),
+        connection_change: watch::channel(()).0,
         configuration: Arc::new(|| Ok(ycoding_core::dots::native::Configuration::Disabled)),
     };
     let mut first = Box::pin(supervisor.shutdown());

@@ -14,7 +14,7 @@ use ycoding_core::{
         executor::{AnswerProcess, Executor, ExecutorOptions, PreparedExecutor, ScopeProvider},
     },
     dots::native::{
-        Host,
+        Configuration, Host,
         executor_authorization::ReviewDirectories,
         executor_scope::{LibraryProvider, executor_scopes},
     },
@@ -27,6 +27,7 @@ mod tests;
 
 pub struct Composition {
     pub host: Host,
+    pub expected: Configuration,
     pub locations: Locations,
     pub sessions: SessionStore,
     pub git: Arc<git::Service>,
@@ -74,6 +75,7 @@ impl Composition {
         ));
         let scope_provider: Arc<dyn ScopeProvider> = executor_scopes(
             self.host,
+            self.expected,
             services,
             self.library,
             self.environment_id,

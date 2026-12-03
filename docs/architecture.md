@@ -14,7 +14,7 @@ The terminal application and the SolidJS browser client share one local executio
 
 ```text
 schema → core and protocol → runtime
-protocol and MoQ → client → TUI and desktop
+protocol and MoQ → client → TUI, desktop and native-executor
 ```
 
 Rules:

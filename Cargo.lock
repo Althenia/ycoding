@@ -5378,6 +5378,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-executor"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "ycoding-client",
+ "ycoding-schema",
+]
+
+[[package]]
 name = "ndarray"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11847,8 +11857,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "native-executor",
  "prost",
  "redb",
+ "serde_json",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",

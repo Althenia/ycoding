@@ -416,26 +416,26 @@ fn responses_summary_rotation_retains_canonical_id_and_final_encryption() {
         })
         .collect::<Vec<_>>();
     assert_eq!(reasoning.len(), 6);
-    for (index, id, encrypted) in [
-        (0, "rs_1:0", "enc_initial"),
-        (2, "rs_1:0", "enc_initial"),
-        (3, "rs_1:1", "enc_initial"),
-        (5, "rs_1:1", "enc_final"),
+    for (index, id, encrypted, summary) in [
+        (0, "rs_1:0", "enc_initial", None),
+        (2, "rs_1:0", "enc_initial", Some("first")),
+        (3, "rs_1:1", "enc_initial", None),
+        (5, "rs_1:1", "enc_final", Some("second")),
     ] {
         let part = match reasoning[index] {
             Event::ReasoningStart(part) | Event::ReasoningEnd(part) => part,
             _ => panic!(),
         };
         assert_eq!(part.id.as_str(), Some(id));
-        assert_eq!(
-            part.provider_metadata,
-            Some(
-                parse_json(&format!(
-                    r#"{{"copilot":{{"itemId":"rs_1","reasoningEncryptedContent":"{encrypted}"}}}}"#
-                ))
-                .unwrap()
-            )
-        );
+        let mut state = serde_json::json!({"itemId":"rs_1","reasoningEncryptedContent":encrypted});
+        if let Some(summary) = summary {
+            state["displaySummary"] = serde_json::json!(summary);
+        }
+        let actual: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+            part.provider_metadata.as_ref().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(actual, serde_json::json!({"copilot":state}));
     }
     let response = ycoding_ai::llm::Response::from_events(events).unwrap();
     assert_eq!(

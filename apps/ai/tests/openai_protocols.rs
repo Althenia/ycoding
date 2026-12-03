@@ -333,6 +333,39 @@ fn responses_reconcile_final_text_phase_and_citations_without_duplicate_output()
 }
 
 #[test]
+fn public_summary_metadata_contains_only_provider_designated_summary_text() {
+    let request = Request::new(Route::openai_responses().model("fixture"));
+    let result = response(
+        &mut OpenAIResponses::parser(&request),
+        &[
+            r#"{"type":"response.reasoning_text.delta","item_id":"rs","delta":"private fixture"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs","delta":"Public "}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs","delta":"summary"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs"}}"#,
+            r#"{"type":"response.reasoning_text.delta","item_id":"raw","delta":"Never display"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"raw"}}"#,
+            r#"{"type":"response.completed","response":{}}"#,
+        ],
+    )
+    .unwrap();
+    let summaries: Vec<_> = result
+        .events
+        .iter()
+        .filter_map(|event| {
+            let Event::ReasoningEnd(block) = event else {
+                return None;
+            };
+            let state: serde_json::Value =
+                serde_json::from_str(&stringify_json(block.provider_metadata.as_ref()?)).unwrap();
+            state["openai"]["displaySummary"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(summaries, ["Public summary"]);
+}
+
+#[test]
 fn reasoning_parts_group_for_stateless_replay_and_compaction_prunes_history() {
     let route = Route::openai_responses();
     let request = Request::new(route.model("gpt-5.6"));
@@ -637,7 +670,7 @@ mod responses_parity {
             part.provider_metadata,
             Some(
                 parse_json(
-                    r#"{"copilot":{"itemId":"rs_1","reasoningEncryptedContent":"enc_final"}}"#
+                    r#"{"copilot":{"itemId":"rs_1","reasoningEncryptedContent":"enc_final","displaySummary":"first and final"}}"#
                 )
                 .unwrap()
             )

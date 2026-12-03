@@ -991,15 +991,14 @@ async fn run(
                         {
                             continue;
                         }
-                        if matches!(change, ui::SystemChange::DotsSet { .. })
+                        if let ui::SystemChange::DotsAccess(access) = &change
                             && !crate::view::visible(&lock(&snapshot).system, Some(revision))
                                 .filter(|system| system.source == source)
-                                .and_then(crate::management::dots_change)
-                                .is_some_and(|current| current == change)
+                                .is_some_and(|system| crate::management::dots_access_actions(system).contains(access))
                         {
                             continue;
                         }
-                        if matches!(change, ui::SystemChange::DotsComputer { .. })
+                        if matches!(change, ui::SystemChange::DotsComputer(_))
                             && !crate::view::visible(&lock(&snapshot).system, Some(revision))
                                 .filter(|system| system.source == source)
                                 .is_some_and(|system| crate::management::dots_computer_allows(system, &change))
@@ -1028,12 +1027,12 @@ async fn run(
                                 ui::SystemChange::IsolatedBrowserStart { url } => SystemChange::IsolatedBrowserStart { url },
                                 ui::SystemChange::IsolatedBrowserStop => SystemChange::IsolatedBrowserStop,
                                 ui::SystemChange::IsolatedBrowserControl(control) => SystemChange::IsolatedBrowserControl(control),
-                                ui::SystemChange::DotsSet { enabled, expected_revision } => SystemChange::DotsSet { enabled, expected_revision },
-                                ui::SystemChange::DotsComputer { receipt, replace_others } => SystemChange::DotsComputer { receipt, replace_others },
+                                ui::SystemChange::DotsAccess(change) => SystemChange::DotsAccess(change),
+                                ui::SystemChange::DotsComputer(receipt) => SystemChange::DotsComputer(receipt),
                                 ui::SystemChange::RemoteSet(enabled) => SystemChange::RemoteSet(enabled),
                             };
-                            let kind = if matches!(&native, SystemChange::DotsComputer { .. }) {
-                                SystemJobKind::DotsComputer
+                            let kind = if matches!(&native, SystemChange::DotsComputer(_) | SystemChange::DotsAccess(_)) {
+                                SystemJobKind::Dots
                             } else {
                                 SystemJobKind::Change
                             };
@@ -1464,7 +1463,7 @@ async fn run(
                             {
                                 state.system = ui::Read::Ready(ui::AtRevision { revision, value: ui::SystemView {
                                     source,
-                                    sections: BTreeMap::new(), notices: Vec::new(), pairing: None, dots_attachment: None,
+                                    sections: BTreeMap::new(), notices: Vec::new(), pairing: None, dots_attachment: None, dots_consent_binding: None,
                                 }});
                             }
                             if let ui::Read::Ready(current) = &mut state.system {
@@ -2437,6 +2436,7 @@ async fn read_service(
         notices: Vec::new(),
         pairing: None,
         dots_attachment: None,
+        dots_consent_binding: None,
     };
     match service {
         ui::Service::Providers => {
@@ -2497,7 +2497,7 @@ async fn read_service(
 enum SystemJobKind {
     Read,
     Change,
-    DotsComputer,
+    Dots,
 }
 
 const DOTS_REFRESH_REQUIRED: &str = "Refresh Dots status before trying again.";
@@ -2549,7 +2549,7 @@ fn settle_system(
         }
         Err(error) if kind != SystemJobKind::Read => {
             state.notice = Some(error.to_string());
-            state.system = ui::Read::Failed(if kind == SystemJobKind::DotsComputer {
+            state.system = ui::Read::Failed(if kind == SystemJobKind::Dots {
                 DOTS_REFRESH_REQUIRED.into()
             } else {
                 "Refresh system status before trying again.".into()
@@ -2614,6 +2614,7 @@ fn system_view(
             .collect(),
         notices: snapshot.notices.into_iter().map(str::to_owned).collect(),
         dots_attachment: snapshot.dots_attachment,
+        dots_consent_binding: snapshot.dots_consent_binding,
         pairing: pairing.map(|pairing| ui::Pairing {
             secret: pairing.secret,
             expires_at: pairing.expires_at,
@@ -3964,19 +3965,11 @@ pub struct VcsDiffSnapshot {
 pub enum SystemChange {
     BrowserStart,
     BrowserForget,
-    IsolatedBrowserStart {
-        url: String,
-    },
+    IsolatedBrowserStart { url: String },
     IsolatedBrowserStop,
     IsolatedBrowserControl(ui::IsolatedBrowserControl),
-    DotsSet {
-        enabled: bool,
-        expected_revision: u64,
-    },
-    DotsComputer {
-        receipt: ui::DotsAttachment,
-        replace_others: bool,
-    },
+    DotsAccess(ui::DotsAccess),
+    DotsComputer(ui::DotsAttachment),
     RemoteSet(bool),
     PluginActivate,
     PluginDeactivate,
@@ -3988,6 +3981,7 @@ pub struct SystemSnapshot {
     pub sections: BTreeMap<&'static str, Value>,
     pub notices: Vec<&'static str>,
     dots_attachment: Option<ui::DotsAttachment>,
+    dots_consent_binding: Option<ui::DotsConsentBinding>,
 }
 
 pub struct BrowserPairing {
@@ -4977,27 +4971,64 @@ impl Workspace {
     async fn set_dots_access(
         &self,
         lease: &workspace::Lease,
-        enabled: bool,
-        expected_revision: u64,
-    ) -> Result<(), WorkspaceError> {
-        let response = self
-            .mutate(
-                lease,
+        change: ui::DotsAccess,
+    ) -> Result<Value, WorkspaceError> {
+        let (operation, payload, enabled, expected_revision) = match &change {
+            ui::DotsAccess::Allow {
+                expected_revision,
+                expected_profile,
+                expected_binding,
+                ..
+            } => (
+                "dots.allow",
+                json!({"expectedRevision":expected_revision,"expectedProfile":expected_profile,"expectedBinding":expected_binding.0}),
+                true,
+                *expected_revision,
+            ),
+            ui::DotsAccess::Revoke { expected_revision } => (
                 "dots.set",
-                machine(),
-                json!({"payload":{"enabled":enabled,"expectedRevision":expected_revision}}),
-            )
+                json!({"enabled":false,"expectedRevision":expected_revision}),
+                false,
+                *expected_revision,
+            ),
+        };
+        let response = self
+            .mutate(lease, operation, machine(), json!({"payload":payload}))
             .await?;
-        let access = field(field(&response, "data").map_err(not_confirmed)?, "access")
-            .map_err(not_confirmed)?;
+        let data = field(&response, "data").map_err(not_confirmed)?;
+        let access = field(data, "access").map_err(not_confirmed)?;
+        let revision_delta = access["revision"]
+            .as_u64()
+            .and_then(|revision| revision.checked_sub(expected_revision));
+        let idempotent = matches!(
+            change,
+            ui::DotsAccess::Allow {
+                already_enabled: true,
+                ..
+            }
+        ) && revision_delta == Some(0);
+        let same_consent = match &change {
+            ui::DotsAccess::Allow {
+                expected_profile,
+                expected_binding,
+                ..
+            } => {
+                let configuration = &data["configuration"];
+                configuration["ready"].as_bool() == Some(true)
+                    && configuration["profile"].as_str() == Some(expected_profile.as_str())
+                    && configuration["consentBinding"].as_str() == Some(expected_binding.0.as_str())
+            }
+            ui::DotsAccess::Revoke { .. } => true,
+        };
         if access["enabled"].as_bool() != Some(enabled)
-            || access["revision"].as_u64() != expected_revision.checked_add(1)
+            || !same_consent
+            || !(idempotent || revision_delta == Some(1))
         {
             return Err(WorkspaceError::NotConfirmed(
                 "Dots access could not be confirmed. Refresh status.",
             ));
         }
-        Ok(())
+        Ok(data.clone())
     }
 
     pub async fn system_snapshot(
@@ -5005,7 +5036,7 @@ impl Workspace {
         source: Source,
     ) -> Result<AtRevision<SystemSnapshot>, WorkspaceError> {
         let lease = self.lease(None, false)?;
-        let snapshot = self.system_at(&lease, &source).await?;
+        let snapshot = self.system_at(&lease, &source, None).await?;
         Ok(lease.at(snapshot))
     }
 
@@ -5038,13 +5069,7 @@ impl Workspace {
         &self,
         lease: &workspace::Lease,
         receipt: ui::DotsAttachment,
-        replace_others: bool,
     ) -> Result<(), WorkspaceError> {
-        if receipt.attached && replace_others {
-            return Err(WorkspaceError::NotSent(
-                "Replacement is only available when attaching.",
-            ));
-        }
         let current = self.read(lease, "dots.get", machine(), json!({})).await?;
         if dots_computer_receipt(&current["data"]).as_ref() != Some(&receipt) {
             return Err(WorkspaceError::NotSent(
@@ -5054,7 +5079,7 @@ impl Workspace {
         let mut payload = if receipt.attached {
             json!({})
         } else {
-            json!({"replaceOthers":replace_others})
+            json!({"replaceOthers":true})
         };
         if let Some(target) = receipt.target {
             payload["expectedTarget"] = target.0;
@@ -5084,26 +5109,39 @@ impl Workspace {
         &self,
         lease: &workspace::Lease,
         source: &Source,
+        changed_dots: Option<Value>,
     ) -> Result<SystemSnapshot, WorkspaceError> {
         let mut snapshot = SystemSnapshot {
             sections: BTreeMap::new(),
             notices: Vec::new(),
             dots_attachment: None,
+            dots_consent_binding: None,
         };
         let (remote, dots, server) = tokio::join!(
             self.read(lease, "remote.get", machine(), json!({})),
-            self.read(lease, "dots.get", machine(), json!({})),
+            async {
+                if let Some(status) = changed_dots {
+                    Ok(status)
+                } else {
+                    let response = self.read(lease, "dots.get", machine(), json!({})).await?;
+                    Ok(field(&response, "data")?.clone())
+                }
+            },
             self.read(lease, "server.get", machine(), json!({}))
         );
         snapshot.section("Remote", remote.and_then(remote_data));
-        let dots = dots.and_then(|value| {
-            let data = field(&value, "data")?;
-            snapshot.dots_attachment = dots_computer_receipt(data);
+        let dots = dots.and_then(|data| {
+            let configuration = field(&data, "configuration")?;
             let status = json!({
-                "access": pick(field(data, "access")?, &["enabled", "revision"]),
-                "configuration": pick(field(data, "configuration")?, &["ready"]),
-                "connection": pick(field(data, "connection")?, &["state", "message"]),
+                "access": pick(field(&data, "access")?, &["enabled", "revision"]),
+                "configuration": pick(configuration, &["ready", "profile", "message"]),
+                "connection": pick(field(&data, "connection")?, &["state", "message"]),
             });
+            snapshot.dots_attachment = dots_computer_receipt(&data);
+            snapshot.dots_consent_binding = configuration["consentBinding"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| ui::DotsConsentBinding(value.to_owned()));
             let attachment = data.get("computer").map_or_else(
                 || json!("Not reported"),
                 |computer| {
@@ -5222,6 +5260,7 @@ impl Workspace {
     ) -> Result<AtRevision<SystemResult>, WorkspaceError> {
         let lease = self.lease(Some(revision), true)?;
         let mut pairing = None;
+        let mut changed_dots = None;
         match change {
             SystemChange::PluginActivate
             | SystemChange::PluginDeactivate
@@ -5230,19 +5269,11 @@ impl Workspace {
                     "Manage plugins through backend configuration; native Protocol only supports discovery.",
                 ));
             }
-            SystemChange::DotsSet {
-                enabled,
-                expected_revision,
-            } => {
-                self.set_dots_access(&lease, enabled, expected_revision)
-                    .await?;
+            SystemChange::DotsAccess(change) => {
+                changed_dots = Some(self.set_dots_access(&lease, change).await?);
             }
-            SystemChange::DotsComputer {
-                receipt,
-                replace_others,
-            } => {
-                self.change_dots_computer(&lease, receipt, replace_others)
-                    .await?;
+            SystemChange::DotsComputer(receipt) => {
+                self.change_dots_computer(&lease, receipt).await?;
             }
             SystemChange::RemoteSet(enabled) => {
                 self.set_remote_status(revision, enabled).await?;
@@ -5303,11 +5334,14 @@ impl Workspace {
                 }
             }
         }
-        let snapshot = self.system_at(&lease, &source).await.map_err(|_| {
-            WorkspaceError::Read(
-                "The system change was confirmed, but status could not be refreshed.",
-            )
-        })?;
+        let snapshot = self
+            .system_at(&lease, &source, changed_dots)
+            .await
+            .map_err(|_| {
+                WorkspaceError::Read(
+                    "The system change was confirmed, but status could not be refreshed.",
+                )
+            })?;
         Ok(lease.at(SystemResult { snapshot, pairing }))
     }
 }
@@ -6620,6 +6654,7 @@ mod workspace_page_tests {
                     notices: Vec::new(),
                     pairing: None,
                     dots_attachment: None,
+                    dots_consent_binding: None,
                 },
             });
         });
@@ -8677,6 +8712,7 @@ mod workspace_page_tests {
             sections: BTreeMap::new(),
             notices: Vec::new(),
             pairing: None,
+            dots_consent_binding: None,
             dots_attachment: Some(ui::DotsAttachment {
                 attached: false,
                 access_revision: 3,
@@ -8701,7 +8737,7 @@ mod workspace_page_tests {
         settle_system(
             &mut state,
             4,
-            SystemJobKind::DotsComputer,
+            SystemJobKind::Dots,
             true,
             Err(WorkspaceError::NotSent("The Dots computer changed.")),
         );
@@ -8754,40 +8790,25 @@ mod workspace_page_tests {
         let absent = status("detached", 1, None);
         assert!(dots_computer_receipt(&status("detached", 1, Some(Value::Null))).is_none());
         assert!(dots_computer_receipt(&status("detached", 1, Some(target("x")))).is_none());
-        for (shown, fresh, replace, reply, expected) in [
-            (first.clone(), first.clone(), false, "attached", Some(true)),
-            (first.clone(), first.clone(), true, "attached", Some(true)),
-            (
-                attached.clone(),
-                attached.clone(),
-                false,
-                "detached",
-                Some(true),
-            ),
-            (
-                absent.clone(),
-                absent.clone(),
-                false,
-                "attached",
-                Some(true),
-            ),
-            (absent, first.clone(), false, "attached", None),
+        for (shown, fresh, reply, expected) in [
+            (first.clone(), first.clone(), "attached", Some(true)),
+            (attached.clone(), attached.clone(), "detached", Some(true)),
+            (absent.clone(), absent.clone(), "attached", Some(true)),
+            (absent, first.clone(), "attached", None),
             (
                 first.clone(),
                 status("detached", 1, Some(target("b"))),
-                false,
                 "attached",
                 None,
             ),
             (
                 first.clone(),
                 status("detached", 2, Some(target("a"))),
-                false,
                 "attached",
                 None,
             ),
-            (first.clone(), attached, false, "attached", None),
-            (first.clone(), first, false, "detached", Some(false)),
+            (first.clone(), attached, "attached", None),
+            (first.clone(), first, "detached", Some(false)),
         ] {
             let receipt = dots_computer_receipt(&shown).unwrap();
             let detach = receipt.attached;
@@ -8838,7 +8859,7 @@ mod workspace_page_tests {
                             );
                             assert_eq!(
                                 input["payload"].get("replaceOthers"),
-                                (!detach).then(|| json!(replace)).as_ref()
+                                (!detach).then(|| json!(true)).as_ref()
                             );
                             let mut result = fresh;
                             result["computer"]["state"] = json!(reply);
@@ -8858,19 +8879,14 @@ mod workspace_page_tests {
             let control = crate::management::body(&view, crate::management::Tab::Dots, None, false)
                 .controls
                 .into_iter()
-                .find(|control| matches!(&control.change,
-                    ui::SystemChange::DotsComputer { replace_others, .. } if *replace_others == replace))
+                .find(|control| matches!(control.change, ui::SystemChange::DotsComputer(_)))
                 .expect("reported attachment action");
             assert!(control.enabled);
             assert!(crate::management::dots_computer_allows(
                 &view,
                 &control.change
             ));
-            let ui::SystemChange::DotsComputer {
-                receipt: shown,
-                replace_others,
-            } = control.change
-            else {
+            let ui::SystemChange::DotsComputer(shown) = control.change else {
                 unreachable!()
             };
             assert_eq!(shown, receipt);
@@ -8879,10 +8895,7 @@ mod workspace_page_tests {
                 .manage_system(
                     1,
                     Source::Directory(None),
-                    SystemChange::DotsComputer {
-                        receipt: shown,
-                        replace_others,
-                    },
+                    SystemChange::DotsComputer(shown),
                 )
                 .await;
             assert_eq!(result.is_ok(), expected == Some(true));
@@ -9104,6 +9117,7 @@ mod workspace_page_tests {
                     expires_at: 42,
                 }),
                 dots_attachment: None,
+                dots_consent_binding: None,
             },
         });
         assert!(matches!(
@@ -9128,6 +9142,551 @@ mod workspace_page_tests {
             snapshot.sections.get("Remote"),
             Some(&display(json!({"state":"on"})))
         );
+    }
+
+    #[tokio::test]
+    async fn dots_allow_is_one_profile_fenced_machine_change_without_a_session() {
+        use workspace_support::{operation, request_data, success};
+        const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(request.scope.target, Some(machine()));
+                match operation(&request).diagnostic_name.as_str() {
+                    "dots.get" => Ok(success(
+                        request,
+                        json!({"data":{
+                            "access":{"enabled":false,"revision":17},
+                            "configuration":{"ready":true,"profile":"fixture-profile","consentBinding":BINDING},
+                            "connection":{"state":"off"}
+                        }}),
+                    )),
+                    "dots.allow" => {
+                        assert_eq!(
+                            request_data(&request),
+                            workspace_support::json_domain(json!({
+                                "payload":{"expectedRevision":17,"expectedProfile":"fixture-profile","expectedBinding":BINDING}
+                            }))
+                        );
+                        Ok(success(
+                            request,
+                            json!({"data":{
+                                "access":{"enabled":true,"revision":18},
+                                "configuration":{"ready":true,"profile":"fixture-profile","consentBinding":BINDING},
+                                "connection":{"state":"error"},
+                                "computer":{"state":"detached","usableForTasks":false}
+                            }}),
+                        ))
+                    }
+                    "dots.set" => {
+                        assert_eq!(
+                            request_data(&request),
+                            workspace_support::json_domain(json!({
+                                "payload":{"enabled":false,"expectedRevision":18}
+                            }))
+                        );
+                        Ok(success(
+                            request,
+                            json!({"data":{
+                                "access":{"enabled":false,"revision":19},
+                                "configuration":{"ready":true,"profile":"fixture-profile"},
+                                "connection":{"state":"off"}
+                            }}),
+                        ))
+                    }
+                    "remote.get" | "server.get" => Err(crate::client::ClientError::Unavailable),
+                    unexpected => panic!("unexpected operation: {unexpected}"),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let source = Source::Directory(None);
+        let initial = workspace.system_snapshot(source.clone()).await.unwrap();
+        assert_eq!(
+            initial.value.sections["Dots"]["configuration"]["profile"],
+            "fixture-profile"
+        );
+        assert!(
+            initial.value.sections["Dots"]["configuration"]
+                .get("consentBinding")
+                .is_none()
+        );
+        assert!(!format!("{:?}", initial.value).contains(BINDING));
+        let dot_calls = || {
+            client
+                .calls()
+                .iter()
+                .map(operation)
+                .filter(|op| op.diagnostic_name.starts_with("dots."))
+                .map(|op| op.diagnostic_name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dot_calls(), ["dots.get"]);
+        let view = system_view(ui::ModelSource::Directory(None), initial.value, None);
+        let Some(allow) = crate::management::dots_access_actions(&view)
+            .into_iter()
+            .find(|action| {
+                matches!(
+                    action,
+                    ui::DotsAccess::Allow {
+                        already_enabled: false,
+                        ..
+                    }
+                )
+            })
+        else {
+            panic!("expected a profile-fenced Dots access control");
+        };
+        assert!(!format!("{allow:?}").contains(BINDING));
+        let allowed = workspace
+            .manage_system(1, source.clone(), SystemChange::DotsAccess(allow))
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed.value.snapshot.sections["Dots"]["access"]["enabled"],
+            true
+        );
+        assert_eq!(
+            allowed.value.snapshot.sections[crate::management::DOTS_COMPUTER_ATTACHMENT]["state"],
+            "detached"
+        );
+        assert_eq!(dot_calls(), ["dots.get", "dots.allow"]);
+        let view = system_view(
+            ui::ModelSource::Directory(None),
+            allowed.value.snapshot,
+            None,
+        );
+        let Some(revoke) = crate::management::dots_access_actions(&view)
+            .into_iter()
+            .find(|action| matches!(action, ui::DotsAccess::Revoke { .. }))
+        else {
+            panic!("expected the Dots access revoke control");
+        };
+        let revoked = workspace
+            .manage_system(1, source, SystemChange::DotsAccess(revoke))
+            .await
+            .unwrap();
+        assert_eq!(
+            revoked.value.snapshot.sections["Dots"]["access"]["enabled"],
+            false
+        );
+        assert_eq!(dot_calls(), ["dots.get", "dots.allow", "dots.set"]);
+    }
+
+    #[tokio::test]
+    async fn dots_allow_notice_uses_only_known_readiness_from_the_matching_result() {
+        use workspace_support::{json_domain, operation, request_data};
+        use ycoding_protocol::{domain_json, v5};
+        const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const INVALID: &str = "ycoding.v5.InvalidRequestError";
+        const RESTART: &str = "Dots was not configured when this service started. Configure the ChatGPT profile and restart the local YCoding service before allowing access.";
+        const CHECK: &str = "The local YCoding service could not prepare a restricted Dots executor. Check its startup diagnostics before allowing access.";
+        const HELD: &str = "The local Dots executor cannot start: packaging_openssl_defaults. Resolve this prerequisite and restart the local YCoding service before allowing access.";
+        const GENERIC: &str = "The backend did not confirm the operation.";
+        for (method, type_name, kind, message, variant, expected) in [
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "matching",
+                RESTART,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                CHECK,
+                "matching",
+                CHECK,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                HELD,
+                "matching",
+                "The local Dots executor is missing its OpenSSL defaults. Check the service startup diagnostics, then restart the local YCoding service before allowing access.",
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "request",
+                GENERIC,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "operation",
+                GENERIC,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "settlement",
+                GENERIC,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "malformed",
+                GENERIC,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "oversized",
+                GENERIC,
+            ),
+            ("dots.allow", INVALID, "other", RESTART, "matching", GENERIC),
+            (
+                "dots.allow",
+                "ycoding.v5.ConflictError",
+                "unavailable",
+                RESTART,
+                "matching",
+                GENERIC,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                "Unknown server content: /private/fixture",
+                "matching",
+                GENERIC,
+            ),
+            (
+                "dots.allow",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "transport",
+                GENERIC,
+            ),
+            (
+                "dots.set",
+                INVALID,
+                "unavailable",
+                RESTART,
+                "matching",
+                GENERIC,
+            ),
+        ] {
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    let op = operation(&request);
+                    assert_eq!(op.diagnostic_name, method);
+                    assert_eq!(request.scope.target, Some(machine()));
+                    let body = if method == "dots.allow" {
+                        json!({"expectedRevision":17,"expectedProfile":"fixture-profile","expectedBinding":BINDING})
+                    } else {
+                        json!({"enabled":false,"expectedRevision":17})
+                    };
+                    assert_eq!(request_data(&request), json_domain(json!({"payload":body})));
+                    if variant == "transport" {
+                        return Err(crate::client::ClientError::Unavailable);
+                    }
+                    let body = if type_name == INVALID {
+                        json!({"_tag":"InvalidRequestError","message":message,"kind":kind})
+                    } else {
+                        json!({"_tag":"ConflictError","message":message})
+                    };
+                    let payload = match variant {
+                        "malformed" => vec![0xff],
+                        "oversized" => vec![0; 4096],
+                        _ => domain_json::encode(type_name, &json_domain(body), 4096).unwrap(),
+                    };
+                    Ok(v5::Result {
+                        request_id: if variant == "request" {
+                            "stale-receipt".into()
+                        } else {
+                            request.request_id
+                        },
+                        operation_id: if variant == "operation" {
+                            op.operation_id + 1
+                        } else {
+                            op.operation_id
+                        },
+                        settlement: if variant == "settlement" {
+                            op.settlement + 1
+                        } else {
+                            op.settlement
+                        },
+                        outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name: type_name.into(),
+                            payload,
+                        })),
+                    })
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let change = if method == "dots.allow" {
+                ui::DotsAccess::Allow {
+                    already_enabled: false,
+                    expected_revision: 17,
+                    expected_profile: "fixture-profile".into(),
+                    expected_binding: ui::DotsConsentBinding(BINDING.into()),
+                }
+            } else {
+                ui::DotsAccess::Revoke {
+                    expected_revision: 17,
+                }
+            };
+            let Err(error) = workspace
+                .manage_system(1, Source::Directory(None), SystemChange::DotsAccess(change))
+                .await
+            else {
+                panic!("a Dots failure must not confirm a change");
+            };
+            assert!(matches!(error, WorkspaceError::NotConfirmed(_)));
+            let mut state = ui::State::default();
+            settle_system(&mut state, 1, SystemJobKind::Dots, true, Err(error));
+            assert_eq!(
+                state.notice,
+                Some(format!(
+                    "Not confirmed: {expected} Refresh before deciding what to do next."
+                )),
+                "{method} {variant} {kind}"
+            );
+            assert!(
+                matches!(&state.system, ui::Read::Failed(message) if message == DOTS_REFRESH_REQUIRED)
+            );
+            assert_eq!(client.calls().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn dots_failed_attachment_rearms_only_after_a_fresh_status_read() {
+        use workspace_support::{operation, request_data, success};
+        use ycoding_protocol::{domain_json, v5};
+        const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let access_enabled = std::sync::atomic::AtomicBool::new(false);
+        let client = workspace_support::Script::new(move |request| {
+            let previously_enabled = if operation(&request).diagnostic_name == "dots.allow" {
+                access_enabled.swap(true, std::sync::atomic::Ordering::Relaxed)
+            } else {
+                access_enabled.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            Box::pin(async move {
+                let op = operation(&request);
+                assert_eq!(request.scope.target, Some(machine()));
+                let status = |enabled, revision, connection, attachment, usable| {
+                    json!({"data":{
+                        "access":{"enabled":enabled,"revision":revision},
+                        "configuration":{"ready":true,"profile":"fixture-profile","consentBinding":BINDING},
+                        "connection":{"state":connection},
+                        "computer":{"state":attachment,"usableForTasks":usable}
+                    }})
+                };
+                match op.diagnostic_name.as_str() {
+                    "dots.get" if previously_enabled => Ok(success(
+                        request,
+                        status(true, 18, "error", "detached", false),
+                    )),
+                    "dots.get" => Ok(success(
+                        request,
+                        status(false, 17, "off", "unavailable", false),
+                    )),
+                    "dots.allow" => {
+                        let revision = if previously_enabled { 18 } else { 17 };
+                        assert_eq!(
+                            request_data(&request),
+                            workspace_support::json_domain(json!({
+                                "payload":{"expectedRevision":revision,"expectedProfile":"fixture-profile","expectedBinding":BINDING}
+                            }))
+                        );
+                        if previously_enabled {
+                            return Ok(success(
+                                request,
+                                status(true, 18, "connected", "attached", true),
+                            ));
+                        }
+                        let type_name = "ycoding.v5.InvalidRequestError";
+                        let payload = domain_json::encode(type_name, &workspace_support::json_domain(json!({
+                            "_tag":"InvalidRequestError","message":"Dots access is on, but attachment was not confirmed.","kind":"unavailable"
+                        })), 4096).unwrap();
+                        Ok(v5::Result {
+                            request_id: request.request_id,
+                            operation_id: op.operation_id,
+                            settlement: op.settlement,
+                            outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                                type_name: type_name.into(),
+                                payload,
+                            })),
+                        })
+                    }
+                    "remote.get" | "server.get" => Err(crate::client::ClientError::Unavailable),
+                    unexpected => panic!("unexpected operation: {unexpected}"),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let source = Source::Directory(None);
+        let ui_source = ui::ModelSource::Directory(None);
+        let initial = workspace.system_snapshot(source.clone()).await.unwrap();
+        let initial = system_view(ui_source.clone(), initial.value, None);
+        let allow = crate::management::dots_access_actions(&initial).remove(0);
+        let outcome = workspace
+            .manage_system(1, source.clone(), SystemChange::DotsAccess(allow.clone()))
+            .await;
+        assert!(matches!(outcome, Err(WorkspaceError::NotConfirmed(_))));
+        let mut state = ui::State {
+            system: ui::Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: initial,
+            }),
+            system_busy: true,
+            ..ui::State::default()
+        };
+        settle_system(
+            &mut state,
+            1,
+            SystemJobKind::Dots,
+            true,
+            outcome.map(|result| system_view(ui_source.clone(), result.value.snapshot, None)),
+        );
+        assert!(
+            matches!(&state.system, ui::Read::Failed(message) if message == DOTS_REFRESH_REQUIRED)
+        );
+        assert!(!state.system_busy);
+        let dot_calls = || {
+            client
+                .calls()
+                .iter()
+                .map(operation)
+                .filter(|op| op.diagnostic_name.starts_with("dots."))
+                .map(|op| op.diagnostic_name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dot_calls(), ["dots.get", "dots.allow"]);
+        begin_system_read(&mut state);
+        let current = workspace.system_snapshot(source.clone()).await.unwrap();
+        settle_system(
+            &mut state,
+            1,
+            SystemJobKind::Read,
+            true,
+            Ok(system_view(ui_source, current.value, None)),
+        );
+        let current = crate::view::visible(&state.system, Some(1)).unwrap();
+        let actions = crate::management::dots_access_actions(current);
+        assert!(!actions.contains(&allow));
+        let finish = actions
+            .into_iter()
+            .find(|action| crate::management::dots_access_label(action) == "Finish access")
+            .unwrap();
+        let outcome = workspace
+            .manage_system(1, source, SystemChange::DotsAccess(finish))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.value.snapshot.sections[crate::management::DOTS_COMPUTER_ATTACHMENT]["state"],
+            "attached"
+        );
+        assert_eq!(
+            dot_calls(),
+            ["dots.get", "dots.allow", "dots.get", "dots.allow"]
+        );
+    }
+
+    #[tokio::test]
+    async fn dots_repair_accepts_only_the_scoped_receipt_without_guessing_attachment() {
+        use workspace_support::{operation, request_data, success};
+        const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        for (returned_revision, returned_profile, returned_binding, confirmed) in [
+            (18, "fixture-profile", BINDING, true),
+            (19, "fixture-profile", BINDING, true),
+            (20, "fixture-profile", BINDING, false),
+            (18, "fixture-profile", OTHER, false),
+            (18, "other-profile", BINDING, false),
+        ] {
+            let status = move |revision, profile, binding, attached: bool| {
+                json!({
+                    "access":{"enabled":true,"revision":revision},
+                    "configuration":{"ready":true,"profile":profile,"consentBinding":binding},
+                    "connection":{"state":if attached { "connected" } else { "error" }},
+                    "computer":{"state":if attached { "attached" } else { "detached" },"usableForTasks":attached}
+                })
+            };
+            let client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    assert_eq!(request.scope.target, Some(machine()));
+                    match operation(&request).diagnostic_name.as_str() {
+                        "dots.get" => Ok(success(
+                            request,
+                            json!({"data":status(18, "fixture-profile", BINDING, false)}),
+                        )),
+                        "dots.allow" => {
+                            assert_eq!(
+                                request_data(&request),
+                                workspace_support::json_domain(json!({
+                                    "payload":{"expectedRevision":18,"expectedProfile":"fixture-profile","expectedBinding":BINDING}
+                                }))
+                            );
+                            Ok(success(
+                                request,
+                                json!({"data":status(returned_revision, returned_profile, returned_binding, true)}),
+                            ))
+                        }
+                        "remote.get" | "server.get" => Err(crate::client::ClientError::Unavailable),
+                        unexpected => panic!("unexpected operation: {unexpected}"),
+                    }
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let source = Source::Directory(None);
+            let current = workspace.system_snapshot(source.clone()).await.unwrap();
+            let view = system_view(ui::ModelSource::Directory(None), current.value, None);
+            let finish = crate::management::body(&view, crate::management::Tab::Dots, None, false)
+                .controls
+                .into_iter()
+                .find(|control| control.label == "Finish access")
+                .expect("scoped repair control on detached computer");
+            let ui::SystemChange::DotsAccess(change) = finish.change else {
+                panic!("repair must use the scoped access operation");
+            };
+            let result = workspace
+                .manage_system(1, source, SystemChange::DotsAccess(change))
+                .await;
+            if confirmed {
+                let status = result.unwrap().value.snapshot;
+                assert_eq!(status.sections["Dots"]["access"]["enabled"], true);
+                assert_eq!(
+                    status.sections[crate::management::DOTS_COMPUTER_ATTACHMENT]["state"],
+                    "attached"
+                );
+                assert_eq!(
+                    status.sections[crate::management::DOTS_COMPUTER_ATTACHMENT]["usableForTasks"],
+                    true
+                );
+            } else {
+                assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
+            }
+            assert_eq!(
+                client
+                    .calls()
+                    .iter()
+                    .map(operation)
+                    .filter(|op| op.diagnostic_name.starts_with("dots."))
+                    .map(|op| op.diagnostic_name.as_str())
+                    .collect::<Vec<_>>(),
+                ["dots.get", "dots.allow"]
+            );
+        }
     }
 
     #[tokio::test]

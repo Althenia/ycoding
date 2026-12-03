@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 2000 last: 2085 };
+option (ycoding.v5.operation_range) = { first: 2000 last: 2086 };
 
 enum Agent_Info_mode {
   AGENT_INFO_MODE_SUBAGENT = 1 [(ycoding.v5.domain_label) = "subagent"];
@@ -674,6 +674,7 @@ message Dots_NativeStatus_configuration {
   required bool ready = 1;
   optional LosslessString profile = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/dots.ts#Dots.NativeStatus" utf16_min: 1 utf16_max: 256 }];
   optional LosslessString message = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/dots.ts#Dots.NativeStatus" utf16_min: 1 utf16_max: 500 }];
+  optional LosslessString consentBinding = 4 [(ycoding.v5.constraints) = { utf16_min: 64 utf16_max: 64 }];
 }
 
 message Dots_NativeStatus_connection {
@@ -763,6 +764,20 @@ message dots_set_Request {
 }
 
 message dots_set_Result {
+  required Dots_NativeStatus data = 1;
+}
+
+message Dots_AccessAllow {
+  required uint64 expectedRevision = 1 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString expectedProfile = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
+  required LosslessString expectedBinding = 3 [(ycoding.v5.constraints) = { utf16_min: 64 utf16_max: 64 }];
+}
+
+message dots_allow_Request {
+  required Dots_AccessAllow payload = 1;
+}
+
+message dots_allow_Result {
   required Dots_NativeStatus data = 1;
 }
 
@@ -3000,6 +3015,22 @@ service server_dots {
       roles: LOCAL_CLIENT
       roles: REMOTE_CLIENT
       roles: RELAY
+      scope: MACHINE
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc dots_allow(dots_allow_Request) returns (dots_allow_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2086
+      diagnostic_name: "dots.allow"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
       scope: MACHINE
       mutation: MUTATION
       settlement: COMPLETED

@@ -86,7 +86,7 @@ impl DomainEncode for AccessSet {
     }
 }
 crate::schema::literal_enum_type!(ConnectionState, { Unavailable => "unavailable", Off => "off", Connecting => "connecting", Connected => "connected", Error => "error" });
-crate::schema::record_type!(Configuration { ready: bool => "ready" } { profile: DisplayName => "profile", message: DisplayMessage => "message" });
+crate::schema::record_type!(Configuration { ready: bool => "ready" } { profile: DisplayName => "profile", message: DisplayMessage => "message", consent_binding: ConsentBinding => "consentBinding" });
 crate::schema::record_type!(Connection { state: ConnectionState => "state" } { hostname: DisplayName => "hostname", name: DisplayName => "name", message: DisplayMessage => "message" });
 crate::schema::literal_enum_type!(ComputerState, { Attached => "attached", Detached => "detached", Unavailable => "unavailable", Removed => "removed" });
 crate::schema::literal_enum_type!(ComputerReadiness, { Connected => "connected", Offline => "offline", Unknown => "unknown" });
@@ -149,17 +149,32 @@ impl DomainEncode for DotEnvironment {
 text!(ComputerIdentity, 256, false);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputerRevision(pub LosslessString);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsentBinding(pub LosslessString);
+impl DomainDecode for ConsentBinding {
+    fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
+        decode_digest(value, path).map(Self)
+    }
+}
+impl DomainEncode for ConsentBinding {
+    fn encode(&self) -> JsonValue {
+        self.0.encode()
+    }
+}
+fn decode_digest(value: &JsonValue, path: &JsonPath) -> Result<LosslessString, DecodeError> {
+    let value = LosslessString::decode_at(value, path)?;
+    if value.len() != 64
+        || !value
+            .code_units()
+            .all(|unit| (48..=57).contains(&unit) || (97..=102).contains(&unit))
+    {
+        return Err(path.error(DecodeErrorKind::Expected("lowercase SHA-256 hex digest")));
+    }
+    Ok(value)
+}
 impl DomainDecode for ComputerRevision {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
-        let value = LosslessString::decode_at(value, path)?;
-        if value.len() != 64
-            || !value
-                .code_units()
-                .all(|unit| (48..=57).contains(&unit) || (97..=102).contains(&unit))
-        {
-            return Err(path.error(DecodeErrorKind::Expected("lowercase SHA-256 hex digest")));
-        }
-        Ok(Self(value))
+        decode_digest(value, path).map(Self)
     }
 }
 impl DomainEncode for ComputerRevision {

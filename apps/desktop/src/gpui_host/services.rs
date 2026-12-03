@@ -998,6 +998,7 @@ mod tests {
                 notices: Vec::new(),
                 pairing: None,
                 dots_attachment: None,
+                dots_consent_binding: None,
             },
             search: String::new(),
             selected: None,

@@ -92,6 +92,7 @@ impl Fixture {
     fn composition(&self) -> Composition {
         Composition {
             host: self.host.host.clone(),
+            expected: self.host.host.configuration().unwrap(),
             locations: self.locations.clone(),
             sessions: self.sessions.clone(),
             git: Arc::new(git::Service::new(1024)),

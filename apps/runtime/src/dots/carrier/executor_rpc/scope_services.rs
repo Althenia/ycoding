@@ -67,6 +67,10 @@ impl ScopeServices for RuntimeScopeServices {
                 .locations
                 .location(&directory, None)
                 .map_err(|_| unavailable())?;
+            self.locations
+                .record(&services.info, false)
+                .await
+                .map_err(|_| unavailable())?;
             Ok(OpenedDirectory {
                 directory: services
                     .info

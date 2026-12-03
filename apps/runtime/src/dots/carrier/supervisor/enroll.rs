@@ -18,6 +18,9 @@ pub(super) struct Fence {
 }
 
 impl Fence {
+    pub(super) fn configuration(&self) -> &native::Configuration {
+        &self.configuration
+    }
     pub(super) fn new(configuration: native::Configuration) -> Option<Self> {
         let native::Configuration::Enabled {
             profile,

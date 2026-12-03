@@ -286,6 +286,7 @@ impl NativeFixture {
                 Ok(ConfigurationStatus {
                     ready: true,
                     profile: Some("selected".into()),
+                    consent_binding: None,
                     message: None,
                 })
             }),

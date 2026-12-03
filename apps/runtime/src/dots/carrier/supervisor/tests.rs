@@ -30,6 +30,9 @@ use ycoding_core::{
     ycoding_schema::{JsonValue, LosslessString, parse_json},
 };
 
+#[path = "consent_tests.rs"]
+mod consent_tests;
+
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Arc<Self> {
@@ -803,10 +806,10 @@ async fn preflight_failure_after_operator_provisioning_prevents_enrollment() {
     let next: Prepare = Box::new(move || {
         Box::pin(async move {
             let bytes = tokio::fs::read(skill).await.unwrap();
-            assert_eq!(bytes.len(), 29_937);
+            assert_eq!(bytes.len(), 30_023);
             assert_eq!(
                 ycoding_core::session::prompt_cache::sha256(std::str::from_utf8(&bytes).unwrap()),
-                "594b7e86dc02c51b4ae4f3577693e2f496928c2da56fad713023022750bb83b8",
+                "3581dc079aa2243ceceb32c41828e850c6fc69916bd98d27bc1ce0e73ed37a2b",
             );
             called.fetch_add(1, Ordering::SeqCst);
             Err(PrepareError::Held {
@@ -912,6 +915,7 @@ async fn disabled_default_keeps_host_and_computer_administration_without_executo
         fixture.host.clone(),
         fixture.state_path(),
         state,
+        Arc::new(|_| panic!("unexpected computer request")),
     ));
     let attachment = fixture.host.attach_transport(transport).unwrap();
     let status = fixture.access.status().await.unwrap();
@@ -950,6 +954,7 @@ async fn configured_off_keeps_the_executor_gate_and_can_enable_access_later() {
         fixture.host.clone(),
         fixture.state_path(),
         state.clone(),
+        Arc::new(|_| panic!("unexpected computer request")),
     ));
     let attachment = fixture.host.attach_transport(transport).unwrap();
     assert_eq!(
@@ -984,7 +989,12 @@ async fn configured_hold_is_retained_and_status_transport_preserves_computer_tar
     use crate::dots::{NativeExecutor, NativeTransport};
     let fixture = test_support::HostFixture::new().await;
     let state = Arc::new(NativeExecutor::Held("synthetic verifier prerequisite"));
-    let transport = NativeTransport::new(fixture.host.clone(), fixture.state_path(), state.clone());
+    let transport = NativeTransport::new(
+        fixture.host.clone(),
+        fixture.state_path(),
+        state.clone(),
+        Arc::new(|_| panic!("unexpected computer request")),
+    );
     assert_eq!(state.held_reason(), Some("synthetic verifier prerequisite"));
     let status = access::Transport::status(&transport).await.unwrap();
     assert_eq!(status.state, "error");
@@ -1678,6 +1688,36 @@ async fn a_credential_lookup_error_is_retried_after_the_pause() {
 }
 
 #[tokio::test]
+async fn cold_connection_readiness_reports_only_the_current_enrolled_environment() {
+    let mut harness = start(Options {
+        configuration: native::Configuration::Disabled,
+        ..options()
+    })
+    .await;
+    let expected = enabled(1, "credential-1", "account-1");
+    assert_eq!(
+        harness.supervisor.ready_environment(&expected),
+        Err(access::Error::Conflict)
+    );
+    harness.world.set(expected.clone());
+    let _peer = harness.peer().await;
+    let ready = tokio::time::timeout(
+        Duration::from_secs(5),
+        harness.supervisor.wait_ready(&expected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ready, "exec-1");
+    harness.world.set(native::Configuration::Disabled);
+    assert_eq!(
+        harness.supervisor.ready_environment(&expected),
+        Err(access::Error::Conflict)
+    );
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn opened_channels_invoke_the_serving_callback_and_validate_the_harness_key() {
     let mut harness = start(options()).await;
     let mut peer = harness.peer().await;
@@ -1900,7 +1940,7 @@ async fn a_session_detached_past_the_ttl_is_closed_and_not_resumed() {
 #[tokio::test]
 async fn source_host_follows_the_native_configuration() {
     let fixture = test_support::HostFixture::new().await;
-    let source = Source::host(fixture.host.clone(), Arc::new(|| None));
+    let source = Source::host(fixture.host.clone(), Arc::new(|| None), false);
     assert!(matches!(
         (source.configuration)().unwrap(),
         native::Configuration::Enabled { .. }

@@ -206,6 +206,7 @@ mod admission {
             let channel = relay.open(STREAM).await;
             let serving = tokio::spawn(serve(Opened {
                 channel,
+                configuration: ycoding_core::dots::native::Configuration::Disabled,
                 sessions: sessions.clone(),
                 environment_id: ENVIRONMENT.into(),
                 summary: Summary::default(),

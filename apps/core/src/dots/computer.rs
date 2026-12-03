@@ -1061,6 +1061,10 @@ impl Control {
         owner: &Binding,
         input: ComputerDetach,
     ) -> Result<ComputerStatus, ComputerProblem> {
+        let host = &self.0.settings.host;
+        let scope = self
+            .enabled()
+            .filter(|expected| host.is_scoped(expected) == Ok(true));
         self.begin(owner);
         let before = self.observe(owner).await;
         if let Some(expected) = &input.expected_target
@@ -1072,6 +1076,15 @@ impl Control {
             self.settle(owner, &before.status);
             return Ok(before.status);
         };
+        let existing_claim = if let (Some(scope), Some(receipt)) = (scope, &before.status.target) {
+            let key = scoped_attachment_key(receipt);
+            host.access()
+                .scoped_attachment_claim(&key)
+                .map_err(|_| ComputerProblem::Unconfirmed)?
+                .map(|claim| (scope, key, claim))
+        } else {
+            None
+        };
         let current = self.validate(owner).await?;
         let outcome = self
             .disconnect(Target {
@@ -1082,6 +1095,13 @@ impl Control {
         let result = self
             .reconcile(owner, &before.status, outcome, ComputerState::Detached)
             .await;
+        if result.state == ComputerState::Detached
+            && result.problem.is_none()
+            && let Some((scope, key, claim)) = existing_claim
+        {
+            self.update_scoped_attachment(&scope, key, claim, false)
+                .await?;
+        }
         self.settle(owner, &result);
         Ok(result)
     }
@@ -1262,6 +1282,110 @@ impl Control {
         self.change(Operation::Attach(input)).await
     }
 
+    pub async fn attach_scoped(
+        &self,
+        expected: &native::Configuration,
+        environment_id: &str,
+    ) -> Result<ComputerStatus, ComputerProblem> {
+        let host = &self.0.settings.host;
+        let verify = || {
+            if host.is_scoped(expected) == Ok(true) {
+                Ok(())
+            } else {
+                Err(ComputerProblem::TargetChanged)
+            }
+        };
+        verify()?;
+        let owner = self.binding().await?;
+        if owner.environment_id.as_str() != Some(environment_id) {
+            return Err(ComputerProblem::TargetChanged);
+        }
+        verify()?;
+        self.begin(&owner);
+        let before = self.observe(&owner).await;
+        verify()?;
+        let Some(receipt) = &before.status.target else {
+            self.settle(&owner, &before.status);
+            return Ok(before.status);
+        };
+        let key = scoped_attachment_key(receipt);
+        if before.status.state == ComputerState::Attached
+            && let Some(claim) = host
+                .access()
+                .scoped_attachment_claim(&key)
+                .map_err(|_| ComputerProblem::Unconfirmed)?
+        {
+            let current = self.validate(&owner).await?;
+            let confirmed = self.observe(&current).await.status;
+            verify()?;
+            if confirmed.state != ComputerState::Attached
+                || confirmed.target.as_ref() != Some(receipt)
+            {
+                return Err(ComputerProblem::Unconfirmed);
+            }
+            self.update_scoped_attachment(expected, key, claim, false)
+                .await?;
+            self.settle(&owner, &confirmed);
+            return Ok(confirmed);
+        }
+        let Some(target) = before.target else {
+            self.settle(&owner, &before.status);
+            return Ok(before.status);
+        };
+        let claim = crate::platform::identifier("").map_err(|_| ComputerProblem::Unconfirmed)?;
+        let current = self.validate(&owner).await?;
+        if !self
+            .update_scoped_attachment(expected, key.clone(), claim.clone(), true)
+            .await?
+        {
+            return Err(ComputerProblem::Unconfirmed);
+        }
+        verify()?;
+        let outcome = self
+            .connect(
+                Target {
+                    credential: current.credential,
+                    ..target
+                },
+                false,
+            )
+            .await?;
+        let result = self
+            .reconcile(&owner, &before.status, outcome, ComputerState::Attached)
+            .await;
+        verify()?;
+        if result.state == ComputerState::Attached || outcome == Outcome::Rejected {
+            self.update_scoped_attachment(expected, key, claim, false)
+                .await?;
+        }
+        self.settle(&owner, &result);
+        Ok(result)
+    }
+
+    async fn update_scoped_attachment(
+        &self,
+        expected: &native::Configuration,
+        key: LosslessString,
+        claim: String,
+        reserve: bool,
+    ) -> Result<bool, ComputerProblem> {
+        let native::Configuration::Enabled {
+            access_revision, ..
+        } = expected
+        else {
+            return Err(ComputerProblem::TargetChanged);
+        };
+        let host = &self.0.settings.host;
+        if host.is_scoped(expected) != Ok(true) {
+            return Err(ComputerProblem::TargetChanged);
+        }
+        let identity = native::scoped_identity(expected).ok_or(ComputerProblem::TargetChanged)?;
+        host.access()
+            .scoped_attachment(*access_revision, identity, key, claim, reserve)
+            .await
+            .map_err(|_| ComputerProblem::Unconfirmed)
+    }
+
     pub async fn detach(&self, input: ComputerDetach) -> ComputerStatus {
         self.change(Operation::Detach(input)).await
     }
@@ -1269,6 +1393,16 @@ impl Control {
     pub async fn remove(&self, input: ComputerRemove) -> ComputerStatus {
         self.change(Operation::Remove(input)).await
     }
+}
+
+fn scoped_attachment_key(target: &ComputerTarget) -> LosslessString {
+    let digest = sha256_hex(&format!(
+        "[{},{},{}]",
+        js_string(&target.environment_id),
+        js_string(&target.dot_id),
+        js_string(&target.thread_id),
+    ));
+    format!("dots.native-attachment.{digest}").into()
 }
 
 fn identifier(value: &JsonValue) -> Option<String> {

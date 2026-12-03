@@ -545,6 +545,7 @@ pub struct SystemView {
     pub notices: Vec<String>,
     pub pairing: Option<Pairing>,
     pub dots_attachment: Option<DotsAttachment>,
+    pub(crate) dots_consent_binding: Option<DotsConsentBinding>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -560,6 +561,15 @@ pub(crate) struct DotsTarget(pub(crate) serde_json::Value);
 impl std::fmt::Debug for DotsTarget {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("DotsTarget(<redacted>)")
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct DotsConsentBinding(pub(crate) String);
+
+impl std::fmt::Debug for DotsConsentBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DotsConsentBinding(<redacted>)")
     }
 }
 
@@ -602,19 +612,24 @@ impl IsolatedBrowserControl {
 pub enum SystemChange {
     BrowserStart,
     BrowserForget,
-    IsolatedBrowserStart {
-        url: String,
-    },
+    IsolatedBrowserStart { url: String },
     IsolatedBrowserStop,
     IsolatedBrowserControl(IsolatedBrowserControl),
     RemoteSet(bool),
-    DotsSet {
-        enabled: bool,
+    DotsAccess(DotsAccess),
+    DotsComputer(DotsAttachment),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DotsAccess {
+    Allow {
+        already_enabled: bool,
         expected_revision: u64,
+        expected_profile: String,
+        expected_binding: DotsConsentBinding,
     },
-    DotsComputer {
-        receipt: DotsAttachment,
-        replace_others: bool,
+    Revoke {
+        expected_revision: u64,
     },
 }
 

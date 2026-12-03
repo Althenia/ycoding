@@ -329,7 +329,7 @@ async fn connect_once(
         move |output: relay::Output| {
             let mut status = access::TransportStatus::connected(&shared.hostname);
             status.name = (shared.source.name)().and_then(|name| name.to_utf8().ok());
-            shared.observe_connection(status);
+            shared.publish_connection(status, Some(environment_id.clone()));
             shared.diagnostics.report(Diagnostic::Connected);
             relay::Settings {
                 acceptor: (shared.transport.acceptors)(
@@ -349,6 +349,7 @@ async fn connect_once(
                 clock: shared.ambient.clock.clone(),
                 on_channel: channel_handler(
                     &shared,
+                    fence.clone(),
                     sessions,
                     environment_id,
                     stop,
@@ -446,6 +447,7 @@ fn authorizer(
 
 fn channel_handler(
     shared: &Arc<Shared>,
+    fence: Arc<Fence>,
     sessions: Arc<sessions::Registry>,
     environment_id: String,
     stop: watch::Receiver<bool>,
@@ -454,20 +456,31 @@ fn channel_handler(
     let shared = shared.clone();
     Arc::new(move |channel| {
         let (shared, sessions) = (shared.clone(), sessions.clone());
+        let fence = fence.clone();
         let (environment_id, stop) = (environment_id.clone(), stop.clone());
         let ended = ended.clone();
         Box::pin(async move {
-            if *stop.borrow() {
+            if *stop.borrow() || !fence.current(&shared) {
                 return;
             }
             shared.diagnostics.report(Diagnostic::ChannelOpened);
-            bridge(&shared, sessions, environment_id, channel, stop, ended).await;
+            bridge(
+                &shared,
+                fence.configuration().clone(),
+                sessions,
+                environment_id,
+                channel,
+                stop,
+                ended,
+            )
+            .await;
         })
     })
 }
 
 async fn bridge(
     shared: &Shared,
+    configuration: native::Configuration,
     sessions: Arc<sessions::Registry>,
     environment_id: String,
     channel: relay::Channel,
@@ -478,6 +491,7 @@ async fn bridge(
     let mut closed = channel.closed();
     let opened = Opened {
         channel,
+        configuration,
         sessions,
         environment_id,
         summary: summary.clone(),

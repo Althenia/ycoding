@@ -2387,6 +2387,7 @@ impl App {
 
     fn disconnected(&mut self, reason: &str) {
         self.services.clear_browser_start_cancel();
+        crate::services::dots_disconnected(self);
         self.frontend_manifests.clear();
         self.frontend_route = None;
         self.home_copy_prompt = None;
@@ -5818,6 +5819,7 @@ pub(crate) async fn run(
         }
         app.model_dialog_source = None;
         app.model_dialog_return = None;
+        crate::services::dots_disconnected(&mut app);
         app.online = true;
         app.reconnect_overlay_at = None;
         app.fresh = app.id.is_none();
@@ -6853,6 +6855,9 @@ async fn connected(
             jobs.spawn(async move { Reply::Changes(captured_changes(&client, &id).await) });
             changes_dirty = false;
             reading_changes = true;
+        }
+        if let Some(request) = crate::services::dots_due(app) {
+            service_jobs(&mut jobs, client, &app.location, vec![request]);
         }
         if let Some(request) = crate::connect::due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);

@@ -13,13 +13,16 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 use ycoding_core::{
     cca::{
         error::ExecutorError,
         executor::{self as core_executor, PreparedExecutor},
     },
-    dots::{Admission, DecisionServices, Decisions, access, conversation, enrollment, native},
+    dots::{
+        Admission, DecisionServices, Decisions, access, computer, conversation, enrollment, native,
+    },
     event_feed::{self, Feed},
     resources::{auth, config, credential},
     session::{execution, orchestration, pending, review, store},
@@ -37,7 +40,7 @@ pub struct Services {
     registry: auth::integration::Registry,
     _registration: auth::integration::Registration,
     backend: Arc<Backend>,
-    executor: Arc<NativeExecutor>,
+    transport: Arc<NativeTransport>,
     attachment: access::Attachment,
     shutdown: crate::production::Shutdown,
 }
@@ -80,6 +83,22 @@ struct NativePreparation {
     environment: Arc<BTreeMap<String, String>>,
 }
 
+struct ExecutorUpstream {
+    transport: carrier::supervisor::Transport,
+    enroll: enrollment::ExecutorPost,
+    computer: computer::Dispatch,
+}
+
+impl ExecutorUpstream {
+    fn production() -> Self {
+        Self {
+            transport: carrier::supervisor::Transport::production(),
+            enroll: Arc::new(enrollment::post_executor),
+            computer: Arc::new(computer::dispatch),
+        }
+    }
+}
+
 impl NativePreparation {
     fn capture(home: PathBuf, data: PathBuf, environment: &BTreeMap<String, String>) -> Self {
         Self {
@@ -100,7 +119,10 @@ fn executor_configured(global: &config::Configuration) -> Result<bool, Failure> 
 enum NativeExecutor {
     Disabled,
     Held(&'static str),
-    Running(Arc<carrier::supervisor::Supervisor>),
+    Running {
+        supervisor: Arc<carrier::supervisor::Supervisor>,
+        scoped_ready: bool,
+    },
 }
 
 impl NativeExecutor {
@@ -113,7 +135,7 @@ impl NativeExecutor {
 
     fn connection_status(&self) -> access::TransportStatus {
         match self {
-            Self::Running(supervisor) => supervisor.connection_status(),
+            Self::Running { supervisor, .. } => supervisor.connection_status(),
             Self::Disabled | Self::Held(_) => access::TransportStatus {
                 state: if matches!(self, Self::Held(_)) {
                     "error"
@@ -130,12 +152,28 @@ impl NativeExecutor {
 
     async fn shutdown(&self) -> Result<(), Failure> {
         match self {
-            Self::Running(supervisor) => supervisor.shutdown().await.map_err(|error| {
+            Self::Running { supervisor, .. } => supervisor.shutdown().await.map_err(|error| {
                 Failure::Unavailable(format!("Native executor cleanup failed: {error:?}"))
             }),
             Self::Disabled | Self::Held(_) => Ok(()),
         }
     }
+}
+
+fn select_prepared(
+    host: &native::Host,
+    configuration: &native::Configuration,
+    legacy: Option<Arc<PreparedExecutor>>,
+    scoped: Option<(Arc<PreparedExecutor>, PathBuf)>,
+) -> Result<(Arc<PreparedExecutor>, Option<PathBuf>), access::Error> {
+    if host.is_scoped(configuration)? {
+        return scoped
+            .map(|(prepared, ca)| (prepared, Some(ca)))
+            .ok_or(access::Error::Unavailable);
+    }
+    legacy
+        .map(|prepared| (prepared, None))
+        .ok_or(access::Error::Unavailable)
 }
 
 struct NativeTransport {
@@ -144,14 +182,20 @@ struct NativeTransport {
 }
 
 impl NativeTransport {
-    fn new(host: native::Host, state_path: PathBuf, executor: Arc<NativeExecutor>) -> Self {
+    fn new(
+        host: native::Host,
+        state_path: PathBuf,
+        executor: Arc<NativeExecutor>,
+        dispatch: computer::Dispatch,
+    ) -> Self {
         Self {
-            control: ycoding_core::dots::computer::Control::new(
-                ycoding_core::dots::computer::Settings::production(
+            control: computer::Control::new(computer::Settings {
+                dispatch,
+                ..computer::Settings::production(
                     host,
                     state_path.with_file_name(carrier::EXECUTOR_STATE_FILE),
-                ),
-            ),
+                )
+            }),
             executor,
         }
     }
@@ -183,6 +227,8 @@ async fn start_native_executor(
     settings: &Settings,
     host: native::Host,
     preparation: NativePreparation,
+    transport: carrier::supervisor::Transport,
+    enroll: enrollment::ExecutorPost,
 ) -> Result<NativeExecutor, ExecutorError> {
     use carrier::{
         executor_rpc as rpc,
@@ -191,6 +237,27 @@ async fn start_native_executor(
     let published = Arc::new(OnceLock::<Arc<PreparedExecutor>>::new());
     let writer = published.clone();
     let (home, data) = (preparation.home.clone(), preparation.data.clone());
+    let scoped_preparation = {
+        let (home, data, environment) =
+            (home.clone(), data.clone(), preparation.environment.clone());
+        tokio::task::spawn_blocking(move || {
+            let ca = data.join("dots").join("proxy-ca");
+            let prepared = core_executor::prepare_executor(core_executor::PrepareExecutorInput {
+                home_directory: &home,
+                data_directory: &data,
+                network_proxy_ca_directory: &ca,
+                startup_environment: &environment,
+            })
+            .ok()?;
+            let advertised = rpc::core_adapter::environment_info(prepared.environment_info());
+            rpc::readiness::check(&advertised, &rpc::core_adapter::backend_features()).ok()?;
+            Some((Arc::new(prepared), ca))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let scoped_ready = scoped_preparation.is_some();
     let prepare: supervisor::Prepare = Box::new(move || {
         Box::pin(async move {
             let prepared = core_executor::prepare_native_dots_executor(
@@ -225,12 +292,18 @@ async fn start_native_executor(
     let (owner, codex_home) = (settings.owner.clone(), settings.codex_home.clone());
     let serve_host = host.clone();
     let serve: supervisor::Serve = Arc::new(move |opened| {
-        let (prepared, host) = (published.get().cloned(), serve_host.clone());
+        let host = serve_host.clone();
+        let prepared = select_prepared(
+            &host,
+            &opened.configuration,
+            published.get().cloned(),
+            scoped_preparation.clone(),
+        );
         let (locations, sessions, git) = (locations.clone(), sessions.clone(), git.clone());
         let (owner, codex_home) = (owner.clone(), codex_home.clone());
         let (home, data) = (home.clone(), data.clone());
         Box::pin(async move {
-            let Some(prepared) = prepared else {
+            let Ok((prepared, network_proxy_ca_directory)) = prepared else {
                 opened
                     .diagnostics
                     .report(supervisor::Diagnostic::ScopeUnavailable);
@@ -243,6 +316,7 @@ async fn start_native_executor(
             });
             let serving = rpc::composition::Composition {
                 host,
+                expected: opened.configuration.clone(),
                 locations,
                 sessions,
                 git,
@@ -250,7 +324,7 @@ async fn start_native_executor(
                 home,
                 data,
                 prepared,
-                network_proxy_ca_directory: None,
+                network_proxy_ca_directory,
                 answer_process: None,
                 library: Some(library),
                 review_directories: None,
@@ -293,30 +367,99 @@ async fn start_native_executor(
     });
     match carrier::start_executor(carrier::ExecutorSettings {
         host,
+        scoped_ready,
         name,
         state_path,
         home: settings.home.clone(),
         data: settings.data.clone(),
         hostname: enrollment::machine_name().unwrap_or_else(|| "ycoding".into()),
-        post: Arc::new(enrollment::post_executor),
+        post: enroll,
         installation,
         prepare,
         serve,
+        transport,
     })
     .await
     {
-        Ok(supervisor) => Ok(NativeExecutor::Running(supervisor)),
+        Ok(supervisor) => Ok(NativeExecutor::Running {
+            supervisor,
+            scoped_ready,
+        }),
         Err(PrepareError::Held { reason }) => Ok(NativeExecutor::Held(reason)),
         Err(PrepareError::Failed(error)) => Err(error),
     }
 }
 
 impl Services {
+    pub(crate) async fn allow(
+        &self,
+        expected_revision: u64,
+        expected_profile: &str,
+        expected_binding: &str,
+    ) -> Result<access::Status, Failure> {
+        let supervisor = match self.transport.executor.as_ref() {
+            NativeExecutor::Running { supervisor, scoped_ready: true } => supervisor,
+            NativeExecutor::Disabled => return Err(Failure::Unavailable(
+                "Dots was not configured when this service started. Configure the ChatGPT profile and restart the local YCoding service before allowing access.".into(),
+            )),
+            NativeExecutor::Held(reason) => return Err(Failure::Unavailable(format!(
+                "The local Dots executor cannot start: {reason}. Resolve this prerequisite and restart the local YCoding service before allowing access."
+            ))),
+            NativeExecutor::Running { .. } => return Err(Failure::Unavailable(
+                "The local YCoding service could not prepare a restricted Dots executor. Check its startup diagnostics before allowing access.".into(),
+            )),
+        };
+        let configuration = self
+            .host
+            .grant_scoped(expected_revision, expected_profile, expected_binding)
+            .await
+            .map_err(consent_failure)?;
+        let (environment, attached) = tokio::time::timeout(Duration::from_secs(45), async {
+            let environment = supervisor.wait_ready(&configuration).await.map_err(consent_failure)?;
+            let attached = self.transport.control.attach_scoped(&configuration, &environment).await
+                .map_err(|problem| Failure::Unavailable(format!("Dots access is on, but attachment was not confirmed. {}", problem.guidance())))?;
+            Ok::<_, Failure>((environment, attached))
+        }).await.map_err(|_| Failure::Unavailable("Dots access is on, but enrollment or attachment was not confirmed before the deadline. Check Dots status before any new attempt.".into()))??;
+        if attached.state != access::ComputerState::Attached {
+            let message = attached
+                .problem
+                .unwrap_or(access::ComputerProblem::Unconfirmed)
+                .guidance();
+            return Err(Failure::Unavailable(format!(
+                "Dots access is on, but this computer is not attached. {message}"
+            )));
+        }
+        let expected = attached.target.clone().ok_or_else(unavailable)?;
+        let status = self
+            .access
+            .status_with_computer(attached)
+            .await
+            .map_err(consent_failure)?;
+        if !self
+            .host
+            .is_scoped(&configuration)
+            .map_err(consent_failure)?
+            || supervisor
+                .ready_environment(&configuration)
+                .map_err(consent_failure)?
+                .as_deref()
+                != Some(environment.as_str())
+            || !status.computer.as_ref().is_some_and(|computer| {
+                computer.state == access::ComputerState::Attached
+                    && computer.target.as_ref() == Some(&expected)
+            })
+        {
+            return Err(Failure::Conflict("The Dots access, profile, or executor changed before attachment could be confirmed".into()));
+        }
+        Ok(status)
+    }
+
     pub(crate) async fn start(settings: Settings) -> Result<Self, Failure> {
         Self::start_with(
             settings,
             conversation_socket::connect(),
             Arc::new(|client, request| Box::pin(async move { client.execute(request).await })),
+            ExecutorUpstream::production(),
         )
         .await
     }
@@ -325,6 +468,7 @@ impl Services {
         mut settings: Settings,
         connect: conversation::Connect,
         rest: conversation::RestDriver,
+        upstream: ExecutorUpstream,
     ) -> Result<Self, Failure> {
         let preparation = executor_configured(&settings.global)?.then(|| {
             NativePreparation::capture(settings.home.clone(), settings.data.clone(), &settings.env)
@@ -457,7 +601,14 @@ impl Services {
                 backend.watch_access(access_changes, host.configuration_observer());
                 let executor = match preparation {
                     Some(preparation) => {
-                        start_native_executor(&settings, host.clone(), preparation).await
+                        start_native_executor(
+                            &settings,
+                            host.clone(),
+                            preparation,
+                            upstream.transport,
+                            upstream.enroll,
+                        )
+                        .await
                     }
                     None => Ok(NativeExecutor::Disabled),
                 };
@@ -471,15 +622,16 @@ impl Services {
                             host.clone(),
                             settings.state.join("remote-control.json"),
                             executor.clone(),
+                            upstream.computer,
                         ));
-                        match host.attach_transport(transport) {
+                        match host.attach_transport(transport.clone()) {
                             Ok(attachment) => match conversation::Service::start(
                                 host.clone(),
                                 &attachment,
                                 connect,
                                 rest,
                             ) {
-                                Ok(conversation) => Ok((executor, attachment, conversation)),
+                                Ok(conversation) => Ok((transport, attachment, conversation)),
                                 Err(error) => {
                                     attachment.release();
                                     Err(crate::production::bootstrap_failure(
@@ -501,14 +653,14 @@ impl Services {
                     ))),
                 };
                 match started {
-                    Ok((executor, attachment, conversation)) => Ok(Self {
+                    Ok((transport, attachment, conversation)) => Ok(Self {
                         access,
                         host,
                         conversation,
                         registry,
                         _registration: registration,
                         backend,
-                        executor,
+                        transport,
                         attachment,
                         shutdown: crate::production::Shutdown::default(),
                     }),
@@ -547,7 +699,7 @@ impl Services {
             .run(|| {
                 self.attachment.release();
                 let (executor, host, registry, backend, conversation) = (
-                    self.executor.clone(),
+                    self.transport.executor.clone(),
                     self.host.clone(),
                     self.registry.clone(),
                     self.backend.clone(),
@@ -1193,6 +1345,12 @@ fn failure(error: access::Error) -> Failure {
         access::Error::Unavailable => Failure::Unavailable("Native Dots is unavailable".into()),
     }
 }
+fn consent_failure(error: access::Error) -> Failure {
+    if error == access::Error::Conflict {
+        return Failure::Conflict("The Dots access or configured ChatGPT identity changed; review the current Dots status".into());
+    }
+    failure(error)
+}
 fn wire(value: &access::Status) -> Result<v5::DotsNativeStatus, Failure> {
     let unrepresentable =
         || Failure::Unavailable("Native Dots status cannot be represented".into());
@@ -1212,6 +1370,7 @@ fn wire(value: &access::Status) -> Result<v5::DotsNativeStatus, Failure> {
                     .field("ready", &value.configuration.ready)
                     .optional("profile", &value.configuration.profile)
                     .optional("message", &value.configuration.message)
+                    .optional("consentBinding", &value.configuration.consent_binding)
                     .finish(),
             )
             .field(
@@ -1305,6 +1464,29 @@ pub async fn set(
         .map_err(failure)?;
     Ok(v5::DotsSetResult {
         data: wire(&access.status().await.map_err(failure)?)?,
+    })
+}
+pub async fn allow(
+    invocation: Invocation,
+    request: v5::DotsAllowRequest,
+) -> Result<v5::DotsAllowResult, Failure> {
+    let profile = convert::domain(&request.payload.expected_profile)?;
+    let binding = convert::domain(&request.payload.expected_binding)?;
+    let invalid = || Failure::Invalid("Invalid Dots consent profile or binding".into());
+    let profile = profile
+        .as_str()
+        .filter(|profile| !profile.trim().is_empty())
+        .ok_or_else(invalid)?;
+    let binding =
+        ycoding_schema::dots::ConsentBinding::decode(&binding.encode()).map_err(|_| invalid())?;
+    let binding = binding.0.as_str().ok_or_else(invalid)?;
+    let services = invocation.core()?.dots.as_ref().ok_or_else(unavailable)?;
+    Ok(v5::DotsAllowResult {
+        data: wire(
+            &services
+                .allow(request.payload.expected_revision, profile, binding)
+                .await?,
+        )?,
     })
 }
 fn receipt(target: Option<&v5::DotsComputerTarget>) -> Result<Option<JsonValue>, Failure> {

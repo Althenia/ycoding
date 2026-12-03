@@ -66,6 +66,7 @@ impl PluginFixture {
                 notices,
                 pairing: None,
                 dots_attachment: None,
+                dots_consent_binding: None,
             },
         });
     }
