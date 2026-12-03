@@ -2,16 +2,17 @@ use super::*;
 use crate::{
     ProductionOwner,
     dots::{ExecutorUpstream, Services},
+    message::J,
     production::{owner::Handle, tests::fixture},
     services::LocalExecution,
 };
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use ycoding_core::{
     dots::computer::{self, Base, Method},
     event_feed::Feed,
     resources::{config, credential},
     session::{execution, orchestration},
+    ycoding_schema::{JsonValue, ObjectEncoder, parse_json, stringify_json},
     ycoding_store::resources::Secret,
 };
 
@@ -114,23 +115,26 @@ async fn journey(owner: Handle) {
                             ("include_room_preview".into(), "false".into())
                         ]
                     );
-                    json!({"items":[{"id":"dot-a","status":"active"}],"cursor":null})
+                    r#"{"items":[{"id":"dot-a","status":"active"}],"cursor":null}"#.into()
                 }
                 (Base::Backend, Method::Get, "/tbo/dot-a/root-thread") => {
                     assert!(request.query.is_empty());
-                    json!({"root_thread_id":"thread-a"})
+                    r#"{"root_thread_id":"thread-a"}"#.into()
                 }
                 (Base::Backend, Method::Get, "/tbo/dot-a/computers") => {
                     assert_eq!(request.query, thread);
-                    json!({"thread_id":"thread-a","computers":[{"environment_id":"other-executor","is_attached":true},{"environment_id":"exec-1","is_attached":attached.load(Ordering::SeqCst) == 1,"can_connect":true,"can_disconnect":true,"can_use_for_tasks":true}]})
+                    format!(
+                        r#"{{"thread_id":"thread-a","computers":[{{"environment_id":"other-executor","is_attached":true}},{{"environment_id":"exec-1","is_attached":{},"can_connect":true,"can_disconnect":true,"can_use_for_tasks":true}}]}}"#,
+                        attached.load(Ordering::SeqCst) == 1
+                    )
                 }
                 (Base::Registry, Method::Get, "/cloud/environment/exec-1/status") => {
                     assert!(request.query.is_empty());
-                    json!({"environment_id":"exec-1","status":"connected"})
+                    r#"{"environment_id":"exec-1","status":"connected"}"#.into()
                 }
                 (Base::Backend, Method::Get, "/tbo/dot-a/environment/status") => {
                     assert_eq!(request.query, [("thread_id".into(), "thread-a".into())]);
-                    json!({"environmentId":"exec-1","status":"online","capabilities":[]})
+                    r#"{"environmentId":"exec-1","status":"online","capabilities":[]}"#.into()
                 }
                 (Base::Backend, Method::Post, "/tbo/dot-a/computers/exec-1/connect") => {
                     assert_eq!(request.query, thread);
@@ -142,10 +146,7 @@ async fn journey(owner: Handle) {
                 }
                 other => panic!("unexpected computer request: {other:?}"),
             };
-            Ok(computer::Response {
-                status: 200,
-                body: body.to_string(),
-            })
+            Ok(computer::Response { status: 200, body })
         })
     });
     let services = Services::start_with(
@@ -222,22 +223,35 @@ async fn journey(owner: Handle) {
         stream,
         &mut sequence,
         "initialize",
-        json!({"clientName":"synthetic"}),
+        ObjectEncoder::new()
+            .field("clientName", "synthetic")
+            .finish(),
     )
     .await;
+    let result = J(&initialized).field("result").unwrap();
     assert!(
-        initialized["result"]["sessionId"].is_string(),
-        "{initialized}"
+        matches!(result.field("sessionId").unwrap().0, JsonValue::String(_)),
+        "{}",
+        stringify_json(&initialized)
     );
     assert_eq!(
-        initialized["result"]["environmentInfo"]["capabilities"]["environmentConfigRead"], true,
-        "{initialized}"
+        result
+            .field("environmentInfo")
+            .unwrap()
+            .field("capabilities")
+            .unwrap()
+            .field("environmentConfigRead")
+            .unwrap()
+            .0,
+        &JsonValue::Bool(true),
+        "{}",
+        stringify_json(&initialized)
     );
     send(
         &mut peer,
         stream,
         &mut sequence,
-        json!({"method":"initialized","params":{}}),
+        parse_json(r#"{"method":"initialized","params":{}}"#).unwrap(),
     )
     .await;
     let path = roots.home.join("intent.txt");
@@ -248,7 +262,7 @@ async fn journey(owner: Handle) {
         stream,
         &mut sequence,
         "fs/readFile",
-        json!({"path":path}),
+        ObjectEncoder::new().field("path", path.as_str()).finish(),
     )
     .await;
     assert!(
@@ -258,9 +272,20 @@ async fn journey(owner: Handle) {
         )
         .unwrap()
         .is_some(),
-        "first read did not establish a durable executor Session: {read}"
+        "first read did not establish a durable executor Session: {}",
+        stringify_json(&read)
     );
-    assert_eq!(read["result"]["dataBase64"], "aGVsbG8=", "{read}");
+    assert_eq!(
+        J(&read)
+            .field("result")
+            .unwrap()
+            .field("dataBase64")
+            .unwrap()
+            .0,
+        &JsonValue::String("aGVsbG8=".into()),
+        "{}",
+        stringify_json(&read)
+    );
     let outside = directory.0.join("outside.txt");
     std::fs::write(&outside, "outside").unwrap();
     let outside = url::Url::from_file_path(outside).unwrap().to_string();
@@ -269,10 +294,17 @@ async fn journey(owner: Handle) {
         stream,
         &mut sequence,
         "fs/readFile",
-        json!({"path":outside}),
+        ObjectEncoder::new()
+            .field("path", outside.as_str())
+            .finish(),
     )
     .await;
-    assert_eq!(denied["error"]["code"], -32001, "{denied}");
+    assert_eq!(
+        J(&denied).field("error").unwrap().field("code").unwrap().0,
+        &JsonValue::Number(-32001.0),
+        "{}",
+        stringify_json(&denied)
+    );
 
     let selected = services.host.configuration().unwrap();
     let revoked = services
@@ -302,8 +334,8 @@ async fn journey(owner: Handle) {
     locations.close().unwrap();
 }
 
-async fn send(peer: &mut TestSocket, stream: &str, sequence: &mut u32, value: Value) {
-    let payload = wire::frame_message(value.to_string().as_bytes()).unwrap();
+async fn send(peer: &mut TestSocket, stream: &str, sequence: &mut u32, value: JsonValue) {
+    let payload = wire::frame_message(stringify_json(&value).as_bytes()).unwrap();
     let frame = Frame::new(
         stream,
         Body::Data {
@@ -324,14 +356,18 @@ async fn rpc(
     stream: &str,
     sequence: &mut u32,
     method: &str,
-    params: Value,
-) -> Value {
-    let id = *sequence + 1;
+    params: JsonValue,
+) -> JsonValue {
+    let id = f64::from(*sequence + 1);
     send(
         peer,
         stream,
         sequence,
-        json!({"id":id,"method":method,"params":params}),
+        ObjectEncoder::new()
+            .field("id", &id)
+            .field("method", method)
+            .field("params", &params)
+            .finish(),
     )
     .await;
     let mut decoder = wire::MessageDecoder::default();
@@ -342,8 +378,8 @@ async fn rpc(
                 && let Some(message) = decoder.push(&payload).unwrap().first()
             {
                 assert_eq!(frame.stream_id, stream);
-                let response: Value = serde_json::from_slice(message).unwrap();
-                assert_eq!(response["id"], id);
+                let response = parse_json(std::str::from_utf8(message).unwrap()).unwrap();
+                assert_eq!(J(&response).field("id").unwrap().0, &JsonValue::Number(id));
                 return response;
             }
         }
