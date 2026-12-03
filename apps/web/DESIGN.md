@@ -900,6 +900,8 @@ Use the existing product copy, reported values and genuine available actions. Do
 
 Show compaction progress only after the host starts a job. A queued job must not hide active progress, and a settled job must not show a running indicator. Keep the live provider context measurement when a snapshot covers the same runtime and durable position; a newer snapshot can report a different measurement or a checkpoint that clears it. The context percentage is not a compaction progress meter. Prefix the Claude subscription's last-message token estimate with `~`. Leave context usage unreported when the subscription route has no sample. In step diagnostics, omit cache read and write counts the provider did not report. Keep explicit zero counts and show the hit ratio only when it is known.
 
+Identify Antigravity's window reading as `Last reported by Antigravity` in the companion and when describing the context ring. Keep that provider sample across steps in the same provider conversation, including tool continuations and steps without a new sample. A new provider conversation starts without a reading until it reports one.
+
 Explain that the manual keep-awake setting stays on until it is switched off or YCoding stops or restarts. Deferred Sessions restore their separate holds at startup.
 
 ## Touchpoints

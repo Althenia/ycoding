@@ -22,10 +22,29 @@ mod runner {
                 "    printf '%s\\n' \"$line\" >> \"$marker_dir/prompts\"",
             )
             .replace(
+                "    [ -f \"$marker_dir/instructions\" ] || exit 9",
+                r#"    [ -f "$marker_dir/instructions" ] || exit 9
+    case "$line" in
+    *'Current user request:'*) ;;
+    *'First question'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":42000}}}' ;;
+    *'New sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":57000}}}' ;;
+    *'Zero sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;
+    esac"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$options"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;"#,
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$options" ;;"#,
+            )
+            .replace(
                 r#"    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
                 r#"    case "$line" in
     *'Third question'*) usage=',"usage":{"inputTokens":-1,"cachedReadTokens":20,"outputTokens":8,"totalTokens":108}' ;;
     *'Follow-up question'*) usage='' ;;
+    *'New sample'*|*'Zero sample'*) usage='' ;;
     *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":108}' ;;
     *) exit 9 ;;
     esac
@@ -128,13 +147,19 @@ mod runner {
                 .count()
         };
         let mut coordinator = coordinator;
-        for (message, text, now, restart) in [
-            ("msg_foo", "First question", 4, false),
-            ("msg_bar", "Follow-up question", 5, false),
-            ("msg_baz", "Third question", 6, true),
+        for (message, text, now, restart, expected_context) in [
+            ("msg_foo", "First question", 4, false, Some(42_000)),
+            ("msg_bar", "Follow-up question", 5, false, Some(42_000)),
+            ("msg_next", "New sample", 6, false, Some(57_000)),
+            ("msg_baz", "Third question", 7, true, None),
+            ("msg_zero", "Zero sample", 8, false, Some(0)),
         ] {
             if restart {
-                assert_eq!(launches(), 1);
+                assert_eq!(
+                    launches(),
+                    2,
+                    "one metadata probe and one private ACP process"
+                );
                 coordinator = Coordinator::new(Arc::new(
                     Local::new(recovery_services(
                         &store,
@@ -147,7 +172,7 @@ mod runner {
                     .with_antigravity(host()),
                 ));
             }
-            let launch = message != "msg_bar";
+            let launch = message == "msg_foo" || restart;
             checkpoint::admit(&service, "ses_agy_contract", message, text, now).await;
             let completion = tokio::spawn({
                 let coordinator = coordinator.clone();
@@ -181,12 +206,26 @@ mod runner {
                 .unwrap()
                 .unwrap()
                 .unwrap();
+            let reopened = ycoding_core::session::store::Service::new(store.client());
+            let diagnostics = reopened
+                .diagnostics(
+                    &id,
+                    None,
+                    &ycoding_core::generation_activity::Service::new(0, 0),
+                )
+                .unwrap();
+            let used = diagnostics.map(|info| info.context.total.get());
+            assert_eq!(used, expected_context, "{message}");
             assert!(
                 events.try_recv().is_err(),
                 "{message} asked for an unexpected review"
             );
         }
-        assert_eq!(launches(), 2);
+        assert_eq!(
+            launches(),
+            4,
+            "each backend owns one probe and one private ACP process"
+        );
         let requests = ycoding_store::resources::requests(
             &store.snapshot().unwrap(),
             id.as_lossless(),
@@ -213,6 +252,8 @@ mod runner {
             [
                 (80.0, 5.0, 3.0, 20.0, Some(1)),
                 (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 0.0, 0.0, 0.0, Some(0)),
                 (0.0, 0.0, 0.0, 0.0, Some(0))
             ]
         );
@@ -221,7 +262,11 @@ mod runner {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts.len(), 5);
+        assert_eq!(
+            prompts[4]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Zero sample"}])
+        );
         assert_eq!(
             prompts[0]["params"]["prompt"],
             serde_json::json!([{"type":"text","text":"First question"}])
@@ -234,7 +279,7 @@ mod runner {
             prompts[0]["params"]["sessionId"],
             prompts[1]["params"]["sessionId"]
         );
-        let follow = prompts[2]["params"]["prompt"].as_array().unwrap();
+        let follow = prompts[3]["params"]["prompt"].as_array().unwrap();
         assert_eq!(follow.len(), 1);
         assert_eq!(follow[0]["type"], "text");
         let text = follow[0]["text"].as_str().unwrap();
@@ -249,6 +294,8 @@ mod runner {
                 {"role":"user","content":[{"type":"text","text":"First question"}]},
                 {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]},
                 {"role":"user","content":[{"type":"text","text":"Follow-up question"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]},
+                {"role":"user","content":[{"type":"text","text":"New sample"}]},
                 {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]}
             ])
         );

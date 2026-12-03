@@ -150,7 +150,7 @@ export function sessionCompanionSummary(view: SessionView | undefined, sessionMo
   const autonomy = view.autonomy
   const goal = autonomy?.goal?.status === "active" ? autonomy.goal : undefined
   return {
-    ...(context ? { contextLabel: `${context.usedPercent}% used`, contextTokens: context.tokens, contextUsed: context.usedTokens, contextCapacity: context.capacityTokens, contextFraction: context.fraction } : {}),
+    ...(context ? { contextLabel: `${context.usedPercent}% used`, contextTokens: context.tokens, contextUsed: context.usedTokens, contextCapacity: context.capacityTokens, contextFraction: context.fraction, contextProvenance: context.provenance } : {}),
     ...(autonomy ? { autonomyLabel: `Approval: ${approvalModeWord(autonomy.effective ?? autonomy)}` } : {}),
     ...(goal ? { goalText: goal.text, goalIteration: goal.iteration } : {}),
   }

@@ -135,6 +135,7 @@ pub(crate) struct Factory {
     client: Client,
     events: Feed,
     credentials: credential::Service,
+    antigravity: ycoding_core::tools::builtin::antigravity::CatalogSource,
     executor: Arc<Executor>,
     git: Arc<git::Service>,
     publisher: policy::Publisher,
@@ -440,6 +441,10 @@ impl Core {
             client: client.clone(),
             events: events.clone(),
             credentials,
+            antigravity: ycoding_core::tools::builtin::antigravity::CatalogSource::local(
+                std::env::var_os("PATH").unwrap_or_default(),
+                std::env::home_dir(),
+            ),
             executor: Arc::new(Executor::new(
                 Executor::http_client().map_err(|_| unavailable("provider execution"))?,
             )),
@@ -942,6 +947,7 @@ impl Core {
             integrations: Some(integrations),
             mcp: Some(mcp),
             catalogs: Some(catalogs),
+            antigravity: Some(factory.antigravity.clone()),
             remote: Some(remote),
             dots: Some(dots),
             publisher,
@@ -2210,10 +2216,7 @@ impl Factory {
             services.questions.clone().with_decision(decisions.clone());
             services.forms.clone().with_decision(decisions.clone());
             let antigravity = runner::AntigravityHost::new(
-                ycoding_core::tools::builtin::antigravity::CatalogSource::new(
-                    ycoding_core::tools::builtin::antigravity::executable(&std::env::var_os("PATH").unwrap_or_default()),
-                    std::env::home_dir(),
-                ),
+                self.antigravity.clone(),
                 std::env::current_exe().ok(),
                 ycoding_core::tools::context::policy::LeafPolicy {
                     permissions: services.permissions.clone(),

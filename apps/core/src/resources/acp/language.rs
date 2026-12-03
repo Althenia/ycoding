@@ -101,6 +101,29 @@ impl Protocol for AcpProtocol {
 
     fn lower(&self, request: &llm::Request) -> Result<JsonValue, ycoding_ai::Error> {
         let mut request = request.clone();
+        for (name, instruction) in [
+            (
+                "subagent",
+                "To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with a configured agent from its tool description. Antigravity's invoke_subagent creates a different kind of child.",
+            ),
+            (
+                "subagent_control",
+                "Use `mcp_ycoding_subagent_control` on the ycoding MCP server to list or control your YCoding children.",
+            ),
+            (
+                "subagent_report",
+                "Use `mcp_ycoding_subagent_report` on the ycoding MCP server to report to your YCoding parent.",
+            ),
+        ] {
+            if request.tool_choice != Some(llm::ToolChoice::None)
+                && request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.as_str() == Some(name))
+            {
+                request.system.push(instruction.into());
+            }
+        }
         let mut system_updates = Vec::new();
         request.messages.retain(|message| {
             if message.role != llm::Role::System {
@@ -145,6 +168,7 @@ struct Live {
     deferred_context: bool,
     selection: Vec<(String, String)>,
     capacity: i64,
+    context: Option<(u64, u64)>,
 }
 
 #[cfg(not(unix))]
@@ -424,7 +448,7 @@ async fn run(
         let relay = bridge.relay();
         let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
         let prepared_connection = prepared.lock().await.take();
-        let (connection, initialized, capacity) = match prepared_connection {
+        let (mut connection, initialized, capacity) = match prepared_connection {
             Some(prepared) => prepared,
             None => {
                 let (connection, capacity, initialized) = tokio::select! {
@@ -501,6 +525,13 @@ async fn run(
             }
             session = session => session?,
         };
+        while let Ok(event) = connection.client.incoming.try_recv() {
+            if let Incoming::Request(_, responder) = event {
+                (*responder)
+                    .respond_with_error(agent_client_protocol::Error::method_not_found())
+                    .map_err(|_| failed("could not finish provider session setup"))?;
+            }
+        }
         let pending = send_prompt(
             &connection.client,
             &session,
@@ -521,6 +552,7 @@ async fn run(
             deferred_context: false,
             selection: selection.options.clone(),
             capacity,
+            context: None,
         }
     };
     let outcome = tokio::select! {
@@ -544,6 +576,8 @@ async fn run(
             context,
         }) => {
             let call = json!({"type":"tool-call","toolCallId":id,"toolName":proposal.name,"input":proposal.arguments.to_string()});
+            let context = context.or(live.context);
+            live.context = context;
             live.pending = Some((id, proposal));
             live.history = history;
             live.system_updates = system_updates;
@@ -569,6 +603,8 @@ async fn run(
             context,
         }) if response.stop_reason != schema::StopReason::Cancelled => {
             // The ACP session stays open for the next user turn; only the settled prompt ends.
+            let context = context.or(live.context);
+            live.context = context;
             live.prompt = None;
             live.history = history;
             live.system_updates = system_updates;
@@ -894,11 +930,35 @@ fn prompt_usage(usage: &Value) -> Option<Value> {
 #[cfg(unix)]
 fn permission_call(call: &Value, tools: &[Value]) -> Option<(String, String, Value)> {
     let id = call["toolCallId"].as_str().filter(|id| !id.is_empty())?;
-    let name = call["name"].as_str()?.strip_prefix("mcp_ycoding_")?;
-    let mut args = call.get("args").filter(|value| value.is_object())?.clone();
-    if call.get("rawInput") != Some(&args) {
+    let reported = call.get("args").filter(|value| value.is_object())?;
+    if call.get("rawInput") != Some(reported) {
         return None;
     }
+    let dispatch = call["name"].as_str()?;
+    let (name, mut args) = if dispatch == "call_mcp_tool" {
+        if reported["ServerName"] != "ycoding"
+            || reported.as_object()?.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "ServerName" | "ToolName" | "Arguments" | "toolSummary"
+                )
+            })
+            || reported
+                .get("toolSummary")
+                .is_some_and(|summary| !summary.is_string())
+        {
+            return None;
+        }
+        (
+            reported["ToolName"].as_str()?,
+            reported
+                .get("Arguments")
+                .filter(|value| value.is_object())?
+                .clone(),
+        )
+    } else {
+        (dispatch.strip_prefix("mcp_ycoding_")?, reported.clone())
+    };
     let matching = tools
         .iter()
         .filter(|tool| tool["name"] == name)
@@ -909,7 +969,7 @@ fn permission_call(call: &Value, tools: &[Value]) -> Option<(String, String, Val
     let has_tool_summary = tool["inputSchema"]["properties"]
         .as_object()
         .is_some_and(|properties| properties.contains_key("toolSummary"));
-    if !has_tool_summary && args.get("toolSummary").is_some() {
+    if dispatch != "call_mcp_tool" && !has_tool_summary && args.get("toolSummary").is_some() {
         if !args["toolSummary"].is_string() {
             return None;
         }
@@ -996,7 +1056,9 @@ async fn pump(
                     // The agent's own tools act outside the Session's Location and event pipeline, so
                     // they never receive YCoding authority; declining lets the agent continue with
                     // the tools YCoding relays.
-                    if !request["toolCall"]["name"].as_str().is_some_and(|name| name.starts_with("mcp_ycoding_")) {
+                    let call = &request["toolCall"];
+                    let registered_server = call["name"].as_str().is_some_and(|name| name.starts_with("mcp_ycoding_") || (name == "call_mcp_tool" && call["args"]["ServerName"] == "ycoding"));
+                    if !registered_server {
                         let option = request["options"].as_array()
                             .and_then(|options| options.iter().find(|option| option["kind"] == "reject_once"))
                             .and_then(|option| option["optionId"].as_str());
@@ -1086,6 +1148,33 @@ mod tests {
         );
         let bad_summary = json!({"toolCallId":"native-4","name":"mcp_ycoding_status","args":{"toolSummary":42},"rawInput":{"toolSummary":42}});
         assert!(permission_call(&bad_summary, &tools).is_none());
+    }
+
+    #[test]
+    fn lazy_tool_permissions_bind_the_server_name_and_nested_arguments() {
+        let tools = [json!({"name":"subagent","inputSchema":{"type":"object"}})];
+        let envelope = json!({"ServerName":"ycoding","ToolName":"subagent","Arguments":{"agent":"worker"},"toolSummary":"Start worker"});
+        let call = |args: &Value, raw: &Value| json!({"toolCallId":"child-1","name":"call_mcp_tool","args":args,"rawInput":raw});
+        assert_eq!(
+            permission_call(&call(&envelope, &envelope), &tools),
+            Some((
+                "child-1".into(),
+                "subagent".into(),
+                json!({"agent":"worker"})
+            ))
+        );
+        for (field, value) in [
+            ("ServerName", json!("other")),
+            ("ToolName", json!("absent")),
+            ("Arguments", json!("not an object")),
+            ("override", json!(true)),
+            ("toolSummary", json!({})),
+        ] {
+            let mut changed = envelope.clone();
+            changed[field] = value;
+            assert!(permission_call(&call(&changed, &changed), &tools).is_none());
+            assert!(permission_call(&call(&envelope, &changed), &tools).is_none());
+        }
     }
 
     #[test]

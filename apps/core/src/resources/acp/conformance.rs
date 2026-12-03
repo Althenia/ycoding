@@ -169,6 +169,49 @@ async fn v1_prompt_sends_the_current_user_text_not_a_system_observation() {
     client.close().await.unwrap();
 }
 
+#[test]
+fn delegation_instructions_name_only_advertised_ycoding_tools() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages.push(llm::Message::user("delegate"));
+    for name in [None, Some("subagent_control"), Some("subagent")] {
+        request.tools = name
+            .into_iter()
+            .map(|name| llm::ToolDefinition {
+                name: name.into(),
+                description: "worker inventory".into(),
+                input_schema: ycoding_schema::parse_json(r#"{"type":"object","properties":{}}"#)
+                    .unwrap(),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            })
+            .collect();
+        let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+            &AcpProtocol.lower(&request).unwrap(),
+        ))
+        .unwrap();
+        let system = body["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["role"] == "system")
+            .map(|entry| entry["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            system.contains("`mcp_ycoding_subagent`"),
+            name == Some("subagent"),
+            "{system}"
+        );
+        assert_eq!(
+            system.contains("`mcp_ycoding_subagent_control`"),
+            name == Some("subagent_control"),
+            "{system}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_reasons() {
     for (stop, finish_reason, error_reason) in [
@@ -428,13 +471,21 @@ async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments
     let agent = async {
         let _request = peer.read().await;
         for (req_id, call_id) in [(1, "call-1"), (2, "call-2")] {
+            let (name, args) = if req_id == 2 {
+                (
+                    "call_mcp_tool",
+                    json!({"ServerName":"ycoding","ToolName":"ping","Arguments":{"value":"same"}}),
+                )
+            } else {
+                ("mcp_ycoding_ping", json!({"value":"same"}))
+            };
             peer.send(json!({
                 "jsonrpc":"2.0",
                 "id":req_id,
                 "method":"session/request_permission",
                 "params":{
                     "sessionId":"fixture-session",
-                    "toolCall":{"toolCallId":call_id,"name":"mcp_ycoding_ping","args":{"value":"same"},"rawInput":{"value":"same"}},
+                    "toolCall":{"toolCallId":call_id,"name":name,"args":args,"rawInput":args},
                     "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]
                 }
             }))

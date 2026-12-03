@@ -5,7 +5,8 @@ use crate::{
 };
 use ycoding_core::{
     resources::generate,
-    ycoding_schema::{DomainDecode, location, model},
+    tools::builtin::antigravity,
+    ycoding_schema::{DomainDecode, location, model, provider},
 };
 use ycoding_protocol::v5;
 
@@ -97,8 +98,42 @@ async fn provider_get(
     request: v5::ProviderGetRequest,
 ) -> Result<v5::ProviderGetResult, Failure> {
     let (location, services) = services(&invocation, &request.query)?;
-    let id = convert::identifier(&request.params.provider_id)?;
+    let id: provider::Id = convert::identifier(&request.params.provider_id)?;
     let catalog = services.models.catalog();
+    if id.0.as_str() == Some(antigravity::PROVIDER_ID) {
+        let source = invocation
+            .core()?
+            .antigravity
+            .as_ref()
+            .filter(|source| source.permitted(&catalog))
+            .ok_or_else(|| Failure::ProviderNotFound(id.0.clone()))?;
+        let verified = source
+            .connect()
+            .await
+            .map_err(|error| Failure::ServiceUnavailable {
+                service: match error {
+                    antigravity::Error::MissingExecutable => "antigravity.missing",
+                    antigravity::Error::AuthenticationRequired => {
+                        "antigravity.authentication_required"
+                    }
+                    antigravity::Error::SubscriptionRequired => "antigravity.subscription_required",
+                    antigravity::Error::EmptyCatalog => "antigravity.empty",
+                    antigravity::Error::InvalidCatalogLocation => "antigravity.home_directory",
+                    antigravity::Error::TimedOut => "antigravity.timeout",
+                    antigravity::Error::OutputLimit => "antigravity.output_limit",
+                    antigravity::Error::InvalidCatalog => "antigravity.invalid_listing",
+                    antigravity::Error::ExecutionFailed | antigravity::Error::AcpStartup => {
+                        "antigravity.process_error"
+                    }
+                    _ => "antigravity.cli_failure",
+                },
+                message: error.to_string(),
+            })?;
+        return Ok(v5::ProviderGetResult {
+            location: convert::location_info(&location),
+            data: catalog_convert::provider(&verified.provider())?,
+        });
+    }
     let provider = catalog
         .provider(&id)
         .ok_or_else(|| Failure::ProviderNotFound(id.0.clone()))?;
@@ -147,17 +182,19 @@ async fn provider_list(
         .credentials
         .all()
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
+    let catalog = services.models.catalog();
+    let mut items = catalog
+        .available_providers(&saved)
+        .into_iter()
+        .map(catalog_convert::provider)
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(verified) = antigravity_inventory(&invocation, &catalog).await? {
+        items.retain(|provider| provider.id != convert::text(antigravity::PROVIDER_ID));
+        items.push(catalog_convert::provider(&verified.provider())?);
+    }
     Ok(v5::ProviderListResult {
         location: convert::location_info(&location),
-        data: v5::ProviderListResultData {
-            items: services
-                .models
-                .catalog()
-                .available_providers(&saved)
-                .into_iter()
-                .map(catalog_convert::provider)
-                .collect::<Result<_, _>>()?,
-        },
+        data: v5::ProviderListResultData { items },
     })
 }
 
@@ -185,18 +222,44 @@ async fn model_list(
         .credentials
         .all()
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
+    let catalog = services.models.catalog();
+    let mut models = catalog.available(&saved);
+    models.retain(|model| {
+        model.provider_id.0.as_str() != Some(antigravity::PROVIDER_ID)
+            || model.id.as_str() == Some("headless")
+    });
+    if let Some(verified) = antigravity_inventory(&invocation, &catalog).await? {
+        models.extend(
+            verified
+                .models()
+                .map_err(|error| Failure::ServiceUnavailable {
+                    service: "model.list",
+                    message: error.to_string(),
+                })?,
+        );
+    }
     Ok(v5::ModelListResult {
         location: convert::location_info(&location),
         data: v5::ModelListResultData {
-            items: services
-                .models
-                .catalog()
-                .available(&saved)
+            items: models
                 .iter()
                 .map(catalog_convert::model)
                 .collect::<Result<_, _>>()?,
         },
     })
+}
+
+async fn antigravity_inventory(
+    invocation: &Invocation,
+    catalog: &ycoding_core::resources::catalog::Catalog,
+) -> Result<Option<std::sync::Arc<antigravity::LinkedCatalog>>, Failure> {
+    let Some(source) = &invocation.core()?.antigravity else {
+        return Ok(None);
+    };
+    if !source.permitted(catalog) {
+        return Ok(None);
+    }
+    Ok(source.discover().await)
 }
 
 async fn model_profile_limits(

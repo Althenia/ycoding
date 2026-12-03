@@ -72,8 +72,7 @@ impl Default for Stage {
 #[derive(Debug)]
 pub(crate) enum Request {
     Load,
-    Antigravity(Arc<()>),
-    AntigravitySelected(Arc<()>, Value),
+    Antigravity(Arc<catalog::Ticket>),
     Key {
         integration: String,
         name: String,
@@ -88,7 +87,7 @@ pub(crate) enum Request {
 
 pub(crate) enum Response {
     Loaded(Result<(Vec<Value>, Vec<String>), String>),
-    Antigravity(Arc<()>, catalog::Result),
+    Antigravity(Arc<catalog::Ticket>, catalog::Result),
     Key(String, String, Option<u64>, Result<(), String>),
     Credential(String, String, Result<Value, String>),
     Authorize(crate::authorize::Response),
@@ -436,15 +435,6 @@ pub(crate) fn key(
 ) -> (bool, Next) {
     let stage = std::mem::take(&mut connect.stage);
     let (stage, next) = advance(app, connect, stage, key, size);
-    if matches!(
-        &stage,
-        Some(Stage::AntigravitySubscription {
-            catalog: catalog::State::Loading(_),
-            ..
-        })
-    ) {
-        connect.cli_connected = false;
-    }
     match stage {
         Some(stage) => {
             connect.stage = stage;
@@ -494,25 +484,14 @@ fn reconnect(integration: Value, method: Value, connection: &Value) -> Stage {
     )))
 }
 
-fn catalog_request(app: &mut App) -> (catalog::State, crate::services::Request) {
-    let ticket = Arc::new(());
-    app.services.antigravity_observation = None;
-    let selected = app
-        .preferred_models
-        .get(&app.id)
-        .unwrap_or(&app.transcript.info["model"]);
-    let request = if selected["providerID"] == "antigravity"
-        && selected["id"].is_string()
-        && (selected["variant"].is_string() || selected["variant"].is_null())
-        && selected["profile"].is_null()
-    {
-        Request::AntigravitySelected(ticket.clone(), selected.clone())
-    } else {
-        Request::Antigravity(ticket.clone())
-    };
+fn catalog_request(app: &App) -> (catalog::State, crate::services::Request) {
+    let ticket = Arc::new(catalog::Ticket {
+        location: app.location.clone(),
+        epoch: app.backend_epoch().into(),
+    });
     (
-        catalog::State::Loading(ticket),
-        crate::services::Request::Connect(request),
+        catalog::State::Loading(ticket.clone()),
+        crate::services::Request::Connect(Request::Antigravity(ticket)),
     )
 }
 
@@ -984,9 +963,9 @@ pub(crate) fn panel(connect: &Connect, size: (usize, usize)) -> Panel {
 pub(crate) async fn perform(client: &Client, location: &Location, request: Request) -> Response {
     let scope = || Scope::Location(location.clone());
     match request {
-        Request::Antigravity(request) => Response::Antigravity(request, catalog::read().await),
-        Request::AntigravitySelected(request, selection) => {
-            Response::Antigravity(request, catalog::read_selected(Some(&selection)).await)
+        Request::Antigravity(request) => {
+            let result = catalog::read(client, &request.location).await;
+            Response::Antigravity(request, result)
         }
         Request::Load => {
             let (list, ids) = tokio::join!(
@@ -1075,41 +1054,50 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             if !accepted {
                 return;
             }
-            if let catalog::Result::Observed {
-                models,
-                selection,
-                capacity,
-            } = &result
+            let result = if request.location == app.location && request.epoch == app.backend_epoch()
             {
-                app.services.antigravity_models = crate::model::antigravity_models(models);
-                let current = app
-                    .preferred_models
-                    .get(&app.id)
-                    .unwrap_or(&app.transcript.info["model"]);
-                if current == selection {
-                    app.services.antigravity_observation = Some((
-                        app.id.clone(),
-                        app.backend_epoch().to_owned(),
-                        selection.clone(),
-                        *capacity,
-                    ));
-                }
-                if !app.services.antigravity_models.is_empty() {
-                    connected(app, "antigravity");
-                    return;
-                }
+                result
+            } else {
+                catalog::Result::RuntimeUnavailable
+            };
+            if let catalog::Result::Ready(catalog) = result {
+                app.models
+                    .retain(|model| !crate::model::is_antigravity(model));
+                app.models.extend(
+                    catalog
+                        .models
+                        .into_iter()
+                        .filter(crate::model::is_antigravity),
+                );
+                app.providers
+                    .retain(|provider| provider["id"] != "antigravity");
+                app.providers.extend(
+                    catalog
+                        .providers
+                        .into_iter()
+                        .filter(|provider| provider["id"] == "antigravity"),
+                );
+                connected(app, "antigravity");
+                return;
             }
-            if let catalog::Result::Ready { models } = &result {
-                app.services.antigravity_models = crate::model::antigravity_models(models);
-                if !app.services.antigravity_models.is_empty() {
-                    connected(app, "antigravity");
-                    return;
-                }
+            let unlinked = matches!(
+                &result,
+                catalog::Result::Empty
+                    | catalog::Result::Missing
+                    | catalog::Result::Unavailable(
+                        catalog::Failure::AuthenticationRequired
+                            | catalog::Failure::SubscriptionRequired
+                    )
+            );
+            if unlinked {
+                app.models
+                    .retain(|model| !crate::model::is_antigravity(model));
+                app.providers.retain(|provider| {
+                    provider["id"] != "antigravity" || provider["package"] != "antigravity-acp"
+                });
             }
-            app.services.antigravity_models.clear();
-            app.services.antigravity_observation = None;
             if let Some(connect) = current(app) {
-                connect.cli_connected = false;
+                connect.cli_connected &= !unlinked;
                 if let Stage::AntigravitySubscription { catalog, .. } = &mut connect.stage {
                     *catalog = catalog::State::Settled(result);
                 }
@@ -1263,7 +1251,7 @@ mod tests {
 
     #[test]
     fn connected_profile_message_surfaces_in_summary_and_manage_rows() {
-        let unavailable = "Standalone claude-agent-acp is unavailable";
+        let unavailable = "Claude Agent SDK is unavailable";
         let integration = json!({
             "id": "anthropic",
             "name": "Anthropic",
@@ -1289,7 +1277,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             refresh_work.description.as_deref(),
-            Some("Connected: Standalone claude-agent-acp is unavailable")
+            Some("Connected: Claude Agent SDK is unavailable")
         );
         let personal = items
             .iter()

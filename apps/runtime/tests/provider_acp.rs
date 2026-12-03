@@ -70,6 +70,105 @@ async fn antigravity_subscription_tools_route_configured_children_through_the_se
     .expect("Antigravity routing timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
+    let directory = launcher::Directory::new();
+    let blocked = directory.0.join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("ycoding.json"), r#"{"experimental":{"policies":[{"action":"provider.use","resource":"antigravity","effect":"deny"}]}}"#).unwrap();
+    let (mut runtime, url, client, first, _) = start(&directory, None, true).await;
+    let other = directory.0.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let second = Scope::Location(Location {
+        directory: other.to_str().unwrap().to_owned(),
+        workspace_id: None,
+    });
+    let sibling = Client::connect(Endpoint::explicit(&url, Some(PASSWORD.into())).unwrap())
+        .await
+        .unwrap();
+    let create = |client, scope, path| {
+        let input = format!(
+            r#"{{"payload":{{"title":"Catalog fixture","location":{{"directory":{}}}}}}}"#,
+            quoted(path),
+        );
+        async move { call(client, "session.create", scope, &input).await }
+    };
+    let (one, two) = tokio::join!(
+        create(
+            &client,
+            first.clone(),
+            directory.0.join("project").to_str().unwrap()
+        ),
+        create(&sibling, second.clone(), other.to_str().unwrap()),
+    );
+    assert_ne!(
+        field(field(&one, "data"), "id"),
+        field(field(&two, "data"), "id")
+    );
+    let query = r#"{"query":{}}"#;
+    let (one, two) = tokio::join!(
+        call(&client, "model.list", first.clone(), query),
+        call(&sibling, "model.list", second.clone(), query),
+    );
+    for response in [one, two] {
+        let models = array(field(&response, "data"));
+        let model = models.iter().find(|model| {
+            optional(model, "providerID").and_then(string) == Some("antigravity")
+                && optional(model, "id").and_then(string) == Some("gemini-4-neon")
+        });
+        let model = model.expect("the authenticated backend did not list Antigravity models");
+        let variants = array(field(model, "variants"));
+        assert!(
+            variants
+                .iter()
+                .any(|variant| optional(variant, "id").and_then(string) == Some("low"))
+        );
+    }
+    let (_, providers) = tokio::join!(
+        call(&client, "provider.list", first, query),
+        call(&sibling, "provider.list", second, query),
+    );
+    assert!(array(field(&providers, "data")).iter().any(|provider| {
+        optional(provider, "id").and_then(string) == Some("antigravity")
+            && optional(provider, "package").and_then(string) == Some("antigravity-acp")
+    }));
+    let blocked = Scope::Location(Location {
+        directory: blocked.to_str().unwrap().into(),
+        workspace_id: None,
+    });
+    let denied = call(&client, "model.list", blocked.clone(), query).await;
+    assert!(
+        array(field(&denied, "data"))
+            .iter()
+            .all(|model| { optional(model, "providerID").and_then(string) != Some("antigravity") })
+    );
+    let denied = call(&client, "provider.list", blocked.clone(), query).await;
+    assert!(
+        array(field(&denied, "data"))
+            .iter()
+            .all(|provider| optional(provider, "id").and_then(string) != Some("antigravity"))
+    );
+    let denied = client
+        .call(
+            "provider.get",
+            blocked,
+            payload(r#"{"query":{},"params":{"providerID":"antigravity"}}"#),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(denied, ycoding_client::Error::Server { type_name, .. } if type_name.ends_with(".ProviderNotFoundError"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.0.join("bin/agy-model-listings")).unwrap(),
+        "models\n"
+    );
+    sibling.shutdown().await.unwrap();
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+}
+
 async fn routed_children(selection: &str, provider: &str) {
     let directory = launcher::Directory::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -86,7 +185,7 @@ async fn routed_children(selection: &str, provider: &str) {
         }
     }));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let (mut runtime, _, client, location, _) = start(&directory, Some(&endpoint)).await;
+    let (mut runtime, _, client, location, _) = start(&directory, Some(&endpoint), false).await;
     let created = call(
         &client,
         "session.create",
@@ -333,6 +432,7 @@ fn assert_compiled_runtime(pid: u32) {
 async fn start(
     directory: &launcher::Directory,
     child_endpoint: Option<&str>,
+    project_configuration: bool,
 ) -> (launcher::Runtime, String, Client, Scope, String) {
     let project = directory.0.join("project");
     let bin = directory.0.join("bin");
@@ -351,7 +451,9 @@ async fn start(
                 r#"#!/bin/sh
 [ "$1" = --settings ] || exit 2
 case "$3" in
-models) printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)' ;;
+models)
+  printf '%s\n' models >> "$(dirname "$0")/agy-model-listings"
+  printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)' ;;
 acp) exec '{exe}' --ignored --exact fixture::provider_acp_fixture --nocapture 3>&1 >/dev/null ;;
 *) exit 2 ;;
 esac
@@ -422,6 +524,9 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         fields.insert("providers".into(), parse_json(&format!(r#"{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"synthetic-only","baseURL":{}}},"models":{{"gpt-6.2-sol-fast":{{"name":"Synthetic Sol Fast","limit":{{"context":128000,"output":8192}},"capabilities":{{"tools":true,"input":["text"],"output":["text"]}}}}}}}}}}"#,quoted(endpoint))).unwrap());
     }
     let mut command = directory.command("0.1.0", "dev");
+    if project_configuration {
+        command.env_remove("YCODING_CONFIG_PROJECT_DISABLE");
+    }
     command
         .current_dir(&project)
         .env(
@@ -466,7 +571,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
 }
 
 async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
-    let (mut runtime, url, client, location_scope, attempt) = start(directory, None).await;
+    let (mut runtime, url, client, location_scope, attempt) = start(directory, None, false).await;
     let connect = || Client::connect(Endpoint::explicit(&url, Some(PASSWORD.into())).unwrap());
     let location = quoted(directory.0.join("project").to_str().unwrap());
     let gate = UnixListener::bind(directory.0.join("tmp/turn-gate")).unwrap();

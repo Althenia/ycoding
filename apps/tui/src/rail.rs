@@ -1,7 +1,7 @@
 use crate::{
     chrome::{BAND, ERROR, INFO, LABEL, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::style,
-    session::{App, context_estimate_prefix},
+    session::{App, antigravity_context_conflicts, context_estimate_prefix},
     terminal::{self, Ink, Line},
     wire::field,
 };
@@ -652,6 +652,14 @@ fn goal(builder: &mut Builder, autonomy: &Value, expanded: bool) {
 
 fn context(builder: &mut Builder, app: &App, expanded: bool) {
     let diagnostics = app.diagnostics.as_ref().filter(|value| value.is_object());
+    let selected = crate::target::model(app);
+    let antigravity =
+        diagnostics.is_some_and(|value| value["model"]["providerID"] == "antigravity");
+    let window = diagnostics.filter(|value| {
+        selected
+            .as_ref()
+            .is_none_or(|selected| !antigravity_context_conflicts(value, selected))
+    });
     let hit = diagnostics
         .filter(|value| value["cache"]["readReported"] == true)
         .and_then(|value| value["cache"]["hitRatio"].as_f64())
@@ -659,11 +667,12 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         .map(|value| (value * 100.0).round());
     let summary = diagnostics.map(|value| {
         let mut parts = Vec::new();
-        if let Some(percent) = value["context"]["percent"].as_f64() {
+        if let Some(percent) = window.and_then(|value| value["context"]["percent"].as_f64()) {
             parts.push(format!(
-                "{}{}%",
+                "{}{}%{}",
                 context_estimate_prefix(value),
-                number(percent)
+                number(percent),
+                if antigravity { " last" } else { "" },
             ));
         }
         if let Some(hit) = hit {
@@ -681,7 +690,6 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
     };
     builder.blank();
     if let Some(value) = diagnostics {
-        let selected = crate::target::model(app);
         let model = selected.as_ref().unwrap_or(&value["model"]);
         builder.row(
             "Provider",
@@ -699,9 +707,13 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         if let Some(variant) = field(model, "variant") {
             builder.row("Variant", &fit(variant, "Variant".len()), TEXT);
         }
-        let context = &value["context"];
-        let text = match (context["total"].as_f64(), context["limit"].as_f64()) {
-            (Some(total), Some(limit)) => format!(
+        let text = match window.and_then(|value| {
+            Some((
+                value["context"]["total"].as_f64()?,
+                value["context"]["limit"].as_f64()?,
+            ))
+        }) {
+            Some((total, limit)) => format!(
                 "{}{} / {}",
                 context_estimate_prefix(value),
                 grouped(total),
@@ -709,7 +721,15 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
             ),
             _ => "unreported".to_owned(),
         };
-        builder.row("Context", &text, TEXT);
+        builder.row(
+            if antigravity && window.is_some() {
+                "Last reported"
+            } else {
+                "Context"
+            },
+            &text,
+            TEXT,
+        );
     }
     match hit {
         Some(hit) => builder.row("Cache", &format!("{}%", number(hit)), SUCCESS),
@@ -907,6 +927,42 @@ fn antigravity_context_shows_selected_code_model_and_variant() {
             .any(|line| line.contains("Variant") && line.contains("low")),
         "{text}"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_rail_labels_last_reported_context_and_hides_an_incompatible_sample() {
+    let mut app = App::new(
+        ycoding_client::Location {
+            directory: "/synthetic".into(),
+            workspace_id: None,
+        },
+        crate::launch::Selection::Exact("ses_test".into()),
+    );
+    let model =
+        serde_json::json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"high"});
+    app.transcript.info = serde_json::json!({"model":model});
+    let render_context = |app: &App| {
+        render(app, 50, 50.0, 50)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for used in [42_000, 42_000, 57_000] {
+        app.diagnostics = Some(serde_json::json!({
+            "model":model,"context":{"total":used,"limit":100_000}
+        }));
+        let text = render_context(&app);
+        assert!(
+            text.contains("Last reported") && text.contains(&grouped(used as f64)),
+            "{text}"
+        );
+    }
+    app.transcript.info["model"]["id"] = serde_json::json!("another-model");
+    let text = render_context(&app);
+    assert!(!text.contains("57,000"), "{text}");
 }
 
 pub(crate) fn speed(history: &Value, selected: &Value) -> Option<(String, Option<String>)> {

@@ -387,7 +387,7 @@ impl ModelSwitch {
                     .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
             );
             let context = antigravity_launch_context(&child.id, agent, message);
-            host.capacity(target, choice.slug, &context)
+            host.capacity(&catalog, target, choice.slug, &context)
                 .await
                 .map_err(unavailable)?
                 - self.compaction.context_safety_margin_tokens

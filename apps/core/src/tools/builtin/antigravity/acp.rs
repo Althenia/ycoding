@@ -24,6 +24,7 @@ pub(crate) struct Host {
 
 struct Bound {
     executable: PathBuf,
+    link: Arc<()>,
     agent: ycoding_schema::agent::Id,
     selection: model::Ref,
     slug: String,
@@ -66,12 +67,14 @@ impl Host {
         &self,
         selection: &model::Ref,
         slug: &str,
+        link: &Arc<()>,
         context: &Context,
         run: &mut Run,
     ) -> Result<(llm::Model, i64), Error> {
         let options = selected_options(selection, slug)?;
         if !run.0.as_ref().is_some_and(|bound| {
             bound.executable == self.executable
+                && Arc::ptr_eq(&bound.link, link)
                 && bound.agent == context.agent
                 && &bound.selection == selection
                 && bound.slug == slug
@@ -80,6 +83,7 @@ impl Host {
             run.cancel().await;
             run.0 = Some(Bound {
                 executable: self.executable.clone(),
+                link: link.clone(),
                 agent: context.agent.clone(),
                 selection: selection.clone(),
                 slug: slug.to_owned(),
@@ -107,14 +111,29 @@ impl Host {
     }
 }
 
-pub(super) async fn verify_subscription(executable: &Path) -> Result<(), Error> {
-    verify_selection(executable, None).await.map(|_| ())
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tier {
+    Pro,
+    Ultra,
+}
+
+pub(super) async fn verify_subscription(executable: &Path) -> Result<Tier, Error> {
+    inspect(executable, None).await.map(|(tier, _)| tier)
 }
 
 pub(super) async fn verify_selection(
     executable: &Path,
     selection: Option<(&model::Ref, &str)>,
 ) -> Result<Option<i64>, Error> {
+    inspect(executable, selection)
+        .await
+        .map(|(_, capacity)| capacity)
+}
+
+async fn inspect(
+    executable: &Path,
+    selection: Option<(&model::Ref, &str)>,
+) -> Result<(Tier, Option<i64>), Error> {
     let spawn = spawn(executable)?;
     let request = NewSessionRequest::new(&spawn.cwd);
     let selection = selection
@@ -123,8 +142,8 @@ pub(super) async fn verify_selection(
     let inspection = acp::discover_with_selection(&spawn, request, false, selection)
         .await
         .map_err(acp_error)?;
-    validate_subscription(&inspection.initialization, &inspection.session).map_err(acp_error)?;
-    Ok(inspection.capacity)
+    let tier = subscription(&inspection.initialization, &inspection.session).map_err(acp_error)?;
+    Ok((tier, inspection.capacity))
 }
 
 fn spawn(executable: &Path) -> Result<acp::Spawn, Error> {
@@ -174,6 +193,13 @@ fn validate_subscription(
     initialized: &InitializeResponse,
     opened: &NewSessionResponse,
 ) -> Result<(), acp::Error> {
+    subscription(initialized, opened).map(|_| ())
+}
+
+fn subscription(
+    initialized: &InitializeResponse,
+    opened: &NewSessionResponse,
+) -> Result<Tier, acp::Error> {
     let capability = initialized
         .agent_capabilities
         .meta
@@ -188,12 +214,14 @@ fn validate_subscription(
     if capability
         .and_then(|meta| meta.get("tier"))
         .and_then(serde_json::Value::as_bool)
-        == Some(true)
-        && matches!(tier, Some("g1-pro-tier" | "g1-ultra-tier"))
+        != Some(true)
     {
-        Ok(())
-    } else {
-        Err(acp::Error::Entitlement)
+        return Err(acp::Error::Entitlement);
+    }
+    match tier {
+        Some("g1-pro-tier") => Ok(Tier::Pro),
+        Some("g1-ultra-tier") => Ok(Tier::Ultra),
+        _ => Err(acp::Error::Entitlement),
     }
 }
 

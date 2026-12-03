@@ -32,8 +32,6 @@ const REMOTE_HINT: &str =
     "Run `ycoding service set hostname 0.0.0.0` to access the service remotely.";
 
 pub(crate) struct State {
-    pub antigravity_models: Vec<Value>,
-    pub antigravity_observation: Option<(Option<String>, String, Value, u64)>,
     isolated_browser_serial: u64,
     browser_start_cancel: Option<(BrowserOrigin, Instant)>,
     pub keep_awake: Option<Value>,
@@ -52,8 +50,6 @@ impl State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            antigravity_models: Vec::new(),
-            antigravity_observation: None,
             isolated_browser_serial: 0,
             browser_start_cancel: None,
             keep_awake: None,
@@ -840,7 +836,9 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
         Command::Pair => (Dialog::Pair(Pair::Loading), vec![Request::Server]),
         Command::Connect => (
             Dialog::Connect(Box::new(crate::connect::Connect {
-                cli_connected: !app.services.antigravity_models.is_empty(),
+                cli_connected: app.providers.iter().any(|provider| {
+                    provider["id"] == "antigravity" && provider["package"] == "antigravity-acp"
+                }),
                 ..Default::default()
             })),
             vec![Request::Connect(crate::connect::Request::Load)],
@@ -3722,6 +3720,17 @@ mod tests {
         assert!(matches!(app.modal, Modal::Mcp(_)));
     }
 
+    fn antigravity_catalog_fixture(id: &str, name: &str) -> crate::connect::catalog::Result {
+        crate::connect::catalog::Result::Ready(crate::model::ProviderCatalog {
+            models: vec![
+                json!({"providerID":"antigravity","id":id,"name":name,"enabled":true,"variants":[{"id":"low"},{"id":"high"}]}),
+            ],
+            providers: vec![
+                json!({"id":"antigravity","name":"Antigravity","package":"antigravity-acp"}),
+            ],
+        })
+    }
+
     #[test]
     fn antigravity_ready_returns_to_the_origin_and_preserves_discovery() {
         for from_models in [false, true] {
@@ -3750,13 +3759,10 @@ mod tests {
                 &mut app,
                 Response::Connect(crate::connect::Response::Antigravity(
                     ticket.clone(),
-                    crate::connect::catalog::decode(
-                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture","id":"fixture","name":"Fixture"}]}),
-                    )
-                    .unwrap(),
+                    antigravity_catalog_fixture("fixture", "Fixture"),
                 )),
             );
-            assert!(!app.services.antigravity_models.is_empty());
+            assert!(app.models.iter().any(crate::model::is_antigravity));
             if from_models {
                 assert!(matches!(app.modal, Modal::Models { .. }));
                 let panel = crate::model::panel(&app, SIZE).unwrap();
@@ -3815,7 +3821,7 @@ mod tests {
             assert!(!frame.contains("Add profile") && !frame.contains("API key"));
             use crate::connect::{
                 Response::Antigravity,
-                catalog::{Result, decode},
+                catalog::{Result, failure},
             };
             settle(
                 &mut app,
@@ -3849,62 +3855,41 @@ mod tests {
             else {
                 panic!("expected catalog reload")
             };
-            assert!(app.services.antigravity_models.is_empty());
+            assert!(!app.models.iter().any(crate::model::is_antigravity));
             settle(
                 &mut app,
                 Response::Connect(Antigravity(
                     ticket.clone(),
-                    decode(json!({"status":"ready","models":[{"slug":"stale-low","label":"Stale (Low)","id":"stale","name":"Stale","variant":"low"}]})).unwrap(),
+                    antigravity_catalog_fixture("stale", "Stale"),
                 )),
             );
             assert!(render(&app, size).contains("Loading local models"));
-            assert!(app.services.antigravity_models.is_empty());
+            assert!(!app.models.iter().any(crate::model::is_antigravity));
             settle(
                 &mut app,
                 Response::Connect(Antigravity(current.clone(), Result::Missing)),
             );
             assert!(render(&app, size).contains("agy was not found"));
-            assert!(app.services.antigravity_models.is_empty());
+            assert!(!app.models.iter().any(crate::model::is_antigravity));
             assert!(matches!(key(&mut app, Key::Escape, size), Next::None));
             assert!(render(&app, size).contains("Subscription (Headless CLI)"));
             for (wire, visible) in [
+                (Some("antigravity.home_directory"), "backend home"),
+                (Some("antigravity.timeout"), "timed out"),
+                (Some("antigravity.output_limit"), "much output"),
+                (Some("antigravity.invalid_listing"), "unrecognized"),
+                (Some("antigravity.process_error"), "could not start"),
+                (Some("antigravity.cli_failure"), "agy models exited"),
                 (
-                    json!({"status": "unavailable", "reason": "home_directory"}),
-                    "terminal home",
-                ),
-                (
-                    json!({"status": "unavailable", "reason": "timeout"}),
-                    "timed out",
-                ),
-                (
-                    json!({"status": "unavailable", "reason": "output_limit"}),
-                    "much output",
-                ),
-                (
-                    json!({"status": "unavailable", "reason": "invalid_listing"}),
-                    "unrecognized",
-                ),
-                (
-                    json!({"status": "unavailable", "reason": "process_error"}),
-                    "could not start",
-                ),
-                (
-                    json!({"status": "unavailable", "reason": "cli_failure"}),
-                    "agy models exited",
-                ),
-                (
-                    json!({"status": "unavailable", "reason": "authentication_required"}),
+                    Some("antigravity.authentication_required"),
                     "Sign in with agy",
                 ),
                 (
-                    json!({"status": "unavailable", "reason": "fixture-sensitive-diagnostic"}),
-                    "usable model list",
+                    Some("antigravity.fixture-sensitive-diagnostic"),
+                    "could not verify",
                 ),
-                (json!({"status": "unavailable"}), "usable model list"),
-                (
-                    json!({"status": "ready", "models": []}),
-                    "No models reported by agy",
-                ),
+                (None, "could not verify"),
+                (Some("antigravity.empty"), "No models reported by agy"),
             ] {
                 let Next::Requests(requests) = key(&mut app, Key::Enter, size) else {
                     panic!("expected another local lookup");
@@ -3916,7 +3901,7 @@ mod tests {
                 };
                 settle(
                     &mut app,
-                    Response::Connect(Antigravity(current.clone(), decode(wire).unwrap())),
+                    Response::Connect(Antigravity(current.clone(), failure(wire))),
                 );
                 let frame = render(&app, size);
                 let visible_text = frame
@@ -3962,7 +3947,13 @@ mod tests {
         let [Request::Connect(crate::connect::Request::Antigravity(ticket))] = &requests[..] else {
             panic!("missing CLI request")
         };
-        settle(&mut app, Response::Connect(crate::connect::Response::Antigravity(ticket.clone(), crate::connect::catalog::decode(json!({"status":"ready","models":[{"slug":"fixture-low","label":"Fixture (Low)","id":"fixture","name":"Fixture","variant":"low"},{"slug":"fixture-high","label":"Fixture (High)","id":"fixture","name":"Fixture","variant":"high"}]})).unwrap())));
+        settle(
+            &mut app,
+            Response::Connect(crate::connect::Response::Antigravity(
+                ticket.clone(),
+                antigravity_catalog_fixture("fixture", "Fixture"),
+            )),
+        );
         assert!(matches!(app.modal, Modal::None));
         crate::services::open(&mut app, Command::Connect);
         settle(&mut app, integrations());
@@ -4018,19 +4009,21 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_current_failed_recheck_invalidates_previous_discovery() {
-        use crate::connect::{Response::Antigravity, catalog::decode};
-        for (failed, message) in [
+    fn antigravity_recheck_invalidates_only_confirmed_loss_of_inventory() {
+        use crate::connect::{Response::Antigravity, catalog::failure};
+        for (failed, message, linked) in [
             (
-                json!({"status":"unavailable","reason":"authentication_required"}),
+                Some("antigravity.authentication_required"),
                 "Sign in with agy",
+                false,
             ),
-            (json!({"status":"ready","models":[]}), "No models reported"),
+            (Some("antigravity.empty"), "No models reported", false),
             (
-                json!({"status":"unavailable","reason":"invalid_listing"}),
+                Some("antigravity.invalid_listing"),
                 "unrecognized model list",
+                true,
             ),
-            (json!({"status":"missing"}), "agy was not found"),
+            (Some("antigravity.missing"), "agy was not found", false),
         ] {
             let mut app = opened(Command::Connect, SIZE);
             settle(&mut app, integrations());
@@ -4051,10 +4044,7 @@ mod tests {
                 &mut app,
                 Response::Connect(Antigravity(
                     first.clone(),
-                    decode(
-                        json!({"status":"ready","models":[{"slug":"fixture","label":"Fixture","id":"fixture","name":"Fixture"}]}),
-                    )
-                    .unwrap(),
+                    antigravity_catalog_fixture("fixture", "Fixture"),
                 )),
             );
             crate::services::open(&mut app, Command::Connect);
@@ -4074,93 +4064,20 @@ mod tests {
             };
             settle(
                 &mut app,
-                Response::Connect(Antigravity(first.clone(), decode(failed.clone()).unwrap())),
+                Response::Connect(Antigravity(first.clone(), failure(failed))),
             );
             assert!(render(&app, SIZE).contains("Loading local models"));
-            assert!(!app.services.antigravity_models.is_empty());
+            assert!(app.models.iter().any(crate::model::is_antigravity));
             settle(
                 &mut app,
-                Response::Connect(Antigravity(retry.clone(), decode(failed.clone()).unwrap())),
+                Response::Connect(Antigravity(retry.clone(), failure(failed))),
             );
-            assert!(app.services.antigravity_models.is_empty());
+            assert_eq!(app.models.iter().any(crate::model::is_antigravity), linked);
             assert!(render(&app, SIZE).contains(message));
-            key(&mut app, Key::Enter, SIZE);
             key(&mut app, Key::Escape, SIZE);
-            assert!(!render(&app, SIZE).contains("Linked · agy"));
+            key(&mut app, Key::Escape, SIZE);
+            assert_eq!(render(&app, SIZE).contains("Linked · agy"), linked);
         }
-    }
-
-    #[test]
-    fn antigravity_variantless_selection_requests_and_records_capacity_observation() {
-        let selected = json!({"providerID": "antigravity", "id": "gemini-pro-orchestrator-neon"});
-        let mut app = opened(Command::Connect, SIZE);
-        app.preferred_models
-            .insert(app.id.clone(), selected.clone());
-        settle(&mut app, integrations());
-        keys(
-            &mut app,
-            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
-            SIZE,
-        );
-        key(&mut app, Key::Enter, SIZE);
-        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
-            panic!("expected selected catalog lookup");
-        };
-        let [Request::Connect(crate::connect::Request::AntigravitySelected(ticket, requested))] =
-            &requests[..]
-        else {
-            panic!("expected AntigravitySelected for variant-less model: {requests:?}");
-        };
-        assert_eq!(requested, &selected);
-        settle(
-            &mut app,
-            Response::Connect(crate::connect::Response::Antigravity(
-                ticket.clone(),
-                crate::connect::catalog::decode(json!({
-                    "status": "ready",
-                    "models": [{
-                        "slug": "gemini-pro-orchestrator-neon",
-                        "label": "Gemini Pro Orchestrator Neon",
-                        "id": "gemini-pro-orchestrator-neon",
-                        "name": "Gemini Pro Orchestrator Neon"
-                    }],
-                    "observation": {
-                        "selection": selected,
-                        "capacity": 1048576
-                    }
-                }))
-                .unwrap(),
-            )),
-        );
-        assert_eq!(
-            app.services.antigravity_observation,
-            Some((
-                app.id.clone(),
-                app.backend_epoch().to_owned(),
-                selected,
-                1048576
-            ))
-        );
-
-        let mut profiled = opened(Command::Connect, SIZE);
-        profiled.preferred_models.insert(
-            profiled.id.clone(),
-            json!({"providerID": "antigravity", "id": "gemini-pro-orchestrator-neon", "profile": "work"}),
-        );
-        settle(&mut profiled, integrations());
-        keys(
-            &mut profiled,
-            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
-            SIZE,
-        );
-        key(&mut profiled, Key::Enter, SIZE);
-        let Next::Requests(requests) = key(&mut profiled, Key::Enter, SIZE) else {
-            panic!("expected catalog lookup");
-        };
-        assert!(matches!(
-            &requests[..],
-            [Request::Connect(crate::connect::Request::Antigravity(_))]
-        ));
     }
 
     #[test]

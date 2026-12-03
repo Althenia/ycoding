@@ -115,6 +115,8 @@ pub(crate) struct App {
     completion_serial: u64,
     completion_job: Option<tokio::task::AbortHandle>,
     pub diagnostics: Option<Value>,
+    diagnostics_revision: u64,
+    antigravity_context_live: bool,
     pub usage: Option<Value>,
     pub preferred_models: BTreeMap<Option<String>, Value>,
     pub preferred_agents: BTreeMap<Option<String>, String>,
@@ -680,7 +682,7 @@ enum Reply {
             Vec<crate::completion::Entry>,
         ),
     ),
-    Accounting(String, Option<Value>, Option<Value>),
+    Accounting(String, u64, Option<Value>, Option<Value>),
     Projects(Result<crate::projects::Snapshot, String>),
     Board(String, Result<(Value, Subscription), String>),
     RailSwarm(u64, String, String, String, Result<Value, String>),
@@ -788,7 +790,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
     }
 }
 
-async fn accounting(client: &Client, id: String) -> Reply {
+async fn accounting(client: &Client, id: String, revision: u64) -> Reply {
     let read = |operation: &'static str| {
         let client = client.clone();
         let id = id.clone();
@@ -802,11 +804,10 @@ async fn accounting(client: &Client, id: String) -> Reply {
             .await
             .ok()
             .map(|mut value| value["data"].take())
-            .filter(Value::is_object)
         }
     };
     let (diagnostics, usage) = tokio::join!(read("session.diagnostics"), read("session.usage"));
-    Reply::Accounting(id, diagnostics, usage)
+    Reply::Accounting(id, revision, diagnostics, usage.filter(Value::is_object))
 }
 
 struct Synchronized {
@@ -882,7 +883,85 @@ pub(crate) fn context_estimate_prefix(diagnostics: &Value) -> &'static str {
     }
 }
 
+pub(crate) fn antigravity_context_conflicts(diagnostics: &Value, model: &Value) -> bool {
+    diagnostics["model"]["providerID"] == "antigravity"
+        && model.is_object()
+        && ["providerID", "id", "variant", "profile"]
+            .iter()
+            .any(|key| model[*key] != diagnostics["model"][*key])
+}
+
 impl App {
+    fn accounting_event(&mut self, event: &Value) -> bool {
+        let data = &event["data"];
+        if wire::field(data, "sessionID") != self.id.as_deref() || self.id.is_none() {
+            return false;
+        }
+        let antigravity = self
+            .diagnostics
+            .as_ref()
+            .is_some_and(|value| value["model"]["providerID"] == "antigravity");
+        let kind = wire::field(event, "type");
+        if kind == Some("session.diagnostics.updated") {
+            self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+            self.diagnostics = Some(data["diagnostics"].clone()).filter(Value::is_object);
+            self.antigravity_context_live =
+                data["diagnostics"]["model"]["providerID"] == "antigravity";
+            return false;
+        }
+        if kind == Some("session.usage.updated") {
+            if self.transcript.info.is_object() {
+                self.transcript.info["cost"] = data["cost"].clone();
+                self.transcript.info["tokens"] = data["tokens"].clone();
+            }
+            return true;
+        }
+        let clear = match kind {
+            Some("session.step.ended" | "session.step.failed") => {
+                event["metadata"]["ycoding.contextUsed"].as_u64().is_none()
+            }
+            Some(
+                "session.revert.staged"
+                | "session.revert.cleared"
+                | "session.revert.committed"
+                | "session.compaction.ended",
+            ) => true,
+            Some("session.model.selected" | "session.step.rerouted")
+                if self
+                    .diagnostics
+                    .as_ref()
+                    .is_some_and(|value| antigravity_context_conflicts(value, &data["model"])) =>
+            {
+                true
+            }
+            _ => return false,
+        };
+        self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+        self.antigravity_context_live = false;
+        if antigravity && clear {
+            self.diagnostics = None;
+        }
+        !matches!(
+            kind,
+            Some("session.model.selected" | "session.step.rerouted")
+        )
+    }
+
+    fn accept_accounting(
+        &mut self,
+        revision: u64,
+        diagnostics: Option<Value>,
+        usage: Option<Value>,
+    ) {
+        if revision == self.diagnostics_revision
+            && !self.antigravity_context_live
+            && let Some(diagnostics) = diagnostics
+        {
+            self.diagnostics = Some(diagnostics).filter(Value::is_object);
+        }
+        self.usage = usage;
+    }
+
     pub(crate) fn usage_summary(&self) -> Option<&Value> {
         self.usage
             .as_ref()
@@ -1549,6 +1628,8 @@ impl App {
             completion_serial: 0,
             completion_job: None,
             diagnostics: None,
+            diagnostics_revision: 0,
+            antigravity_context_live: false,
             usage: None,
             preferred_models: BTreeMap::new(),
             preferred_agents: BTreeMap::new(),
@@ -2227,6 +2308,10 @@ impl App {
         self.child_answer_completed = None;
         self.changes_status.clear();
         self.transcript = Transcript::default();
+        self.diagnostics = None;
+        self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1);
+        self.antigravity_context_live = false;
+        self.usage = None;
         self.pending_target = None;
         self.modal = Modal::None;
         self.decisions.clear();
@@ -3400,26 +3485,24 @@ impl App {
                 stage,
                 selected,
             } => {
-                use crate::model::{Pick, Stage, options_with_cli};
+                use crate::model::{Pick, Stage, is_antigravity, options};
                 use crate::wire::field;
-                let choices = options_with_cli(
+                let choices = options(
                     &self.models,
                     stage,
                     &filter.text(),
                     self.actions.models.as_ref(),
                     &self.providers,
-                    &self.services.antigravity_models,
                 );
                 match key {
                     Key::Escape => self.modal = Modal::None,
                     Key::Ctrl('t') if matches!(stage, Stage::Variant(..)) => {
-                        let choices = options_with_cli(
+                        let choices = options(
                             &self.models,
                             stage,
                             "",
                             self.actions.models.as_ref(),
                             &self.providers,
-                            &self.services.antigravity_models,
                         );
                         let current = self
                             .preferred_models
@@ -3438,7 +3521,6 @@ impl App {
                     Key::Ctrl('u')
                         if stage.can_clear_variant(
                             &self.models,
-                            &self.services.antigravity_models,
                             self.preferred_models
                                 .get(&self.id)
                                 .unwrap_or(&self.transcript.info["model"]),
@@ -3471,7 +3553,7 @@ impl App {
                         if let Some(choice) = choices.get(*selected) {
                             match &choice.pick {
                                 Pick::Model(model) => {
-                                    if model["agy"] != true {
+                                    if !is_antigravity(model) {
                                         crate::cycle::toggle_favorite(self, model, None)
                                     }
                                 }
@@ -3501,7 +3583,7 @@ impl App {
                         {
                             let selection = match choice {
                                 Pick::Model(model) => {
-                                    if model["agy"] == true {
+                                    if is_antigravity(&model) {
                                         if model["variants"]
                                             .as_array()
                                             .is_some_and(|variants| !variants.is_empty())
@@ -3567,14 +3649,6 @@ impl App {
                                     let variant = value["variant"].as_str().map(str::to_owned);
                                     crate::cycle::select(self, &input, Some(variant));
                                 } else {
-                                    if self
-                                        .services
-                                        .antigravity_observation
-                                        .as_ref()
-                                        .is_some_and(|(_, _, observed, _)| observed != &value)
-                                    {
-                                        self.services.antigravity_observation = None;
-                                    }
                                     self.preferred_models.insert(self.id.clone(), value);
                                 }
                                 self.modal = Modal::None;
@@ -6254,6 +6328,7 @@ async fn connected(
     let mut reading_chrome = false;
     let mut needs_accounting = false;
     let mut reading_accounting = false;
+    app.antigravity_context_live = false;
     let mut needs_mcp = true;
     let mut reading_mcp = false;
     let requests = crate::services::startup(app);
@@ -6513,7 +6588,8 @@ async fn connected(
             && let Some(id) = app.id.clone()
         {
             let client = client.clone();
-            jobs.spawn(async move { accounting(&client, id).await });
+            let revision = app.diagnostics_revision;
+            jobs.spawn(async move { accounting(&client, id, revision).await });
             needs_accounting = false;
             reading_accounting = true;
         }
@@ -6700,20 +6776,11 @@ async fn connected(
                     project_read_due=true;
                 }
                 if app.id.is_none() { continue; }
-                if wire::field(&event["data"],"sessionID")==app.id.as_deref() {
-                    match wire::field(&event,"type") {
-                        Some("session.diagnostics.updated")=>app.diagnostics=Some(event["data"]["diagnostics"].clone()).filter(Value::is_object),
-                        Some("session.usage.updated")=>{
-                            if app.transcript.info.is_object() {
-                                app.transcript.info["cost"]=event["data"]["cost"].clone();
-                                app.transcript.info["tokens"]=event["data"]["tokens"].clone();
-                            }
-                            needs_accounting=true;
-                        }
-                        Some("session.step.ended"|"session.step.failed"|"session.revert.staged"|"session.revert.cleared"|"session.compaction.ended")=>needs_accounting=true,
-                        Some("todo.updated")=>if let Some(todos)=event["data"]["todos"].as_array() {app.todos=todos.clone();},
-                        _=>{}
-                    }
+                needs_accounting |= app.accounting_event(&event);
+                if wire::field(&event["data"],"sessionID")==app.id.as_deref()
+                    && wire::field(&event,"type")==Some("todo.updated")
+                    && let Some(todos)=event["data"]["todos"].as_array() {
+                    app.todos=todos.clone();
                 }
                 if matches!(wire::field(&event,"type"),Some("session.tool.success" | "session.task.updated")) {
                     changes_dirty = true;
@@ -6760,11 +6827,10 @@ async fn connected(
                             }
                         }
                     }
-                    Reply::Accounting(id,diagnostics,usage)=>{
+                    Reply::Accounting(id,revision,diagnostics,usage)=>{
                         reading_accounting=false;
                         if app.id.as_deref()==Some(id.as_str()) {
-                            app.diagnostics=diagnostics;
-                            app.usage=usage;
+                            app.accept_accounting(revision,diagnostics,usage);
                         }
                     }
                     Reply::Mcp(result)=>{
@@ -7485,9 +7551,6 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
     };
     let kind = wire::field(event, "type").unwrap_or_default();
     let result = app.transcript.event(id, &app.epoch, event);
-    if kind == "session.model.selected" && result != Event::Ignored {
-        app.services.antigravity_observation = None;
-    }
     match result {
         Event::WrongEpoch => return false,
         Event::RecheckDecisions | Event::Resnapshot => {
@@ -12657,6 +12720,66 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_rail_keeps_its_live_reading_until_authoritative_settlement() {
+        let new_app = || {
+            App::new(
+                Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_test".into()),
+            )
+        };
+        let mut app = new_app();
+        let model = json!({"providerID":"antigravity","id":"gemini-4-neon"});
+        app.transcript.info = json!({"model":model});
+        let diagnostics = |used| json!({"model":model,"context":{"total":used,"limit":100_000}});
+        let live = |used| json!({"type":"session.diagnostics.updated","data":{"sessionID":"ses_test","diagnostics":diagnostics(used)}});
+        let terminal = |used: Option<u64>| json!({"type":"session.step.ended","metadata":{"ycoding.contextUsed":used},"data":{"sessionID":"ses_test"}});
+        let assert_reading = |app: &App, expected: Option<&str>| {
+            let text = crate::rail::render(app, 50, 50.0, 50)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(text.contains("Last reported"), expected.is_some(), "{text}");
+            if let Some(expected) = expected {
+                assert!(text.contains(expected), "{text}");
+            }
+        };
+
+        app.accounting_event(&live(42_000));
+        app.accounting_event(&json!({"type":"session.tool.called","data":{"sessionID":"ses_test","callID":"call_mcp"}}));
+        app.accept_accounting(app.diagnostics_revision, Some(Value::Null), None);
+        assert_reading(&app, Some("42,000"));
+        assert!(app.accounting_event(&terminal(Some(42_000))));
+        app.accept_accounting(app.diagnostics_revision, Some(diagnostics(42_000)), None);
+        assert_reading(&app, Some("42,000"));
+
+        let previous_revision = app.diagnostics_revision;
+        app.accounting_event(&live(57_000));
+        app.accept_accounting(previous_revision, Some(diagnostics(42_000)), None);
+        assert_reading(&app, Some("57,000"));
+        assert!(app.accounting_event(&terminal(Some(57_000))));
+
+        let mut reconnected = new_app();
+        reconnected.transcript.info = json!({"model":model});
+        reconnected.accept_accounting(
+            reconnected.diagnostics_revision,
+            Some(diagnostics(57_000)),
+            None,
+        );
+        assert_reading(&reconnected, Some("57,000"));
+        assert!(reconnected.accounting_event(&terminal(None)));
+        assert_reading(&reconnected, None);
+        assert!(app.accounting_event(
+            &json!({"type":"session.compaction.ended","data":{"sessionID":"ses_test"}})
+        ));
+        assert_reading(&app, None);
+    }
+
+    #[test]
     fn context_breakdown_renders_only_reported_cache_and_cost() {
         let mut app = App::new(
             Location {
@@ -13231,7 +13354,6 @@ mod tests {
 
     #[test]
     fn antigravity_picker_binds_home_and_session_targets() {
-        use crate::connect::catalog::Model;
         for selection in [Selection::Home, Selection::Exact("ses_a".into())] {
             let mut app = App::new(
                 Location {
@@ -13243,22 +13365,9 @@ mod tests {
             app.actions.models = Some(crate::cycle::Preference::default());
             app.catalog.ready = true;
             app.agents = vec![json!({"id":"build"})];
-            app.services.antigravity_models = crate::model::antigravity_models(&[
-                Model {
-                    slug: "neon-low".into(),
-                    label: "Neon (Low)".into(),
-                    id: "neon".into(),
-                    name: "Neon".into(),
-                    variant: Some("low".into()),
-                },
-                Model {
-                    slug: "neon-high".into(),
-                    label: "Neon (High)".into(),
-                    id: "neon".into(),
-                    name: "Neon".into(),
-                    variant: Some("high".into()),
-                },
-            ]);
+            app.models = vec![
+                json!({"providerID":"antigravity","id":"neon","name":"Neon","enabled":false,"variants":[{"id":"low"},{"id":"high"}]}),
+            ];
             let mut filter = Editor::default();
             filter.insert("Neon");
             app.modal = Modal::Models {
@@ -13312,7 +13421,7 @@ mod tests {
                 app.transcript.info["model"] = selected.clone();
                 app.preferred_models.clear();
             }
-            app.services.antigravity_models.clear();
+            app.models.clear();
             assert_eq!(crate::target::model(&app), Some(selected));
             assert!(!crate::target::ready(&mut app));
             assert!(matches!(app.edit(Key::Enter, (100, 30)), Action::None));
@@ -13321,8 +13430,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_picker_selects_discovered_slugs_and_rejects_stale_choices() {
-        use crate::connect::catalog::Model;
+    fn antigravity_picker_selects_backend_models_and_rejects_stale_choices() {
         let mut app = App::new(
             Location {
                 directory: "/repo".into(),
@@ -13332,30 +13440,11 @@ mod tests {
         );
         let size = (100, 30);
         app.actions.models = Some(crate::cycle::Preference::default());
-        let models = [
-            Model {
-                slug: "single.v1:free_2".into(),
-                label: "Solo".into(),
-                id: "single.v1:free_2".into(),
-                name: "Solo".into(),
-                variant: None,
-            },
-            Model {
-                slug: "family-low".into(),
-                label: "Family (Low)".into(),
-                id: "family".into(),
-                name: "Family".into(),
-                variant: Some("low".into()),
-            },
-            Model {
-                slug: "family-high".into(),
-                label: "Family (High)".into(),
-                id: "family".into(),
-                name: "Family".into(),
-                variant: Some("high".into()),
-            },
+        let models = vec![
+            json!({"providerID":"antigravity","id":"single.v1:free_2","name":"Solo","enabled":true,"variants":[]}),
+            json!({"providerID":"antigravity","id":"family","name":"Family","enabled":false,"variants":[{"id":"low"},{"id":"high"}]}),
         ];
-        app.services.antigravity_models = crate::model::antigravity_models(&models);
+        app.models = models.clone();
         let open = |app: &mut App, query: &str| {
             let mut filter = Editor::default();
             filter.insert(query);
@@ -13388,17 +13477,16 @@ mod tests {
         );
         open(&mut app, "Family");
         app.edit(Key::Enter, size);
-        app.services.antigravity_models = crate::model::antigravity_models(&models[1..2]);
+        app.models[1]["variants"] = json!([{"id":"low"}]);
         app.edit(Key::Enter, size);
         assert_eq!(
             app.preferred_models[&app.id],
             json!({"providerID":"antigravity","id":"family","variant":"high"})
         );
         assert!(matches!(app.modal, Modal::Models { .. }));
-        app.services.antigravity_models = crate::model::antigravity_models(&models);
+        app.models = models;
         let grouped = app
-            .services
-            .antigravity_models
+            .models
             .iter_mut()
             .find(|model| model["name"] == "Family")
             .unwrap();

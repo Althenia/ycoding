@@ -290,6 +290,26 @@ test("subscription context displays measured occupancy instead of prompt-wide to
   }
 })
 
+test("Antigravity context display identifies the last provider reading through live and snapshot settlement", () => {
+  const model = { providerID: "antigravity", id: "gemini-4-neon" }
+  const first = applySessionEvent(createSessionView("ses_a"), event("session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: { model, context: { total: 42_000, limit: 100_000 } },
+  }), 1)
+  const tool = apply(first, "session.tool.called", { assistantMessageID: "msg_step", callID: "call_mcp", name: "mcp" })
+  const reported = (used: number) => ({ "ycoding.contextUsed": used })
+  const step = (id: string, used?: number) => ({ id, type: "assistant", model, metadata: used === undefined ? undefined : reported(used),
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    diagnostics: { contextLimit: 100_000 }, time: { created: 1, completed: 2 } })
+  for (const [view, used] of [
+    [tool, "42K"],
+    [{ ...tool, contextWindow: readSnapshot({ session: { model }, messages: [step("msg_first", 42_000), step("msg_mcp", 42_000)] })?.contextWindow }, "42K"],
+    [{ ...tool, contextWindow: readSnapshot({ session: { model }, messages: [step("msg_first", 42_000), step("msg_next", 57_000)] })?.contextWindow }, "57K"],
+  ] as const) {
+    expect(contextWindowDisplay(view, model)).toMatchObject({ usedTokens: used, provenance: "Last reported by Antigravity" })
+  }
+  expect(readSnapshot({ session: { model }, messages: [step("msg_first", 42_000), step("msg_fresh")] })?.contextWindow).toBeUndefined()
+})
+
 test("durable step outcomes project reported context and preserve it when counts are unavailable", () => {
   const model = { providerID: "openai", id: "model-a" }
   const breakdown = { system: 3, tools: 4, user: 2, assistant: 5, reasoning: 1, toolCalls: 5, other: 0 }

@@ -256,7 +256,7 @@ export function MiniComposer(props: {
   }
   const contextAccessible = () => {
     const value = contextWindow()
-    return value ? `Context window: ${contextLabel()}, ${value.tokens}` : ""
+    return value ? `Context window: ${[contextLabel(), value.tokens, value.provenance].filter(Boolean).join(", ")}` : ""
   }
   const ring = () => <svg class="composer__context-ring" viewBox="0 0 24 24" aria-hidden="true"><circle class="composer__context-ring-track" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke-width="3" /><circle class="composer__context-ring-progress" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke-width="3" stroke-dasharray={`${Math.min(100, (contextWindow()?.fraction ?? 0) * 100)} 100`} /></svg>
   const closeContext = () => {

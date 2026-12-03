@@ -1937,10 +1937,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                 ("Cache read", "cacheRead", Some("readReported")),
                 ("Cache write", "cacheWrite", Some("writeReported")),
             ] {
-                let value = reported
-                    .is_none_or(|field| diagnostics["cache"][field] == true)
-                    .then(|| &diagnostics["tokens"][key])
-                    .unwrap_or(&Value::Null);
+                let value = if reported.is_none_or(|field| diagnostics["cache"][field] == true) {
+                    &diagnostics["tokens"][key]
+                } else {
+                    &Value::Null
+                };
                 rows.push(format!("{label:23} {}", number(value)));
             }
             for kind in ["user", "assistant"] {

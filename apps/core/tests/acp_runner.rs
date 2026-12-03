@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 use ycoding_core::{
+    event_feed::{Data, Payload, Scope},
     platform::sandbox,
     process::guardrails::{Guardrails, Limits, Paths, Settings},
     resources::{
@@ -126,11 +127,18 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
             compaction: Default::default(), guardrails: guardrails.clone(), helpers: Default::default(), cursor: None, skill_resolver: None, snapshots: None,
             configuration: None, image_analyzer: None, extensions: vec![], session_tools: None, claude: None, auth: None,
         };
+        let two = session::Id::new("ses_two").unwrap();
+        let updated = Arc::new(tokio::sync::Notify::new());
+        let diagnostics = services.events.subscribe_types(Scope::Session(two.clone()), &["session.diagnostics.updated"], {
+            let updated = updated.clone();
+            move || updated.notify_one()
+        }).unwrap();
         let host = AntigravityHost::new(CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())), Some(executable), LeafPolicy { permissions, guardrails }, sandbox::Mode::Disabled);
         let runner = Arc::new(Local::new(services).with_antigravity(host));
         let coordinator = Coordinator::new(runner.clone());
         let one = session::Id::new("ses_one").unwrap();
-        let two = session::Id::new("ses_two").unwrap();
+        let context = || service.diagnostics(&two, None, &ycoding_core::generation_activity::Service::new(0, 0))
+            .unwrap().map(|info| info.context.total.get());
         let model = Ref::decode(&parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#).unwrap()).unwrap();
         for (id, message, role) in [(&one, "msg_hold_one", "cancelled fixture"), (&two, "msg_hold_two", "sibling fixture")] {
             runner.switch_model(&coordinator, id, &model, None).await.unwrap();
@@ -147,6 +155,17 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
         let mut waiting = [entered.recv().await.unwrap(), entered.recv().await.unwrap()];
         waiting.sort();
         assert_eq!(waiting, [one.clone(), two.clone()]);
+        if matches!(input, ParkedInput::Observation(_)) {
+            loop {
+                if let Some(item) = diagnostics.next().unwrap() {
+                    let Payload::Ephemeral(event) = &item.payload else { panic!("expected live diagnostics") };
+                    let Data::SessionDiagnosticsUpdated(sample) = &event.data else { panic!("expected context diagnostics") };
+                    assert_eq!(sample.diagnostics.context.total.get(), 41);
+                    break;
+                }
+                updated.notified().await;
+            }
+        }
         coordinator.interrupt(&one, InterruptReason::User).await.unwrap();
         assert!(matches!(first.await.unwrap(), Err(Error::Interrupted(InterruptReason::User))));
         assert_eq!(fs::read_to_string(fixture.0.join("cancelled")).unwrap(), "cancel acknowledged and session closed\n");
@@ -167,6 +186,7 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
         }
         result.unwrap();
         assert_eq!(fs::read_to_string(fixture.0.join("sibling")).unwrap(), "tool result received\n");
+        assert_eq!(context(), Some(41));
         let requests = ycoding_store::resources::requests(
             &store.snapshot().unwrap(), two.as_lossless(), ycoding_store::IndexOrder::Ascending, None, 10,
         ).unwrap();
@@ -181,6 +201,7 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
             let followup = format!("Follow-up at {directory}");
             checkpoint::admit(&service, "ses_two", "msg_followup", &followup, 6).await;
             coordinator.run(&two).await.unwrap();
+            assert_eq!(context(), Some(99));
             let sent: Value = serde_json::from_str(&fs::read_to_string(fixture.0.join("followup")).unwrap()).unwrap();
             let (history, current) = sent["prompt"].as_str().unwrap().split_once("\n\nCurrent user request:\n").expect("deferred context requires a fresh ACP Session for the next user prompt");
             assert_eq!(current, followup);
@@ -248,6 +269,10 @@ fn acp_wire_agent() {
                     .unwrap();
                     write_json(
                         &mut out,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"usage_update","used":99,"size":100000}}}),
+                    );
+                    write_json(
+                        &mut out,
                         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Follow-up complete"}}}}),
                     );
                     write_json(
@@ -258,6 +283,10 @@ fn acp_wire_agent() {
                 }
                 let (identity, directory) = text.split_once(" fixture at ").unwrap();
                 marker = Some(Path::new(directory).join(identity));
+                write_json(
+                    &mut out,
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"usage_update","used":41,"size":100000}}}),
+                );
                 write_json(
                     &mut out,
                     json!({"jsonrpc":"2.0","id":80,"method":"session/request_permission","params":{"sessionId":"active","toolCall":{"toolCallId":"fixture-call","name":"mcp_ycoding_fixture_wait","args":{},"rawInput":{}},"options":[{"optionId":"continue","name":"Allow once","kind":"allow_once"}]}}),
@@ -331,10 +360,6 @@ fn acp_wire_agent() {
                         write_json(
                             &mut output,
                             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sibling finished"}}}}),
-                        );
-                        write_json(
-                            &mut output,
-                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"active","update":{"sessionUpdate":"usage_update","used":99,"size":100000}}}),
                         );
                         write_json(
                             &mut output,

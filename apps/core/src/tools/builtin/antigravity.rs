@@ -2,10 +2,11 @@
 //!
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::Deserialize;
@@ -13,12 +14,13 @@ use tokio::{
     io::{self, AsyncRead, AsyncReadExt as _},
     process::Command,
 };
-use ycoding_schema::{model, session_event::ProfileBinding};
+use ycoding_schema::{model, provider, session_event::ProfileBinding};
 
 use crate::resources::credential;
 
 pub(crate) mod acp;
 pub const PROVIDER_ID: &str = "antigravity";
+pub const PACKAGE: &str = "antigravity-acp";
 
 pub fn executable(path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
@@ -96,8 +98,10 @@ const MAX_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_STREAM_BYTES: u64 = 128 * 1024;
 const DEADLINE: Duration = Duration::from_secs(65);
 const CATALOG_DEADLINE: Duration = Duration::from_secs(10);
+const CATALOG_FRESHNESS: Duration = Duration::from_secs(60);
+const CATALOG_FAILURE_FRESHNESS: Duration = Duration::from_secs(5);
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("Antigravity headless requires an explicit saved profile.")]
     ProfileRequired,
@@ -131,6 +135,8 @@ pub enum Error {
     CatalogUnavailable,
     #[error("The Antigravity CLI returned an unrecognized model listing.")]
     InvalidCatalog,
+    #[error("The Antigravity CLI reported no models.")]
+    EmptyCatalog,
     #[error("Select an Antigravity model from the CLI catalog without a saved credential profile.")]
     InvalidSelection,
     #[error("Select a listed variant for this Antigravity model.")]
@@ -301,43 +307,328 @@ pub(crate) fn selected(selection: &model::Ref) -> bool {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CatalogSource {
-    executable: Option<PathBuf>,
+    executable: ExecutableSource,
     directory: Option<PathBuf>,
+    state: Arc<CatalogState>,
+}
+
+#[derive(Clone)]
+enum ExecutableSource {
+    Fixed(Option<PathBuf>),
+    Search(OsString),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Executable {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+#[derive(Default)]
+struct CatalogState {
+    refresh: Arc<tokio::sync::Mutex<()>>,
+    observation: Mutex<Observation>,
+}
+
+#[derive(Clone, Default)]
+struct Observation {
+    executable: Option<Executable>,
+    checked: Option<Instant>,
+    inventory: Option<Arc<LinkedCatalog>>,
+    failure: Option<Error>,
+}
+
+pub struct LinkedCatalog {
+    pub(crate) executable: PathBuf,
+    pub(crate) link: Arc<()>,
+    tier: acp::Tier,
+    catalog: AmbientModelCatalog,
+}
+
+impl Default for CatalogSource {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
 }
 
 impl CatalogSource {
     pub fn new(executable: Option<PathBuf>, directory: Option<PathBuf>) -> Self {
         Self {
-            executable,
+            executable: ExecutableSource::Fixed(executable),
             directory,
+            state: Default::default(),
         }
     }
 
-    pub(crate) fn executable(&self) -> Option<&Path> {
-        self.executable.as_deref()
+    pub fn local(path: OsString, directory: Option<PathBuf>) -> Self {
+        Self {
+            executable: ExecutableSource::Search(path),
+            directory,
+            state: Default::default(),
+        }
+    }
+
+    pub fn permitted(&self, catalog: &crate::resources::catalog::Catalog) -> bool {
+        catalog.provider_policy_allows(&provider::Id(PROVIDER_ID.into()))
+    }
+
+    fn executable(&self) -> Option<Executable> {
+        let path = match &self.executable {
+            ExecutableSource::Fixed(path) => path.clone()?,
+            ExecutableSource::Search(path) => executable(path)?,
+        };
+        if !path.is_absolute() {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        let metadata = path.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Executable {
+            path,
+            modified: metadata.modified().ok(),
+            size: metadata.len(),
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    fn observation(&self) -> std::sync::MutexGuard<'_, Observation> {
+        self.state
+            .observation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub async fn connect(&self) -> Result<Arc<LinkedCatalog>, Error> {
+        let current = self.check(true).await;
+        if let Some(failure) = current.failure {
+            return Err(failure);
+        }
+        current.inventory.ok_or(Error::CatalogUnavailable)
+    }
+
+    pub async fn discover(&self) -> Option<Arc<LinkedCatalog>> {
+        self.check(false).await.inventory
+    }
+
+    pub(crate) fn invalidate(&self, catalog: &LinkedCatalog, failure: &Error) {
+        if !matches!(
+            failure,
+            Error::AuthenticationRequired | Error::SubscriptionRequired
+        ) {
+            return;
+        }
+        let mut current = self.observation();
+        if current
+            .inventory
+            .as_ref()
+            .is_some_and(|inventory| Arc::ptr_eq(&inventory.link, &catalog.link))
+        {
+            current.inventory = None;
+            current.checked = Some(Instant::now());
+            current.failure = Some(failure.clone());
+        }
+    }
+
+    async fn check(&self, force: bool) -> Observation {
+        let requested = self.observation().clone();
+        let refresh = match self.state.refresh.clone().try_lock_owned() {
+            Ok(refresh) => refresh,
+            Err(_)
+                if !force
+                    && requested.inventory.is_some()
+                    && requested.executable == self.executable() =>
+            {
+                return requested;
+            }
+            Err(_) => self.state.refresh.clone().lock_owned().await,
+        };
+        let executable = self.executable();
+        let previous = self.observation().clone();
+        if previous.executable == executable
+            && previous.checked.is_some_and(|checked| {
+                if force {
+                    Some(checked) != requested.checked
+                } else if previous.failure.is_some() {
+                    checked.elapsed() < CATALOG_FAILURE_FRESHNESS
+                } else {
+                    checked.elapsed() < CATALOG_FRESHNESS
+                }
+            })
+        {
+            return previous;
+        }
+        let cached = (!force && previous.executable == executable && previous.inventory.is_some())
+            .then(|| previous.clone());
+        let source = self.clone();
+        let producer = tokio::spawn(async move {
+            let _refresh = refresh;
+            source.refresh(executable, previous).await
+        });
+        if let Some(cached) = cached {
+            return cached;
+        }
+        producer.await.unwrap_or_else(|_| Observation {
+            failure: Some(Error::CatalogUnavailable),
+            ..Default::default()
+        })
+    }
+
+    async fn refresh(&self, executable: Option<Executable>, previous: Observation) -> Observation {
+        let result = async {
+            let executable = executable.as_ref().ok_or(Error::MissingExecutable)?;
+            let directory = self
+                .directory
+                .as_deref()
+                .ok_or(Error::InvalidCatalogLocation)?;
+            let catalog = ambient_models(&executable.path, directory).await?;
+            if catalog.models.is_empty() {
+                return Err(Error::EmptyCatalog);
+            }
+            let tier = acp::verify_subscription(&executable.path).await?;
+            Ok((catalog, tier, executable.path.clone()))
+        }
+        .await;
+        let mut current = self.observation();
+        if current.checked != previous.checked && current.executable == executable {
+            return current.clone();
+        }
+        let executable_now = self.executable();
+        let checked = Some(Instant::now());
+        let inventory = previous
+            .inventory
+            .filter(|_| previous.executable == executable);
+        let (inventory, failure) = if executable != executable_now {
+            (None, Some(Error::MissingExecutable))
+        } else {
+            match result {
+                Ok((catalog, tier, path)) => {
+                    let link = inventory
+                        .filter(|known| known.tier == tier)
+                        .map(|known| known.link.clone())
+                        .unwrap_or_default();
+                    (
+                        Some(Arc::new(LinkedCatalog {
+                            executable: path,
+                            link,
+                            tier,
+                            catalog,
+                        })),
+                        None,
+                    )
+                }
+                Err(
+                    error @ (Error::AuthenticationRequired
+                    | Error::SubscriptionRequired
+                    | Error::EmptyCatalog
+                    | Error::MissingExecutable
+                    | Error::InvalidCatalogLocation),
+                ) => (None, Some(error)),
+                Err(error) => (inventory, Some(error)),
+            }
+        };
+        *current = Observation {
+            executable,
+            checked,
+            inventory,
+            failure,
+        };
+        current.clone()
     }
 
     pub(crate) async fn selection(
         &self,
         selection: &model::Ref,
-    ) -> Result<AmbientModelCatalog, Error> {
+    ) -> Result<Arc<LinkedCatalog>, Error> {
         if selection.provider_id.0.as_str() == Some("agy") {
             return Err(Error::ReselectionRequired);
         }
         if !selected(selection) || selection.profile.is_some() {
             return Err(Error::InvalidSelection);
         }
-        let executable = self
-            .executable()
-            .filter(|path| path.is_absolute() && path.is_file())
-            .ok_or(Error::MissingExecutable)?;
-        let directory = self
-            .directory
-            .as_deref()
-            .ok_or(Error::InvalidCatalogLocation)?;
-        ambient_models(executable, directory).await
+        let current = self.check(false).await;
+        current
+            .inventory
+            .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))
+    }
+}
+
+impl LinkedCatalog {
+    pub fn provider(&self) -> provider::Info {
+        provider::Info {
+            id: provider::Id(PROVIDER_ID.into()),
+            name: "Antigravity".into(),
+            package: PACKAGE.into(),
+            integration_id: None,
+            disabled: None,
+            overlays: provider::Overlays {
+                settings: None,
+                headers: None,
+                body: None,
+            },
+        }
+    }
+
+    pub fn models(&self) -> Result<Vec<model::Info>, Error> {
+        let mut models = BTreeMap::new();
+        for choice in self.catalog.choices() {
+            if choice.id == "headless" {
+                continue;
+            }
+            let model = match models.entry(choice.id) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let mut model = crate::resources::catalog::empty_model(
+                        provider::Id(PROVIDER_ID.into()),
+                        choice.id.into(),
+                    )
+                    .map_err(|_| Error::InvalidCatalog)?;
+                    model.name = choice.name.into();
+                    model.package = Some(PACKAGE.into());
+                    model.enabled = false;
+                    model.capabilities.tools = true;
+                    model.capabilities.input.push("text".into());
+                    model.capabilities.output.push("text".into());
+                    entry.insert(model)
+                }
+            };
+            if let Some(variant) = choice.variant {
+                model.variants.push(ycoding_schema::model::Variant {
+                    id: variant.as_str().into(),
+                    settings: None,
+                    headers: None,
+                    body: None,
+                });
+            } else {
+                model.enabled = true;
+                model.model_id = choice.slug.into();
+            }
+        }
+        for model in models.values_mut() {
+            model
+                .variants
+                .sort_by_key(|variant| match variant.id.as_str() {
+                    Some("low") => 0,
+                    Some("medium") => 1,
+                    Some("high") => 2,
+                    Some("xhigh") => 3,
+                    _ => 4,
+                });
+        }
+        Ok(models.into_values().collect())
+    }
+
+    pub(crate) fn resolve(&self, selection: &model::Ref) -> Result<CatalogChoice<'_>, Error> {
+        self.catalog.resolve(selection)
     }
 }
 
@@ -816,6 +1107,81 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
             advise(&binding("personal-a", 3), "Choose a color.").await,
             Err(Error::Unavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn backend_runner_catalog_shares_one_listing_across_callers() {
+        let fixture = Fixture::new();
+        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let executable = fixture.executable(&format!(
+            "if [ \"$3\" = models ]; then printf '%s\\n' listing >> calls; fi\n{script}"
+        ));
+        let backend = CatalogSource::new(Some(executable), Some(fixture.0.clone()));
+        let other_location = backend.clone();
+        let selection = model_ref("gemini-4-neon", Some("low"));
+        let (first, second) = tokio::join!(
+            backend.selection(&selection),
+            other_location.selection(&selection),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.resolve(&selection).unwrap().slug, "gemini-4-neon-low");
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("calls")).unwrap(),
+            "listing\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_cold_catalog_reader_does_not_restart_backend_discovery() {
+        let fixture = Fixture::new();
+        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let executable = fixture.executable(&format!(
+            "if [ \"$3\" = models ]; then printf '%s\\n' listing >> calls; fi\n{script}"
+        ));
+        let backend = CatalogSource::new(Some(executable), Some(fixture.0.clone()));
+        let calls = fixture.0.join("calls");
+        let mut reader = Box::pin(backend.discover());
+        let began = async {
+            while !calls.exists() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut reader => panic!("reader settled before the fixture started: {}", result.is_some()),
+            result = tokio::time::timeout(Duration::from_secs(2), began) => result.unwrap(),
+        }
+        drop(reader);
+        assert!(backend.discover().await.is_some());
+        assert_eq!(fs::read_to_string(calls).unwrap(), "listing\n");
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("launches")).unwrap(),
+            "launched\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn verified_catalog_read_keeps_the_private_execution_link_until_observed_loss() {
+        let fixture = Fixture::new();
+        let script = include_str!("../../../tests/fixtures/antigravity/acp.sh");
+        let executable = fixture.executable(&format!(
+            "if [ \"$3\" = models ] && [ -f signed-out ]; then printf '%s\\n' 'You are not logged into Antigravity.' >&2; exit 1; fi\n{script}"
+        ));
+        let backend = CatalogSource::new(Some(executable), Some(fixture.0.clone()));
+        let first = backend.connect().await.unwrap();
+        let second = backend.connect().await.unwrap();
+        assert!(Arc::ptr_eq(&first.link, &second.link));
+
+        let marker = fixture.0.join("signed-out");
+        fs::write(&marker, "").unwrap();
+        let lost = backend.connect().await;
+        assert_eq!(lost.err(), Some(Error::AuthenticationRequired));
+        assert!(backend.discover().await.is_none());
+        fs::remove_file(marker).unwrap();
+        let reconnected = backend.connect().await.unwrap();
+        assert!(!Arc::ptr_eq(&first.link, &reconnected.link));
     }
 
     #[tokio::test]

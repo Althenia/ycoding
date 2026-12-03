@@ -197,14 +197,6 @@ fn preference(app: &mut App) -> &mut Preference {
 }
 
 fn info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
-    if model["providerID"] == "antigravity" {
-        let id = field(model, "modelID")?;
-        return app
-            .services
-            .antigravity_models
-            .iter()
-            .find(|item| field(item, "id") == Some(id));
-    }
     app.models
         .iter()
         .find(|item| item["providerID"] == model["providerID"] && item["id"] == model["modelID"])
@@ -215,7 +207,13 @@ fn valid(app: &App, model: &Value) -> bool {
         Some(profile) => info["profiles"]
             .as_array()
             .is_some_and(|profiles| profiles.iter().any(|item| item["name"] == profile)),
-        None => info["enabled"] == true,
+        None => {
+            info["enabled"] == true
+                || crate::model::is_antigravity(info)
+                    && info["variants"]
+                        .as_array()
+                        .is_some_and(|variants| !variants.is_empty())
+        }
     })
 }
 
@@ -301,8 +299,10 @@ pub(crate) fn select(app: &mut App, input: &Value, variant: Option<Option<String
         None if same_provider => prior_profile.clone(),
         None => None,
     };
+    let requires_antigravity_variant =
+        crate::model::is_antigravity(&info) && info["enabled"] != true;
     let available = match &profile {
-        None => info["enabled"] == true,
+        None => info["enabled"] == true || requires_antigravity_variant,
         Some(name) => info["profiles"]
             .as_array()
             .is_some_and(|profiles| profiles.iter().any(|item| item["name"] == *name)),
@@ -343,6 +343,14 @@ pub(crate) fn select(app: &mut App, input: &Value, variant: Option<Option<String
             .map(str::to_owned)
     };
     let chosen = variant.unwrap_or(remembered);
+    if requires_antigravity_variant
+        && !chosen
+            .as_ref()
+            .is_some_and(|chosen| variants(app, &desired).contains(chosen))
+    {
+        warn(app, format!("Select a listed variant for {target}"));
+        return;
+    }
     if let Some(prior) = &prior {
         let prior_variant = prior["variant"].clone();
         let store = &mut preference(app).variant;
@@ -372,14 +380,6 @@ pub(crate) fn select(app: &mut App, input: &Value, variant: Option<Option<String
     }
     if app.id.is_none() {
         commit(app, &value);
-    }
-    if app
-        .services
-        .antigravity_observation
-        .as_ref()
-        .is_some_and(|(_, _, observed, _)| observed != &value)
-    {
-        app.services.antigravity_observation = None;
     }
     app.preferred_models.insert(app.id.clone(), value);
 }

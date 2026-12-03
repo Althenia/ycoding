@@ -13,7 +13,8 @@ use ycoding_schema::{model as schema, schema::Int};
 
 pub struct AntigravityHost {
     catalog: antigravity::CatalogSource,
-    agent: antigravity::acp::Host,
+    runtime: PathBuf,
+    policy: LeafPolicy,
     sandbox: sandbox::Mode,
 }
 
@@ -94,7 +95,7 @@ impl Local {
             .await
             .map_err(model_error)?;
         let choice = catalog.resolve(selection).map_err(model_error)?;
-        host.capacity(selection, choice.slug, context)
+        host.capacity(&catalog, selection, choice.slug, context)
             .await
             .map_err(model_error)
     }
@@ -126,17 +127,31 @@ impl Local {
         if self.0.standalone.is_some() || host.sandbox == sandbox::Mode::Required {
             return Err(resolve_error(antigravity::Error::ConfinementUnavailable));
         }
-        let catalog = host
-            .catalog
-            .selection(selection)
+        let catalog = match host.catalog.selection(selection).await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                run.cancel().await;
+                return Err(resolve_error(error));
+            }
+        };
+        let choice = match catalog.resolve(selection) {
+            Ok(choice) => choice,
+            Err(error) => {
+                run.cancel().await;
+                return Err(resolve_error(error));
+            }
+        };
+        let (model, context_window) = match host
+            .agent(&catalog)
+            .model(selection, choice.slug, &catalog.link, context, run)
             .await
-            .map_err(resolve_error)?;
-        let choice = catalog.resolve(selection).map_err(resolve_error)?;
-        let (model, context_window) = host
-            .agent
-            .model(selection, choice.slug, context, run)
-            .await
-            .map_err(resolve_error)?;
+        {
+            Ok(model) => model,
+            Err(error) => {
+                host.catalog.invalidate(&catalog, &error);
+                return Err(resolve_error(error));
+            }
+        };
         let mut info = catalog::empty_model(selection.provider_id.clone(), selection.id.clone())
             .map_err(|_| resolve_error(antigravity::Error::InvalidCatalog))?;
         info.name = choice.name.into();
@@ -169,11 +184,11 @@ impl AntigravityHost {
         policy: LeafPolicy,
         sandbox: sandbox::Mode,
     ) -> Option<Arc<Self>> {
-        let executable = catalog.executable()?.to_owned();
         let runtime = runtime.filter(|path| path.is_absolute() && path.is_file())?;
         Some(Arc::new(Self {
-            agent: antigravity::acp::Host::new(executable, runtime, policy),
             catalog,
+            runtime,
+            policy,
             sandbox,
         }))
     }
@@ -184,6 +199,7 @@ impl AntigravityHost {
 
     pub(crate) async fn capacity(
         &self,
+        catalog: &antigravity::LinkedCatalog,
         selection: &schema::Ref,
         slug: &str,
         context: &Context,
@@ -191,7 +207,18 @@ impl AntigravityHost {
         if self.sandbox == sandbox::Mode::Required {
             return Err(antigravity::Error::ConfinementUnavailable);
         }
-        self.agent.capacity(selection, slug, context).await
+        self.agent(catalog)
+            .capacity(selection, slug, context)
+            .await
+            .inspect_err(|error| self.catalog.invalidate(catalog, error))
+    }
+
+    fn agent(&self, catalog: &antigravity::LinkedCatalog) -> antigravity::acp::Host {
+        antigravity::acp::Host::new(
+            catalog.executable.clone(),
+            self.runtime.clone(),
+            self.policy.clone(),
+        )
     }
 }
 

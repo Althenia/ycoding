@@ -505,6 +505,7 @@ fn fixture_with(
     };
     Fixture {
         factory: Arc::new(Factory {
+            antigravity: Default::default(),
             parent_plugins: None,
             catalog_refresh: false,
             settings: retention_settings(&factory_options).unwrap(),
@@ -2414,6 +2415,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
     let feed = Feed::attach(&client);
     let publisher = feed.clone();
     let factory = Arc::new(Factory {
+        antigravity: Default::default(),
         parent_plugins: None,
         catalog_refresh: false,
         settings: retention_settings(&options).unwrap(),

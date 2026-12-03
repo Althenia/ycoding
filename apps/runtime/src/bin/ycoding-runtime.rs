@@ -4,7 +4,6 @@ use ycoding_runtime::launch::{
     parse_launch, record_startup_error, run_inherited,
 };
 
-mod antigravity_catalog;
 mod harness_report;
 #[cfg(unix)]
 mod provider_mcp_stdio;
@@ -29,19 +28,6 @@ fn main() -> ExitCode {
                     .is_ok_and(|status| status.success())
             });
         return ExitCode::from(if success { EXIT_OK } else { EXIT_FAILURE });
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--ycoding-internal-antigravity-models-v1")
-        && args.len() <= 2
-    {
-        return ExitCode::from(
-            if antigravity_catalog::run(args.get(1).map(String::as_str)).is_ok() {
-                EXIT_OK
-            } else {
-                EXIT_FAILURE
-            },
-        );
     }
     if args == ["--ycoding-internal-resources-v1"] {
         return ExitCode::from(if resources_stdio::run().is_ok() {

@@ -127,7 +127,7 @@ fn unavailable(app: &App) -> Option<String> {
     };
     if selected["providerID"] == "antigravity"
         && selected["variant"].is_null()
-        && info["slug"].is_null()
+        && info["enabled"] != true
     {
         return Some(
             "Select an available Antigravity variant before sending; draft retained.".into(),
@@ -155,7 +155,7 @@ fn unavailable(app: &App) -> Option<String> {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
         }
-        None if info["enabled"] == false => {
+        None if info["enabled"] == false && !crate::model::is_antigravity(info) => {
             return Some(format!(
                 "Model {name} is unavailable for the provider default; choose an available profile or model; draft retained."
             ));
@@ -177,14 +177,6 @@ fn valid(app: &App, model: &Value) -> bool {
 }
 
 fn info<'a>(app: &'a App, model: &Value) -> Option<&'a Value> {
-    if model["providerID"] == "antigravity" {
-        let id = field(model, "id")?;
-        return app
-            .services
-            .antigravity_models
-            .iter()
-            .find(|item| field(item, "id") == Some(id));
-    }
     app.models.iter().find(|item| {
         field(item, "providerID") == field(model, "providerID")
             && field(item, "id") == field(model, "id")

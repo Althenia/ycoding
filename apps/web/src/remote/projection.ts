@@ -201,6 +201,7 @@ export function contextWindowDisplay(view: SessionView | undefined, selected: Mo
     usedTokens,
     capacityTokens: compactTokens.format(context.limit),
     tokens: `${usedTokens} / ${compactTokens.format(context.limit)} tokens`,
+    ...(context.model.providerID === "antigravity" ? { provenance: "Last reported by Antigravity" } : {}),
   }
 }
 

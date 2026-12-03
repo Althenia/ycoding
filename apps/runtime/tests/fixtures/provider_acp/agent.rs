@@ -252,8 +252,16 @@ fn agy_allow(
     name: &str,
     arguments: &str,
 ) {
+    let (name, arguments) = if name == "subagent" {
+        (
+            "call_mcp_tool".to_owned(),
+            format!(r#"{{"ServerName":"ycoding","ToolName":"subagent","Arguments":{arguments}}}"#),
+        )
+    } else {
+        (format!("mcp_ycoding_{name}"), arguments.to_owned())
+    };
     let call = format!(
-        r#""toolCallId":"agy-fixture-{id}","name":"mcp_ycoding_{name}","args":{arguments},"status":"pending","kind":"other","title":"Run YCoding tool","rawInput":{arguments}"#
+        r#""toolCallId":"agy-fixture-{id}","name":"{name}","args":{arguments},"status":"pending","kind":"other","title":"Run YCoding tool","rawInput":{arguments}"#
     );
     update(out, &format!(r#"{{"sessionUpdate":"tool_call",{call}}}"#));
     send(
