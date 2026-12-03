@@ -45,9 +45,11 @@ pub(super) struct Globals {
 }
 
 impl Globals {
-    pub(super) fn claude_accounts(home: &std::path::Path) -> Result<auth::claude::Store, Failure> {
+    /// Each named Claude Code profile is an isolated `CLAUDE_CONFIG_DIR` below the
+    /// runtime's data root; sign-in, status and adapter launches all use that directory.
+    pub(super) fn claude_accounts(data: &std::path::Path) -> Result<auth::claude::Store, Failure> {
         Ok(auth::claude::Store::new(
-            auth::claude::Source::system(home.join(".claude"))
+            auth::claude::Source::system(data.join("claude-profiles"))
                 .map_err(|_| unavailable("Claude account source"))?,
             auth::Client::provider("anthropic", env!("CARGO_PKG_VERSION"))
                 .map_err(|_| unavailable("Claude account store"))?,

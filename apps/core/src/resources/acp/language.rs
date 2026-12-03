@@ -130,7 +130,8 @@ impl Protocol for AcpProtocol {
 struct Live {
     connection: Connected,
     bridge: Bridge,
-    prompt: Prompt,
+    /// The outstanding `session/prompt`, or `None` while the session is parked between turns.
+    prompt: Option<Prompt>,
     session: schema::SessionId,
     pending: Option<(String, Proposal)>,
     permissions: Permissions,
@@ -164,11 +165,13 @@ impl Conversation {
 #[cfg(unix)]
 impl Live {
     async fn cancel(mut self) {
-        let _ = self
-            .connection
-            .client
-            .cancel_prompt(&self.session, &mut self.prompt)
-            .await;
+        if let Some(prompt) = self.prompt.as_mut() {
+            let _ = self
+                .connection
+                .client
+                .cancel_prompt(&self.session, prompt)
+                .await;
+        }
         let _ = self.connection.close_session(&self.session).await;
         let _ = self.connection.shutdown().await;
     }
@@ -342,55 +345,49 @@ async fn run(
         _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
         slot = conversation.live.lock() => slot,
     };
-    let mut live = if let Some(mut previous) = slot.take() {
-        let delivered = (|| -> Result<(), ycoding_ai::Error> {
-            if previous.system != system
-                || !system_updates.starts_with(&previous.system_updates)
-                || previous.tools != Value::Array(tools.clone())
-                || previous.selection != selection.options
-                || !history.starts_with(&previous.history)
-            {
-                return Err(failed("continuation did not match the pending request"));
+    let reused = match slot.take() {
+        Some(mut previous) => match resume(
+            &previous,
+            &system,
+            &system_updates,
+            &tools,
+            &selection,
+            &history,
+            &input.current_user_inputs,
+        ) {
+            Err(error) => {
+                previous.cancel().await;
+                return Err(error);
             }
-            let missing = || failed("missing or invalid pending tool result");
-            let (call_id, pending) = previous.pending.as_ref().ok_or_else(missing)?;
-            let results = history[previous.history.len()..]
-                .iter()
-                .filter(|entry| entry["role"] == "tool")
-                .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
-                .filter(|part| {
-                    part["toolCallId"].as_str() == Some(call_id) && part["toolName"] == pending.name
-                })
-                .collect::<Vec<_>>();
-            let [result] = results.as_slice() else {
-                return Err(missing());
-            };
-            let output = result
-                .get("output")
-                .or_else(|| result.get("result"))
-                .ok_or_else(missing)?;
-            let value = output.get("value").cloned().ok_or_else(missing)?;
-            let result = match output["type"].as_str() {
-                Some("text" | "json" | "content") => Ok(value),
-                Some("error-text") => Err(value.as_str().ok_or_else(missing)?.to_owned()),
-                Some("error-json") => Err(value.to_string()),
-                _ => return Err(missing()),
-            };
-            previous
-                .pending
-                .take()
-                .ok_or_else(missing)?
-                .1
-                .reply
-                .send(result)
-                .map_err(|_| failed("pending tool call ended before delivery"))?;
-            Ok(())
-        })();
-        if let Err(error) = delivered {
-            previous.cancel().await;
-            return Err(error);
-        }
-        previous
+            Ok(Resume::Tool(result)) => {
+                let delivered = previous
+                    .pending
+                    .take()
+                    .is_some_and(|(_, proposal)| proposal.reply.send(result).is_ok());
+                if !delivered {
+                    previous.cancel().await;
+                    return Err(failed("pending tool call ended before delivery"));
+                }
+                Some(previous)
+            }
+            Ok(Resume::Turn(text)) => {
+                previous.prompt = Some(prompt_text(
+                    &previous.connection.client,
+                    &previous.session,
+                    text,
+                ));
+                Some(previous)
+            }
+            Ok(Resume::Fresh(reason)) => {
+                tracing::info!(reason, "ACP conversation opens a new provider session");
+                previous.cancel().await;
+                None
+            }
+        },
+        None => None,
+    };
+    let mut live = if let Some(live) = reused {
+        live
     } else {
         let definitions = tools
             .iter()
@@ -505,7 +502,7 @@ async fn run(
         Live {
             connection,
             bridge,
-            prompt: pending,
+            prompt: Some(pending),
             session,
             pending: None,
             permissions: Default::default(),
@@ -525,7 +522,8 @@ async fn run(
         }
         result = async {
             emit(sender, json!({"type":"stream-start","warnings":[]})).await?;
-            pump(&mut live.connection.client, &mut live.bridge, &mut live.prompt, &live.session, &tools, &mut live.permissions, sender).await
+            let prompt = live.prompt.as_mut().ok_or_else(|| failed("no prompt is outstanding"))?;
+            pump(&mut live.connection.client, &mut live.bridge, prompt, &live.session, &tools, &mut live.permissions, sender).await
         } => result,
     };
     match outcome {
@@ -557,12 +555,28 @@ async fn run(
         Ok(PromptOutcome::Finished {
             text,
             reasoning,
+            reason: Ok(reason),
+        }) if reason != schema::StopReason::Cancelled => {
+            // The ACP session stays open for the next user turn; only the settled prompt ends.
+            live.prompt = None;
+            live.history = history;
+            live.system_updates = system_updates;
+            *slot = Some(live);
+            let finished = finish_prompt(sender, text, reasoning, reason).await;
+            if finished.is_err()
+                && let Some(live) = slot.take()
+            {
+                live.cancel().await;
+            }
+            finished
+        }
+        Ok(PromptOutcome::Finished {
+            text,
+            reasoning,
             reason,
         }) => {
-            live.connection
-                .finish_session(&live.session)
-                .await
-                .map_err(|_| failed("could not close the finished connection"))?;
+            live.prompt = None;
+            live.cancel().await;
             finish_prompt(sender, text, reasoning, reason?).await
         }
         Err(error) => {
@@ -581,21 +595,13 @@ fn send_prompt(
 ) -> Result<Prompt, ycoding_ai::Error> {
     let invalid =
         || ycoding_ai::Error::output("ACP provider session failed: invalid user message format");
-    let text = current_user_prompt(history, current_user_inputs, |message| {
-        let parts = message["content"]
-            .as_array()?
-            .iter()
-            .map(|part| {
-                if part["type"] != "text" {
-                    return None;
-                }
-                part["text"].as_str()
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(parts.join("\n"))
-    })
-    .ok_or_else(invalid)?;
-    Ok(Box::pin(
+    let text = current_user_prompt(history, current_user_inputs, user_text).ok_or_else(invalid)?;
+    Ok(prompt_text(client, session, text))
+}
+
+#[cfg(unix)]
+fn prompt_text(client: &Client, session: &schema::SessionId, text: String) -> Prompt {
+    Box::pin(
         client
             .connection
             .send_request(schema::PromptRequest::new(
@@ -603,7 +609,130 @@ fn send_prompt(
                 vec![schema::ContentBlock::from(text)],
             ))
             .block_task(),
-    ))
+    )
+}
+
+/// How a parked ACP session continues with the current request.
+#[cfg(unix)]
+enum Resume {
+    /// Deliver the pending YCoding tool result to the prompt that requested it.
+    Tool(Result<Value, String>),
+    /// Start the next prompt on the same session with only the new user text.
+    Turn(String),
+    /// The conversation diverged from the session (edit, revert, compaction, changed
+    /// instructions or tools) or the agent exited: open a new session with history.
+    Fresh(&'static str),
+}
+
+#[cfg(unix)]
+fn resume(
+    previous: &Live,
+    system: &str,
+    system_updates: &[String],
+    tools: &[Value],
+    selection: &Selection,
+    history: &[Value],
+    current_user_inputs: &[usize],
+) -> Result<Resume, ycoding_ai::Error> {
+    let failed = |phase: &'static str| {
+        ycoding_ai::Error::output(format!("ACP provider session failed: {phase}"))
+    };
+    let matches = previous.system == system
+        && system_updates.starts_with(&previous.system_updates)
+        && previous
+            .tools
+            .as_array()
+            .is_some_and(|known| known == tools)
+        && previous.selection == selection.options
+        && history.starts_with(&previous.history);
+    let tail = history.get(previous.history.len()..).unwrap_or_default();
+    if let Some((call_id, pending)) = &previous.pending {
+        if !matches {
+            return Err(failed("continuation did not match the pending request"));
+        }
+        if !tail.iter().any(|entry| entry["role"] == "tool") {
+            return Ok(Resume::Fresh("the pending tool call was abandoned"));
+        }
+        return tool_result(tail, call_id, &pending.name).map(Resume::Tool);
+    }
+    if previous.connection.client.is_closed() {
+        return Ok(Resume::Fresh("the agent connection ended"));
+    }
+    if !matches || system_updates.len() != previous.system_updates.len() {
+        return Ok(Resume::Fresh("the conversation changed"));
+    }
+    let before = previous
+        .history
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .count();
+    let mut index = before;
+    let mut current = Vec::new();
+    for message in tail {
+        match message["role"].as_str() {
+            Some("assistant") if current.is_empty() => {}
+            Some("user") if current_user_inputs.contains(&index) => {
+                let Some(text) = user_text(message) else {
+                    return Ok(Resume::Fresh("the conversation changed"));
+                };
+                current.push(text);
+                index += 1;
+            }
+            _ => return Ok(Resume::Fresh("the conversation changed")),
+        }
+    }
+    let text = current.join("\n\n");
+    if current.len() != current_user_inputs.len() || text.trim().is_empty() {
+        return Ok(Resume::Fresh("the conversation changed"));
+    }
+    Ok(Resume::Turn(text))
+}
+
+#[cfg(unix)]
+fn user_text(message: &Value) -> Option<String> {
+    let parts = message["content"]
+        .as_array()?
+        .iter()
+        .map(|part| {
+            (part["type"] == "text")
+                .then(|| part["text"].as_str())
+                .flatten()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("\n"))
+}
+
+#[cfg(unix)]
+fn tool_result(
+    tail: &[Value],
+    call_id: &str,
+    name: &str,
+) -> Result<Result<Value, String>, ycoding_ai::Error> {
+    let missing = || {
+        ycoding_ai::Error::output(
+            "ACP provider session failed: missing or invalid pending tool result",
+        )
+    };
+    let results = tail
+        .iter()
+        .filter(|entry| entry["role"] == "tool")
+        .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+        .filter(|part| part["toolCallId"].as_str() == Some(call_id) && part["toolName"] == name)
+        .collect::<Vec<_>>();
+    let [result] = results.as_slice() else {
+        return Err(missing());
+    };
+    let output = result
+        .get("output")
+        .or_else(|| result.get("result"))
+        .ok_or_else(missing)?;
+    let value = output.get("value").cloned().ok_or_else(missing)?;
+    match output["type"].as_str() {
+        Some("text" | "json" | "content") => Ok(Ok(value)),
+        Some("error-text") => Ok(Err(value.as_str().ok_or_else(missing)?.to_owned())),
+        Some("error-json") => Ok(Err(value.to_string())),
+        _ => Err(missing()),
+    }
 }
 
 pub(crate) fn current_user_prompt(
@@ -797,6 +926,14 @@ async fn pump(
                 Incoming::Request(message, responder) if message.method == "session/request_permission" => {
                     let request = &message.params;
                     if request["sessionId"].as_str() != Some(session.0.as_ref()) { return Err(failed("permission request belongs to another session")); }
+                    // The agent's own tools act outside the Session's Location and event pipeline, so
+                    // they never receive YCoding authority; declining lets the agent continue with
+                    // the tools YCoding relays.
+                    if !request["toolCall"]["name"].as_str().is_some_and(|name| name.starts_with("mcp_ycoding_")) {
+                        let option = ["reject_once", "reject_always"].iter().find_map(|kind| request["options"].as_array()?.iter().find(|option| option["kind"] == *kind)?["optionId"].as_str()).ok_or_else(|| failed("missing permission rejection option"))?;
+                        (*responder).respond(json!({"outcome":{"outcome":"selected","optionId":option}})).map_err(|_| failed("could not send permission response"))?;
+                        continue;
+                    }
                     let (id, name, args) = permission_call(&request["toolCall"], tools).ok_or_else(|| failed("invalid tool permission request"))?;
                     if permissions.contains_key(&id) { return Err(failed("duplicate tool permission request")); }
                     let option = request["options"].as_array().and_then(|options| options.iter().find(|option| option["kind"] == "allow_once")).and_then(|option| option["optionId"].as_str()).ok_or_else(|| failed("missing one-time permission option"))?;

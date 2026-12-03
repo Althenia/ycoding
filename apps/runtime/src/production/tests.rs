@@ -492,7 +492,7 @@ fn fixture_with(
             composition::Composition::start()
         }
         .unwrap(),
-        globals::Globals::claude_accounts(&roots.home).unwrap(),
+        globals::Globals::claude_accounts(&roots.data).unwrap(),
     )
     .unwrap();
     let factory_options = config::LoadOptions {
@@ -2283,7 +2283,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
                 Feed::attach(&client),
                 Arc::new(git::Service::new(16 * 1024 * 1024)),
                 composition,
-                globals::Globals::claude_accounts(&production.configuration.roots.home)?,
+                globals::Globals::claude_accounts(&production.configuration.roots.data)?,
             )
         });
         (globals, credentials)
@@ -2743,7 +2743,7 @@ async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_join
             None,
         )
         .unwrap(),
-        globals::Globals::claude_accounts(&f.roots.home).unwrap(),
+        globals::Globals::claude_accounts(&f.roots.data).unwrap(),
     )
     .unwrap();
     Arc::get_mut(&mut f.factory).unwrap().globals = globals.clone();

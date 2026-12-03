@@ -4,7 +4,7 @@ mod runner {
     include!("session_runner_integration.rs");
 
     #[tokio::test]
-    async fn antigravity_fresh_conversations_send_current_request_and_replay_history_once() {
+    async fn antigravity_follow_ups_continue_the_live_session_and_restarts_replay_history_once() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{
             platform::sandbox,
@@ -86,16 +86,18 @@ mod runner {
             publish,
         );
         services.guardrails = guardrails.clone();
-        let host = AntigravityHost::new(
-            CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
-            Some(executable),
-            LeafPolicy {
-                permissions: permissions.clone(),
-                guardrails: guardrails.clone(),
-            },
-            sandbox::Mode::Disabled,
-        );
-        let runner = Arc::new(Local::new(services).with_antigravity(host));
+        let host = || {
+            AntigravityHost::new(
+                CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+                Some(executable.clone()),
+                LeafPolicy {
+                    permissions: permissions.clone(),
+                    guardrails: guardrails.clone(),
+                },
+                sandbox::Mode::Disabled,
+            )
+        };
+        let runner = Arc::new(Local::new(services).with_antigravity(host()));
         let coordinator = Coordinator::new(runner.clone());
         let id = session::Id::new("ses_agy_contract").unwrap();
         let selected = Ref::decode(
@@ -107,65 +109,107 @@ mod runner {
             .switch_model(&coordinator, &id, &selected, None)
             .await
             .unwrap();
-        for (message, text, now) in [
-            ("msg_foo", "First question", 4),
-            ("msg_bar", "Follow-up question", 5),
+        // A launch is reviewed once per ACP connection: a follow-up turn reuses the live
+        // session without asking again, while a restarted runtime launches and asks anew.
+        let launches = || {
+            std::fs::read_to_string(fixture.0.join("launches"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let mut coordinator = coordinator;
+        for (message, text, now, restart) in [
+            ("msg_foo", "First question", 4, false),
+            ("msg_bar", "Follow-up question", 5, false),
+            ("msg_baz", "Third question", 6, true),
         ] {
+            if restart {
+                assert_eq!(launches(), 1);
+                coordinator = Coordinator::new(Arc::new(
+                    Local::new(recovery_services(
+                        &store,
+                        "http://127.0.0.1:1",
+                        &fixture.0,
+                        Vec::new(),
+                        false,
+                        registry(),
+                    ))
+                    .with_antigravity(host()),
+                ));
+            }
+            let launch = message != "msg_bar";
             checkpoint::admit(&service, "ses_agy_contract", message, text, now).await;
             let completion = tokio::spawn({
                 let coordinator = coordinator.clone();
                 let id = id.clone();
                 async move { coordinator.run(&id).await }
             });
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(asked.type_, "permission.asked");
-            let pending = permissions.list();
-            assert_eq!(pending.len(), 1);
-            permissions
-                .reply(&pending[0].id, permission::Reply("once".into()), None)
-                .unwrap();
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(asked.type_, "guardrail.asked");
-            let pending = guardrails.list_ordered();
-            assert_eq!(pending.len(), 1);
-            guardrails
-                .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
-                .unwrap();
+            if launch {
+                let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(asked.type_, "permission.asked");
+                let pending = permissions.list();
+                assert_eq!(pending.len(), 1);
+                permissions
+                    .reply(&pending[0].id, permission::Reply("once".into()), None)
+                    .unwrap();
+                let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(asked.type_, "guardrail.asked");
+                let pending = guardrails.list_ordered();
+                assert_eq!(pending.len(), 1);
+                guardrails
+                    .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
+                    .unwrap();
+            }
             tokio::time::timeout(std::time::Duration::from_secs(20), completion)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
+            assert!(
+                events.try_recv().is_err(),
+                "{message} asked for an unexpected review"
+            );
         }
+        assert_eq!(launches(), 2);
         let prompts = std::fs::read_to_string(fixture.0.join("prompts")).unwrap();
         let prompts: Vec<serde_json::Value> = prompts
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts.len(), 3);
         assert_eq!(
             prompts[0]["params"]["prompt"],
             serde_json::json!([{"type":"text","text":"First question"}])
         );
-        let follow = prompts[1]["params"]["prompt"].as_array().unwrap();
+        assert_eq!(
+            prompts[1]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Follow-up question"}])
+        );
+        assert_eq!(
+            prompts[0]["params"]["sessionId"],
+            prompts[1]["params"]["sessionId"]
+        );
+        let follow = prompts[2]["params"]["prompt"].as_array().unwrap();
         assert_eq!(follow.len(), 1);
         assert_eq!(follow[0]["type"], "text");
         let text = follow[0]["text"].as_str().unwrap();
         let history = text
             .strip_prefix("Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n")
             .unwrap()
-            .strip_suffix("\n\nCurrent user request:\nFollow-up question")
+            .strip_suffix("\n\nCurrent user request:\nThird question")
             .unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(history).unwrap(),
             serde_json::json!([
                 {"role":"user","content":[{"type":"text","text":"First question"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]},
+                {"role":"user","content":[{"type":"text","text":"Follow-up question"}]},
                 {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]}
             ])
         );

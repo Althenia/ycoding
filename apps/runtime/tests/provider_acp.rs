@@ -55,32 +55,10 @@ async fn native_acp_claude_subscription_read_smoke() {
 
 #[cfg(target_os = "macos")]
 async fn subscription_smoke() {
-    let registration = std::env::var_os("YCODING_TEST_ACP_REGISTRATION")
-        .expect("set YCODING_TEST_ACP_REGISTRATION to the managed runtime registration");
     let profile = std::env::var("YCODING_TEST_ACP_PROFILE")
         .expect("set YCODING_TEST_ACP_PROFILE to the active Claude subscription profile");
     assert!(!profile.is_empty());
-    let directory = std::env::var_os("YCODING_TEST_ACP_LOCATION")
-        .expect("set YCODING_TEST_ACP_LOCATION to a scratch Location with only synthetic content");
-    let directory = Path::new(&directory).canonicalize().unwrap();
-    assert!(
-        !directory.ancestors().any(|path| path.join(".git").exists()),
-        "the live smoke Location must be outside a Git checkout"
-    );
-    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-    let synthetic = directory.join("synthetic.txt");
-    assert!(std::fs::symlink_metadata(&synthetic).unwrap().is_file());
-    assert_eq!(std::fs::read(&synthetic).unwrap(), b"ACP read fixture\n");
-    let endpoint = Endpoint::registered(Path::new(&registration))
-        .unwrap_or_else(|_| panic!("managed runtime registration is unavailable"));
-    let client = Client::connect(endpoint)
-        .await
-        .unwrap_or_else(|_| panic!("cannot attach to the registered runtime"));
-    assert_compiled_runtime(client.pid());
-    let location = Scope::Location(Location {
-        directory: directory.display().to_string(),
-        workspace_id: None,
-    });
+    let (client, location) = live_attach().await;
     let models = call(&client, "model.list", location.clone(), r#"{"query":{}}"#).await;
     let selected = array(field(&models, "data")).iter().any(|model| {
         optional(model, "providerID").and_then(string) == Some("anthropic")
@@ -102,8 +80,60 @@ async fn subscription_smoke() {
         r#"{{"providerID":"anthropic","id":"claude-haiku-5-5","profile":{}}}"#,
         quoted(&profile)
     );
+    live_read_smoke(&client, location, &model).await;
+    client.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a signed-in Antigravity subscription for agy, an isolated Location, and a managed runtime from this build"]
+async fn native_acp_antigravity_subscription_read_smoke() {
+    timeout(Duration::from_secs(180), async {
+        let (client, location) = live_attach().await;
+        let model = std::env::var("YCODING_TEST_AGY_MODEL").unwrap_or_else(|_| {
+            r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#.into()
+        });
+        live_read_smoke(&client, location, &model).await;
+        client.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Attach to the registered runtime of this build and select the scratch Location.
+#[cfg(target_os = "macos")]
+async fn live_attach() -> (Client, Scope) {
+    let registration = std::env::var_os("YCODING_TEST_ACP_REGISTRATION")
+        .expect("set YCODING_TEST_ACP_REGISTRATION to the managed runtime registration");
+    let directory = std::env::var_os("YCODING_TEST_ACP_LOCATION")
+        .expect("set YCODING_TEST_ACP_LOCATION to a scratch Location with only synthetic content");
+    let directory = Path::new(&directory).canonicalize().unwrap();
+    assert!(
+        !directory.ancestors().any(|path| path.join(".git").exists()),
+        "the live smoke Location must be outside a Git checkout"
+    );
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+    let synthetic = directory.join("synthetic.txt");
+    assert!(std::fs::symlink_metadata(&synthetic).unwrap().is_file());
+    assert_eq!(std::fs::read(&synthetic).unwrap(), b"ACP read fixture\n");
+    let endpoint = Endpoint::registered(Path::new(&registration))
+        .unwrap_or_else(|_| panic!("managed runtime registration is unavailable"));
+    let client = Client::connect(endpoint)
+        .await
+        .unwrap_or_else(|_| panic!("cannot attach to the registered runtime"));
+    assert_compiled_runtime(client.pid());
+    let location = Scope::Location(Location {
+        directory: directory.display().to_string(),
+        workspace_id: None,
+    });
+    (client, location)
+}
+
+/// One real subscription turn: a model-driven YCoding `read` call, then an exact reply.
+#[cfg(target_os = "macos")]
+async fn live_read_smoke(client: &Client, location: Scope, model: &str) {
     let created = call(
-        &client,
+        client,
         "session.create",
         location,
         &format!(r#"{{"payload":{{"title":"Native ACP subscription smoke","model":{model}}}}}"#),
@@ -111,16 +141,20 @@ async fn subscription_smoke() {
     .await;
     let session = launcher::string(field(&created, "data"), "id");
     call(
-        &client,
+        client,
         "session.switchModel",
         Scope::Session(session.clone()),
         &format!(r#"{{"params":{{"sessionID":"{session}"}},"payload":{{"model":{model}}}}}"#),
     )
     .await;
-    let mut events = subscribe(&client, &session).await;
-    prompt(&client, &session, "msg_native_acp_smoke", "Call the YCoding read tool once for synthetic.txt in this Location, then reply exactly ACP_SMOKE_OK. Do not access any other files or use any other tools.").await;
-    next(&mut events, "session.execution.succeeded", None, false).await;
-    let replay = log(&client, &session, None).await;
+    let mut events = subscribe(client, &session).await;
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    prompt(client, &session, &format!("msg_native_acp_smoke_{run}"), "Call the YCoding read tool once for synthetic.txt in this Location, then reply exactly ACP_SMOKE_OK. Do not access any other files or use any other tools.").await;
+    next(&mut events, "session.execution.succeeded", None, true).await;
+    let replay = log(client, &session, None).await;
     let calls = replay
         .iter()
         .filter(|event| kind(event) == Some("session.tool.input.started"))
@@ -141,8 +175,25 @@ async fn subscription_smoke() {
             .any(|event| kind(event) == Some("session.text.ended")
                 && string(field(field(event, "data"), "text")) == Some("ACP_SMOKE_OK"))
     );
+    let settled = replay.len();
+    prompt(client, &session, &format!("msg_native_acp_follow_up_{run}"), "Without using any tool, reply with only the exact text content of the file you read earlier, nothing else.").await;
+    next(&mut events, "session.execution.succeeded", None, true).await;
+    let replay = log(client, &session, None).await;
+    assert!(
+        replay[settled..]
+            .iter()
+            .any(|event| kind(event) == Some("session.text.ended")
+                && string(field(field(event, "data"), "text"))
+                    .is_some_and(|text| text.trim() == "ACP read fixture")),
+        "the follow-up turn lost the earlier conversation"
+    );
+    assert!(
+        !replay[settled..]
+            .iter()
+            .any(|event| kind(event) == Some("session.tool.input.started")),
+        "the follow-up turn called a tool"
+    );
     drop(events);
-    client.shutdown().await.unwrap();
 }
 
 #[cfg(target_os = "macos")]

@@ -331,7 +331,7 @@ impl Core {
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
         let globals_started = Instant::now();
         let globals = match async {
-            let accounts = globals::Globals::claude_accounts(&production.configuration.roots.home)?
+            let accounts = globals::Globals::claude_accounts(&production.configuration.roots.data)?
                 .with_cli_environment(&production.configuration.env)
                 .await;
             let composition = composition::Composition::start_reports(

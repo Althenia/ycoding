@@ -433,14 +433,6 @@ impl Connected {
         .map_err(|_| Error::Protocol)
     }
 
-    async fn finish_session(
-        self,
-        session: &agent_client_protocol::v1::schema::SessionId,
-    ) -> Result<(), Error> {
-        let result = self.close_session(session).await;
-        self.shutdown().await.and(result)
-    }
-
     pub(crate) async fn shutdown(self) -> Result<(), Error> {
         let protocol =
             tokio::time::timeout(std::time::Duration::from_secs(5), self.client.close()).await;

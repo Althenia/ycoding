@@ -2,6 +2,10 @@ use agent_client_protocol::{Agent, Client as Role, ConnectTo, UntypedMessage, v1
 use std::{
     io,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, ReadBuf};
@@ -44,14 +48,79 @@ impl<R: AsyncRead + Unpin> AsyncRead for LimitedRead<R> {
     }
 }
 
+/// Undrained agent messages a connection may hold before it is closed as unresponsive.
+const QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
 pub(crate) enum Incoming {
     Notification(UntypedMessage),
     Request(UntypedMessage, Box<v1::Responder<serde_json::Value>>),
 }
 
+/// Agent notifications and requests in arrival order.
+///
+/// The queue is bounded by the approximate size of undrained messages rather than their
+/// count, so a burst of small streaming updates never stalls the reader (which would also
+/// hold back responses to outstanding requests) while memory stays bounded.
+pub(crate) struct Inbox {
+    receiver: mpsc::UnboundedReceiver<(Incoming, usize)>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Inbox {
+    pub async fn recv(&mut self) -> Option<Incoming> {
+        self.receiver.recv().await.map(|entry| self.settle(entry))
+    }
+
+    pub fn try_recv(&mut self) -> Result<Incoming, mpsc::error::TryRecvError> {
+        self.receiver.try_recv().map(|entry| self.settle(entry))
+    }
+
+    fn settle(&self, (incoming, weight): (Incoming, usize)) -> Incoming {
+        self.queued.fetch_sub(weight, Ordering::AcqRel);
+        incoming
+    }
+}
+
+#[derive(Clone)]
+struct Outbox {
+    sender: mpsc::UnboundedSender<(Incoming, usize)>,
+    queued: Arc<AtomicUsize>,
+    failure: watch::Sender<bool>,
+}
+
+impl Outbox {
+    fn push(
+        &self,
+        message: UntypedMessage,
+        incoming: impl FnOnce(UntypedMessage) -> Incoming,
+    ) -> agent_client_protocol::Result<()> {
+        let size = weight(&message.params) + message.method.len();
+        if self.queued.fetch_add(size, Ordering::AcqRel) + size > QUEUE_BYTES
+            || self.sender.send((incoming(message), size)).is_err()
+        {
+            let _ = self.failure.send(true);
+            return Err(agent_client_protocol::Error::internal_error());
+        }
+        Ok(())
+    }
+}
+
+/// Approximate in-memory size of a decoded JSON value, without re-serializing it.
+fn weight(value: &serde_json::Value) -> usize {
+    16 + match value {
+        serde_json::Value::String(text) => text.len(),
+        serde_json::Value::Array(items) => items.iter().map(weight).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| key.len() + weight(value))
+            .sum(),
+        _ => 0,
+    }
+}
+
 pub(crate) struct Client {
     pub connection: v1::ConnectionTo<Agent>,
-    pub incoming: mpsc::Receiver<Incoming>,
+    pub incoming: Inbox,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<agent_client_protocol::Result<()>>>,
 }
@@ -60,38 +129,35 @@ impl Client {
     pub async fn open(
         transport: impl ConnectTo<Role> + 'static,
     ) -> agent_client_protocol::Result<Self> {
-        let (events, incoming) = mpsc::channel(128);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
         let (connected, ready) = oneshot::channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let (failure, mut failed) = watch::channel(false);
-        let notification_failure = failure.clone();
-        let notifications = events.clone();
+        let incoming = Inbox {
+            receiver,
+            queued: queued.clone(),
+        };
+        let notifications = Outbox {
+            sender,
+            queued,
+            failure,
+        };
+        let requests = notifications.clone();
         let task = tokio::spawn(async move {
             let operation = Role
                 .v1()
                 .on_receive_notification(
                     async move |message: UntypedMessage, _| {
-                        if notifications
-                            .try_send(Incoming::Notification(message))
-                            .is_err()
-                        {
-                            let _ = notification_failure.send(true);
-                            return Err(agent_client_protocol::Error::internal_error());
-                        }
-                        Ok(())
+                        notifications.push(message, Incoming::Notification)
                     },
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .on_receive_request(
                     async move |message: UntypedMessage, responder, _| {
-                        if events
-                            .try_send(Incoming::Request(message, Box::new(responder)))
-                            .is_err()
-                        {
-                            let _ = failure.send(true);
-                            return Err(agent_client_protocol::Error::internal_error());
-                        }
-                        Ok(())
+                        requests.push(message, |message| {
+                            Incoming::Request(message, Box::new(responder))
+                        })
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -121,6 +187,11 @@ impl Client {
             stop: Some(stop),
             task: Some(task),
         })
+    }
+
+    /// Whether the connection has ended (agent exited, transport failed or queue overflowed).
+    pub fn is_closed(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     pub async fn close(mut self) -> agent_client_protocol::Result<()> {
@@ -249,8 +320,13 @@ mod tests {
         assert!(output.len() <= 8 * 1024 * 1024);
     }
 
-    #[tokio::test]
-    async fn negotiates_v1_and_terminates_on_notification_overflow() {
+    async fn flood(
+        count: usize,
+        payload: usize,
+    ) -> (
+        Client,
+        tokio::task::JoinHandle<agent_client_protocol::Result<()>>,
+    ) {
         let (host, peer) = Channel::duplex();
         let (sent, ready) = oneshot::channel();
         let agent = tokio::spawn(async move {
@@ -263,10 +339,11 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .connect_with(peer, async move |cx| {
-                    for i in 0..129 {
+                    let text = "x".repeat(payload);
+                    for i in 0..count {
                         cx.send_notification(UntypedMessage::new(
                             "test/update",
-                            serde_json::json!({"index":i}),
+                            serde_json::json!({"index":i,"text":text}),
                         )?)?;
                     }
                     let _ = sent.send(());
@@ -277,6 +354,28 @@ mod tests {
         });
         let client = Client::open(host).await.unwrap();
         ready.await.unwrap();
+        (client, agent)
+    }
+
+    #[tokio::test]
+    async fn buffers_a_notification_burst_without_losing_the_connection() {
+        let (mut client, agent) = flood(10_000, 64).await;
+        client
+            .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
+            .await
+            .unwrap();
+        for index in 0..10_000 {
+            let Some(Incoming::Notification(message)) = client.incoming.recv().await else {
+                panic!("notification {index} was lost");
+            };
+            assert_eq!(message.params["index"], index);
+        }
+        agent.abort();
+    }
+
+    #[tokio::test]
+    async fn terminates_when_undrained_notifications_exceed_the_byte_budget() {
+        let (client, agent) = flood(QUEUE_BYTES / (4 * 1024 * 1024) + 2, 4 * 1024 * 1024).await;
         assert!(
             client
                 .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))

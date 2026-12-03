@@ -119,7 +119,7 @@ async fn interrupting_a_parked_acp_prompt_cancels_only_its_own_session() {
         assert!(!second.is_finished());
         release.notify_one();
         second.await.unwrap().unwrap();
-        assert_eq!(fs::read_to_string(fixture.0.join("sibling")).unwrap(), "tool result received and session closed\n");
+        assert_eq!(fs::read_to_string(fixture.0.join("sibling")).unwrap(), "tool result received\n");
         coordinator.shutdown().await.unwrap();
     }).await.unwrap();
 }
@@ -185,8 +185,10 @@ fn acp_wire_agent() {
                 continue;
             }
             Some("session/close") => {
-                if params["sessionId"] == "active" {
-                    fs::write(marker.take().unwrap(), completed.take().unwrap()).unwrap();
+                if params["sessionId"] == "active"
+                    && let Some(completed) = completed.take()
+                {
+                    fs::write(marker.take().unwrap(), completed).unwrap();
                 }
                 json!({})
             }
@@ -234,7 +236,8 @@ fn acp_wire_agent() {
                         &mut out,
                         json!({"jsonrpc":"2.0","id":pending.take().unwrap(),"result":{"stopReason":"end_turn"}}),
                     );
-                    completed = Some("tool result received and session closed\n");
+                    // A settled turn parks the ACP session for the next turn instead of closing it.
+                    fs::write(marker.as_ref().unwrap(), "tool result received\n").unwrap();
                 }
                 connection = Some(socket);
                 continue;

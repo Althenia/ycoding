@@ -252,11 +252,22 @@ struct Inner {
     providers: Result<Option<model::ProviderContext>, model::Error>,
     standalone: Option<Arc<super::standalone::State>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
-    active_acp: Mutex<BTreeMap<session::Id, ActiveAcpRun>>,
+    active_acp: Mutex<BTreeMap<session::Id, AcpSlot>>,
     ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<tokio::sync::Mutex<()>>>>,
 }
 type ActiveHarnessRun = Arc<tokio::sync::Mutex<HarnessRun>>;
 type ActiveAcpRun = Arc<tokio::sync::Mutex<antigravity::Run>>;
+
+/// A Session's ACP connection, kept between drains so follow-up turns reuse the live agent
+/// session instead of relaunching it. `idle_since` is set while no drain owns the run.
+struct AcpSlot {
+    run: ActiveAcpRun,
+    idle_since: Option<std::time::Instant>,
+}
+
+/// Parked ACP connections are closed after this idle period, oldest first beyond the cap.
+const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const ACP_PARKED: usize = 32;
 
 struct HarnessRun {
     id: event::Id,
@@ -1588,21 +1599,15 @@ impl Local {
             let selection = route.current.clone().unwrap_or(selection);
             let uses_acp = antigravity::selected(&selection);
             if uses_acp && active_acp.is_none() {
-                let run = Arc::new(tokio::sync::Mutex::new(antigravity::Run::default()));
-                self.0
-                    .active_acp
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(session.id.clone(), run.clone());
-                active_acp = Some(run);
+                active_acp = Some(self.claim_acp_run(&session.id));
             }
             let mut bound_acp = match &active_acp {
                 Some(run) => Some(run.lock().await),
                 None => None,
             };
-            if (!continuation || !uses_acp)
-                && let Some(run) = bound_acp.as_mut()
-            {
+            // A new user turn reuses the live ACP session; the run itself rebinds when the
+            // selection changes, and is closed only when the Session leaves ACP.
+            if !uses_acp && let Some(run) = bound_acp.as_mut() {
                 run.cancel().await;
             }
             let mut empty_acp = antigravity::Run::default();
@@ -4541,12 +4546,14 @@ impl Local {
         Box::pin(async move {
             let failed = outcome.is_err();
             let lifecycle = local.remove_harness_run(&id);
-            let acp = local
-                .0
-                .active_acp
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&id);
+            let abandoned = failed
+                || local
+                    .0
+                    .active
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains_key(&id);
+            let acp = local.release_acp_run(&id, abandoned);
             let cancel_acp = async {
                 if let Some(run) = acp {
                     run.lock().await.cancel().await;
@@ -4623,6 +4630,62 @@ impl Local {
             };
             cleaned.and(recorded)
         })
+    }
+}
+
+impl Local {
+    /// Take ownership of the Session's ACP run for one drain, closing parked runs that
+    /// exceeded the idle period or the parked-connection cap.
+    fn claim_acp_run(&self, id: &session::Id) -> ActiveAcpRun {
+        let mut slots = self
+            .0
+            .active_acp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let run = slots.entry(id.clone()).or_insert_with(|| AcpSlot {
+            run: Arc::new(tokio::sync::Mutex::new(antigravity::Run::default())),
+            idle_since: None,
+        });
+        run.idle_since = None;
+        let run = run.run.clone();
+        let mut parked = slots
+            .iter()
+            .filter_map(|(id, slot)| slot.idle_since.map(|since| (since, id.clone())))
+            .collect::<Vec<_>>();
+        parked.sort();
+        let excess = parked.len().saturating_sub(ACP_PARKED);
+        let evicted = parked
+            .into_iter()
+            .enumerate()
+            .filter(|(index, (since, _))| *index < excess || since.elapsed() >= ACP_IDLE)
+            .filter_map(|(_, (_, id))| slots.remove(&id))
+            .collect::<Vec<_>>();
+        drop(slots);
+        if !evicted.is_empty() {
+            tokio::spawn(async move {
+                for slot in evicted {
+                    slot.run.lock().await.cancel().await;
+                }
+            });
+        }
+        run
+    }
+
+    /// End a drain's ownership of the ACP run: a settled drain parks it for the next turn,
+    /// while a failed or interrupted drain returns it to be closed.
+    fn release_acp_run(&self, id: &session::Id, abandoned: bool) -> Option<ActiveAcpRun> {
+        let mut slots = self
+            .0
+            .active_acp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if abandoned {
+            return slots.remove(id).map(|slot| slot.run);
+        }
+        if let Some(slot) = slots.get_mut(id) {
+            slot.idle_since = Some(std::time::Instant::now());
+        }
+        None
     }
 }
 

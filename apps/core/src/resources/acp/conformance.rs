@@ -609,3 +609,59 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
         client.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn v1_pump_declines_native_agent_tools_and_keeps_the_turn() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let request = peer.read().await;
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":7,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"native-1","name":"run_command","kind":"execute","args":{"CommandLine":"ls -la"},"rawInput":{"CommandLine":"ls -la"}},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+        );
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &[],
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    assert!(matches!(
+        result,
+        Ok(PromptOutcome::Finished {
+            reason: Ok(schema::StopReason::EndTurn),
+            ..
+        })
+    ));
+    client.close().await.unwrap();
+}
