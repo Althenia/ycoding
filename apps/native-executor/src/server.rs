@@ -32,7 +32,7 @@ pub async fn serve(
             line=read_frame(&mut input,&mut bytes)=>{
                 if !line? {return Ok(())}
                 let parsed=serde_json::from_slice(&bytes);bytes.clear();
-                match parsed {
+                Ok(match parsed {
                     Err(_)=>vec![wire::error(&Value::Null,Fault{code:-32700,message:"Parse error".into()})],
                     Ok(frame)=>match peer.receive(frame){
                         Inbound::Ignore=>Vec::new(),Inbound::Send(frame)=>vec![frame],
@@ -41,16 +41,29 @@ pub async fn serve(
                             match feeds.decisions.reply(native.as_ref(),&feeds.projection,&id,&response).await {Ok(frames)=>frames,Err(err)=>vec![diagnostic(err)]}
                         },
                         Inbound::Call{id,method,params}=>match dispatch(&mut feeds,&native,workspace,&method,&params).await {
-                            Ok((result,notices))=>std::iter::once(json!({"id":id,"result":result})).chain(notices).collect(),
+                            Ok((result,notices))=>{
+                                write_frame(&mut output,&json!({"id":id,"result":result})).await?;
+                                notices
+                            },
                             Err(e)=>vec![wire::error(&id,e)],
                         }
                     }
-                }
+                })
             }
-            Some(event)=feeds.receive.recv()=> match feeds.update(&native,event).await {
-                Ok(frames)=>frames,
-                Err(e)=>{write_frame(&mut output,&diagnostic(e)).await?;return Err(io::Error::other("Native event stream requires reconnect and resume"))}
-            },
+            Some(event)=feeds.receive.recv()=> feeds.update(&native,event).await,
+        };
+        let messages = match messages {
+            Ok(frames) => feeds.before_publish(&native, frames).await,
+            Err(error) => Err(error),
+        };
+        let messages = match messages {
+            Ok(frames) => frames,
+            Err(error) => {
+                write_frame(&mut output, &diagnostic(error)).await?;
+                return Err(io::Error::other(
+                    "Native event stream requires reconnect and resume",
+                ));
+            }
         };
         for frame in messages {
             if frame.get("method").is_none() || peer.publish(&frame) {
