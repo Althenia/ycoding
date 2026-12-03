@@ -985,7 +985,8 @@ test("a stored link keeps only a valid profile credential and discards anything 
 
 test("no extension action path activates a tab, focuses a window, or raises Chrome", async () => {
   for (const file of ["controller.js", "kernel.js", "page.js", "service-worker.js", "script.js",
-    "../../packages/core/src/interaction/chrome.ts", "../../packages/core/src/interaction/chrome-isolated.ts"]) {
+    "../../apps/core/src/platform/interaction/chrome.rs", "../../apps/core/src/platform/interaction/isolated.rs",
+    "../../apps/core/src/platform/interaction/isolated_pipe.rs"]) {
     const source = await Bun.file(new URL(`../${file}`, import.meta.url)).text()
     expect(source).not.toMatch(/tabs\.update|windows\.update|tabs\.highlight|\.focus\(|bringToFront|activateTarget|setFocusEmulationEnabled/)
     expect(source).not.toMatch(/(?:create|update)\([^)]*active:\s*true/)
