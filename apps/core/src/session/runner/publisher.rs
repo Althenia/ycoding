@@ -113,7 +113,6 @@ pub struct Publisher {
     pub captures: Vec<Capture>,
     pub settlement: Option<llm::Finish>,
     pub evidence: bool,
-    pub output_content: bool,
     pub assistant_text: bool,
     pub continuation: bool,
     pub reject_local_tools: bool,
@@ -147,7 +146,6 @@ impl Publisher {
             captures: Vec::new(),
             settlement: None,
             evidence: false,
-            output_content: false,
             assistant_text: false,
             continuation: false,
             reject_local_tools: false,
@@ -286,7 +284,6 @@ impl Publisher {
                     state(&self.metadata_key, delta.provider_metadata.as_ref()),
                 );
                 self.evidence |= super::messages::meaningful(&fragment.text);
-                self.output_content |= !delta.text.is_empty();
                 self.events
                     .emit(
                         crate::event_feed::Data::SessionTextDelta(Box::new(
@@ -363,7 +360,6 @@ impl Publisher {
                         crate::instructions::join(&[fragment.text.clone(), delta.text.clone()], "");
                     merge(&mut fragment.state, next);
                     self.evidence |= super::messages::meaningful(&fragment.text);
-                    self.output_content |= !delta.text.is_empty();
                     self.events
                         .emit(
                             crate::event_feed::Data::SessionReasoningDelta(Box::new(

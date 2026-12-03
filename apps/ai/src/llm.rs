@@ -377,6 +377,7 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     Error,
+    Incomplete,
     Unknown,
 }
 #[derive(Clone, Debug, Default, PartialEq)]

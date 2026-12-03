@@ -2,6 +2,8 @@ use ycoding_schema::{LosslessString, session_error, session_message};
 
 pub const UNSETTLED_STEP_MESSAGE: &str = "Provider did not settle the step";
 
+pub const INCOMPLETE_RESPONSE_MESSAGE: &str = "Provider did not complete the response";
+
 pub const ANSWERLESS_AFTER_RECOVERY_MESSAGE: &str = "The provider returned no answer after text-only recovery. Retry the request or choose another model.";
 
 pub fn is_unfinished_ending(error: Option<&session_error::Error>) -> bool {
@@ -9,7 +11,9 @@ pub fn is_unfinished_ending(error: Option<&session_error::Error>) -> bool {
         error.r#type.as_str() == Some("provider.invalid-output")
             && matches!(
                 error.message.as_str(),
-                Some(UNSETTLED_STEP_MESSAGE) | Some(ANSWERLESS_AFTER_RECOVERY_MESSAGE)
+                Some(UNSETTLED_STEP_MESSAGE)
+                    | Some(INCOMPLETE_RESPONSE_MESSAGE)
+                    | Some(ANSWERLESS_AFTER_RECOVERY_MESSAGE)
             )
     })
 }
@@ -44,10 +48,14 @@ mod tests {
     }
 
     #[test]
-    fn classification_matches_only_the_two_exact_invalid_output_messages() {
+    fn classification_matches_only_recoverable_invalid_output_messages() {
         assert!(is_unfinished_ending(Some(&error(
             "provider.invalid-output",
             "Provider did not settle the step"
+        ))));
+        assert!(is_unfinished_ending(Some(&error(
+            "provider.invalid-output",
+            "Provider did not complete the response"
         ))));
         assert!(is_unfinished_ending(Some(&error(
             "provider.invalid-output",

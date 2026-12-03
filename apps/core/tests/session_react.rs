@@ -78,16 +78,18 @@ fn truncation_recovers_only_when_there_is_no_visible_answer() {
 
 #[test]
 fn an_unsettled_step_recovers_unless_it_already_was_a_recovery() {
-    assert_eq!(
-        evaluate(&observation(None, false, false, false), false),
-        verdict(Decision::Recover, Basis::Unsettled)
-    );
-    assert_eq!(
-        evaluate(&observation(None, false, false, true), false),
-        verdict(Decision::Complete, Basis::Unsettled)
-    );
-    assert_eq!(
-        evaluate(&observation(None, false, false, false), true),
-        verdict(Decision::Complete, Basis::Unsettled)
-    );
+    for finish in [None, Some(FinishReason::Incomplete)] {
+        assert_eq!(
+            evaluate(&observation(finish, true, false, false), false),
+            verdict(Decision::Recover, Basis::Unsettled)
+        );
+        assert_eq!(
+            evaluate(&observation(finish, true, false, true), false),
+            verdict(Decision::Complete, Basis::Unsettled)
+        );
+        assert_eq!(
+            evaluate(&observation(finish, true, false, false), true),
+            verdict(Decision::Complete, Basis::Unsettled)
+        );
+    }
 }

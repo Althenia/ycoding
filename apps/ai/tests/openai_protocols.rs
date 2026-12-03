@@ -882,7 +882,7 @@ mod responses_parity {
             ),
             (
                 Some(r#"{"type":"response.incomplete","response":{"incomplete_details":null}}"#),
-                Some(FinishReason::Unknown),
+                Some(FinishReason::Incomplete),
                 None,
             ),
             (

@@ -281,9 +281,17 @@ pub(crate) enum Key {
     BackTab,
     Function(u8, bool),
     Chord(String, Mods),
+    Repeat(Box<Key>),
 }
 
 impl Key {
+    pub(crate) fn into_key(self) -> Self {
+        match self {
+            Self::Repeat(key) => *key,
+            key => key,
+        }
+    }
+
     pub(crate) fn is_newline_stroke(&self) -> bool {
         matches!(self, Self::Ctrl('j'))
             || matches!(self, Self::Chord(name, mods) if name == "return"
@@ -330,6 +338,7 @@ impl Key {
                 },
             )),
             Key::Chord(name, mods) => Some((name.clone(), *mods)),
+            Key::Repeat(key) => key.stroke(),
             Key::Paste(_)
             | Key::Newline
             | Key::Wheel { .. }
@@ -694,8 +703,12 @@ fn sequence(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
 
 fn control_sequence(params: &str, last: u8, key_events: &mut bool) -> Option<Key> {
     let fields = params.split(';').collect::<Vec<_>>();
-    match last {
-        b'u' => kitty_event(&fields, key_events),
+    let field = fields.get(1).copied().unwrap_or_default();
+    let (mask, event) = field
+        .split_once(':')
+        .map_or((field, None), |(mask, event)| (mask, Some(event)));
+    let key = match last {
+        b'u' => kitty_event(&fields, mask, event, key_events),
         b'~' => tilde(&fields),
         b'$' => chord(edit(params)?, Mods::SHIFT),
         b'^' => chord(edit(params)?, Mods::CTRL),
@@ -707,17 +720,23 @@ fn control_sequence(params: &str, last: u8, key_events: &mut bool) -> Option<Key
             };
             let mods = modifiers(field)?;
             if last == b'Z' {
-                return chord(
+                chord(
                     "tab",
                     Mods {
                         shift: true,
                         ..mods
                     },
-                );
+                )
+            } else {
+                chord(arrow(last)?, mods)
             }
-            chord(arrow(last)?, mods)
         }
-    }
+    }?;
+    Some(if event == Some("2") {
+        Key::Repeat(Box::new(key))
+    } else {
+        key
+    })
 }
 
 fn single_shift(params: &str, last: u8) -> Option<Key> {
@@ -737,11 +756,12 @@ fn single_shift(params: &str, last: u8) -> Option<Key> {
     }
 }
 
-fn kitty_event(fields: &[&str], key_events: &mut bool) -> Option<Key> {
-    let field = fields.get(1).copied().unwrap_or_default();
-    let (mask, event) = field
-        .split_once(':')
-        .map_or((field, None), |(mask, event)| (mask, Some(event)));
+fn kitty_event(
+    fields: &[&str],
+    mask: &str,
+    event: Option<&str>,
+    key_events: &mut bool,
+) -> Option<Key> {
     let key = kitty(fields, modifiers(mask)?)?;
     if key == Key::Ctrl('c') {
         match event {
@@ -1977,7 +1997,10 @@ mod tests {
             decoder.feed(b"\x1b[99;5u\x03", true),
             [Key::CtrlCPress, Key::Ctrl('c')]
         );
-        assert_eq!(decoder.feed(b"\x1b[97;1:2u", true), [Key::Char('a')]);
+        assert_eq!(
+            decoder.feed(b"\x1b[97;1:2u", true),
+            [Key::Repeat(Box::new(Key::Char('a')))]
+        );
     }
 
     #[test]
@@ -2003,7 +2026,13 @@ mod tests {
             (b"\x1b[103;7:2u", "ctrl+alt+g"),
             (b"\x1b[5;7:1~", "ctrl+alt+pageup"),
         ] {
-            assert_eq!(decode(bytes), [stroke(name)], "{name}");
+            let key = stroke(name);
+            let key = if bytes.windows(2).any(|window| window == b":2") {
+                Key::Repeat(Box::new(key))
+            } else {
+                key
+            };
+            assert_eq!(decode(bytes), [key], "{name}");
         }
         for (bytes, key) in [
             (&b"\x1b[27u"[..], Key::Escape),

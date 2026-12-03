@@ -1169,6 +1169,16 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     if let Some(age) = reconnect {
         frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
     }
+    if !scrap && reconnect.is_none() {
+        if let Some(selection) = app
+            .text_selection
+            .as_ref()
+            .filter(|selection| selection.chrome)
+        {
+            selection.highlight(&mut frame);
+        }
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
+    }
     if let Some(hint) = app.quit_hint(now) {
         crate::actions::overlay_toast(
             &mut frame,
@@ -1185,7 +1195,10 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     }
     if !scrap
         && reconnect.is_none()
-        && let Some(selection) = &app.text_selection
+        && let Some(selection) = app
+            .text_selection
+            .as_ref()
+            .filter(|selection| !selection.chrome)
     {
         selection.highlight(&mut frame);
     }
@@ -2321,6 +2334,10 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     for line in &mut lines {
         let text = terminal::trim_cells(&terminal::safe(&line.text), width);
         line.text = format!("{}{text}", " ".repeat(inset));
+        if inset > 0 && !line.spans.is_empty() {
+            line.spans
+                .insert(0, (Default::default(), " ".repeat(inset)));
+        }
     }
     Frame {
         width: size.0,
@@ -2608,18 +2625,6 @@ pub(crate) struct DecisionDock {
     pub height: usize,
 }
 
-impl DecisionDock {
-    pub(crate) fn selection_end(self, row: usize, col: usize) -> (usize, usize) {
-        if row < self.top {
-            return (self.top, 0);
-        }
-        if row >= self.top + self.height {
-            return (self.top + self.height - 1, self.width - 1);
-        }
-        (row, col.min(self.width - 1))
-    }
-}
-
 pub(crate) fn decision_dock(app: &App, (width, height): (usize, usize)) -> Option<DecisionDock> {
     if !matches!(app.modal, Modal::Decision)
         || app.id.is_none()
@@ -2879,6 +2884,33 @@ pub(crate) fn transcript_columns(app: &App, size: (usize, usize)) -> std::ops::R
     }
 }
 
+pub(crate) fn chrome_selection_plane(
+    app: &App,
+    (width, height): (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    if col >= width || row >= height {
+        return None;
+    }
+    let landing = app.id.is_none() && app.receipt.is_none() && height >= 10;
+    let (header, footer) = if landing || height >= 14 {
+        (HEADER_ROWS, FOOTER_ROWS)
+    } else {
+        (2, 1)
+    };
+    if row < header {
+        return Some((0..header.min(height), 0..width));
+    }
+    let footer_start = height.saturating_sub(footer);
+    if row >= footer_start {
+        return Some((footer_start..height, 0..width));
+    }
+    let placement = crate::rail::placement(app, width).filter(|_| height >= 14 && !landing)?;
+    let rail = width - crate::rail::columns(placement, width);
+    (col >= rail).then_some((header..footer_start, rail..width))
+}
+
 fn session_main_width(
     width: usize,
     placement: Option<crate::rail::Placement>,
@@ -2891,12 +2923,37 @@ fn session_main_width(
     }
 }
 
-pub(crate) fn composer_hit(
-    app: &App,
-    size: (usize, usize),
-    row: usize,
-    col: usize,
-) -> Option<(usize, usize, usize, usize)> {
+pub(crate) struct ComposerArea {
+    pub top: usize,
+    pub left: usize,
+    pub rows: usize,
+    pub columns: usize,
+    pub width: usize,
+    pub viewport: usize,
+}
+
+impl ComposerArea {
+    pub(crate) fn hit(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        let row = row.checked_sub(self.top)?;
+        let col = col.checked_sub(self.left)?;
+        (row < self.rows && col < self.columns).then_some((row, col))
+    }
+
+    pub(crate) fn endpoint(&self, row: usize, col: usize) -> (usize, usize) {
+        if row < self.top {
+            return (0, 0);
+        }
+        if row >= self.top + self.rows {
+            return (self.rows - 1, self.columns - 1);
+        }
+        (
+            row - self.top,
+            col.saturating_sub(self.left).min(self.columns - 1),
+        )
+    }
+}
+
+pub(crate) fn composer_area(app: &App, size: (usize, usize)) -> Option<ComposerArea> {
     if !matches!(app.modal, Modal::None)
         || app.slash.is_some()
         || crate::find::engaged(app)
@@ -2906,33 +2963,70 @@ pub(crate) fn composer_hit(
         return None;
     }
     let (width, height) = size;
-    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
-        let draft = landing_draft(app, size);
-        let column = col.checked_sub(draft.inset)?;
-        let row = row.checked_sub(draft.first)?;
-        return (row < draft.lines.len() && column < draft.width && col < width).then_some((
-            row,
-            column,
-            draft.width,
-            draft.viewport,
-        ));
-    }
-    if height < 14 {
+    if width == 0 || height < 4 {
         return None;
     }
+    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
+        let draft = landing_draft(app, size);
+        return Some(ComposerArea {
+            top: draft.first,
+            left: draft.inset,
+            rows: draft.lines.len(),
+            columns: draft.width,
+            width: draft.width,
+            viewport: draft.viewport,
+        });
+    }
+    if height < 14 {
+        let (inner, _, inset) = dimensions(size);
+        let viewport = ((height - 3) / 3).clamp(1, 5);
+        let width = inner.saturating_sub(2).max(1);
+        let rows = app.draft.view(width, viewport).0.len();
+        let columns = inner.saturating_sub(2);
+        return (columns > 0).then_some(ComposerArea {
+            top: height - 1 - rows,
+            left: inset + 2,
+            rows,
+            columns,
+            width,
+            viewport,
+        });
+    }
     let layout = SessionGeometry::new(app, size);
-    let column = col.checked_sub(3)?;
-    let draft_row = row.checked_sub(layout.draft_start())?;
     let visible_width = if layout.placement == Some(crate::rail::Placement::Overlay) {
         width - layout.rail_cols
     } else {
         layout.main
     };
-    (row < layout.footer_start
-        && draft_row < layout.draft.len().max(1)
-        && column < layout.text_width
-        && col < visible_width)
-        .then_some((draft_row, column, layout.text_width, DRAFT_ROWS))
+    let top = layout.draft_start();
+    let rows = layout
+        .footer_start
+        .saturating_sub(top)
+        .min(if layout.ghost {
+            1
+        } else {
+            layout.draft.len().max(1)
+        });
+    let columns = layout.text_width.min(visible_width.saturating_sub(3));
+    (rows > 0 && columns > 0).then_some(ComposerArea {
+        top,
+        left: 3,
+        rows,
+        columns,
+        width: layout.text_width,
+        viewport: DRAFT_ROWS,
+    })
+}
+
+pub(crate) fn composer_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let area = composer_area(app, size)?;
+    let (row, col) = area.hit(row, col)?;
+    Some((row, col, area.width, area.viewport))
 }
 
 pub(crate) fn overlay_slash(

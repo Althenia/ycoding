@@ -46,7 +46,7 @@ pub(crate) struct Editor {
     pub pasted: bool,
     pasted_command: Option<String>,
     history: Option<EditHistory>,
-    selection_anchor: Option<usize>,
+    selection: Option<DraftSelection>,
     selection_column: Option<(usize, usize)>,
 }
 
@@ -57,7 +57,7 @@ impl Clone for Editor {
             pasted: self.pasted,
             pasted_command: self.pasted_command.clone(),
             history: self.history.as_ref().map(|_| EditHistory::default()),
-            selection_anchor: None,
+            selection: None,
             selection_column: None,
         }
     }
@@ -81,6 +81,17 @@ pub(crate) enum SelectionEdge {
     LineEnd,
     BufferStart,
     BufferEnd,
+}
+
+enum DraftSelection {
+    Keyboard(usize),
+    Pointer(Range<usize>),
+}
+
+pub(crate) struct PointerSelection {
+    text: String,
+    rows: Vec<VisualRow>,
+    anchor: Range<usize>,
 }
 
 impl Editor {
@@ -167,7 +178,7 @@ impl Editor {
 
     pub fn clear_selection(&mut self) -> bool {
         self.selection_column = None;
-        self.selection_anchor.take().is_some()
+        self.selection.take().is_some()
     }
 
     pub fn select_horizontal(&mut self, right: bool) {
@@ -249,20 +260,28 @@ impl Editor {
 
     fn extend_selection(&mut self, cursor: usize, target: usize) {
         self.selection_column = None;
-        let anchor = self.selection_anchor.unwrap_or(cursor);
-        self.selection_anchor = (target != anchor).then_some(anchor);
+        let anchor = match &self.selection {
+            Some(DraftSelection::Keyboard(anchor)) => *anchor,
+            Some(DraftSelection::Pointer(range)) if range.start == cursor => range.end,
+            Some(DraftSelection::Pointer(range)) => range.start,
+            None => cursor,
+        };
+        self.selection = (target != anchor).then_some(DraftSelection::Keyboard(anchor));
         self.buffer.place(target);
     }
 
     pub fn select_all(&mut self) {
         self.selection_column = None;
         let end = self.buffer.visible().len();
-        self.selection_anchor = (end > 0).then_some(0);
+        self.selection = (end > 0).then_some(DraftSelection::Keyboard(0));
         self.buffer.place(end);
     }
 
     fn selected_range(&self) -> Option<Range<usize>> {
-        let anchor = self.selection_anchor?;
+        let anchor = match self.selection.as_ref()? {
+            DraftSelection::Keyboard(anchor) => *anchor,
+            DraftSelection::Pointer(range) => return Some(range.clone()),
+        };
         let cursor = self.buffer.visible_cursor();
         let start = anchor.min(cursor);
         let last = anchor.max(cursor);
@@ -709,6 +728,63 @@ impl Editor {
                 });
             self.buffer.place(snapped);
         }
+    }
+
+    pub(crate) fn capture_pointer(
+        &self,
+        row: usize,
+        col: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<PointerSelection> {
+        let text = self.buffer.visible();
+        let rows = visual_rows(&text, width);
+        let first = visual_row_at(&rows, self.buffer.visible_cursor())
+            .saturating_sub(height.saturating_sub(1));
+        let rows = &rows[first..];
+        let anchor = self.pointer_cell(&text, *rows.get(row)?, col);
+        Some(PointerSelection {
+            text,
+            rows: rows.iter().take(height).copied().collect(),
+            anchor,
+        })
+    }
+
+    pub(crate) fn select_pointer(
+        &mut self,
+        pointer: &PointerSelection,
+        row: usize,
+        col: usize,
+        released: bool,
+    ) {
+        if self.buffer.visible() != pointer.text {
+            return;
+        }
+        let Some(row) = pointer.rows.get(row) else {
+            return;
+        };
+        let target = self.pointer_cell(&pointer.text, *row, col);
+        let range = pointer.anchor.start.min(target.start)..pointer.anchor.end.max(target.end);
+        self.selection_column = None;
+        if released {
+            self.buffer.place(if target.start < pointer.anchor.start {
+                range.start
+            } else {
+                range.end
+            });
+        }
+        self.selection = (!range.is_empty()).then_some(DraftSelection::Pointer(range));
+    }
+
+    fn pointer_cell(&self, text: &str, row: VisualRow, col: usize) -> Range<usize> {
+        let at = row.offset(text, col);
+        let start = self.snap_visual_target(at, false);
+        let end = if at == row.end {
+            at
+        } else {
+            self.buffer.step(text, at, true)
+        };
+        start..self.snap_visual_target(end, true)
     }
 
     pub fn cursor_cells(&self) -> usize {

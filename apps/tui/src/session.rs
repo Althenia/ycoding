@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
+    ops::Range,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -28,6 +29,19 @@ const APPROVAL_CATEGORIES: [&str; 3] = ["permissions", "guardrails", "answers"];
 const YOLO_RISK: &str = "Each YOLO category disables its blockers. With all categories in YOLO, all blockers are disabled: hard, catastrophic and destructive guardrails, permission blocks, and all questions, including free-text and open questions. Progression is aggressive. You accept full responsibility for its actions.";
 
 type AttentionInitial = tokio::sync::watch::Receiver<Option<Result<Value, String>>>;
+
+struct PointerPress {
+    start: (usize, usize),
+    size: (usize, usize),
+    moved: bool,
+    target: PointerTarget,
+}
+
+enum PointerTarget {
+    Draft(view::ComposerArea, crate::composer_editor::PointerSelection),
+    Text(Range<usize>, Range<usize>),
+    None,
+}
 
 struct EditorSelectionIdentity {
     location: Location,
@@ -77,6 +91,7 @@ pub(crate) struct App {
     prompt_history: Option<String>,
     history_draft: Option<Editor>,
     pub text_selection: Option<crate::text_selection::Selection>,
+    pointer: Option<PointerPress>,
     pub system_light: bool,
     pub modal: Modal,
     pub(crate) legacy_help_scroll: usize,
@@ -162,7 +177,6 @@ pub(crate) struct App {
     pub settings: crate::settings::Settings,
     pub keymap: crate::keymap::Keymap,
     pub services: crate::services::State,
-    pub interrupt: Option<Instant>,
     epoch: String,
     busy: Option<Mutation>,
     auto_prompt: Option<(String, String, Prompt)>,
@@ -1624,6 +1638,7 @@ impl App {
             prompt_history: None,
             history_draft: None,
             text_selection: None,
+            pointer: None,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
             legacy_help_scroll: 0,
@@ -1709,7 +1724,6 @@ impl App {
             settings: crate::settings::Settings::default(),
             keymap: crate::keymap::Keymap::default(),
             services: crate::services::State::default(),
-            interrupt: None,
             epoch: String::new(),
             busy: None,
             auto_prompt: None,
@@ -2364,7 +2378,8 @@ impl App {
         self.paging = false;
         self.fresh = false;
         self.session_sync_error = None;
-        self.interrupt = None;
+        self.pointer = None;
+        self.text_selection = None;
         self.subagents = 0;
     }
 
@@ -2407,7 +2422,8 @@ impl App {
         self.forms_fresh = false;
         self.transcript.reset_execution_observation();
         self.paging = false;
-        self.interrupt = None;
+        self.pointer = None;
+        self.text_selection = None;
         self.clipboard_pending = false;
         self.clipboard_notice = None;
         let operation = self.busy.take();
@@ -2550,6 +2566,19 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        let key = match key {
+            Key::Repeat(key)
+                if matches!(self.modal, Modal::None)
+                    && self
+                        .keymap
+                        .commands(self.leader.is_some(), &key)
+                        .contains(&"session_interrupt") =>
+            {
+                return Action::None;
+            }
+            Key::Repeat(key) => *key,
+            key => key,
+        };
         let deliberate = key == Key::CtrlCPress;
         let key = if deliberate { Key::Ctrl('c') } else { key };
         let control_c = key == Key::Ctrl('c');
@@ -2583,6 +2612,77 @@ impl App {
         } else {
             "Use /exit to quit in this terminal"
         })
+    }
+
+    fn pointer_down(
+        &mut self,
+        size: (usize, usize),
+        (row, col): (usize, usize),
+        dock: Option<view::DecisionDock>,
+    ) -> PointerTarget {
+        self.text_selection = None;
+        let dialog = !matches!(self.modal, Modal::None)
+            || crate::actions::engaged(self)
+            || crate::drafting::engaged(self)
+            || crate::history::engaged(self)
+            || crate::navigate::engaged(self)
+            || crate::skills::engaged(self);
+        if !dialog
+            && let Some(area) = view::composer_area(self, size)
+            && let Some((relative_row, relative_col)) = area.hit(row, col)
+            && let Some(pointer) =
+                self.draft
+                    .capture_pointer(relative_row, relative_col, area.width, area.viewport)
+        {
+            self.activity_focus = None;
+            self.draft.clear_selection();
+            return PointerTarget::Draft(area, pointer);
+        }
+        let (rows, columns, chrome) = if let Some(dock) = dock {
+            (dock.top..dock.top + dock.height, 0..dock.width, false)
+        } else if dialog {
+            (0..size.1, 0..size.0, false)
+        } else if let Some((rows, columns)) = view::chrome_selection_plane(self, size, row, col) {
+            (rows, columns, true)
+        } else {
+            (
+                3..3 + view::chat_rows(self, size),
+                view::transcript_columns(self, size),
+                false,
+            )
+        };
+        if !rows.contains(&row) || !columns.contains(&col) {
+            return PointerTarget::None;
+        }
+        let frame = view::frame(self, size);
+        self.text_selection = Some(if chrome {
+            crate::text_selection::Selection::chrome(frame, row, col, columns.clone())
+        } else {
+            crate::text_selection::Selection::within(frame, row, col, dialog, columns.clone())
+        });
+        PointerTarget::Text(rows, columns)
+    }
+
+    fn pointer_move(&mut self, press: &PointerPress, row: usize, col: usize, released: bool) {
+        match &press.target {
+            PointerTarget::Draft(area, pointer) => {
+                let (row, col) = area.endpoint(row, col);
+                self.draft.select_pointer(pointer, row, col, released);
+            }
+            PointerTarget::Text(rows, cols) => {
+                if let Some(selection) = &mut self.text_selection {
+                    let (row, col) = if row < rows.start {
+                        (rows.start, cols.start)
+                    } else if row >= rows.end {
+                        (rows.end - 1, cols.end - 1)
+                    } else {
+                        (row, col.clamp(cols.start, cols.end - 1))
+                    };
+                    selection.update(row, col);
+                }
+            }
+            PointerTarget::None => {}
+        }
     }
 
     fn edit_intent_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
@@ -2656,16 +2756,14 @@ impl App {
         {
             return Action::None;
         }
-        let dock = matches!(
-            key,
-            Key::MouseDown { .. } | Key::MouseDrag { .. } | Key::Click { .. }
-        )
-        .then(|| view::decision_dock(self, dimensions))
-        .flatten();
+        let dock = matches!(key, Key::MouseDown { .. } | Key::Click { .. })
+            .then(|| view::decision_dock(self, dimensions))
+            .flatten();
         match key {
             Key::Focus(focused) => {
                 self.terminal_focused = focused;
                 if !focused {
+                    self.pointer = None;
                     self.attention.available();
                 }
                 return Action::None;
@@ -2675,81 +2773,47 @@ impl App {
                 return Action::None;
             }
             Key::MouseDown { row, col } => {
-                if let Some(dock) = dock {
-                    self.text_selection = (dock.selection_end(row, col) == (row, col)).then(|| {
-                        crate::text_selection::Selection::within(
-                            view::frame(self, dimensions),
-                            row,
-                            col,
-                            true,
-                            0..dock.width,
-                        )
-                    });
-                    return Action::None;
-                }
-                let dialog = !matches!(self.modal, Modal::None)
-                    || crate::actions::engaged(self)
-                    || crate::drafting::engaged(self)
-                    || crate::history::engaged(self)
-                    || crate::navigate::engaged(self)
-                    || crate::skills::engaged(self);
-                if dialog {
-                    self.text_selection = Some(crate::text_selection::Selection::new(
-                        view::frame(self, dimensions),
-                        row,
-                        col,
-                        true,
-                    ));
-                } else if row >= 3 && row < 3 + view::chat_rows(self, dimensions) {
-                    let columns = view::transcript_columns(self, dimensions);
-                    if columns.contains(&col) {
-                        self.text_selection = Some(crate::text_selection::Selection::within(
-                            view::frame(self, dimensions),
-                            row,
-                            col,
-                            false,
-                            columns,
-                        ));
+                self.pointer = Some(PointerPress {
+                    start: (row, col),
+                    size: dimensions,
+                    moved: false,
+                    target: self.pointer_down(dimensions, (row, col), dock),
+                });
+                return Action::None;
+            }
+            Key::MouseDrag { row, col } | Key::Click { row, col } => {
+                let released = matches!(key, Key::Click { .. });
+                if let Some(mut press) = self.pointer.take() {
+                    press.moved |= !released || press.start != (row, col);
+                    if press.size != dimensions {
+                        self.text_selection = None;
+                        return Action::None;
                     }
-                }
-                return Action::None;
-            }
-            Key::MouseDrag { row, col } => {
-                let (row, col) = dock.map_or((row, col), |dock| dock.selection_end(row, col));
-                let last = 3 + view::chat_rows(self, dimensions).saturating_sub(1);
-                if let Some(selection) = &mut self.text_selection {
-                    selection.update(
-                        if selection.dialog {
-                            row
-                        } else {
-                            row.clamp(3, last.max(3))
-                        },
-                        col,
-                    );
-                }
-                return Action::None;
-            }
-            Key::Click { row, col } => {
-                if let Some(mut selection) = self.text_selection.take() {
-                    let (row, col) = dock.map_or((row, col), |dock| dock.selection_end(row, col));
-                    let last = 3 + view::chat_rows(self, dimensions).saturating_sub(1);
-                    selection.update(
-                        if selection.dialog {
-                            row
-                        } else {
-                            row.clamp(3, last.max(3))
-                        },
-                        col,
-                    );
-                    if selection.dragging {
-                        let text = selection.text();
-                        if selection.dialog && self.settings.copy_on_select() && !text.is_empty() {
+                    if press.moved {
+                        self.pointer_move(&press, row, col, released);
+                    }
+                    if !released {
+                        self.pointer = Some(press);
+                        return Action::None;
+                    }
+                    if press.moved {
+                        if self.settings.copy_on_select()
+                            && let Some(selection) = &self.text_selection
+                            && selection.dialog
+                            && selection.dragging
+                            && let text = selection.text()
+                            && !text.is_empty()
+                        {
+                            self.text_selection = None;
                             return Action::Copy(text);
                         }
-                        self.text_selection = Some(selection);
                         return Action::None;
                     }
                 }
+                if !released {
+                    return Action::None;
+                }
+                self.text_selection = None;
             }
             ref copy
                 if selection_copy_key(copy, cfg!(target_os = "macos"))
@@ -2769,6 +2833,7 @@ impl App {
             }
             _ => {}
         }
+        self.pointer = None;
         if self.text_selection.is_some() && key.stroke().is_some() {
             self.text_selection = None;
             if matches!(key, Key::Escape) {
@@ -3330,6 +3395,12 @@ impl App {
             && crate::composer::visible(self).is_none()
             && self.draft.clear_selection()
         {
+            return Action::None;
+        }
+        if key == Key::Escape && self.clipboard_pending && self.draft_focused() {
+            self.clipboard_pending = false;
+            self.clipboard_notice =
+                Some(("Clipboard read cancelled · draft retained".into(), false));
             return Action::None;
         }
         if self.edit_prompt_history(&commands, dimensions) {
@@ -4080,21 +4151,7 @@ impl App {
                 self.compose(next)
             }
             Key::Ctrl('r') => Action::Refresh,
-            _ if commands.contains(&"session_interrupt")
-                && self.interruptible()
-                && self.can_write() =>
-            {
-                self.interrupt = Some(Instant::now());
-                self.status("Ctrl+G confirms interruption of this Session", false);
-                Action::None
-            }
-            Key::Ctrl('g')
-                if self
-                    .interrupt
-                    .take()
-                    .is_some_and(|time| time.elapsed() <= Duration::from_secs(5))
-                    && self.interruptible() =>
-            {
+            _ if commands.contains(&"session_interrupt") && self.transcript.running => {
                 self.interrupt_session()
             }
             _ if commands.contains(&"messages_page_up")
@@ -4113,7 +4170,6 @@ impl App {
                 }
             }
             key => {
-                self.interrupt = None;
                 if crate::composer::worker(self) {
                     return Action::None;
                 }
@@ -4133,11 +4189,6 @@ impl App {
                 }
                 let before = self.draft.text().clone();
                 match key {
-                    Key::Escape if self.clipboard_pending => {
-                        self.clipboard_pending = false;
-                        self.clipboard_notice =
-                            Some(("Clipboard read cancelled · draft retained".into(), false));
-                    }
                     Key::Paste(text) if text.is_empty() => return self.read_clipboard(),
                     Key::Paste(text) => self.paste_content(crate::clipboard::from_text(text)),
                     key => self.draft.edit(key),
@@ -4179,6 +4230,9 @@ impl App {
                 "session_child_first" if leader && idle => {
                     self.run(Command::Subagents, dimensions.0)
                 }
+                "session_interrupt" if leader && idle && self.transcript.running => {
+                    self.interrupt_session()
+                }
                 "session_skill_conflict_resolve" if session && idle && self.fresh => {
                     crate::skills::open_conflict(self).map_or(Action::None, Action::Skills)
                 }
@@ -4191,10 +4245,7 @@ impl App {
                     Action::None
                 }
                 "messages_first" | "messages_last" | "messages_last_user"
-                    if session
-                        && idle
-                        && self.interrupt.is_none()
-                        && self.draft.text().is_empty() =>
+                    if session && idle && self.draft.text().is_empty() =>
                 {
                     match crate::keymap::command(name) {
                         Some(command) => self.run(command, dimensions.0),
@@ -5378,7 +5429,6 @@ impl App {
     }
 
     fn interrupt_session(&mut self) -> Action {
-        self.interrupt = None;
         let Some(id) = self
             .id
             .as_ref()
@@ -5923,20 +5973,13 @@ async fn while_waiting<F: Future>(
 }
 
 fn copy_selection(terminal: &mut Terminal, app: &mut App, text: &str) {
-    match terminal.copy(text) {
-        Ok(()) => {
-            if let Modal::Mcp(state) = &mut app.modal {
-                state.copied = true;
-            }
-        }
-        Err(error) => crate::actions::toast(
-            app,
-            crate::actions::Variant::Error,
-            None,
-            error.to_string(),
-            5000,
-        ),
+    let result = terminal.copy(text);
+    if result.is_ok()
+        && let Modal::Mcp(state) = &mut app.modal
+    {
+        state.copied = true;
     }
+    app.actions.toast = Some(crate::actions::clipboard_feedback(result, None, None));
 }
 
 fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::Result<()> {
@@ -7834,13 +7877,10 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
         }
         _ => {}
     }
-    if kind.starts_with("session.execution.")
+    if kind == "session.execution.started"
         && (result != Event::Ignored || was_running != app.transcript.running)
     {
-        app.interrupt = None;
-        if kind == "session.execution.started" {
-            app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
-        }
+        app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
     }
     if result != Event::Ignored || kind == "form.created" {
         app.recall.event(event);
@@ -10236,12 +10276,47 @@ mod tests {
 
         app.transcript.running = true;
         assert!(matches!(app.edit(Key::CtrlCPress, size), Action::None));
-        assert!(matches!(app.edit(Key::Escape, size), Action::None));
-        assert!(app.quit_hint(Instant::now()).is_none());
         assert!(matches!(
-            app.edit(Key::Ctrl('g'), size),
-            Action::Control(Identity::Interrupt(_), _, _)
+            app.edit(Key::Escape, size),
+            Action::Control(Identity::Interrupt(id), call, _)
+                if Some(&id) == app.id.as_ref() && call.operation == "session.interrupt"
         ));
+        assert!(app.quit_hint(Instant::now()).is_none());
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
+    }
+
+    #[test]
+    fn configured_interrupt_respects_completion_idle_and_in_flight_writes() {
+        let mut app = image_app("");
+        app.draft.replace("retain draft");
+        let size = (80, 24);
+        app.keymap = crate::keymap::Keymap::new(&json!({"session_interrupt":"ctrl+g"}));
+        app.autonomy = json!({"effective":{"answers":"yolo"},"goal":{"status":"active"}});
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
+        assert!(matches!(
+            app.run(Command::Interrupt, size.0),
+            Action::Control(..)
+        ));
+
+        app.transcript.running = true;
+        app.keymap = crate::keymap::Keymap::new(&json!({"session_interrupt":"escape"}));
+        app.draft.replace("$skill");
+        app.sync_slash(true);
+        assert!(app.completion.is_some());
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(app.completion.is_none());
+        assert_eq!(app.draft.text(), "$skill");
+
+        app.keymap = crate::keymap::Keymap::new(&json!({"session_interrupt":"ctrl+g"}));
+        for key in terminal::decode_input(b"\x1b[103;5:2u") {
+            assert!(matches!(app.edit(key, size), Action::None));
+        }
+        let Action::Control(identity, _, label) = app.edit(Key::Ctrl('g'), size) else {
+            panic!("configured interrupt did not send");
+        };
+        app.busy = Some(Mutation::Control(identity, label));
+        assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
+        assert_eq!(app.draft.text(), "$skill");
     }
 
     #[test]
@@ -10670,6 +10745,132 @@ mod tests {
         }
         app.edit(Key::Char('X'), size);
         assert_eq!(app.draft.text(), "one X世界\ntwo");
+    }
+
+    #[test]
+    fn session_mouse_drag_copies_chrome_without_invoking_controls() {
+        let size = (120, 36);
+        let mut app = crate::browse::sample();
+        app.draft.insert("retain draft");
+        let expanded = app.rail.expanded.clone();
+        for (text, mut rows) in [
+            ("ready", 0..3),
+            ("commands", size.1 - 3..size.1),
+            ("CONTEXT", 3..size.1 - 3),
+        ] {
+            let frame = view::frame(&app, size);
+            let (row, col) = rows
+                .find_map(|row| Some((row, frame.lines[row].text.find(text)?)))
+                .map(|(row, byte)| (row, terminal::cell_width(&frame.lines[row].text[..byte])))
+                .unwrap_or_else(|| panic!("missing {text} in rendered chrome"));
+            app.edit(Key::MouseDown { row, col }, size);
+            let col = col + text.len() - 1;
+            app.edit(Key::MouseDrag { row, col }, size);
+            assert!(matches!(
+                app.edit(Key::Click { row, col }, size),
+                Action::None
+            ));
+            assert!(matches!(app.modal, Modal::None));
+            assert_eq!(app.rail.expanded, expanded);
+            assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Copy(copy) if copy == text));
+        }
+        assert_eq!(app.draft.text(), "retain draft");
+    }
+
+    #[test]
+    fn composer_mouse_drag_edits_unicode_draft_and_keeps_other_attachments() {
+        let size = (50, 30);
+        let mut app = image_app(&format!("{}B界Z\nnext", "a".repeat(44)));
+        let frame = view::frame(&app, size);
+        let row = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("B界Z"))
+            .unwrap();
+        let next = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("next"))
+            .unwrap();
+        let drag = |app: &mut App| {
+            app.edit(Key::MouseDown { row: next, col: 4 }, size);
+            app.edit(Key::MouseDrag { row, col: 5 }, size);
+            assert!(matches!(
+                app.edit(Key::Click { row, col: 5 }, size),
+                Action::None
+            ));
+        };
+        let files = app.draft.attachments();
+        drag(&mut app);
+        assert!(matches!(app.edit(Key::Ctrl('c'), size), Action::Copy(text) if text == "界Z\nne"));
+        drag(&mut app);
+        app.edit(Key::Char('X'), size);
+        assert!(app.draft.text().contains("BXxt"));
+        assert_eq!(app.draft.attachments(), files);
+    }
+
+    #[test]
+    fn home_and_compact_composers_paint_and_delete_the_pointer_range() {
+        for (selection, size) in [
+            (Selection::Home, (80, 24)),
+            (Selection::Exact("ses_compact".into()), (80, 12)),
+        ] {
+            let mut app = App::new(crate::browse::sample().location, selection);
+            app.system_light = false;
+            app.draft.insert("a界z");
+            let frame = view::frame(&app, size);
+            let (row, col) = frame
+                .lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, line)| {
+                    line.text
+                        .find('界')
+                        .map(|at| (row, terminal::cell_width(&line.text[..at])))
+                })
+                .unwrap();
+            app.edit(Key::MouseDown { row, col }, size);
+            app.edit(Key::MouseDrag { row, col: col + 1 }, size);
+            assert!(matches!(
+                app.edit(Key::Click { row, col: col + 1 }, size),
+                Action::None
+            ));
+            let frame = view::frame(&app, size);
+            let cells = terminal::cells(&frame.lines[row], size.0);
+            assert_eq!(cells[col].0.background_color, Some(crate::dialog::FOCUSED));
+            assert_eq!(
+                cells[col].0.foreground_color,
+                Some(crate::dialog::FOCUSED_TEXT)
+            );
+            app.edit(Key::Backspace, size);
+            assert_eq!(app.draft.text(), "az");
+        }
+    }
+
+    #[test]
+    fn clipboard_write_settlement_renders_top_right_info_only_on_success() {
+        let mut app = crate::browse::sample();
+        let size = (120, 36);
+        let clip = crate::history::Clip {
+            text: "sample message".into(),
+            success: None,
+            failure: "Failed to copy to clipboard",
+        };
+        assert!(app.actions.toast.is_none());
+        crate::history::copied(&mut app, &clip, Ok(()));
+        assert!(
+            matches!(&app.actions.toast, Some(toast) if toast.variant == crate::actions::Variant::Info)
+        );
+        let frame = view::frame(&app, size);
+        assert!(frame.lines[3..9].iter().any(|line| {
+            line.text
+                .find("Copied to clipboard")
+                .is_some_and(|at| at > size.0 / 2)
+        }));
+        crate::history::copied(&mut app, &clip, Err(io::Error::other("write failed")));
+        assert!(
+            matches!(&app.actions.toast, Some(toast) if toast.variant == crate::actions::Variant::Error)
+        );
     }
 
     #[test]

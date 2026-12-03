@@ -1499,7 +1499,7 @@ impl Parser {
                     _ if refused => FinishReason::ContentFilter,
                     Some("max_output_tokens") => FinishReason::Length,
                     Some("content_filter") => FinishReason::ContentFilter,
-                    _ if !completed => FinishReason::Unknown,
+                    _ if !completed => FinishReason::Incomplete,
                     _ if !self.settled_calls.is_empty() => FinishReason::ToolCalls,
                     _ => FinishReason::Stop,
                 };

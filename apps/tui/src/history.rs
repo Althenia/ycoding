@@ -910,11 +910,11 @@ fn write(content: &str, extension: &str) -> std::io::Result<String> {
 }
 
 pub(crate) fn copied(app: &mut App, clip: &Clip, result: std::io::Result<()>) {
-    match (result, clip.success) {
-        (Ok(()), Some(message)) => toast(app, Variant::Success, None, message, 5000),
-        (Ok(()), None) => {}
-        (Err(_), _) => toast(app, Variant::Error, None, clip.failure, 5000),
-    }
+    app.actions.toast = Some(actions::clipboard_feedback(
+        result,
+        clip.success,
+        Some(clip.failure),
+    ));
 }
 
 pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {

@@ -1,9 +1,12 @@
-use super::{native::Kind, text};
+use super::{
+    native::{Inventory, Kind},
+    text,
+};
 use crate::Fault;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-const MAX_SETTLED: usize = 4096;
+const MAX_UNCONFIRMED: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Target<'a> {
@@ -14,41 +17,72 @@ pub(super) struct Target<'a> {
 
 #[derive(Default)]
 pub(super) struct Settlements {
-    by_owner: BTreeMap<String, BTreeMap<Kind, BTreeSet<String>>>,
+    by_owner: BTreeMap<String, BTreeMap<Kind, PendingScopes>>,
     count: usize,
 }
+
+type PendingScopes = BTreeMap<String, Option<String>>;
 
 impl Settlements {
     pub fn contains(&self, target: Target<'_>) -> bool {
         self.by_owner
             .get(target.owner)
             .and_then(|kinds| kinds.get(&target.kind))
-            .is_some_and(|ids| ids.contains(target.id))
+            .is_some_and(|ids| ids.contains_key(target.id))
     }
 
-    pub fn record<'a>(&mut self, event: &'a Value) -> Result<Vec<Target<'a>>, Fault> {
-        let targets = targets(event)
-            .filter(|target| !self.contains(*target))
+    pub fn record<'a, 'b>(
+        &mut self,
+        scopes: impl Iterator<Item = (Target<'a>, Option<&'b str>)>,
+    ) -> Result<(), Fault> {
+        let entries = scopes
+            .filter(|(target, _)| !self.contains(*target))
             .collect::<Vec<_>>();
-        if self.count + targets.len() > MAX_SETTLED {
+        if self.count + entries.len() > MAX_UNCONFIRMED {
             return Err(Fault::internal(
-                "Decision history limit reached; reconnect to resume",
+                "Unconfirmed decision limit reached; reconnect to resume",
             ));
         }
-        for target in &targets {
+        self.count += entries.len();
+        for (target, scope) in entries {
             self.by_owner
                 .entry(target.owner.into())
                 .or_default()
                 .entry(target.kind)
                 .or_default()
-                .insert(target.id.into());
+                .insert(target.id.into(), scope.map(str::to_owned));
         }
-        self.count += targets.len();
-        Ok(targets)
+        Ok(())
+    }
+
+    pub fn confirm_absences(&mut self, session: &str, inventory: &Inventory) {
+        if !inventory.complete() {
+            return;
+        }
+        let mut remaining = 0;
+        self.by_owner.retain(|owner, kinds| {
+            kinds.retain(|kind, entries| {
+                entries.retain(|id, scope| {
+                    !inventory.confirms_absence(
+                        session,
+                        Target {
+                            owner,
+                            kind: *kind,
+                            id,
+                        },
+                        scope.as_deref(),
+                    )
+                });
+                remaining += entries.len();
+                !entries.is_empty()
+            });
+            !kinds.is_empty()
+        });
+        self.count = remaining;
     }
 }
 
-fn targets(event: &Value) -> impl Iterator<Item = Target<'_>> {
+pub(super) fn targets(event: &Value) -> impl Iterator<Item = Target<'_>> {
     settlement(event)
         .into_iter()
         .flat_map(|(owner, id, kinds)| {

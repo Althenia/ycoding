@@ -484,6 +484,7 @@ async fn load_metadata(
             event = term.event(ticks) => {
                 let size = term.size()?;
                 for key in event?.keys {
+                    let key = key.into_key();
                     let loading = pending.is_some();
                     if matches!(key, Key::Click { .. }) && painted != Some((size, loading)) {
                         continue;
@@ -589,6 +590,7 @@ pub(crate) async fn run(
     let mut painted_controls = None;
     let mut painted_output = None;
     let mut selection = OutputSelection::default();
+    let mut copy_toast = None;
     loop {
         if term.paint_due() {
             let size = term.size()?;
@@ -611,6 +613,7 @@ pub(crate) async fn run(
             }
             painted_output = Some(next.clone());
             selection.highlight(&mut next);
+            crate::actions::present_toast(copy_toast.as_ref(), &mut next, size);
             term.draw(next)?;
             painted_controls = Some((size, binding, ready, copy));
         }
@@ -713,6 +716,7 @@ pub(crate) async fn run(
                     if socket.is_none() && connecting.is_none() && !replay.ended() && !exited && !unavailable {keys.push(Key::Char('r'));}
                 }
                 for key in keys {
+                    let key = key.into_key();
                     let ready = socket.is_some() && replay.synchronized() && !exited && !unavailable;
                     let control = ready && binding.owner == Owner::User;
                     let (screen_rows, screen_cols) = emulator.screen().size();
@@ -733,10 +737,10 @@ pub(crate) async fn run(
                     if (action == Some(InspectorAction::Copy)
                         || crate::session::selection_copy_key(&key, cfg!(target_os = "macos")))
                         && let Some(text) = copy {
-                        status = match term.copy(&text) {
-                            Ok(()) => "Terminal selection copied".into(),
-                            Err(_) => "Unable to copy terminal selection".into(),
-                        };
+                        copy_toast = Some(crate::actions::clipboard_feedback(
+                            term.copy(&text), Some("Terminal selection copied"),
+                            Some("Unable to copy terminal selection"),
+                        ));
                         continue;
                     }
                     if action == Some(InspectorAction::Close) || (!control && key == Key::Escape) {

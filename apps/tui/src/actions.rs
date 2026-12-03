@@ -145,6 +145,29 @@ pub(crate) fn toast(
     });
 }
 
+pub(crate) fn clipboard_feedback(
+    result: std::io::Result<()>,
+    success: Option<&str>,
+    failure: Option<&str>,
+) -> Toast {
+    let (variant, message) = match result {
+        Ok(()) => (
+            Variant::Info,
+            success.unwrap_or("Copied to clipboard").into(),
+        ),
+        Err(error) => (
+            Variant::Error,
+            failure.map_or_else(|| error.to_string(), str::to_owned),
+        ),
+    };
+    Toast {
+        variant,
+        message,
+        title: None,
+        until: Instant::now() + Duration::from_secs(5),
+    }
+}
+
 pub(crate) fn open(app: &mut App, form: Form, value: &str) {
     let mut input = Editor::default();
     input.insert(value);
@@ -960,13 +983,8 @@ pub(crate) fn overlay_toast(
     );
 }
 
-pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
-    if let Some(toast) = app
-        .actions
-        .toast
-        .as_ref()
-        .filter(|toast| toast.until > Instant::now())
-    {
+pub(crate) fn present_toast(toast: Option<&Toast>, frame: &mut Frame, size: (usize, usize)) {
+    if let Some(toast) = toast.filter(|toast| toast.until > Instant::now()) {
         overlay_toast(
             frame,
             size,
@@ -975,6 +993,9 @@ pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
             &toast.message,
         );
     }
+}
+
+pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
     if let Some(prompt) = &app.actions.prompt {
         let submit = match prompt.form {
             Form::Rename => "Enter".into(),

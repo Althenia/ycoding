@@ -1,6 +1,12 @@
 use native_executor::{Fault, Runtime, decisions::Decisions, projection::Projection};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use ycoding_client::Scope;
 
 const SESSION: &str = "ses_fixture";
@@ -20,6 +26,7 @@ type ExpectedCall = (&'static str, Scope, Value, Result<Value, Fault>);
 struct Native {
     reads: Mutex<Vec<(&'static str, Value)>>,
     calls: Mutex<VecDeque<ExpectedCall>>,
+    child_archived: AtomicBool,
 }
 
 impl Native {
@@ -60,9 +67,11 @@ impl Runtime for Native {
             assert!(matches!(id, "ses_child" | "ses_other"));
             assert_eq!(scope, Scope::Session(id.into()));
             assert_eq!(body, json!({"params":{"sessionID":id}}));
-            return Ok(
-                json!({"id":id,"parentID":SESSION,"projectID":"proj_fixture","time":{},"location":{"directory":if id == "ses_other" {"/outside"} else {"/fixture"}}}),
-            );
+            let mut row = json!({"id":id,"parentID":SESSION,"projectID":"proj_fixture","time":{},"location":{"directory":if id == "ses_other" {"/outside"} else {"/fixture"}}});
+            if id == "ses_child" && self.child_archived.load(Ordering::Relaxed) {
+                row["time"]["archived"] = json!(1);
+            }
+            return Ok(row);
         }
         match operation {
             PERMISSION | GUARDRAIL | QUESTION | FORM | REVIEW | CHILD | "session.get" => {
@@ -251,7 +260,8 @@ async fn retained_history_resolves_open_cards_without_fencing_unseen_items() {
     let id = &frames[0]["id"];
     let terminal = |item: &str| json!({"type":"session.review.decided","durable":{"aggregateID":SESSION},"data":{"sessionID":SESSION,"itemID":item,"decision":{"kind":"recovery","choice":"stop"}}});
     for seq in 0..4097 {
-        let result = decisions.observe_settlement(&terminal(&format!("rev_historical_{seq}")));
+        let result =
+            decisions.observe_replay_settlement(&terminal(&format!("rev_historical_{seq}")));
         assert!(
             matches!(result, Ok(ref frames) if frames.is_empty()),
             "replay of unseen item {seq} must not create a pending confirmation"
@@ -259,7 +269,7 @@ async fn retained_history_resolves_open_cards_without_fencing_unseen_items() {
     }
     assert_eq!(
         decisions
-            .observe_settlement(&terminal("rev_current"))
+            .observe_replay_settlement(&terminal("rev_current"))
             .unwrap(),
         vec![resolved(id)]
     );
@@ -368,6 +378,15 @@ async fn recovery_stop_resolves_the_review_but_continue_settles_the_same_id_reco
         decisions.observe_settlement(&event("continue")).unwrap(),
         vec![resolved(&stopped["id"])]
     );
+    native.child_archived.store(true, Ordering::Relaxed);
+    assert!(
+        decisions
+            .refresh(&native, &projection, THREAD, SESSION)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    native.child_archived.store(false, Ordering::Relaxed);
     assert!(
         decisions
             .refresh(&native, &projection, THREAD, SESSION)

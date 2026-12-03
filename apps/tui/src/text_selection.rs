@@ -8,6 +8,7 @@ pub(crate) struct Selection {
     end: (usize, usize),
     pub(crate) dragging: bool,
     pub(crate) dialog: bool,
+    pub(crate) chrome: bool,
     columns: Range<usize>,
 }
 
@@ -30,7 +31,15 @@ impl Selection {
             end: (row, col),
             dragging: false,
             dialog,
+            chrome: false,
             columns,
+        }
+    }
+
+    pub(crate) fn chrome(frame: Frame, row: usize, col: usize, columns: Range<usize>) -> Self {
+        Self {
+            chrome: true,
+            ..Self::within(frame, row, col, false, columns)
         }
     }
 
@@ -57,7 +66,7 @@ impl Selection {
         line: &terminal::Line,
         cells: &[(crossterm::style::ContentStyle, String)],
     ) -> Range<usize> {
-        let allowed = match (&line.selectable, self.dialog) {
+        let allowed = match (&line.selectable, self.dialog || self.chrome) {
             (terminal::SelectionArea::Text(range), false) => range.clone(),
             (terminal::SelectionArea::None, false) => return 0..0,
             _ => self.columns.clone(),
@@ -111,7 +120,9 @@ impl Selection {
             .iter()
             .enumerate()
             .filter(|(row, _)| *row >= start.0 && *row <= end.0)
-            .filter(|(_, line)| self.dialog || line.selectable != terminal::SelectionArea::None)
+            .filter(|(_, line)| {
+                self.dialog || self.chrome || line.selectable != terminal::SelectionArea::None
+            })
             .map(|(row, line)| {
                 let cells = terminal::cells(line, self.frame.width);
                 let range = self.row_bounds(row, line, &cells);
@@ -151,8 +162,14 @@ impl Selection {
             let mut cells = terminal::cells(line, frame.width);
             let range = self.row_bounds(row, line, &cells);
             for (style, _) in cells.iter_mut().take(range.end).skip(range.start) {
-                style.background_color = Some(Color::DarkGrey);
-                style.foreground_color = Some(Color::White);
+                if self.chrome {
+                    style.background_color = Some(crate::dialog::FOCUSED);
+                    style.foreground_color = Some(crate::dialog::FOCUSED_TEXT);
+                    style.underline_color = None;
+                } else {
+                    style.background_color = Some(Color::DarkGrey);
+                    style.foreground_color = Some(Color::White);
+                }
             }
             line.spans = cells;
         }

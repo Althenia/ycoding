@@ -4053,6 +4053,7 @@ async fn known_incomplete_responses_with_partial_text_get_text_only_recovery() {
         "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_part\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"provider_specific\"},\"output\":[]}}\n\n",
     );
     let store = support::store();
+    initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, mut requests, server) = server(vec![INCOMPLETE, RESPONSES]).await;

@@ -3144,18 +3144,19 @@ impl Local {
                 .await;
             let tools = local.join_tools(&work).await;
             let result = result.and_then(|end| tools.map(|()| end));
-            let result =
-                result.and_then(|end| {
-                    if publisher.settlement.as_ref().is_some_and(|settlement| {
-                        settlement.reason == llm::FinishReason::ContentFilter
-                    }) {
-                        return Err(error(
-                            "provider.content-filter",
-                            "Response blocked by content policy",
-                        ));
-                    }
-                    Ok(end)
-                });
+            let result = result.and_then(|end| {
+                match publisher.settlement.as_ref().map(|finish| finish.reason) {
+                    Some(llm::FinishReason::ContentFilter) => Err(error(
+                        "provider.content-filter",
+                        "Response blocked by content policy",
+                    )),
+                    Some(llm::FinishReason::Error) => Err(error(
+                        "provider.invalid-output",
+                        "Provider ended the response with an error",
+                    )),
+                    _ => Ok(end),
+                }
+            });
             let flushed = publisher.flush(services.clock.now()).await;
             let settled = publisher.settle().await;
             let result = result.and_then(|end| flushed.and(settled).map(|()| end));
@@ -3290,11 +3291,20 @@ impl Local {
                         AttemptEnd::Finished => 0,
                     };
                     let needs_continuation = publisher.continuation;
-                    match publisher.settlement.as_ref() {
-                        None => {
+                    let settlement = publisher.settlement.as_ref();
+                    match settlement {
+                        None
+                        | Some(llm::Finish {
+                            reason: llm::FinishReason::Incomplete,
+                            ..
+                        }) => {
                             let failure = error(
                                 "provider.invalid-output",
-                                unfinished_ending::UNSETTLED_STEP_MESSAGE,
+                                if settlement.is_none() {
+                                    unfinished_ending::UNSETTLED_STEP_MESSAGE
+                                } else {
+                                    unfinished_ending::INCOMPLETE_RESPONSE_MESSAGE
+                                },
                             );
                             local.fail(&session.id, &work, &failure).await?;
                             let _ = local
@@ -3302,7 +3312,7 @@ impl Local {
                                     &tracked,
                                     &agent.id,
                                     &work,
-                                    (None, super::generation_meter::Outcome::Failed),
+                                    (settlement, super::generation_meter::Outcome::Failed),
                                     &resolved.info.cost,
                                     &prepared.model.route.id,
                                 )
@@ -3313,12 +3323,7 @@ impl Local {
                             }
                         }
                         Some(settlement) => {
-                            let explicit_silent = settlement.reason == llm::FinishReason::Stop
-                                && !publisher.evidence
-                                && !publisher.output_content
-                                && !needs_continuation;
                             if recovery
-                                && !explicit_silent
                                 && (!publisher.assistant_text || publisher.rejected_local_tool)
                             {
                                 let failure = error(
@@ -3510,9 +3515,9 @@ impl Local {
                 Err(AttemptError::Provider { failure, stream }) => {
                     if stream && failure.is_missing_terminal() {
                         if publisher.settlement.is_none()
-                            && publisher.tool_boundary().is_some_and(|calls| {
-                                calls.is_empty() || publisher.continuation
-                            })
+                            && publisher
+                                .tool_boundary()
+                                .is_some_and(|calls| calls.is_empty() || publisher.continuation)
                         {
                             return Ok(AttemptEnd::Finished);
                         }
@@ -5076,7 +5081,7 @@ fn finish(reason: llm::FinishReason) -> &'static str {
         llm::FinishReason::Length => "length",
         llm::FinishReason::ToolCalls => "tool-calls",
         llm::FinishReason::ContentFilter => "content-filter",
-        llm::FinishReason::Error => "error",
+        llm::FinishReason::Error | llm::FinishReason::Incomplete => "error",
         llm::FinishReason::Unknown => "unknown",
     }
 }

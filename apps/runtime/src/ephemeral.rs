@@ -224,6 +224,14 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
                 )?,
             }
         ),
+        Data::PermissionCancelled(data) => envelope!(
+            PermissionCancelled,
+            PublicEventPermissionCancelled,
+            v5::PublicEventPermissionCancelledData {
+                session_id: convert::wire(data.session_id.as_lossless()),
+                request_id: convert::wire(data.request_id.as_lossless()),
+            }
+        ),
         Data::PermissionDeferred(data) => envelope!(
             PermissionDeferred,
             PublicEventPermissionDeferred,

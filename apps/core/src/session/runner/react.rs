@@ -61,7 +61,7 @@ pub fn evaluate(observation: &Observation, recovered: bool) -> Verdict {
         };
     }
     let (basis, recoverable) = match observation.finish {
-        None => (Basis::Unsettled, !observation.recovering),
+        None | Some(FinishReason::Incomplete) => (Basis::Unsettled, !observation.recovering),
         Some(FinishReason::Length) => (Basis::Truncated, !observation.assistant_text),
         Some(_) if observation.assistant_text => (Basis::Answered, false),
         Some(_) => (Basis::Silent, true),

@@ -51,7 +51,7 @@ A supported client calls `Backend::execute`, `Backend::replay`, or `Backend::tra
 
 Open `replay` with a session ID and an optional `Checkpoint` containing the authenticated source, session ID and last delivered durable position. Without a checkpoint, replay returns retained history; with a checkpoint derived from a snapshot, it returns only newer items and the synchronization marker. Set `follow` to receive subsequent durable events. A different source or session requires a fresh snapshot. Gaps and interrupted streams return errors. Reconnect does not resubmit operations or automatically restart streams.[^bridge]
 
-Open `transient` for session-scoped live updates such as text deltas, command progress and active decision notifications. It consumes the authenticated `server.connected` event but discards durable records from the public feed: take those from `replay`. Transient updates have no cursor and cannot be recovered. On disconnect, re-read the canonical transcript and open decisions rather than treating the old transient view as current.[^native]
+Open `transient` for session-scoped live updates such as text deltas, command progress and active decision notifications. It consumes the authenticated `server.connected` event but discards durable records from the public feed: take those from `replay`. Permission cancellation is a live event scoped to the Session that owns the request. Transient updates have no cursor and cannot be recovered. On disconnect, re-read the canonical transcript and open decisions rather than treating the old transient view as current.[^native]
 
 `Unsent` and `StaleConnection` report an unsent request. `Unknown` and `DeadlineUnknown` mean the caller cannot determine whether the operation took effect. A server refusal retains its type and payload without printing the payload. Reconcile an unknown creation by its requested session ID, a prompt by its input ID in pending inputs and history, and a decision by the exact open request or review item. Never replay an uncertain mutation automatically.[^bridge]
 
@@ -74,6 +74,8 @@ Subagent activity comes from durable task records. Clients can list managed chil
 
 Single-answer Questions and managed-child questions with an exact live turn use `item/tool/requestUserInput`. A reply settles only the still-current decision on that turn. Closing the card does not answer it. Closed multiple-choice Questions and other typed decisions use `mcpServer/elicitation/request` where the form can represent the response. If a Question needs unrestricted multiple answers or has no exact live turn for a required card, it stays pending for a client that can present it.
 
+On attach, the app-server reads open decisions from the owning Session and processes live updates already queued before publishing cards. An exact settlement in that batch suppresses the unpublished card; a later settlement resolves the published card. Retained history can close a matching card but does not populate the bounded live settlement cache.
+
 The server rejects unsupported operations and settings rather than silently ignoring a requested sandbox or approval policy. It supplies no ChatGPT account or cloud enrollment. A working local protocol connection does not establish that a cloud Dot thread or a particular desktop build has selected that connection.
 
 ## Client-side Codex decoder
@@ -90,11 +92,11 @@ The Dots computer executor does not publish a Session’s YCoding tools as an MC
 
 ## Verification
 
-Run these from the repository root. The app-server checks use synthetic Sessions; the runtime integration test connects the adapter to a local test runtime.
+Run these from the repository root. The app-server checks use synthetic Sessions; the native app-server integration target connects the adapter to a local test runtime.
 
 ```sh
 cargo test --offline --locked -p native-executor --test transport --test process --test lifecycle --test projection --test decisions
-cargo test --offline --locked -p ycoding-runtime --test native_app_server
+cargo test --offline --locked -p native-executor --test native_app_server -- --exact reconnect_attaches_a_thread_and_rehydrates_all_structured_conversation_pages
 cargo test --offline --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
 cargo test --offline --locked -p ycoding-client --lib executor::native::tests::retained_native_patch_projects_to_an_expandable_file_change -- --exact
 ```

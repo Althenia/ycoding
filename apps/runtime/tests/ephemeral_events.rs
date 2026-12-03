@@ -500,7 +500,11 @@ async fn policy_producers_deliver_ordered_session_events_and_location_owned_glob
         let request = review.request.unwrap();
         services.guardrails.reply(&session, &request.id, guardrail::Reply::Reject).unwrap();
         assert!(review.wait.unwrap().await.unwrap().is_err());
-        until(&mut client, |client| publications(client, &global).len() == 15 && publications(client, &own).len() == 13).await;
+        let request = permission::Request::decode(&parse_json(r#"{"id":"per_ephemeral_cancel","sessionID":"ses_prompt","action":"fixture","resources":["resource"]}"#).unwrap()).unwrap();
+        let admission = services.permissions.ask(request.clone(), None).unwrap();
+        services.permissions.cancel(&request.id);
+        assert!(admission.wait.unwrap().await.unwrap().is_err());
+        until(&mut client, |client| publications(client, &global).len() == 17 && publications(client, &own).len() == 15).await;
         assert!(publications(&client, &other).is_empty());
         let events = publications(&client, &global);
         use v5::public_event::Kind;
@@ -517,6 +521,9 @@ async fn policy_producers_deliver_ordered_session_events_and_location_owned_glob
         assert!(matches!(&events[12], Kind::GuardrailDecided(event) if event.data.decision == 1));
         assert!(matches!(&events[13], Kind::GuardrailAsked(event) if event.data.hard_review == Some(true)));
         assert!(matches!(&events[14], Kind::GuardrailReplied(event) if event.data.reply == 3));
+        assert!(matches!(&events[15], Kind::PermissionAsked(event) if event.data.id == support::text("per_ephemeral_cancel")));
+        assert!(matches!(&events[16], Kind::PermissionCancelled(event) if event.data.request_id == support::text("per_ephemeral_cancel")));
+        assert!(matches!(&publications(&client, &own)[14], Kind::PermissionCancelled(event) if event.data.session_id == support::text("ses_prompt") && event.data.request_id == support::text("per_ephemeral_cancel")));
         server.shutdown().await.unwrap();
     }).await.unwrap();
 }
