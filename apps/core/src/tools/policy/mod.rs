@@ -26,24 +26,35 @@ pub(crate) const ANSWER_THRESHOLD: f64 = 0.8;
 pub(crate) const PROGRESSION: &str =
     "Continue with the next bounded step within the authorized scope.";
 
-pub(crate) async fn judge(
+fn assessment_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + crate::resources::decision::TOTAL_TIMEOUT
+}
+
+async fn judge(
     evaluator: &dyn crate::process::guardrails::decision::Evaluator,
     session: &ycoding_schema::session::Id,
     evidence: ycoding_schema::JsonValue,
     questions: Vec<ycoding_schema::JsonValue>,
     cancellation: &crate::tools::code_mode::Cancellation,
     key: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<
     std::collections::BTreeMap<ycoding_schema::LosslessString, Judged>,
     ycoding_schema::session_review::Reason,
 > {
-    Ok(
-        judge_confident(evaluator, session, evidence, questions, cancellation, key)
-            .await?
-            .into_iter()
-            .map(|(name, judgment)| (name, judgment.judged))
-            .collect(),
+    Ok(judge_confident(
+        evaluator,
+        session,
+        evidence,
+        questions,
+        cancellation,
+        key,
+        deadline,
     )
+    .await?
+    .into_iter()
+    .map(|(name, judgment)| (name, judgment.judged))
+    .collect())
 }
 
 fn redacted_text(text: &LosslessString) -> Option<LosslessString> {
@@ -83,6 +94,7 @@ pub(crate) async fn judge_confident(
     mut questions: Vec<ycoding_schema::JsonValue>,
     cancellation: &crate::tools::code_mode::Cancellation,
     key: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<
     std::collections::BTreeMap<ycoding_schema::LosslessString, Judgment>,
     ycoding_schema::session_review::Reason,
@@ -125,10 +137,17 @@ pub(crate) async fn judge_confident(
     {
         return Err(Reason::InputTooLarge);
     }
+    if cancellation.is_cancelled() {
+        return Err(Reason::Error);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Reason::Timeout);
+    }
     let response = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(Reason::Error),
-        result = tokio::time::timeout(crate::resources::decision::TOTAL_TIMEOUT, evaluator.evaluate(input, crate::resources::decision::Invocation {
+        _ = tokio::time::sleep_until(deadline) => return Err(Reason::Timeout),
+        result = async { evaluator.evaluate(input, crate::resources::decision::Invocation {
             session_id: session,
             input_id: None,
             cancellation,
@@ -136,8 +155,15 @@ pub(crate) async fn judge_confident(
             purpose: Some(crate::resources::decision::Purpose::Answer),
             authority: Some(ycoding_schema::guardrail::Authority::Yolo),
             invocation_key: Some(key),
-        })) => result.map_err(|_| Reason::Timeout)?.map_err(|error| error.review_reason())?,
+        }).await } => result.map_err(|error| error.review_reason())?,
     };
+    // A stalled executor may observe a ready response and the timer on the same poll.
+    if cancellation.is_cancelled() {
+        return Err(Reason::Error);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Reason::Timeout);
+    }
     let answers = match &response {
         JsonValue::Object(response) => match response.get(&"response".into()) {
             Some(JsonValue::Object(response)) => match response.get(&"answers".into()) {
@@ -371,6 +397,7 @@ pub(crate) async fn recommend(
         multiple,
         key,
     }: Recommend<'_>,
+    deadline: tokio::time::Instant,
 ) -> Recommended {
     use ycoding_schema::{JsonValue, ObjectEncoder, session_review::Reason};
     let question = graded_question(
@@ -387,6 +414,7 @@ pub(crate) async fn recommend(
         vec![question],
         cancellation,
         key,
+        deadline,
     )
     .await
     {
@@ -476,6 +504,7 @@ pub(crate) async fn recommend(
         )],
         cancellation,
         &format!("{key}:compatible-set"),
+        deadline,
     )
     .await;
     let (text, selection_confidence) = match analysis {

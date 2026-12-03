@@ -1634,3 +1634,92 @@ async fn a_coordinator_settlement_is_stored_with_its_source() {
     let missing = form::Id::decode(&JsonValue::String("frm_missing".into())).unwrap();
     assert_eq!(forms.settlement(&missing).err(), Some(FormsError::NotFound));
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "exercises the production 60-second assessment deadline"]
+async fn one_assessment_deadline_preserves_replies_cancellation_and_required_waits() {
+    let (harness, owner) = session(DecisionMode::Yolo).await;
+    let peer = harness
+        .fixture
+        .session("ses_deadline_peer", None, 0, false, None);
+    modes::answers(&harness.autonomy(), &peer, DecisionMode::Manual).await;
+    let evaluator = Scripted::held((0..5).map(|_| graded(&[0.1, 0.96, 0.1])).collect());
+    let forms = service(&harness, &evaluator);
+    let questions = Questions::new(harness.fixture.authority(), harness.fixture.publisher())
+        .with_decision(evaluator.clone());
+    let request = native_question(&owner, "que_expiring");
+    let QuestionAdmission::Pending(timed) = questions.ask(request).unwrap() else {
+        panic!("expected assessment")
+    };
+    let cancelled = native_question(&owner, "que_cancel_at_deadline");
+    let QuestionAdmission::Pending(cancel_wait) = questions.ask(cancelled.clone()).unwrap() else {
+        panic!("expected assessment")
+    };
+    let QuestionAdmission::Pending(peer_wait) = questions
+        .ask(native_question(&peer, "que_required"))
+        .unwrap()
+    else {
+        panic!("required input")
+    };
+    let ask = |id| {
+        let info = question_form(&owner, id, &[single("q0"), single("q1")], "");
+        (info.id.clone(), forms.ask(info).unwrap())
+    };
+    let (_, fallback) = ask("frm_expiring");
+    let (answered_id, answered) = ask("frm_reply_at_deadline");
+    let (cancelled_id, cancelled_form) = ask("frm_cancel_at_deadline");
+    tokio::time::timeout(BOUND, async {
+        while evaluator.calls() != 5 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Park this disposable executor so expiry, helper results and owner controls are
+    // simultaneously ready when the assessment tasks are polled again.
+    std::thread::sleep(
+        ycoding_core::resources::decision::TOTAL_TIMEOUT + Duration::from_millis(20),
+    );
+    let human = answer(r#"{"q0":"Postgres","q1":"Backups"}"#);
+    for id in [&answered_id, &cancelled_id] {
+        assert_eq!(&forms.get(id).unwrap().session_id, owner.as_lossless());
+    }
+    forms.reply(&answered_id, human.clone()).unwrap();
+    forms.cancel(&cancelled_id).unwrap();
+    questions.cancel(&cancelled.id);
+    let required = native_question(&peer, "que_required");
+    questions
+        .settle_for_session(&peer, &required.id, Some(vec![vec!["Postgres".into()]]))
+        .unwrap();
+    evaluator.release.notify_waiters();
+    assert_eq!(settle(answered).await, form::State::Answered(human));
+    assert!(matches!(
+        settle(cancelled_form).await,
+        form::State::Cancelled
+    ));
+    assert!(!matches!(cancel_wait.await, Ok(Ok(_))));
+    assert_eq!(
+        peer_wait.await.unwrap().unwrap(),
+        vec![vec![LosslessString::from("Postgres")]]
+    );
+    assert_eq!(
+        tokio::time::timeout(BOUND, timed)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        vec![vec![LosslessString::from("SQLite")]]
+    );
+    assert_eq!(
+        settle(fallback).await,
+        form::State::Answered(answer(r#"{"q0":"SQLite","q1":"SQLite"}"#))
+    );
+    assert_eq!(evaluator.calls(), 5);
+    assert!(forms.cancel(&answered_id).is_err());
+    assert!(questions.reject(&required.id).is_err());
+    assert!(
+        !kinds(&harness)
+            .iter()
+            .any(|event| matches!(*event, "question.timed_out" | "form.timed_out"))
+    );
+}
