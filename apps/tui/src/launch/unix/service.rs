@@ -64,7 +64,7 @@ struct Running {
 
 enum State {
     Stopped(Option<Identity>),
-    Running(Running),
+    Running(Box<Running>),
 }
 
 async fn discover(managed: &Managed) -> io::Result<State> {
@@ -85,12 +85,12 @@ async fn discover(managed: &Managed) -> io::Result<State> {
                 if registration(&managed.registration).await?.as_ref() != Some(&current) {
                     return Err(registration_changed());
                 }
-                return Ok(State::Running(Running {
+                return Ok(State::Running(Box::new(Running {
                     identity: current,
                     endpoint,
                     lease,
                     health,
-                }));
+                })));
             }
             Err(Error::Transport("health connection refused")) => Some(current),
             Err(error) => {
