@@ -396,7 +396,16 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         .unwrap(),
         Some(&root),
     );
-    let row = fixture_row(THREAD, placement);
+    let mut row = fixture_row(THREAD, placement);
+    // Production starts its retention sweep immediately, so this Session must be current.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap();
+    row.time_created = now;
+    row.time_updated = now;
     let worktree = placement.to_owned();
     store
         .submit(move |tx| {
@@ -509,7 +518,8 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         )
         .await;
     assert!(
-        matches!(wrong_scope, Err(ycoding_client::Error::Server { type_name, .. }) if type_name == "ycoding.v5.InvalidRequestError")
+        matches!(&wrong_scope, Err(ycoding_client::Error::Server { type_name, .. }) if type_name == "ycoding.v5.InvalidRequestError"),
+        "unexpected wrong-scope result: {wrong_scope:?}"
     );
     let mut peer = runtime.open(placement).await;
     peer.call(
