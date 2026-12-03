@@ -342,14 +342,21 @@ impl GoalDecisions {
                     }
                 }
                 if let Some(questions) = &located.questions {
-                    for snapshot in questions.snapshots(&member.id, REQUEST_LIMIT) {
+                    for (snapshot, spending) in
+                        questions.inspection_snapshots(&member.id, REQUEST_LIMIT)
+                    {
                         let request = &snapshot.request;
                         found.push(Candidate {
                             reference: reference(
                                 Kind::Question,
                                 id_text(&request.id),
                                 snapshot.fingerprint.clone(),
-                                "question".into(),
+                                if spending {
+                                    crate::tools::policy::questions::spending::ACTION
+                                } else {
+                                    "question"
+                                }
+                                .into(),
                                 None,
                             ),
                             subject: question_subject(request),

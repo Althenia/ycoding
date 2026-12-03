@@ -14,6 +14,7 @@ pub(super) struct Answered {
     pub kind: Kind,
     pub session: session::Id,
     pub request: LosslessString,
+    pub fingerprint: Option<LosslessString>,
 }
 
 pub(super) struct Trigger {
@@ -51,6 +52,7 @@ fn trigger(
             kind,
             session: id.clone(),
             request: request.clone(),
+            fingerprint: None,
         }),
         session: id,
     })
@@ -64,8 +66,24 @@ impl GoalDecisions {
         }
     }
 
-    fn durable(&self, kind: &str, data: &JsonValue) -> Option<Trigger> {
+    pub(super) fn durable(&self, kind: &str, data: &JsonValue) -> Option<Trigger> {
         match kind {
+            crate::session::question_settlement::KIND => {
+                let mut settled = trigger(
+                    Kind::Question,
+                    text(data, "sessionID")?,
+                    text(data, "requestID")?,
+                    match text(data, "outcome")?.as_str()? {
+                        "answered" => true,
+                        "rejected" => false,
+                        _ => return None,
+                    },
+                )?;
+                if let Some(answered) = &mut settled.answered {
+                    answered.fingerprint = Some(text(data, "fingerprint")?.clone());
+                }
+                Some(settled)
+            }
             "session.guardrail.decided.1" => {
                 let reply = text(data, "reply")?;
                 trigger(
@@ -161,6 +179,7 @@ impl GoalDecisions {
                 kind,
                 session: item.session_id.clone(),
                 request,
+                fingerprint: None,
             }),
             session,
         })

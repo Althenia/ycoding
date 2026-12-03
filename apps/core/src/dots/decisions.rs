@@ -147,13 +147,15 @@ impl Decisions {
                 kind: Kind::Form(request.id),
             });
         }
-        for request in self
+        for (snapshot, spending) in self
             .services
             .questions
-            .list()
-            .into_iter()
-            .filter(|request| &request.session_id == owner)
+            .inspection_snapshots(owner, usize::MAX)
         {
+            if spending {
+                continue;
+            }
+            let request = snapshot.request;
             let key =
                 ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(&request.id));
             pending.push(Pending {

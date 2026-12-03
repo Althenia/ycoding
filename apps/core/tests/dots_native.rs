@@ -225,6 +225,7 @@ struct NativeFixture {
     host: Host,
     access: Access,
     backend: Arc<NativeBackend>,
+    questions: Questions,
     forms: Forms,
     permissions: Permissions,
     reviews: review::Service,
@@ -345,10 +346,17 @@ impl NativeFixture {
         let current = live.clone();
         let counted = checks.clone();
         let notified = checked.clone();
+        let questions = Questions::for_location(
+            fixture.authority(),
+            fixture.publisher(),
+            permissions.clone(),
+            location::Ref::decode(&parse_json(r#"{"directory":"/workspace/project"}"#).unwrap())
+                .unwrap(),
+        );
         let decisions = Arc::new(Decisions::new(DecisionServices {
             forms: forms.clone(),
             permissions: permissions.clone(),
-            questions: Questions::new(fixture.authority(), fixture.publisher()),
+            questions: questions.clone(),
             guardrails: guardrails.clone(),
             reviews: reviews.clone(),
             orchestration: orchestration.clone(),
@@ -402,6 +410,7 @@ impl NativeFixture {
             access,
             backend,
             forms,
+            questions,
             permissions,
             reviews,
             orchestration,
@@ -2237,4 +2246,57 @@ async fn conversation_global_off_parks_until_access_changes() {
         idle.is_err(),
         "global Off reread the trusted profile without a change"
     );
+}
+#[tokio::test]
+async fn signed_dots_can_answer_an_informational_sibling_but_cannot_acquire_the_payment() {
+    use ycoding_core::tools::policy::questions::{Admission, spending::SpendingAction};
+    use ycoding_schema::question;
+    let f = NativeFixture::new().await;
+    let channel = f.channel("stream_a");
+    let effects = AtomicUsize::new(0);
+    let (payment, wait) = f
+        .questions
+        .request_spending(
+            SpendingAction {
+                session: f.root.clone(),
+                operation: permission::Id::new("per_native_bill").unwrap(),
+                payee: "test-payee".into(),
+                minor_units: 100,
+                currency: "USD".into(),
+            },
+            Default::default(),
+            |_| {
+                effects.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    let sibling = question::Request {
+        session_id: f.root.clone(),
+        id: question::Id::decode(&JsonValue::String("que_sibling".into())).unwrap(),
+        questions: vec![],
+        tool: None,
+    };
+    let Admission::Pending(ordinary) = f.questions.ask(sibling).unwrap() else {
+        panic!("ordinary pending");
+    };
+    let mut candidates = channel.pending(&f.root).await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    let handle = candidates.remove(0).handle;
+    let answer = BTreeMap::from([("action".into(), vec!["Continue".into()])]);
+    channel.settle(&handle, &answer).await.unwrap();
+    ordinary.await.unwrap().unwrap();
+    assert!(channel.pending(&f.root).await.unwrap().is_empty());
+    assert!(channel.settle(&handle, &answer).await.is_err());
+    assert_eq!(f.questions.list()[0].id, payment);
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    f.questions
+        .settle_for_session(
+            &f.root,
+            &payment,
+            Some(vec![vec!["Approve this payment".into()]]),
+        )
+        .unwrap();
+    wait.await.unwrap();
+    assert_eq!(f.receipts().len(), 1);
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
 }

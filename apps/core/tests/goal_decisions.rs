@@ -306,15 +306,23 @@ impl Synthesize for Synth {
     }
 }
 
-fn explicit(session: &session::Id, id: &str) -> question::Request {
-    question::Request::decode(
-        &parse_json(&format!(
-            r#"{{"id":"{id}","sessionID":"{}","questions":[{{"header":"Plan","question":"Approve the purchase of the paid plan?","options":{FAST}}}]}}"#,
-            session.as_lossless().as_str().unwrap()
-        ))
-        .unwrap(),
-    )
-    .unwrap()
+fn spending_action(
+    session: &session::Id,
+    id: &str,
+) -> ycoding_core::tools::policy::questions::spending::SpendingAction {
+    ycoding_core::tools::policy::questions::spending::SpendingAction {
+        operation: ycoding_schema::permission::Id::new(id).unwrap(),
+        session: session.clone(),
+        payee: "test-merchant".into(),
+        currency: "EUR".into(),
+        minor_units: 12345,
+    }
+}
+
+fn question_name(id: &question::Id) -> String {
+    ycoding_core::coordination::decisions::id_text(id)
+        .to_utf8()
+        .unwrap()
 }
 
 struct Proof(bool);
@@ -345,9 +353,16 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let fixture = Fixture::default();
+        Self::with_fixture(Fixture::default())
+    }
+    fn with_fixture(fixture: Fixture) -> Self {
         let autonomy = autonomy::Service::new(fixture.store.client());
-        let questions = Questions::new(fixture.authority(), fixture.publisher());
+        let questions = Questions::for_location(
+            fixture.authority(),
+            fixture.publisher(),
+            fixture.permissions(),
+            fixture_location(),
+        );
         Self {
             fixture,
             autonomy,
@@ -413,6 +428,27 @@ impl Harness {
         }
     }
 
+    fn spending(
+        &self,
+        owner: &session::Id,
+        operation: &str,
+    ) -> (
+        question::Id,
+        impl Future<Output = Result<(), ycoding_core::tools::policy::questions::Error>> + use<>,
+    ) {
+        self.questions
+            .request_spending(
+                spending_action(owner, operation),
+                Default::default(),
+                |_| (),
+            )
+            .unwrap()
+    }
+    fn approve(&self, owner: &session::Id, id: &question::Id) {
+        self.questions
+            .settle_for_session(owner, id, Some(vec![vec!["Approve this payment".into()]]))
+            .unwrap();
+    }
     fn judged_by(self, judge: &Arc<Judge>) -> Self {
         let _ = self.questions.clone().with_decision(judge.clone());
         self
@@ -614,7 +650,7 @@ async fn auto_answers_settle_a_unique_recommended_question_without_waking_the_ow
 async fn manual_answers_wait_once_for_an_explicit_decision_question() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let _wait = harness.ask_request(explicit(&owner, "que_plan"));
+    let (_, _wait) = harness.spending(&owner, "per_plan");
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
     goals.inspect(&owner).await;
@@ -637,16 +673,7 @@ async fn explicit_decision_questions_and_missing_recommendations_stay_with_the_h
     assert_eq!(harness.outcomes(&owner), vec!["waiting:refused"]);
 
     let other = harness.owner("ses_purchase", true, "manual");
-    let request = question::Request::decode(
-        &parse_json(
-            r#"{"id":"que_buy","sessionID":"ses_purchase","questions":[{"header":"Billing","question":"Approve purchase of a license?","options":[{"label":"Yes (Recommended)","description":"Buy"}]}]}"#,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let Admission::Pending(_wait) = harness.questions.ask(request).unwrap() else {
-        panic!("manual answers leave the question pending");
-    };
+    let (_, _wait) = harness.spending(&other, "per_buy");
     harness.answers(&other, DecisionMode::Auto).await;
     goals.inspect(&other).await;
     assert_eq!(harness.questions.list().len(), 2);
@@ -725,20 +752,16 @@ async fn a_waiting_receipt_survives_a_new_loop_instance_without_a_duplicate() {
 async fn a_native_answer_resumes_the_owner_exactly_once() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let wait = harness.ask_request(explicit(&owner, "que_plan"));
+    let (id, wait) = harness.spending(&owner, "per_plan");
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
     assert_eq!(
         harness.outcomes(&owner),
         vec!["waiting:explicit-decision:purchase-spend"]
     );
-    let id = que("que_plan");
-    harness
-        .questions
-        .reply(&id, vec![vec!["Fast (Recommended)".into()]])
-        .unwrap();
-    wait.await;
-    let event = replied(&owner, "que_plan", false);
+    harness.approve(&owner, &id);
+    wait.await.unwrap();
+    let event = replied(&owner, &question_name(&id), false);
     goals.handle(&event).await;
     goals.handle(&event).await;
     assert_eq!(
@@ -755,12 +778,20 @@ async fn a_native_answer_resumes_the_owner_exactly_once() {
 async fn a_question_rejection_never_resumes_the_owner() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let wait = harness.ask_request(explicit(&owner, "que_plan"));
+    let (id, wait) = harness.spending(&owner, "per_plan");
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
-    harness.questions.reject(&que("que_plan")).unwrap();
-    wait.await;
-    goals.handle(&replied(&owner, "que_plan", true)).await;
+    harness
+        .questions
+        .settle_for_session(&owner, &id, None)
+        .unwrap();
+    assert!(matches!(
+        wait.await,
+        Err(ycoding_core::tools::policy::questions::Error::Rejected)
+    ));
+    goals
+        .handle(&replied(&owner, &question_name(&id), true))
+        .await;
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
     assert_eq!(
         harness.outcomes(&owner),
@@ -772,16 +803,13 @@ async fn a_question_rejection_never_resumes_the_owner() {
 async fn a_running_owner_records_the_resume_without_a_second_wake() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let wait = harness.ask_request(explicit(&owner, "que_plan"));
+    let (id, wait) = harness.spending(&owner, "per_plan");
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
     harness.execution.active.lock().unwrap().push(owner.clone());
-    harness
-        .questions
-        .reply(&que("que_plan"), vec![vec!["Fast (Recommended)".into()]])
-        .unwrap();
-    wait.await;
-    let event = replied(&owner, "que_plan", false);
+    harness.approve(&owner, &id);
+    wait.await.unwrap();
+    let event = replied(&owner, &question_name(&id), false);
     goals.handle(&event).await;
     harness.execution.active.lock().unwrap().clear();
     goals.handle(&event).await;
@@ -793,16 +821,15 @@ async fn a_running_owner_records_the_resume_without_a_second_wake() {
 async fn a_stopped_goal_does_not_resume_the_owner() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let wait = harness.ask_request(explicit(&owner, "que_plan"));
+    let (id, wait) = harness.spending(&owner, "per_plan");
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
     harness.autonomy.stop(&owner).await.unwrap();
-    harness
-        .questions
-        .reply(&que("que_plan"), vec![vec!["Fast (Recommended)".into()]])
-        .unwrap();
-    wait.await;
-    goals.handle(&replied(&owner, "que_plan", false)).await;
+    harness.approve(&owner, &id);
+    wait.await.unwrap();
+    goals
+        .handle(&replied(&owner, &question_name(&id), false))
+        .await;
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
     assert_eq!(
         harness.outcomes(&owner),
@@ -1363,7 +1390,7 @@ async fn a_flood_past_the_subscriber_capacity_still_settles_the_pending_question
 async fn a_flood_before_the_native_answer_still_resumes_the_owner_exactly_once() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
-    let wait = harness.ask_request(explicit(&owner, "que_plan"));
+    let (id, wait) = harness.spending(&owner, "per_plan");
     let feed = small_feed(&harness);
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
@@ -1371,18 +1398,17 @@ async fn a_flood_before_the_native_answer_still_resumes_the_owner_exactly_once()
         harness.outcomes(&owner),
         vec!["waiting:explicit-decision:purchase-spend"]
     );
-    let _started = goals.start(&feed, harness.autonomy.clone()).unwrap();
-    harness
-        .questions
-        .reply(&que("que_plan"), vec![vec!["Fast (Recommended)".into()]])
-        .unwrap();
-    wait.await;
+    let started = goals.start(&feed, harness.autonomy.clone()).unwrap();
+    harness.approve(&owner, &id);
+    wait.await.unwrap();
     flood(&feed, 50);
-    let Payload::Ephemeral(reply) = replied(&owner, "que_plan", false) else {
+    let Payload::Ephemeral(reply) = replied(&owner, &question_name(&id), false) else {
         unreachable!("the helper builds an ephemeral reply");
     };
     feed.publish(reply);
-    until(|| harness.outcomes(&owner).len() == 2).await;
+    // The durable resumed receipt precedes the asynchronous execution wake.
+    until(|| !harness.execution.wakes.lock().unwrap().is_empty()).await;
+    started.shutdown().await.unwrap();
     assert_eq!(
         *harness.execution.wakes.lock().unwrap(),
         vec![owner.clone()]
@@ -1421,10 +1447,14 @@ async fn blocked_gates_prevent_settlement_after_a_flood() {
     ] {
         let harness = Harness::new();
         let owner = harness.owner("ses_owner", true, "manual");
-        let _wait = if case == "manual" {
-            harness.ask_request(explicit(&owner, "que_plan"))
+        let _waiting = if case == "manual" {
+            let (_, wait) = harness.spending(&owner, "per_plan");
+            (Some(wait), None)
         } else {
-            harness.ask_request(question(&owner, "que_plan", FAST))
+            (
+                None,
+                Some(harness.ask_request(question(&owner, "que_plan", FAST))),
+            )
         };
         if case != "manual" {
             harness.answers(&owner, DecisionMode::Auto).await;
@@ -1527,4 +1557,355 @@ async fn autonomy_changes_are_delivered_without_loss_to_a_stalled_subscriber() {
             .await
             .is_err()
     );
+}
+
+fn fixture_location() -> ycoding_schema::location::Ref {
+    ycoding_schema::location::Ref::decode(
+        &parse_json(r#"{"directory":"/workspace/project"}"#).unwrap(),
+    )
+    .unwrap()
+}
+
+fn restart_stage(name: &str) -> Option<(std::path::PathBuf, String, Harness)> {
+    let Some(root) = std::env::var_os("YCODING_TEST_GOAL_SETTLEMENT_STORE") else {
+        let root = std::env::temp_dir().join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        for stage in ["write", "recover", "verify"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("YCODING_TEST_GOAL_SETTLEMENT_STORE", &root)
+                .env("YCODING_TEST_GOAL_SETTLEMENT_STAGE", stage)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{stage}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        return None;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stage = std::env::var("YCODING_TEST_GOAL_SETTLEMENT_STAGE").unwrap();
+    let path = root.join("settings.redb");
+    let catalog = ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core);
+    let store = if stage == "write" {
+        ycoding_store::Store::initialize(
+            path,
+            ycoding_store::Options::core(),
+            catalog,
+            ycoding_store::Metadata::new([19; 16], 1),
+        )
+    } else {
+        ycoding_store::Store::open(
+            path,
+            ycoding_store::Options {
+                max_snapshots: 1,
+                ..ycoding_store::Options::core()
+            },
+            catalog,
+        )
+    }
+    .unwrap();
+    Some((
+        root,
+        stage,
+        Harness::with_fixture(Fixture::with_store(store)),
+    ))
+}
+
+#[tokio::test]
+async fn only_the_current_owner_decision_can_run_its_bound_payment_once() {
+    use ycoding_core::tools::policy::questions::Error;
+    let h = Harness::new();
+    let owner = h.owner("ses_payment", true, "yolo");
+    let other = h.owner("ses_other_payment", true, "auto");
+    let effects = AtomicUsize::new(0);
+    let effect = |action: &ycoding_core::tools::policy::questions::spending::SpendingAction| {
+        assert_eq!(action, &spending_action(&owner, "per_invoice"));
+        effects.fetch_add(1, Ordering::SeqCst);
+    };
+    let register = || {
+        h.questions.request_spending(
+            spending_action(&owner, "per_invoice"),
+            Default::default(),
+            effect,
+        )
+    };
+    let (old, cancelled) = register().unwrap();
+    assert!(matches!(register(), Err(Error::Duplicate)));
+    drop(cancelled);
+    let (id, effect_wait) = register().unwrap();
+    assert_ne!(old, id);
+    let approve = || Some(vec![vec!["Approve this payment".into()]]);
+    let goals = h.goals(true);
+    goals.inspect(&owner).await;
+    h.questions.reconcile_autonomy(&owner).await.unwrap();
+    assert_eq!(h.questions.defer_pending(&owner).await.unwrap(), 0);
+    assert_eq!(h.synth.0.load(Ordering::SeqCst), 0);
+    for (who, which, answer) in [
+        (&owner, &old, approve()),
+        (&other, &id, approve()),
+        (&owner, &id, Some(vec![vec!["Fast (Recommended)".into()]])),
+        (
+            &owner,
+            &id,
+            Some(vec![vec!["Approve this payment".into(), "extra".into()]]),
+        ),
+    ] {
+        assert!(h.questions.settle_for_session(who, which, answer).is_err());
+    }
+    assert!(h.questions.reply(&id, approve().unwrap()).is_err());
+    assert!(
+        h.questions
+            .settle_delegated_for_session(&owner, &id, approve())
+            .is_err()
+    );
+    let forged = replied(&owner, &question_name(&id), false);
+    goals.handle(&forged).await;
+    goals
+        .recover_question_settlements(&owner, None)
+        .await
+        .unwrap();
+    assert!(h.execution.wakes.lock().unwrap().is_empty());
+    assert_eq!(
+        h.outcomes(&owner),
+        ["waiting:explicit-decision:purchase-spend"]
+    );
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    h.approve(&owner, &id);
+    assert!(
+        h.questions
+            .settle_for_session(&owner, &id, approve())
+            .is_err()
+    );
+    effect_wait.await.unwrap();
+    for _ in 0..2 {
+        goals.handle(&forged).await;
+        goals
+            .recover_question_settlements(&owner, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(*h.execution.wakes.lock().unwrap(), vec![owner.clone()]);
+    let reopened = Questions::for_location(
+        h.fixture.authority(),
+        h.fixture.publisher(),
+        h.fixture.permissions(),
+        fixture_location(),
+    );
+    let mut repriced = spending_action(&owner, "per_invoice");
+    repriced.minor_units += 1;
+    assert!(matches!(
+        reopened.request_spending(repriced, Default::default(), effect),
+        Err(Error::Duplicate)
+    ));
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn informational_answers_in_any_language_never_authorize_a_spending_effect() {
+    for text in [
+        "Approve purchase of a license?",
+        "Charge my card for the recommended plan?",
+        "Acheter le forfait recommandé ?",
+        "このプランを購入しますか？",
+        "How should we format purchase-order IDs?",
+    ] {
+        let h = Harness::new();
+        let owner = h.owner("ses_multilingual", true, "manual");
+        let mut ordinary = question(&owner, "que_info", FAST);
+        ordinary.questions[0].question = text.into();
+        let Admission::Pending(ordinary) = h.questions.ask(ordinary).unwrap() else {
+            panic!("expected manual Question");
+        };
+        let effects = AtomicUsize::new(0);
+        let (id, payment) = h
+            .questions
+            .request_spending(
+                spending_action(&owner, "per_invoice"),
+                Default::default(),
+                |_| {
+                    effects.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .unwrap();
+        h.answers(&owner, DecisionMode::Auto).await;
+        h.goals(true).inspect(&owner).await;
+        assert_eq!(
+            ordinary.await.unwrap().unwrap(),
+            vec![vec![ycoding_schema::LosslessString::from(
+                "Fast (Recommended)"
+            )]]
+        );
+        assert_eq!(h.questions.list()[0].id, id);
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+        h.questions.settle_for_session(&owner, &id, None).unwrap();
+        assert!(payment.await.is_err());
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_payment_ceiling_wins_even_after_the_owner_reply() {
+    let h = Harness::new();
+    let owner = h.owner("ses_revoked_spending", true, "yolo");
+    let (id, wait) = h
+        .questions
+        .request_spending(
+            spending_action(&owner, "per_revoke"),
+            Default::default(),
+            |_| panic!("denied effect"),
+        )
+        .unwrap();
+    h.approve(&owner, &id);
+    h.fixture
+        .rules
+        .lock()
+        .unwrap()
+        .push(ycoding_schema::permission::Rule {
+            action: "purchase-spend".into(),
+            resource: "*".into(),
+            effect: ycoding_schema::permission::Effect("deny".into()),
+        });
+    assert!(wait.await.is_err());
+}
+
+#[tokio::test]
+async fn stopping_a_spending_invocation_before_dispatch_never_replays_its_effect() {
+    use ycoding_core::tools::code_mode::Cancellation;
+    for after_reply in [false, true] {
+        let h = Harness::new();
+        let owner = h.owner("ses_cancelled_charge", true, "auto");
+        let cancel = Cancellation::default();
+        let (id, wait) = h
+            .questions
+            .request_spending(
+                spending_action(&owner, "per_cancel"),
+                cancel.clone(),
+                |_| panic!("cancelled payment"),
+            )
+            .unwrap();
+        if after_reply {
+            h.approve(&owner, &id);
+        }
+        cancel.cancel();
+        assert!(wait.await.is_err());
+        assert!(h.questions.list().is_empty());
+        assert!(
+            h.questions
+                .settle_for_session(&owner, &id, Some(vec![vec!["Approve this payment".into()]]))
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_committed_spending_decision_recovers_the_goal_without_replaying_dispatch() {
+    use ycoding_core::tools::policy::questions::Error;
+    let Some((root, stage, h)) =
+        restart_stage("a_committed_spending_decision_recovers_the_goal_without_replaying_dispatch")
+    else {
+        return;
+    };
+    let owner = session::Id::new("ses_spending_restart").unwrap();
+    let goals = h.goals(true);
+    let evidence = root.join("synthetic-effects");
+    let register = || {
+        h.questions.request_spending(
+            spending_action(&owner, "per_once"),
+            Default::default(),
+            |_| {
+                use std::io::Write;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&evidence)
+                    .unwrap()
+                    .write_all(b"effect\n")
+                    .unwrap();
+            },
+        )
+    };
+    if stage == "write" {
+        h.owner("ses_spending_restart", true, "yolo");
+        let (id, wait) = register().unwrap();
+        goals.inspect(&owner).await;
+        assert!(!evidence.exists());
+        h.approve(&owner, &id);
+        wait.await.unwrap();
+        let feed = small_feed(&h);
+        let slow = feed
+            .subscribe_types(
+                ycoding_core::event_feed::Scope::Global,
+                &["question.rejected"],
+                || {},
+            )
+            .unwrap();
+        flood(&feed, 64);
+        assert!(slow.next().is_err());
+    } else {
+        assert!(matches!(register(), Err(Error::Duplicate)));
+        goals.recover_pending_question_settlements().await.unwrap();
+        goals.recover_pending_question_settlements().await.unwrap();
+        assert_eq!(
+            h.execution.wakes.lock().unwrap().len(),
+            usize::from(stage == "recover")
+        );
+    }
+    assert_eq!(std::fs::read_to_string(evidence).unwrap(), "effect\n");
+}
+
+#[tokio::test]
+async fn moving_a_session_invalidates_its_pending_payment_at_settlement_and_dispatch() {
+    for after_reply in [false, true] {
+        let h = Harness::new();
+        let owner = h.owner("ses_moved_payment", true, "manual");
+        let (id, wait) = h
+            .questions
+            .request_spending(
+                spending_action(&owner, "per_moved"),
+                Default::default(),
+                |_| panic!("payment used an obsolete Location"),
+            )
+            .unwrap();
+        if after_reply {
+            h.approve(&owner, &id);
+        }
+        let member = owner.clone();
+        h.fixture
+            .store
+            .submit(move |tx| {
+                let mut row = tx
+                    .get::<SessionTable>(&tuple_key(&[KeyPart::String(member.as_lossless())]))?
+                    .unwrap();
+                row.directory = "/workspace/other-project".into();
+                tx.put::<SessionTable>(&row)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        if !after_reply {
+            assert!(
+                h.questions
+                    .settle_for_session(
+                        &owner,
+                        &id,
+                        Some(vec![vec!["Approve this payment".into()]])
+                    )
+                    .is_err()
+            );
+            h.questions.cancel_session(&owner);
+        }
+        assert!(wait.await.is_err());
+    }
 }

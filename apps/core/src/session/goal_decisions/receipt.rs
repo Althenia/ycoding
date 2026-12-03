@@ -1,6 +1,6 @@
 use super::{
-    Fallible, GoalDecisions, Kind, Outcome, PAGE, RECEIPT_PREFIX, RECEIPT_SCAN_LIMIT, Requirement,
-    SCAN_PAGES, TEXT_LIMIT, readable, trigger::Answered,
+    Fallible, GoalDecisions, Kind, Outcome, PAGE, RECEIPT_PREFIX, Requirement, SCAN_PAGES,
+    TEXT_LIMIT, readable, trigger::Answered,
 };
 use crate::{
     process::guardrails::redact_value,
@@ -25,6 +25,13 @@ pub(super) struct Reference {
     pub fingerprint: LosslessString,
     pub action: LosslessString,
     pub source: Option<(LosslessString, LosslessString)>,
+}
+
+impl Reference {
+    fn is_spending(&self) -> bool {
+        self.kind == Kind::Question
+            && self.action.as_str() == Some(crate::tools::policy::questions::spending::ACTION)
+    }
 }
 
 pub(super) struct Record<'a> {
@@ -109,6 +116,9 @@ fn string<'a>(value: &'a JsonValue, names: &[&str]) -> Option<&'a LosslessString
 
 fn parse(data: &JsonValue, goal_digest: &str) -> Option<(LosslessString, Reference)> {
     let input_id = string(data, &["inputID"])?;
+    if string(data, &["input", "type"])?.as_str() != Some("synthetic") {
+        return None;
+    }
     let receipt = path(data, &["input", "data", "metadata", "goalDecision"])?;
     if string(receipt, &["outcome"])?.as_str() != Some("waiting")
         || string(receipt, &["requirement", "goalDigest"])?.as_str() != Some(goal_digest)
@@ -124,7 +134,9 @@ fn parse(data: &JsonValue, goal_digest: &str) -> Option<(LosslessString, Referen
                 .ok()?,
             request: string(receipt, &["candidate", "requestID"])?.clone(),
             fingerprint: string(receipt, &["candidate", "fingerprint"])?.clone(),
-            action: kind.as_str().into(),
+            action: string(receipt, &["candidate", "action"])
+                .cloned()
+                .unwrap_or_else(|| kind.as_str().into()),
             source: string(receipt, &["source", "messageID"])
                 .zip(string(receipt, &["source", "callID"]))
                 .map(|(message, call)| (message.clone(), call.clone())),
@@ -159,12 +171,13 @@ impl GoalDecisions {
         snapshot: &Snapshot,
         owner: &session::Id,
         event_type: &str,
+        exact: bool,
         mut visit: impl FnMut(&Event) -> bool,
     ) -> Fallible<bool> {
         let kind = LosslessString::from(event_type);
         let prefix = tuple_key(&[KeyPart::String(owner.as_lossless()), KeyPart::String(&kind)]);
         let mut after = None;
-        for _ in 0..SCAN_PAGES {
+        for _ in 0..if exact { usize::MAX } else { SCAN_PAGES } {
             let page = snapshot.index_range::<EventTable>(
                 "event_aggregate_type_seq_idx",
                 IndexQuery {
@@ -217,7 +230,15 @@ impl GoalDecisions {
         owner: &session::Id,
         id: &session_message::Id,
     ) -> Fallible<bool> {
-        let snapshot = self.0.client.snapshot()?;
+        self.receipt_in(&self.0.client.snapshot()?, owner, id, false)
+    }
+    fn receipt_in(
+        &self,
+        snapshot: &Snapshot,
+        owner: &session::Id,
+        id: &session_message::Id,
+        exact: bool,
+    ) -> Fallible<bool> {
         let row = key(id.as_lossless());
         if snapshot
             .get::<PendingTable>(&row)?
@@ -235,50 +256,75 @@ impl GoalDecisions {
             return Ok(false);
         }
         let mut promoted = None;
-        let reliable = self.scan(&snapshot, owner, "session.input.promoted.1", |event| {
-            if string(&event.data, &["inputID"]) == Some(id.as_lossless()) {
-                promoted = Some(event.seq);
-                return false;
-            }
-            true
-        })?;
+        let reliable = self.scan(
+            snapshot,
+            owner,
+            "session.input.promoted.1",
+            exact,
+            |event| {
+                if string(&event.data, &["inputID"]) == Some(id.as_lossless()) {
+                    promoted = Some(event.seq);
+                    return false;
+                }
+                true
+            },
+        )?;
         let Some(seq) = promoted else {
             return Ok(!reliable);
         };
-        if self.reverted_after(&snapshot, owner, seq)? {
+        if self.reverted_after(snapshot, owner, seq)? {
             return Ok(false);
         }
         let mut admitted = false;
-        let complete = self.scan(&snapshot, owner, "session.input.admitted.1", |event| {
-            if string(&event.data, &["inputID"]) == Some(id.as_lossless()) {
-                admitted = true;
-                return false;
-            }
-            true
-        })?;
+        let complete = self.scan(
+            snapshot,
+            owner,
+            "session.input.admitted.1",
+            exact,
+            |event| {
+                if string(&event.data, &["inputID"]) == Some(id.as_lossless()) {
+                    admitted = true;
+                    return false;
+                }
+                true
+            },
+        )?;
         Ok(admitted || !complete)
     }
 
     pub(super) async fn record(&self, input: Record<'_>) -> bool {
-        let Some(id) = self.receipt_id(
+        self.record_checked(input).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Goal decision receipt admission failed");
+            false
+        })
+    }
+
+    pub(super) async fn record_checked(&self, input: Record<'_>) -> Fallible<bool> {
+        let id = self
+            .receipt_id(
+                input.owner,
+                input.reference,
+                input.outcome,
+                input.discriminator,
+            )
+            .ok_or(ycoding_store::Error::Rejected(
+                "invalid goal receipt identifier",
+            ))?;
+        if self.receipt_in(
+            &self.0.client.snapshot()?,
             input.owner,
-            input.reference,
-            input.outcome,
-            input.discriminator,
-        ) else {
-            return false;
-        };
-        match self.receipt_exists(input.owner, &id) {
-            Ok(false) => {}
-            Ok(true) => return false,
-            Err(error) => {
-                tracing::warn!(error = %error, "Goal decision receipt lookup failed");
-                return false;
-            }
+            &id,
+            input.reference.is_spending() && input.outcome == Outcome::Resumed,
+        )? {
+            return Ok(false);
         }
         let reference = input.reference;
         let candidate = ObjectEncoder::new()
             .field("kind", reference.kind.as_str())
+            .optional(
+                "action",
+                &(reference.is_spending()).then_some(reference.action.clone()),
+            )
             .field("sessionID", &reference.session)
             .field("requestID", &reference.request)
             .field("fingerprint", &reference.fingerprint)
@@ -323,36 +369,70 @@ impl GoalDecisions {
                 .field("delivery", "steer")
                 .finish(),
         );
-        let Ok(message) = message else {
-            tracing::warn!("Goal decision receipt could not be encoded");
-            return false;
-        };
-        let Ok(event_id) = projector::random_event_id() else {
-            tracing::warn!("Goal decision receipt identity unavailable");
-            return false;
-        };
+        let message = message.map_err(projector::record_error)?;
+        let event_id = projector::random_event_id()?;
+        let admission = (reference.is_spending() && input.outcome == Outcome::Resumed).then(|| {
+            crate::session::pending::CheckedAdmission::GoalDecision(super::family::active_owner(
+                input.owner.clone(),
+                reference.session.clone(),
+                input.requirement.clone(),
+            ))
+        });
         match self
             .0
             .sessions
-            .admit_input(Request {
-                id,
-                session_id: input.owner.clone(),
-                input: message,
-                event_id,
-                created: self.now(),
-            })
+            .admit_input_checked(
+                Request {
+                    id,
+                    session_id: input.owner.clone(),
+                    input: message,
+                    event_id,
+                    created: self.now(),
+                },
+                None,
+                admission,
+            )
             .await
         {
-            Ok(admitted) => admitted.fresh,
+            Ok(admitted) => Ok(admitted.fresh),
             Err(ycoding_store::Error::Domain {
                 kind: "input_identity",
                 ..
-            }) => false,
-            Err(error) => {
-                tracing::warn!(error = %error, "Goal decision receipt admission failed");
-                false
-            }
+            }) => Ok(false),
+            Err(error) => Err(error),
         }
+    }
+
+    pub(super) fn pending_resume(
+        &self,
+        owner: &session::Id,
+        reference: &Reference,
+        requirement: &Requirement,
+    ) -> Fallible<bool> {
+        let Some(id) = self.receipt_id(owner, reference, Outcome::Resumed, "") else {
+            return Ok(false);
+        };
+        let Some(row) = self
+            .0
+            .client
+            .snapshot()?
+            .get::<PendingTable>(&key(id.as_lossless()))?
+        else {
+            return Ok(false);
+        };
+        let Some(data) = path(&row.data, &["metadata", "goalDecision"]) else {
+            return Ok(false);
+        };
+        Ok(&row.session_id == owner.as_lossless()
+            && row.type_.as_str() == Some("synthetic")
+            && string(data, &["outcome"]).and_then(LosslessString::as_str) == Some("resumed")
+            && string(data, &["requirement", "goalDigest"]).and_then(LosslessString::as_str)
+                == Some(&requirement.goal_digest)
+            && string(data, &["candidate", "kind"]).and_then(LosslessString::as_str)
+                == Some(reference.kind.as_str())
+            && string(data, &["candidate", "sessionID"]) == Some(reference.session.as_lossless())
+            && string(data, &["candidate", "requestID"]) == Some(&reference.request)
+            && string(data, &["candidate", "fingerprint"]) == Some(&reference.fingerprint))
     }
 
     pub(super) fn waiting_for(
@@ -362,30 +442,52 @@ impl GoalDecisions {
         goal_digest: &str,
     ) -> Fallible<Vec<Reference>> {
         let snapshot = self.0.client.snapshot()?;
-        let mut found = Vec::new();
-        self.scan(&snapshot, owner, "session.input.admitted.1", |event| {
-            let Some((input_id, reference)) = parse(&event.data, goal_digest) else {
-                return true;
-            };
-            if !readable(&input_id).starts_with(RECEIPT_PREFIX)
-                || reference.kind != answered.kind
-                || reference.session != answered.session
-                || reference.request != answered.request
-            {
-                return true;
-            }
-            found.push((input_id, reference));
-            found.len() < RECEIPT_SCAN_LIMIT
-        })?;
-        let mut live = Vec::new();
-        for (input_id, reference) in found {
-            let Ok(id) = session_message::Id::new(input_id) else {
-                continue;
-            };
-            if self.receipt_exists(owner, &id)? {
-                live.push(reference);
+        let mut live = std::collections::BTreeMap::new();
+        let kind = "session.input.admitted.1".into();
+        let prefix = tuple_key(&[KeyPart::String(owner.as_lossless()), KeyPart::String(&kind)]);
+        let mut after = None;
+        let exact = answered.fingerprint.is_some();
+        for _ in 0..if exact { usize::MAX } else { SCAN_PAGES } {
+            let page = snapshot.index_range::<EventTable>(
+                "event_aggregate_type_seq_idx",
+                IndexQuery {
+                    lower: Bound::Unbounded,
+                    upper: Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Descending,
+                    after: after.as_ref(),
+                    limit: PAGE,
+                },
+            )?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.cursor.clone());
+            for entry in &page {
+                let Some((input_id, reference)) = parse(&entry.record.data, goal_digest) else {
+                    continue;
+                };
+                if !readable(&input_id).starts_with(RECEIPT_PREFIX)
+                    || reference.kind != answered.kind
+                    || reference.session != answered.session
+                    || reference.request != answered.request
+                    || (reference.is_spending() && answered.fingerprint.is_none())
+                    || answered
+                        .fingerprint
+                        .as_ref()
+                        .is_some_and(|fp| fp != &reference.fingerprint)
+                    || live.contains_key(&reference.fingerprint)
+                {
+                    continue;
+                }
+                if let Ok(id) = session_message::Id::new(input_id)
+                    && self.receipt_in(&snapshot, owner, &id, exact)?
+                {
+                    if answered.fingerprint.is_some() {
+                        return Ok(vec![reference]);
+                    }
+                    live.insert(reference.fingerprint.clone(), reference);
+                }
             }
         }
-        Ok(live)
+        Ok(live.into_values().collect())
     }
 }

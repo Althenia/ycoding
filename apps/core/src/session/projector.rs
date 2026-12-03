@@ -552,6 +552,9 @@ fn fold_decoded(
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
                 .map_err(record_error)?;
+            tx.delete::<ycoding_store::resources::KvTable>(&key(
+                &super::question_settlement::pending_key(&id),
+            ))?;
             super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             super::skill::remove_automatic(tx, &id)?;
             super::orchestration::delete_session(tx, &event.aggregate_id)?
@@ -586,6 +589,7 @@ fn fold_decoded(
             | "session.harness.before.1"
             | "session.harness.after.1"
             | "session.guardrail.approved.1"
+            | "session.question.settled.1"
             | "session.review.deferred.1"
             | "session.review.decided.1"
             | "session.review.consumed.1",
