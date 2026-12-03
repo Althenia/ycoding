@@ -38,7 +38,7 @@ pub async fn serve(
                         Inbound::Ignore=>Vec::new(),Inbound::Send(frame)=>vec![frame],
                         Inbound::Answer{id,result}=>{
                             let response=match result{Ok(result)=>json!({"id":id,"result":result}),Err(error)=>json!({"id":id,"error":error})};
-                            match feeds.decisions.reply(native.as_ref(),&id,&response).await {Ok(frames)=>frames,Err(err)=>vec![diagnostic(err)]}
+                            match feeds.decisions.reply(native.as_ref(),&feeds.projection,&id,&response).await {Ok(frames)=>frames,Err(err)=>vec![diagnostic(err)]}
                         },
                         Inbound::Call{id,method,params}=>match dispatch(&mut feeds,&native,workspace,&method,&params).await {
                             Ok((result,notices))=>std::iter::once(json!({"id":id,"result":result})).chain(notices).collect(),

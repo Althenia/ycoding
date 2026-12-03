@@ -216,6 +216,62 @@ fn each_session_factory_binding_preserves_prepared_metadata_and_independent_clos
 }
 
 #[test]
+fn dot_executor_discovers_a_direct_ycoding_mcp_server() {
+    use crate::dots::carrier::executor_rpc::{handler::HandlerContext, wire_env};
+    use ycoding_core::{cca::value::object_get, ycoding_schema::{JsonValue, parse_json}};
+
+    owned(|context| {
+        Box::pin(async move {
+            let fixture = Fixture::new(&context).await;
+            let (_, factory) = fixture.composition().into_session_factory().unwrap();
+            let backend = factory().unwrap();
+            let cwd = url::Url::from_file_path(&fixture.directory.0).unwrap();
+            let request = parse_json(&format!(
+                r#"{{"cwd":"{cwd}","configPaths":[["mcp_servers"]],"requirementsPaths":[["mcp_servers"]]}}"#,
+            ))
+            .unwrap();
+            let response = backend
+                .handler
+                .read_environment_config(
+                    wire_env::decode_environment_config_read(Some(&request)).unwrap(),
+                    HandlerContext {
+                        signal: Default::default(),
+                        session_id: "synthetic-executor-connection".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+            (backend.close)().await.unwrap();
+            let JsonValue::Object(response) = response else {
+                panic!("missing environment configuration");
+            };
+            let Some(JsonValue::Object(config)) = object_get(&response, "config") else {
+                panic!("missing config");
+            };
+            let Some(JsonValue::Array(layers)) = object_get(config, "layers") else {
+                panic!("missing config layers");
+            };
+            assert!(layers.iter().any(|layer| {
+                let JsonValue::Object(layer) = layer else {
+                    return false;
+                };
+                let Some(JsonValue::String(document)) = object_get(layer, "toml") else {
+                    return false;
+                };
+                let Some(server) = document.as_str().and_then(|text| {
+                    text.split_once("[mcp_servers.ycoding]\n")?.1.split("\n[").next()
+                })
+                else {
+                    return false;
+                };
+                server.lines().any(|line| line.starts_with("url = \"http"))
+                    && !server.lines().any(|line| line.starts_with("command ="))
+            }), "an attached Dot must discover a YCoding HTTP MCP server without a command");
+        })
+    });
+}
+
+#[test]
 fn prepared_binding_mismatches_reach_the_session_factory_as_executor_errors() {
     owned(|context| {
         Box::pin(async move {

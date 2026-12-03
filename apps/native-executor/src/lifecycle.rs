@@ -8,6 +8,30 @@ use ycoding_client::{Location, Scope};
 
 const THREAD_SOURCE: &str = "appServer";
 
+pub(crate) fn subagent_path<'a>(ids: impl IntoIterator<Item = &'a str>) -> String {
+    use std::fmt::Write;
+
+    let mut path = String::from("/root");
+    for id in ids {
+        path.push('/');
+        if !id.is_empty()
+            && id != "root"
+            && !id.starts_with("id_")
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            path.push_str(id);
+        } else {
+            path.push_str("id_");
+            for byte in id.bytes() {
+                let _ = write!(path, "{byte:02x}");
+            }
+        }
+    }
+    path
+}
+
 pub async fn handle<R: Runtime>(
     runtime: &R,
     workspace: &Path,

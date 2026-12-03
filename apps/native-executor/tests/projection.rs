@@ -60,6 +60,28 @@ fn associate(p: &mut Projection) {
     );
 }
 
+fn child_launch(parent: &str, assistant: &str, call: &str, agent: &str) -> Value {
+    json!({"type":"launched","parentID":parent,"parentAssistantMessageID":assistant,"toolCallID":call,
+        "inputID":"msg_child","description":"Inspect","agent":agent,"model":{"providerID":"fixture","id":"test"},
+        "promptDigest":"digest","background":true,"delivery":"steer"})
+}
+
+fn task(thread: &str, seq: u64, change: Value) -> Value {
+    use ycoding_schema::{DomainDecode, session_event::TaskUpdated};
+    let event = envelope(
+        thread,
+        seq,
+        "session.task.updated",
+        json!({"change":change}),
+    );
+    let data = ycoding_schema::parse_json(&event["data"].to_string()).unwrap();
+    assert!(
+        TaskUpdated::decode(&data).is_ok(),
+        "invalid task fixture: {data:?}"
+    );
+    event
+}
+
 #[test]
 fn live_text_and_recovery_share_exact_promoted_turn_and_items() {
     let mut live = Projection::default();
@@ -289,17 +311,31 @@ fn exact_child_link_publishes_activity_and_result_after_parent_settlement() {
             .iter()
             .all(|n| n["params"]["item"]["type"] != "dynamicToolCall")
     );
-    let launched = p.event(CHILD, &envelope(CHILD, 1, "session.task.updated", json!({"change":{"type":"launched","parentID":THREAD,"parentAssistantMessageID":"msg_assistant","toolCallID":"call_child","inputID":"msg_child","description":"Inspect","agent":"explore","model":{"providerID":"fixture","modelID":"test"},"background":true,"delivery":"steer"}}))).unwrap();
+    let launch = task(
+        CHILD,
+        1,
+        child_launch(THREAD, "msg_assistant", "call_child", "explore"),
+    );
+    let launched = p.event(CHILD, &launch);
+    assert!(
+        launched.is_ok(),
+        "the native launch must accept the canonical task model reference"
+    );
+    let launched = launched.unwrap();
     let spawn = notification(&launched, "item/started");
     assert_eq!(spawn["threadId"], THREAD);
     assert_eq!(spawn["turnId"], "msg_prompt");
     assert_eq!(spawn["item"]["type"], "collabAgentToolCall");
     assert_eq!(spawn["item"]["receiverThreadIds"], json!([CHILD]));
-    assert!(
-        launched
-            .iter()
-            .any(|n| n["params"]["item"]["type"] == "subAgentActivity")
+    assert_eq!(spawn["item"]["model"], "test");
+    assert_eq!(
+        spawn["item"]["agentsStates"][CHILD]["status"],
+        "pendingInit"
     );
+    let activity = &notification(&launched, "item/completed")["item"];
+    assert_eq!(activity["type"], "subAgentActivity");
+    assert_eq!(activity["agentThreadId"], CHILD);
+    assert_eq!(activity["agentPath"], format!("/root/{CHILD}"));
     feed(&mut p, 8, "session.execution.succeeded", json!({}));
     let ended = p
         .event(
@@ -324,6 +360,281 @@ fn exact_child_link_publishes_activity_and_result_after_parent_settlement() {
     );
     assert_eq!(collab["params"]["turnId"], "msg_prompt");
     assert!(ended.iter().all(|n| n["params"]["threadId"] == THREAD));
+}
+
+#[test]
+fn child_resume_replaces_status_in_the_original_turn_and_keeps_lifecycle_history() {
+    let mut p = Projection::default();
+    prompt(&mut p);
+    associate(&mut p);
+    let started = p
+        .event(
+            CHILD,
+            &task(
+                CHILD,
+                1,
+                child_launch(THREAD, "msg_assistant", "call_child", "explore"),
+            ),
+        )
+        .unwrap();
+    let item_id = notification(&started, "item/started")["item"]["id"].clone();
+    feed(&mut p, 6, "session.execution.succeeded", json!({}));
+    for (seq, change, method, state, status, message) in [
+        (
+            2,
+            json!({"type":"started"}),
+            "item/started",
+            "running",
+            "inProgress",
+            Value::Null,
+        ),
+        (
+            3,
+            json!({"type":"progressed","progress":{"text":"Checking fixtures","time":1003}}),
+            "item/started",
+            "running",
+            "inProgress",
+            json!("Checking fixtures"),
+        ),
+        (
+            4,
+            json!({"type":"cancelled"}),
+            "item/completed",
+            "interrupted",
+            "interrupted",
+            Value::Null,
+        ),
+        (
+            5,
+            json!({"type":"resumed"}),
+            "item/started",
+            "running",
+            "inProgress",
+            Value::Null,
+        ),
+        (
+            6,
+            json!({"type":"completed","excerpt":"Fixtures checked"}),
+            "item/completed",
+            "completed",
+            "completed",
+            json!("Fixtures checked"),
+        ),
+    ] {
+        let event = task(CHILD, seq, change);
+        let frames = p.event(CHILD, &event).unwrap();
+        let update = notification(&frames, method);
+        assert_eq!(update["threadId"], THREAD);
+        assert_eq!(update["turnId"], "msg_prompt");
+        assert_eq!(update["item"]["id"], item_id);
+        assert_eq!(update["item"]["status"], status);
+        assert_eq!(
+            update["item"]["agentsStates"][CHILD],
+            json!({"status":state,"message":message})
+        );
+        assert!(p.event(CHILD, &event).unwrap().is_empty());
+    }
+    let turns = p.prime(THREAD, &snapshot(json!([]), 6)).unwrap();
+    assert_eq!(turns[0]["id"], "msg_prompt");
+    assert_eq!(turns[0]["status"], "completed");
+    let items = turns[0]["items"].as_array().unwrap();
+    assert_eq!(items.iter().filter(|item| item["id"] == item_id).count(), 1);
+    assert_eq!(
+        items.iter().find(|item| item["id"] == item_id).unwrap()["agentsStates"][CHILD]["message"],
+        "Fixtures checked"
+    );
+    let activity = items
+        .iter()
+        .filter(|item| item["type"] == "subAgentActivity")
+        .map(|item| {
+            (
+                item["agentThreadId"].as_str().unwrap(),
+                item["kind"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        activity,
+        [
+            (CHILD, "started"),
+            (CHILD, "interrupted"),
+            (CHILD, "interacted"),
+            (CHILD, "completed")
+        ]
+    );
+}
+
+#[test]
+fn reopening_a_parent_rehydrates_exact_child_activity_while_the_child_stays_open() {
+    let mut p = Projection::default();
+    prompt(&mut p);
+    associate(&mut p);
+    let launch = task(
+        CHILD,
+        1,
+        child_launch(THREAD, "msg_assistant", "call_child", "explore"),
+    );
+    let first = p.event(CHILD, &launch).unwrap();
+    let item_id = notification(&first, "item/started")["item"]["id"].clone();
+    let result = task(
+        CHILD,
+        2,
+        json!({"type":"completed","excerpt":"Child result"}),
+    );
+    p.event(CHILD, &result).unwrap();
+    p.forget(THREAD);
+    assert!(p.event(CHILD, &launch).unwrap().is_empty());
+    assert!(p.event(CHILD, &result).unwrap().is_empty());
+    feed(
+        &mut p,
+        1,
+        "session.work.completed",
+        json!({"assistantMessageID":"msg_assistant","inputID":"msg_prompt"}),
+    );
+    let turns = p.prime(THREAD, &snapshot(json!([
+        {"type":"user","id":"msg_prompt","text":"Check fixtures","time":{"created":1001}}
+    ]), 2)).unwrap();
+    let items = turns[0]["items"].as_array().unwrap();
+    let collab = items.iter().find(|item| item["id"] == item_id).expect("retained child appears in reopened parent history even if the launching assistant row is unavailable");
+    assert_eq!(
+        collab["agentsStates"][CHILD],
+        json!({"status":"completed","message":"Child result"})
+    );
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["agentThreadId"] == CHILD)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn nested_child_activity_uses_the_same_native_path_on_live_and_replayed_turns() {
+    const GRANDCHILD: &str = "ses_grandchild";
+    let mut p = Projection::default();
+    p.set_agent_path(CHILD, format!("/root/ses_outer/{CHILD}"));
+    p.event(
+        CHILD,
+        &envelope(
+            CHILD,
+            2,
+            "session.execution.started",
+            json!({"appServerTurnID":"msg_child_turn"}),
+        ),
+    )
+    .unwrap();
+    p.event(
+        CHILD,
+        &envelope(
+            CHILD,
+            3,
+            "session.step.started",
+            json!({"assistantMessageID":"msg_child_step"}),
+        ),
+    )
+    .unwrap();
+    let frames = p
+        .event(
+            GRANDCHILD,
+            &task(
+                GRANDCHILD,
+                1,
+                child_launch(CHILD, "msg_child_step", "call_grandchild", "worker"),
+            ),
+        )
+        .unwrap();
+    let event = notification(&frames, "item/completed");
+    assert_eq!(event["threadId"], CHILD);
+    assert_eq!(event["turnId"], "msg_child_turn");
+    assert_eq!(
+        event["item"]["agentPath"],
+        format!("/root/ses_outer/{CHILD}/{GRANDCHILD}")
+    );
+    assert_eq!(p.turns(CHILD)[0]["items"][1], event["item"]);
+}
+
+#[test]
+fn live_decision_turn_requires_an_exact_current_link_and_running_tool() {
+    let mut p = Projection::default();
+    let tool = Some(("msg_assistant", "call_review"));
+    assert_eq!(p.live_decision_turn(THREAD, tool), None);
+    prompt(&mut p);
+    assert_eq!(p.live_decision_turn(THREAD, None), None);
+    associate(&mut p);
+    assert_eq!(
+        p.live_decision_turn(THREAD, None),
+        Some(("msg_prompt", None))
+    );
+    feed(
+        &mut p,
+        6,
+        "session.tool.input.started",
+        json!({"assistantMessageID":"msg_assistant","callID":"call_review","name":"shell"}),
+    );
+    assert_eq!(p.live_decision_turn(THREAD, tool), None);
+    let called = feed(
+        &mut p,
+        7,
+        "session.tool.called",
+        json!({"assistantMessageID":"msg_assistant","callID":"call_review","input":{"command":"pwd"},"executed":false}),
+    );
+    let id = notification(&called, "item/started")["item"]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        p.live_decision_turn(THREAD, tool),
+        Some(("msg_prompt", Some(id.into())))
+    );
+    assert_eq!(
+        p.live_decision_turn(THREAD, Some(("msg_other", "call_review"))),
+        None
+    );
+    assert_eq!(p.live_decision_turn(CHILD, tool), None);
+    feed(
+        &mut p,
+        8,
+        "session.tool.success",
+        json!({"assistantMessageID":"msg_assistant","callID":"call_review","content":[]}),
+    );
+    assert_eq!(p.live_decision_turn(THREAD, tool), None);
+    feed(
+        &mut p,
+        9,
+        "session.step.ended",
+        json!({"assistantMessageID":"msg_assistant","finish":"tool-calls"}),
+    );
+    assert_eq!(
+        p.live_decision_turn(THREAD, None),
+        Some(("msg_prompt", None))
+    );
+    feed(&mut p, 10, "session.execution.succeeded", json!({}));
+    assert_eq!(p.live_decision_turn(THREAD, None), None);
+    assert_eq!(p.live_decision_turn(THREAD, tool), None);
+
+    let mut unlinked = Projection::default();
+    feed(&mut unlinked, 1, "session.execution.started", json!({}));
+    feed(
+        &mut unlinked,
+        2,
+        "session.step.started",
+        json!({"assistantMessageID":"msg_assistant"}),
+    );
+    feed(
+        &mut unlinked,
+        3,
+        "session.tool.input.started",
+        json!({"assistantMessageID":"msg_assistant","callID":"call_review","name":"shell"}),
+    );
+    feed(
+        &mut unlinked,
+        4,
+        "session.tool.called",
+        json!({"assistantMessageID":"msg_assistant","callID":"call_review","input":{"command":"pwd"},"executed":false}),
+    );
+    assert_eq!(unlinked.turns(THREAD)[0]["id"], "msg_assistant");
+    assert_eq!(unlinked.live_decision_turn(THREAD, tool), None);
+    assert_eq!(unlinked.live_decision_turn(THREAD, None), None);
 }
 
 #[test]

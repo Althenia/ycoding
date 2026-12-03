@@ -1,5 +1,5 @@
 use super::{
-    native::{Call, Candidate, Kind},
+    native::{Call, Candidate, Delivery, Kind},
     text,
 };
 use crate::Fault;
@@ -91,7 +91,49 @@ impl Candidate {
         let mut properties = Map::new();
         let mut required = Vec::new();
         let content = self.content();
-        let mut message = match self.input()? {
+        let input = self.input()?;
+        if let Some(Delivery::UserInput { turn, item }) = &self.delivery {
+            let questions = match input {
+                Input::Question => array(&content["questions"])
+                    .iter()
+                    .enumerate()
+                    .map(|(index, question)| {
+                        let options = &question["options"];
+                        user_input_question(
+                            &format!("q{}", index + 1),
+                            &question["header"],
+                            &question["question"],
+                            question["custom"] != false,
+                            (!array(options).is_empty()).then_some(options),
+                        )
+                    })
+                    .collect(),
+                Input::Child => vec![
+                    user_input_question(
+                        "text",
+                        &json!("Child question"),
+                        &content["text"],
+                        true,
+                        None,
+                    ),
+                    user_input_question(
+                        "data",
+                        &json!("Structured answer"),
+                        &json!("Add JSON data if needed. Leave blank to omit."),
+                        true,
+                        None,
+                    ),
+                ],
+                _ => return Err(Fault::internal("Decision cannot use a user input card")),
+            };
+            return Ok(
+                json!({"id":id,"method":"item/tool/requestUserInput","params":{
+                    "threadId":thread,"turnId":turn,"itemId":item,"questions":questions,
+                    "isBlocking":true,"autoResolutionMs":null
+                }}),
+            );
+        }
+        let mut message = match input {
             Input::Approval => {
                 properties.insert("choice".into(), enum_field("Decision", &["once", "reject"]));
                 required.push("choice".to_owned());
@@ -124,13 +166,13 @@ impl Candidate {
                     let multiple = question["multiple"] == true;
                     let options = array(&question["options"]);
                     let mut field = match (multiple, closed) {
-                        (true, true) => {
+                        (true, _) => {
                             json!({"type":"array","items":{"anyOf": options.iter().map(|option| json!({"const":option["label"],"title":option["label"]})).collect::<Vec<_>>()},"minItems":1})
                         }
                         (false, true) => {
                             json!({"type":"string","oneOf": options.iter().map(|option| json!({"const":option["label"],"title":option["label"]})).collect::<Vec<_>>()})
                         }
-                        _ => json!({"type":"string","minLength":1}),
+                        (false, false) => json!({"type":"string","minLength":1}),
                     };
                     field["title"] = json!(title);
                     if !closed {
@@ -138,14 +180,8 @@ impl Candidate {
                             .iter()
                             .filter_map(|option| text(option, "label"))
                             .collect::<Vec<_>>();
-                        field["description"] = json!(if multiple {
-                            format!(
-                                "Enter a JSON array of answers. Suggested labels: {}",
-                                json!(options)
-                            )
-                        } else {
-                            format!("Suggested labels: {}", json!(options))
-                        });
+                        field["description"] =
+                            json!(format!("Suggested labels: {}", json!(options)));
                     }
                     properties.insert(key.clone(), field);
                     required.push(key);
@@ -191,14 +227,10 @@ impl Candidate {
                     "data".into(),
                     json!({"type":"string","title":"Optional structured answer (JSON)"}),
                 );
-                let mut message = format!(
+                format!(
                     "YCoding child question\n{}",
                     content["text"].as_str().unwrap_or_default()
-                );
-                if let Some(data) = content.get("data") {
-                    message.push_str(&format!("\nContext: {data}"));
-                }
-                message
+                )
             }
             Input::Recovery => {
                 let stopped = self.kind == Kind::StoppedRecovery;
@@ -238,12 +270,14 @@ impl Candidate {
             message
                 .push_str("\nDecline or cancel closes this dialog without submitting a decision.");
         }
-        Ok(
-            json!({"id":id,"method":"mcpServer/elicitation/request","params":{
-                "threadId":thread,"serverName":"ycoding","mode":"form","message":message,
-                "requestedSchema":{"type":"object","properties":properties,"required":required}
-            }}),
-        )
+        let mut frame = json!({"id":id,"method":"mcpServer/elicitation/request","params":{
+            "threadId":thread,"serverName":"ycoding","mode":"form","message":message,
+            "requestedSchema":{"type":"object","properties":properties,"required":required}
+        }});
+        if let Some(Delivery::Elicitation { turn: Some(turn) }) = &self.delivery {
+            frame["params"]["turnId"] = json!(turn);
+        }
+        Ok(frame)
     }
 
     fn can_decline(&self) -> Result<bool, Fault> {
@@ -255,7 +289,7 @@ impl Candidate {
     }
 
     pub fn decode(&self, session: &str, frame: &Value) -> Result<Option<Call>, Fault> {
-        let invalid = || Fault::invalid("Elicitation reply does not match the offered decision");
+        let invalid = || Fault::invalid("Response does not match the offered decision");
         let result = match (frame.get("result"), frame.get("error")) {
             (None, Some(error))
                 if error["code"].as_i64().is_some() && error["message"].is_string() =>
@@ -265,11 +299,21 @@ impl Candidate {
             (Some(result), None) => result,
             _ => return Err(invalid()),
         };
-        let content = &result["content"];
-        if result["action"] == "cancel" {
-            return Ok(None);
-        }
-        let decline = result["action"] == "decline";
+        let normalized;
+        let (decline, content) = if matches!(self.delivery, Some(Delivery::UserInput { .. })) {
+            normalized = user_input_answers(result).ok_or_else(invalid)?;
+            if normalized.as_object().is_some_and(Map::is_empty) {
+                return Ok(None);
+            }
+            (false, &normalized)
+        } else {
+            match result["action"].as_str() {
+                Some("cancel") => return Ok(None),
+                Some("decline") => (true, &Value::Null),
+                Some("accept") => (false, &result["content"]),
+                _ => return Err(invalid()),
+            }
+        };
         if decline && !self.can_decline()? {
             return Ok(None);
         }
@@ -280,9 +324,6 @@ impl Candidate {
                 _ => Value::Null,
             }
         } else {
-            if result["action"] != "accept" {
-                return Err(invalid());
-            }
             let fields = content.as_object().ok_or_else(invalid)?;
             match input {
                 Input::Approval | Input::Recovery => {
@@ -387,10 +428,10 @@ fn question_answers(content: &Value, fields: &Map<String, Value>) -> Option<Valu
             let field = fields.get(&format!("q{}", index + 1))?;
             let multiple = question["multiple"] == true;
             let closed = question["custom"] == false;
-            let answers = match (multiple, closed) {
-                (true, true) => field.as_array()?.clone(),
-                (true, false) => serde_json::from_str(field.as_str()?).ok()?,
-                (false, _) => vec![json!(field.as_str()?)],
+            let answers = if multiple {
+                field.as_array()?.clone()
+            } else {
+                vec![json!(field.as_str()?)]
             };
             let mut seen = BTreeSet::new();
             let options = array(&question["options"]);
@@ -412,6 +453,35 @@ fn question_answers(content: &Value, fields: &Map<String, Value>) -> Option<Valu
         })
         .collect::<Option<Vec<_>>>()
         .map(Value::Array)
+}
+
+fn user_input_question(
+    id: &str,
+    header: &Value,
+    question: &Value,
+    custom: bool,
+    options: Option<&Value>,
+) -> Value {
+    json!({"id":id,"header":header,"question":question,"isOther":custom,"isSecret":false,"options":options})
+}
+
+fn user_input_answers(result: &Value) -> Option<Value> {
+    if result.as_object()?.len() != 1 {
+        return None;
+    }
+    result["answers"]
+        .as_object()?
+        .iter()
+        .map(|(id, answer)| {
+            let [value] = answer["answers"].as_array()?.as_slice() else {
+                return None;
+            };
+            (answer.as_object()?.len() == 1
+                && value.as_str().is_some_and(|text| !text.trim().is_empty()))
+            .then(|| (id.clone(), value.clone()))
+        })
+        .collect::<Option<Map<_, _>>>()
+        .map(Value::Object)
 }
 
 fn array(value: &Value) -> &[Value] {
