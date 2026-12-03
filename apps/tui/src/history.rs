@@ -1365,6 +1365,7 @@ mod tests {
             None => overlay(app, &mut frame, size),
         }
         actions::overlay(app, &mut frame, size);
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
         crate::theme::apply(&mut frame, theme(app));
         encode(&frame, (0, 0, size.0, size.1))
     }

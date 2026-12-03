@@ -283,6 +283,7 @@ pub(crate) fn check(name: &str, app: &App, size: (usize, usize)) -> Option<Strin
     let mut frame = crate::view::session_frame(app, size, "local", None, &HINTS, 0);
     crate::actions::overlay(app, &mut frame, size);
     crate::skills::overlay(app, &mut frame, size);
+    crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
     let label = format!("commands-{name}-{}x{}", size.0, size.1);
     crate::testing::compare(
         &label,
