@@ -118,13 +118,18 @@ impl Jobs {
     }
 
     pub fn outstanding_sessions(&self) -> BTreeSet<session::Id> {
+        self.shell_sessions(true)
+    }
+
+    pub(crate) fn shell_sessions(&self, include_pending_notices: bool) -> BTreeSet<session::Id> {
         self.0
             .lock()
             .jobs
             .values()
             .filter(|job| {
                 job.info.kind == "shell"
-                    && (job.info.status == Status::Running || job.notice_pending)
+                    && (job.info.status == Status::Running
+                        || (include_pending_notices && job.notice_pending))
             })
             .filter_map(|job| {
                 let id = job.info.metadata.as_ref()?.get("sessionID")?.as_str()?;

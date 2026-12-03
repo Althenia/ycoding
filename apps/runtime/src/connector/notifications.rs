@@ -79,6 +79,13 @@ impl Notifications {
         }
     }
 
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.due
+            .into_iter()
+            .chain(self.baseline.then_some(self.completion_due))
+            .min()
+    }
+
     fn changed(&mut self, item: &Item) {
         self.due
             .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));

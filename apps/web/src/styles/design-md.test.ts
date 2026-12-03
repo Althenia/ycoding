@@ -208,7 +208,7 @@ describe("Web design authority", () => {
     const [root, web, desktop] = await Promise.all([
       Bun.file(new URL("../../../../DESIGN.md", import.meta.url)).text(),
       Bun.file(new URL("../../DESIGN.md", import.meta.url)).text(),
-      Bun.file(new URL("../../../../packages/desktop/DESIGN.md", import.meta.url)).text(),
+      Bun.file(new URL("../../../../apps/desktop/DESIGN.md", import.meta.url)).text(),
     ])
     expect(root).toMatch(/R13[^\n]*Field Notes/)
     expect(web).toMatch(/W123[^\n]*1024px/)

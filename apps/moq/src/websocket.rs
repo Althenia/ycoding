@@ -60,7 +60,8 @@ pub async fn dial_websocket(mut request: Request, cap: u64) -> Result<Carrier, E
     let config = WebSocketConfig::default()
         .max_message_size(Some(MESSAGE_BYTES))
         .max_frame_size(Some(MESSAGE_BYTES));
-    let (socket, response) = connect_async_with_config(request, Some(config), false)
+    // QMux writes short control and data records on the same interactive TCP stream.
+    let (socket, response) = connect_async_with_config(request, Some(config), true)
         .await
         .map_err(|error| match error {
             tokio_tungstenite::tungstenite::Error::Http(response) => {

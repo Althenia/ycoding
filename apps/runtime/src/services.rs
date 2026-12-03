@@ -30,6 +30,7 @@ pub struct Identity {
 
 #[derive(Clone)]
 pub struct Core {
+    pub(crate) goal_workers: Arc<crate::session_autonomy::Workers>,
     pub generation: ycoding_core::generation_activity::Service,
     pub usage_dashboard: Option<ycoding_core::usage_dashboard::Service>,
     pub(crate) quota_published: Option<tokio::sync::watch::Sender<()>>,
@@ -210,6 +211,7 @@ impl Core {
             credentials,
             maintenance: None,
             state,
+            goal_workers: Default::default(),
             shutdown: Arc::new(crate::production::Shutdown::default()),
             lifetime: None,
         }

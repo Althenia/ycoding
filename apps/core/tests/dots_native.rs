@@ -2183,3 +2183,57 @@ async fn escalations_report_roots_with_pending_decisions_and_only_for_current_au
             .is_err()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn conversation_global_off_parks_until_access_changes() {
+    use notify::{EventKindMask, RecursiveMode, Watcher};
+    use std::time::{Duration, Instant};
+    use ycoding_core::dots::conversation::{Connect, RestDriver, Service};
+
+    let fixture = NativeFixture::new().await;
+    fixture.access.set(false, 1).await.unwrap();
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let connect: Connect = Arc::new(move |_| {
+        signal.notify_one();
+        Box::pin(std::future::pending())
+    });
+    let rest: RestDriver = Arc::new(|_, _| Box::pin(async { panic!("unexpected REST request") }));
+    let service = Service::start(fixture.host.clone(), &attachment, connect, rest).unwrap();
+    // Let the worker read its initial preference and park before observing file opens.
+    tokio::task::yield_now().await;
+    let (opened, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let mut watcher = notify::RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| {
+            opened.send(event.unwrap()).unwrap();
+        },
+        notify::Config::default().with_event_kinds(EventKindMask::ACCESS_OPEN),
+    )
+    .unwrap();
+    watcher
+        .watch(&fixture.profile_file, RecursiveMode::NonRecursive)
+        .unwrap();
+    let idle = tokio::time::timeout(Duration::from_millis(2300), events.recv()).await;
+    let enabled = Instant::now();
+    fixture.access.set(true, 2).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    eprintln!(
+        "global_off_profile_reopened={} enable_to_dial_us={}",
+        idle.is_ok(),
+        enabled.elapsed().as_micros()
+    );
+    attachment.release();
+    service.close().await.unwrap();
+    drop(watcher);
+    assert!(
+        idle.is_err(),
+        "global Off reread the trusted profile without a change"
+    );
+}

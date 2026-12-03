@@ -156,6 +156,10 @@ impl Execution {
             })
         })
     }
+    pub fn is_active(&self, id: &session::Id) -> bool {
+        self.coordinator.is_active(id)
+    }
+
     pub fn active(&self) -> Vec<session::Id> {
         self.coordinator.active()
     }
@@ -765,7 +769,7 @@ impl Drain for RuntimeDrain {
             }
             if let Some(advanced) = advanced {
                 match advanced.admit(&store, &id).await {
-                    Ok(admitted) if admitted.wake => {
+                    Ok(Some(admitted)) if admitted.wake => {
                         orchestration::Execution::wake(&ProcessExecution, &id)?
                     }
                     Ok(_) => {}
@@ -786,7 +790,7 @@ fn publish_status(store: &Service, status: &OnceLock<event_feed::Feed>, id: &ses
     let Ok(Some(session)) = store.get(id) else {
         return;
     };
-    let busy = Execution::global().is_some_and(|execution| execution.active().contains(id));
+    let busy = Execution::global().is_some_and(|execution| execution.is_active(id));
     let data = event_feed::Data::SessionStatus(Box::new(session_status_event::StatusData {
         session_id: id.clone(),
         status: if busy {

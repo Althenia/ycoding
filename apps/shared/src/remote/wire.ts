@@ -284,6 +284,9 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 const presentationEnums: Readonly<Record<string, Readonly<Record<number, string>>>> = {
+  "ycoding.v5.SessionLogItemValue86_type": { 1: "session.autonomy.updated" },
+  "ycoding.v5.GoalRequestStatus": { 1: "accepted", 2: "generating", 3: "active", 4: "failed" },
+  "ycoding.v5.GoalRequestFailure": { 1: "model_unavailable", 2: "calculation_failed", 3: "interrupted", 4: "superseded" },
   "ycoding.v5.SessionsQuery_order": { 3: "pinned" },
   "ycoding.v5.SessionsQuery_searchFields": { 1: "title", 2: "summary" },
 }

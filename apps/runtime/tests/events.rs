@@ -708,3 +708,232 @@ async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cur
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "loopback event.subscribe latency under concurrent subscription churn"]
+async fn delivery_during_concurrent_resubscription() {
+    const SESSION: &str = "ses_interrupt";
+    let _serial = SERIAL.lock().await;
+    bounded(async {
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let address = server.address();
+        let mut primary = Client::open(address, &[]).await.unwrap();
+        let mut sibling = Client::open(address, &[]).await.unwrap();
+        let scope = session_scope(SESSION);
+        let id = primary
+            .send(
+                "event.subscribe",
+                global(),
+                subscribe_request(scope.clone()),
+            )
+            .await;
+        let sub = primary.subscribe_events(&id, scope).await;
+        let churn = async {
+            for _ in 0..20 {
+                let id = sibling
+                    .send("event.subscribe", global(), subscribe_request(global()))
+                    .await;
+                let subscription_id = sibling.subscribe_events(&id, global()).await;
+                let _: v5::EventUnsubscribeResult = success(
+                    sibling
+                        .call(
+                            "event.unsubscribe",
+                            global(),
+                            v5::EventUnsubscribeRequest {
+                                subscription_id: subscription_id.clone(),
+                            }
+                            .encode_to_vec(),
+                        )
+                        .await,
+                );
+                while !sibling.ended.contains(&subscription_id) {
+                    sibling.step().await;
+                    assert!(sibling.close.is_none());
+                }
+            }
+        };
+        let receive = async {
+            let mut samples = Vec::new();
+            let mut peak_retained = 0;
+            for burst in 0..40 {
+                let mut sent = Vec::new();
+                for offset in 0..8 {
+                    let item = interaction(SESSION, burst * 8 + offset);
+                    sent.push((item.id.to_utf8().unwrap(), Instant::now()));
+                    world().core.events.publish(item);
+                }
+                let mut delivered = 0;
+                while delivered < sent.len() {
+                    primary.step().await;
+                    let received = Instant::now();
+                    peak_retained = peak_retained.max(primary.connection.stats().retained_bytes);
+                    assert!(primary.close.is_none());
+                    for batch in primary.batches.drain(..) {
+                        assert_eq!(batch.subscription_id, sub);
+                        for record in batch.events {
+                            let (expected, start) = &sent[delivered];
+                            assert_eq!(&record.event_id, expected);
+                            if burst >= 5 {
+                                samples.push(received.duration_since(*start).as_micros());
+                            }
+                            delivered += 1;
+                        }
+                    }
+                }
+            }
+            println!(
+                "client_peak_retained_bytes={peak_retained} final_stats={:?}",
+                primary.connection.stats()
+            );
+            samples.sort_unstable();
+            let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+            println!(
+                "feed_to_client_us count={} p50={} p95={} p99={}",
+                samples.len(),
+                percentile(50),
+                percentile(95),
+                percentile(99)
+            );
+        };
+        tokio::join!(churn, receive);
+        drop((sibling, primary));
+        subscribers_settle_at(0).await;
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Linux idle connection driver context switches"]
+async fn idle_connection_wakeups() {
+    fn driver_switches() -> (usize, u64) {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("status")).ok())
+            .filter(|status| {
+                status
+                    .lines()
+                    .next()
+                    .is_some_and(|name| name.contains("ycoding-v5-conn"))
+            })
+            .fold((0, 0), |(count, total), status| {
+                let switches = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap();
+                (count + 1, total + switches)
+            })
+    }
+    bounded(async {
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(Client::open(server.address(), &[]).await.unwrap());
+        }
+        sleep(Duration::from_millis(200)).await;
+        let before = driver_switches();
+        let start = Instant::now();
+        sleep(Duration::from_secs(1)).await;
+        let after = driver_switches();
+        assert_eq!((before.0, after.0), (clients.len(), clients.len()));
+        println!(
+            "idle_connections={} interval_ms={} voluntary_switches={}",
+            after.0,
+            start.elapsed().as_millis(),
+            after.1 - before.1
+        );
+        for client in &mut clients {
+            let _: v5::HealthGetResult = success(
+                client
+                    .call(
+                        "health.get",
+                        v5::Scope {
+                            target: Some(v5::scope::Target::Machine(v5::Empty {})),
+                        },
+                        v5::HealthGetRequest {}.encode_to_vec(),
+                    )
+                    .await,
+            );
+        }
+        drop(clients);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_advances_across_pages_containing_only_internal_events() {
+    use ycoding_core::ycoding_store::session::{self as journal, NewEvent};
+    const SESSION: &str = "ses_filtered_pages";
+    let _serial = SERIAL.lock().await;
+    insert_session(SESSION, "/synthetic", None).await;
+    world()
+        .store
+        .submit(|tx| {
+            for index in 0..192 {
+                journal::append(
+                    tx,
+                    &NewEvent {
+                        id: format!("evt_filtered_{index}").into(),
+                        aggregate_id: SESSION.into(),
+                        created: 42,
+                        type_: "session.profile.bound.1".into(),
+                        data: parse_json(r#"{"sessionID":"ses_filtered_pages"}"#).unwrap(),
+                    },
+                    None,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let scope = session_scope(SESSION);
+    let id = client
+        .send(
+            "session.log",
+            scope.clone(),
+            log_request(SESSION, None, Some(false)),
+        )
+        .await;
+    let replay = client.subscribe_log(&id, scope).await;
+    timeout(Duration::from_secs(3), async {
+        while !client.ended.contains(&replay) {
+            client.step().await;
+            assert!(client.close.is_none());
+        }
+    })
+    .await
+    .unwrap();
+    let records: Vec<_> = client
+        .batches
+        .iter()
+        .filter(|b| b.subscription_id == replay)
+        .flat_map(|b| &b.events)
+        .collect();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].event_id.starts_with("log-synced-"));
+    let watermark = world()
+        .core
+        .sessions
+        .log(
+            &ycoding_core::ycoding_schema::session::Id::new(SESSION).unwrap(),
+            None,
+            1,
+        )
+        .unwrap()
+        .watermark
+        .unwrap();
+    assert_eq!(
+        records[0].durable.as_ref().unwrap().sequence,
+        watermark as u64
+    );
+    server.shutdown().await.unwrap();
+}

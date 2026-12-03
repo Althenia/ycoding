@@ -684,6 +684,31 @@ async fn arguments_are_validated_against_the_v5_domain_before_dispatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_tools_forward_the_generation_and_refuse_a_stale_stop() {
+    let fixture = Fixture::new().await;
+    let cx = context(&fixture, standard().unwrap(), &fixture.path);
+    let root = quoted(&fixture.root);
+    let (_, goal) = call(
+        &cx,
+        "session_goal_set",
+        &format!(
+            r#"{{"sessionID":{root},"input":{{"payload":{{"goal":"verify","generation":1}}}}}}"#
+        ),
+    )
+    .await;
+    assert!(!failed(&goal), "{}", stringify_json(&goal));
+    let (_, stop) = call(
+        &cx,
+        "session_goal_stop",
+        &format!(r#"{{"sessionID":{root},"input":{{"expectedRevision":0}}}}"#),
+    )
+    .await;
+    assert!(failed(&stop), "{}", stringify_json(&stop));
+    assert!(!invalid_arguments(&stop), "{}", stringify_json(&stop));
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_log_collects_the_bounded_history_to_its_synced_end() {
     let fixture = Fixture::new().await;
     let cx = context(&fixture, standard().unwrap(), &fixture.path);

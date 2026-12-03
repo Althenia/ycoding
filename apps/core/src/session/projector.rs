@@ -227,6 +227,26 @@ fn fold_decoded(
         ));
     }
     match event.type_.as_str() {
+        Some("session.autonomy.updated.1") => {
+            let mut row =
+                tx.get::<SessionTable>(&key(&event.aggregate_id))?
+                    .ok_or(Error::Rejected(
+                        "autonomy update requires an existing Session",
+                    ))?;
+            let revision: ycoding_schema::schema::NonNegativeInt =
+                object.field("revision").map_err(record_error)?;
+            let revision = revision.get() as i64;
+            if revision > row.autonomy_revision {
+                let state: JsonValue = object.field("state").map_err(record_error)?;
+                if super::autonomy::State::read(Some(&state)).encode() != state {
+                    return Err(Error::Rejected("invalid autonomy state"));
+                }
+                row.autonomy = Some(state);
+                row.autonomy_revision = revision;
+                row.time_updated = event.created;
+                SessionTable::put(tx, &row)?;
+            }
+        }
         Some("session.forked.2") => super::fork::apply(tx, event, &object)?,
         Some("session.file-change.recorded.1") => super::file_change::apply(tx, event, &object)?,
         Some("session.instructions.updated.2") => super::instruction_state::apply(tx, event)?,

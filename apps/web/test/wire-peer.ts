@@ -51,6 +51,7 @@ export function fixtureSession(id: string) {
     id,
     title: id,
     projectID: "prj_fixture",
+    scope: "bound",
     location: { directory: "/work" },
     time: { created: 1, updated: 1 },
     tokens: fixtureTokens,
@@ -522,6 +523,12 @@ export class BinarySocket extends EventTarget {
     this.body({ case: "bulkStart", value: start })
     this.transfers.push({ start, data, offset: 0, index: 0 })
     this.flush()
+  }
+  endEvents(sessionID: string) {
+    const subscriptionId = this.subscriptions.get(sessionID)
+    if (!subscriptionId) throw new Error("Fixture has no live subscription")
+    this.subscriptions.delete(sessionID)
+    this.body({ case: "streamEnd", value: { $typeName: "ycoding.v5.StreamEnd", subscriptionId } })
   }
   events(sessionID: string, events: readonly unknown[]) {
     const subscriptionID = this.subscriptions.get(sessionID)

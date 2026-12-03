@@ -29,9 +29,10 @@ pub(crate) struct Identity {
 pub(crate) struct Pending {
     pub identity: Identity,
     pub title: String,
-    pub detail: Vec<String>,
+    pub detail: Vec<(&'static str, String)>,
+    pub provenance: Vec<String>,
     pub actions: Vec<&'static str>,
-    pub input_hint: Option<&'static str>,
+    pub plain_answer: bool,
     pub location: Option<Location>,
     source: Value,
 }
@@ -252,9 +253,9 @@ impl Structured {
         }
     }
 
-    pub(crate) fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> (Vec<String>, Option<usize>) {
         let Some(item) = self.fields.get(self.index) else {
-            return vec!["No fields".into()];
+            return (vec!["No fields".into()], None);
         };
         let label = if self.form {
             field(item, "title").or_else(|| field(item, "key"))
@@ -262,11 +263,20 @@ impl Structured {
             field(item, "question")
         }
         .unwrap_or("Answer");
+        let visible = self.visible();
+        let position = visible
+            .iter()
+            .position(|&index| index == self.index)
+            .unwrap_or(0)
+            + 1;
+        let required = if item["required"] == true {
+            " · required"
+        } else {
+            ""
+        };
         let mut lines = vec![format!(
-            "{} / {} · {}",
-            self.index + 1,
-            self.fields.len(),
-            label
+            "{position} / {} · {label}{required}",
+            visible.len()
         )];
         if let Some(description) = field(item, "description") {
             lines.push(description.into());
@@ -280,18 +290,31 @@ impl Structured {
             }
         }
         let options = self.options();
+        let mut focus = None;
         for (index, (label, value)) in options.iter().enumerate() {
             let selected = self.answers[self.index].as_ref().is_some_and(|answer| {
                 answer == value || answer.as_array().is_some_and(|items| items.contains(value))
             });
+            if index == self.option {
+                focus = Some(lines.len());
+            }
             lines.push(format!(
                 "{} [{}] {}",
                 if index == self.option { "▸" } else { " " },
                 if selected { "x" } else { " " },
                 label
             ));
+            if let Some(description) = item["options"]
+                .get(index)
+                .and_then(|option| field(option, "description"))
+            {
+                lines.push(format!("    {description}"));
+            }
         }
         if self.custom() && !options.is_empty() {
+            if self.option == options.len() {
+                focus = Some(lines.len());
+            }
             lines.push(format!(
                 "{} Other",
                 if self.option == options.len() {
@@ -301,11 +324,25 @@ impl Structured {
                 }
             ));
         }
-        if self.custom() && (options.is_empty() || self.option == options.len()) {
-            lines.push(format!("> {}", self.editors[self.index].text()));
+        (lines, focus)
+    }
+
+    pub(crate) fn navigation_hint(&self, width: usize) -> &'static str {
+        match (self.options().is_empty(), self.visible().len() > 1) {
+            (false, true) if width < 37 => "^N/P field · ↑↓ · Space",
+            (false, true) => "↑↓ option · Space select · ^N/P field",
+            (false, false) => "↑↓ option · Space select",
+            (true, true) => "Ctrl+N/P field",
+            (true, false) => "",
         }
-        lines.push("↑↓ option · Space select · Ctrl+N/P field".into());
-        lines
+    }
+
+    pub(crate) fn editor(&self) -> Option<&Editor> {
+        if self.custom() && self.option == self.options().len() {
+            self.editors.get(self.index)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn answer(&self) -> io::Result<String> {
@@ -618,10 +655,7 @@ impl Pending {
             ""
         };
         let mut detail = Vec::new();
-        if let Some(reason) = field(item, "reason") {
-            detail.push(reason.into());
-        }
-        let (title, actions, input_hint) = match (kind, category) {
+        let (title, actions) = match (kind, category) {
             (Kind::Guardrail, _) | (Kind::Review, "guardrail") => {
                 describe_operation(content, &mut detail);
                 let mut actions = vec!["Deny", "Allow once"];
@@ -633,7 +667,7 @@ impl Pending {
                 if kind == Kind::Guardrail {
                     actions.extend(["Show again", "Cancel request"]);
                 }
-                ("Guardrail review".into(), actions, None)
+                ("Guardrail review".into(), actions)
             }
             (Kind::Permission, _) | (Kind::Review, "permission") => {
                 describe_operation(content, &mut detail);
@@ -644,45 +678,37 @@ impl Pending {
                 {
                     actions.push("Allow for this Session");
                 }
-                ("Permission request".into(), actions, None)
+                ("Permission request".into(), actions)
             }
-            (Kind::Form, _) | (Kind::Review, "form") => {
-                describe_form(content, &mut detail);
-                (
-                    field(content, "title").unwrap_or("Form").into(),
-                    vec![
-                        "Reply",
-                        if kind == Kind::Form {
-                            "Cancel request"
-                        } else {
-                            "Dismiss"
-                        },
-                    ],
-                    Some("Choose fields and enter answers"),
-                )
-            }
-            (Kind::Question, _) | (Kind::Review, "question") => {
-                describe_question(content, &mut detail);
-                (
-                    "Question".into(),
-                    vec![
-                        "Reply",
-                        if kind == Kind::Question {
-                            "Reject question"
-                        } else {
-                            "Dismiss"
-                        },
-                    ],
-                    Some("Choose options or enter a custom answer"),
-                )
-            }
+            (Kind::Form, _) | (Kind::Review, "form") => (
+                field(content, "title").unwrap_or("Form").into(),
+                vec![
+                    "Reply",
+                    if kind == Kind::Form {
+                        "Cancel request"
+                    } else {
+                        "Dismiss"
+                    },
+                ],
+            ),
+            (Kind::Question, _) | (Kind::Review, "question") => (
+                "Question".into(),
+                vec![
+                    "Reply",
+                    if kind == Kind::Question {
+                        "Reject question"
+                    } else {
+                        "Dismiss"
+                    },
+                ],
+            ),
             (Kind::ChildQuestion, _) | (Kind::Review, "subagent_question") => {
                 let question = if kind == Kind::ChildQuestion {
                     &item["question"]
                 } else {
                     content
                 };
-                detail.push(field(question, "text")?.into());
+                detail.push(("Question", field(question, "text")?.into()));
                 (
                     "Subagent question".into(),
                     if kind == Kind::ChildQuestion {
@@ -690,28 +716,52 @@ impl Pending {
                     } else {
                         vec!["Reply", "Dismiss"]
                     },
-                    Some("Type the answer as plain text"),
                 )
             }
             (Kind::Review, "recovery") => {
-                detail.push(
-                    "The backend could not confirm whether interrupted work completed.".into(),
-                );
+                detail.push((
+                    "Recovery",
+                    "The backend could not confirm whether interrupted work completed. Continue resumes the child Session. Stop leaves it stopped.".into(),
+                ));
                 for tool in list(&content["tools"]) {
                     if let Some(name) = field(tool, "name") {
-                        detail.push(name.into());
+                        detail.push(("Interrupted tools", name.into()));
                     }
                 }
-                ("Restart recovery".into(), vec!["Continue", "Stop"], None)
+                ("Restart recovery".into(), vec!["Continue", "Stop"])
             }
             _ => return None,
         };
-        detail.push(format!(
-            "Session {} · request {}",
-            identity.owner, identity.id
-        ));
+        let mut provenance = Vec::new();
+        if kind == Kind::Review
+            && let Some(reason) = field(item, "reason")
+        {
+            provenance.push(format!("Deferred  {reason}"));
+        }
+        if let Some(title) = field(item, "sessionTitle") {
+            provenance.push(title.to_owned());
+        }
+        provenance.push(format!("Session  {}", identity.owner));
+        if kind == Kind::Review {
+            provenance.push(format!("Review item  {}", identity.id));
+            if let Some(request) = field(content, "requestID") {
+                provenance.push(format!("Request  {request}"));
+            }
+        } else {
+            provenance.push(format!("Request  {}", identity.id));
+        }
+        if let Some(root) = field(item, "rootSessionID").filter(|root| *root != identity.owner) {
+            provenance.push(format!("Root Session  {root}"));
+        }
         if let Some(child) = &identity.child {
-            detail.push(format!("Child Session {child}"));
+            provenance.push(format!("Child Session  {child}"));
+        }
+        for source in [&content["source"], &item["origin"]] {
+            for key in ["messageID", "callID", "requestID", "questionID"] {
+                if let Some(value) = field(source, key) {
+                    provenance.push(format!("{key}  {value}"));
+                }
+            }
         }
         if let Some(assessment) = content.get("assessment")
             && let (Some(mode), Some(source)) = (
@@ -719,14 +769,15 @@ impl Pending {
                 field(assessment, "sourceSessionID"),
             )
         {
-            detail.push(format!("Answers {mode} · source {source}"));
+            provenance.push(format!("Answers {mode} · source {source}"));
         }
         Some(Self {
             identity,
             title,
             detail,
+            provenance,
             actions,
-            input_hint,
+            plain_answer: kind == Kind::ChildQuestion || category == "subagent_question",
             location: None,
             source: item.clone(),
         })
@@ -737,78 +788,28 @@ fn list(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn describe_operation(content: &Value, detail: &mut Vec<String>) {
+fn describe_operation(content: &Value, detail: &mut Vec<(&'static str, String)>) {
+    if let Some(reason) = field(content, "reason") {
+        detail.push(("Reason", reason.into()));
+    }
     if let Some(action) = field(content, "action") {
-        detail.push(action.into());
+        detail.push(("Operation", action.into()));
     }
-    if let Some(reason) =
-        field(content, "reason").filter(|value| !detail.iter().any(|item| item == value))
-    {
-        detail.push(reason.into());
+    if content["hardReview"] == true {
+        detail.push(("Scope", "Hard guardrail · one-time decisions only".into()));
     }
-    detail.extend(
-        list(&content["resources"])
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned),
-    );
-    if let Some(source) = content.get("source") {
-        for key in ["messageID", "callID"] {
-            if let Some(value) = field(source, key) {
-                detail.push(format!("{key}: {value}"));
-            }
-        }
-    }
-    if content["hardReview"].as_bool() == Some(true) {
-        detail.push("Hard guardrail · one-time decisions only".into());
-    }
-    if let Some(values) = content["save"]
-        .as_array()
-        .filter(|values| !values.is_empty())
-    {
-        detail.push("Allow for this Session covers this operation and these patterns:".into());
-        detail.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
-    }
-}
-
-fn describe_form(content: &Value, detail: &mut Vec<String>) {
-    for field_value in list(&content["fields"]) {
-        let key = field(field_value, "key").unwrap_or_default();
-        let kind = field(field_value, "type").unwrap_or_default();
-        let required = if field_value["required"].as_bool() == Some(true) {
-            " · required"
-        } else {
-            ""
-        };
-        let title = field(field_value, "title").unwrap_or(key);
-        detail.push(format!("{title} · {key} ({kind}{required})"));
-        if let Some(description) = field(field_value, "description") {
-            detail.push(description.into());
-        }
-        for option in list(&field_value["options"]) {
-            let value = field(option, "value").unwrap_or_default();
-            let label = field(option, "label").unwrap_or(value);
-            detail.push(format!("  {label} · {value}"));
-        }
-        if kind == "external" {
-            detail.push("External interaction is not submitted by the terminal.".into());
-        }
-    }
-}
-
-fn describe_question(content: &Value, detail: &mut Vec<String>) {
-    for (index, question) in list(&content["questions"]).iter().enumerate() {
-        if let Some(text) = field(question, "question") {
-            detail.push(format!("{}. {text}", index + 1));
-        }
-        for option in list(&question["options"]) {
-            if let Some(label) = field(option, "label") {
-                detail.push(format!(
-                    "  {label} · {}",
-                    field(option, "description").unwrap_or_default()
-                ));
-            }
-        }
+    for (key, label) in [
+        ("save", "Allow for this Session · matching patterns"),
+        ("resources", "Requested resources"),
+        ("directories", "Directories"),
+        ("ruleIDs", "Rules"),
+    ] {
+        detail.extend(
+            list(&content[key])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|value| (label, value.to_owned())),
+        );
     }
 }
 
@@ -875,6 +876,18 @@ fn question_answer(request: &Value, draft: &str) -> io::Result<Value> {
         }
     }
     Ok(answers)
+}
+
+pub(crate) fn location_form_changed(event: &Value) -> bool {
+    let data = &event["data"];
+    match event["type"].as_str() {
+        Some("form.created") => data["form"]["sessionID"] == "global",
+        Some(
+            "form.assessed" | "form.replied" | "form.cancelled" | "form.timed_out"
+            | "form.deferred",
+        ) => data["sessionID"] == "global",
+        _ => false,
+    }
 }
 
 pub(crate) async fn read_location(
@@ -1087,6 +1100,33 @@ mod tests {
             cancel.request,
             json!({"params":{"sessionID":"ses_child","requestID":"grq_exact"}})
         );
+    }
+
+    #[test]
+    fn only_global_form_events_invalidate_location_forms() {
+        for kind in [
+            "form.created",
+            "form.assessed",
+            "form.replied",
+            "form.cancelled",
+            "form.timed_out",
+            "form.deferred",
+        ] {
+            for (session, expected) in [("global", true), ("ses_background", false)] {
+                let data = if kind == "form.created" {
+                    json!({"form":{"id":"frm_test","sessionID":session}})
+                } else {
+                    json!({"id":"frm_test","sessionID":session})
+                };
+                assert_eq!(
+                    super::location_form_changed(&json!({"type":kind,"data":data})),
+                    expected
+                );
+            }
+        }
+        assert!(!super::location_form_changed(
+            &json!({"type":"session.text.delta","data":{"sessionID":"global"}})
+        ));
     }
 
     #[test]

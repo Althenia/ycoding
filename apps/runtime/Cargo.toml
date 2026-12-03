@@ -19,5 +19,6 @@ ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }
 
 [dev-dependencies]
+redb.workspace = true
 tracing-subscriber.workspace = true
 ycoding-client = { path = "../client" }

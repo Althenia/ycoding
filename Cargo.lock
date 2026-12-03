@@ -11848,6 +11848,7 @@ dependencies = [
  "axum",
  "futures-util",
  "prost",
+ "redb",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",

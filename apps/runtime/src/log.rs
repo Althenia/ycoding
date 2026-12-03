@@ -985,6 +985,18 @@ pub fn record(
                 invocation: payload::tool_invocation(data.field("invocation")?)?
             }
         ),
+        Some("session.autonomy.updated") => item!(
+            Value86,
+            SessionLogItemValue86,
+            v5::SessionLogItemValue86Data {
+                session_id: text(data, "sessionID")?,
+                revision: count(data, "revision")?,
+                effective_changed: data.opt("effectiveChanged").map(J::boolean).transpose()?,
+                state: convert::autonomy_state(&ycoding_core::session::autonomy::State::read(
+                    Some(data.field("state")?.0)
+                )),
+            }
+        ),
         Some("session.dots.access.changed") => item!(
             Value67,
             SessionLogItemValue67,

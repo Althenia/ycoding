@@ -52,6 +52,8 @@ fn retired_autonomy_branch(session: &str, number: u32) -> Vec<u8> {
 
 fn goal_set(goal: v5::session_autonomy_set_value1_goal::Kind) -> v5::session_autonomy_set::Kind {
     v5::session_autonomy_set::Kind::Value1(v5::SessionAutonomySetValue1 {
+        expected_revision: None,
+        generation: None,
         goal: v5::SessionAutonomySetValue1Goal { kind: Some(goal) },
         max_no_progress: None,
     })
@@ -213,7 +215,6 @@ async fn autonomy_get_and_set_round_trip_the_durable_state() {
             );
         }
 
-        let descriptor = operation("session.autonomy.set");
         let no_goal = rejected(
             client
                 .call(
@@ -231,7 +232,8 @@ async fn autonomy_get_and_set_round_trip_the_durable_state() {
         assert_eq!(units(&error.field.unwrap()), "goal");
         assert!(units(&error.message).contains("No retained goal to resume"));
 
-        let calculated = rejected(
+        let mut changes = core.autonomy.changes();
+        let calculated: v5::SessionAutonomySetResult = success(
             client
                 .call(
                     "session.autonomy.set",
@@ -245,8 +247,24 @@ async fn autonomy_get_and_set_round_trip_the_durable_state() {
                 )
                 .await,
         );
-        assert_eq!(calculated.type_name, v5::UnknownError::full_name());
-        assert!(descriptor.error_types.contains(&calculated.type_name));
+        assert_eq!(calculated.data.goal_request.unwrap().status, 1);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let request = core.autonomy.get(&id).unwrap().goal_request.unwrap();
+                if let ycoding_core::session::autonomy::RequestStatus::Failed(reason) =
+                    request.status
+                {
+                    assert_eq!(
+                        reason,
+                        ycoding_core::session::autonomy::RequestFailure::ModelUnavailable
+                    );
+                    break;
+                }
+                changes.next().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
         assert!(core.autonomy.get(&id).unwrap().goal.is_none());
 
         core.autonomy

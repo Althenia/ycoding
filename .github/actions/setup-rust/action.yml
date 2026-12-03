@@ -67,19 +67,19 @@ runs:
             *) rustup component list --toolchain "$RUST_VERSION" --installed | grep -q "^$1" ;;
           esac
         }
-        component_args=()
+        install_args=(toolchain install "$RUST_VERSION" --profile minimal)
         missing=0
         if ! rustup run "$RUST_VERSION" rustc --version >/dev/null 2>&1; then
           missing=1
         fi
         for component in $RUST_COMPONENTS; do
-          component_args+=(--component "$component")
+          install_args+=(--component "$component")
           if [ "$missing" -eq 0 ] && ! check_component "$component"; then
             missing=1
           fi
         done
         if [ "$missing" -eq 1 ]; then
-          rustup toolchain install "$RUST_VERSION" --profile minimal "${component_args[@]}"
+          rustup "${install_args[@]}"
         fi
         {
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION"

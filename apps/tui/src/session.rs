@@ -230,8 +230,9 @@ pub(crate) struct DecisionDraft {
     pub request: decision::Pending,
     pub answer: Editor,
     pub selected: Option<usize>,
-    pub scroll: usize,
+    pub scroll: crate::review_dialog::Scroll,
     pub structured: Option<decision::Structured>,
+    feedback: Option<(String, bool)>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -661,7 +662,7 @@ enum Reply {
     Older(String, io::Result<Value>),
     List(io::Result<Vec<Value>>),
     Changes(io::Result<Vec<Value>>),
-    Autonomy(io::Result<Value>),
+    Autonomy(String, io::Result<Value>),
     AutonomyDefaults(u64, io::Result<Value>),
     Models(io::Result<crate::model::ProviderCatalog>),
     ProviderModels(u64, io::Result<crate::model::ProviderCatalog>),
@@ -2646,7 +2647,13 @@ impl App {
         {
             return action;
         }
-        let bounded = view::legacy_dialog_geometry(self, dimensions);
+        let bounded = if matches!(self.modal, Modal::Decision)
+            && !matches!(key, Key::Wheel { .. } | Key::Click { .. })
+        {
+            None
+        } else {
+            view::legacy_dialog_geometry(self, dimensions)
+        };
         let key = match (bounded, key) {
             (Some((x, y, width, height)), Key::Wheel { up, row, col }) => {
                 if !(x..x + width).contains(&col) || !(y..y + height).contains(&row) {
@@ -2667,7 +2674,13 @@ impl App {
                     Key::Escape
                 } else if let Some(index) = view::legacy_dialog_index(self, dimensions, row, col) {
                     match &mut self.modal {
-                        Modal::Decision => Key::Tab,
+                        Modal::Decision => {
+                            if let Some(draft) = self.decision_draft.as_mut() {
+                                draft.selected = Some(index);
+                                draft.feedback = None;
+                            }
+                            return Action::None;
+                        }
                         Modal::Approval(selected) => {
                             *selected = index;
                             return Action::None;
@@ -3782,17 +3795,18 @@ impl App {
                     }
                     Key::Enter => {
                         if let Some(request) = self.decisions.get(*selected).cloned() {
-                            if !self
-                                .decision_draft
-                                .as_ref()
-                                .is_some_and(|draft| draft.request.identity == request.identity)
-                            {
+                            if !self.decision_draft.as_ref().is_some_and(|draft| {
+                                draft.request.identity == request.identity
+                                    && draft.request.location == request.location
+                                    && draft.request.same_content(&request)
+                            }) {
                                 self.decision_draft = Some(DecisionDraft {
                                     structured: request.structured(),
+                                    feedback: None,
                                     request,
                                     answer: Editor::default(),
                                     selected: None,
-                                    scroll: 0,
+                                    scroll: crate::review_dialog::Scroll::Row(0),
                                 });
                             }
                             self.modal = Modal::Decision;
@@ -3803,7 +3817,7 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Decision => return self.edit_decision(key, dimensions.1),
+            Modal::Decision => return self.edit_decision(key, dimensions),
             Modal::Pending(selected) => {
                 match key {
                     Key::Escape => self.modal = Modal::None,
@@ -4937,13 +4951,60 @@ impl App {
         self.modal = Modal::Pending(0);
     }
 
-    fn edit_decision(&mut self, key: Key, height: usize) -> Action {
+    pub(crate) fn review_feedback<'a>(&self, draft: &'a DecisionDraft) -> Option<(&'a str, bool)> {
+        let identity = Identity::Decision(draft.request.identity.clone());
+        if matches!(&self.busy, Some(Mutation::Control(active, _)) if *active == identity) {
+            return Some(("Submitting decision…", false));
+        }
+        if self.uncertain.contains(&identity) {
+            return Some((
+                "Decision outcome uncertain. This request will not be repeated.",
+                true,
+            ));
+        }
+        if let Some((message, danger)) = &draft.feedback {
+            return Some((message, *danger));
+        }
+        if !self.online || !self.fresh || (draft.request.location.is_some() && !self.forms_fresh) {
+            return Some(("Waiting for current request state", false));
+        }
+        if !self.decisions.iter().any(|item| {
+            item.identity == draft.request.identity && item.same_content(&draft.request)
+        }) {
+            return Some(("Request is no longer current", true));
+        }
+        None
+    }
+
+    fn decision_notice(&mut self, text: impl Into<String>, danger: bool) {
+        let text = text.into();
+        if let Some(draft) = &mut self.decision_draft {
+            draft.feedback = Some((text.clone(), danger));
+        }
+        self.status(text, danger);
+    }
+
+    fn edit_decision(&mut self, key: Key, size: (usize, usize)) -> Action {
+        if matches!(key, Key::PageUp | Key::PageDown) {
+            let offset = crate::review_dialog::layout(self, size).page_offset(key == Key::PageDown);
+            if let Some(draft) = &mut self.decision_draft {
+                draft.scroll = crate::review_dialog::Scroll::Row(offset);
+            }
+            return Action::None;
+        }
         let Some(draft) = self.decision_draft.as_mut() else {
             self.modal = Modal::None;
             return Action::None;
         };
         match key {
-            Key::Escape => self.modal = Modal::Decisions(0),
+            Key::Escape => {
+                let index = self
+                    .decisions
+                    .iter()
+                    .position(|item| item.identity == draft.request.identity)
+                    .unwrap_or(0);
+                self.modal = Modal::Decisions(index);
+            }
             Key::Ctrl('o') => {
                 let current = self.decisions.iter().any(|current| {
                     current.identity == draft.request.identity
@@ -4958,16 +5019,22 @@ impl App {
                 {
                     return Action::OpenUrl(url);
                 }
-                self.status("No current external link is available", true);
+                self.decision_notice("No current external link is available", true);
             }
-            Key::PageUp => draft.scroll = draft.scroll.saturating_sub((height / 4).max(1)),
-            Key::PageDown => draft.scroll = draft.scroll.saturating_add((height / 4).max(1)),
-            Key::Tab => {
-                draft.selected = Some(
-                    draft
-                        .selected
-                        .map_or(0, |i| (i + 1) % draft.request.actions.len()),
-                )
+            Key::Tab | Key::BackTab => {
+                let count = draft.request.actions.len();
+                if count > 0 {
+                    draft.selected = Some(if key == Key::BackTab {
+                        draft
+                            .selected
+                            .unwrap_or(0)
+                            .checked_sub(1)
+                            .unwrap_or(count - 1)
+                    } else {
+                        draft.selected.map_or(0, |index| (index + 1) % count)
+                    });
+                    draft.feedback = None;
+                }
             }
             Key::Ctrl('g') => {
                 let identity = draft.request.identity.clone();
@@ -4976,15 +5043,18 @@ impl App {
                     .iter()
                     .find(|entry| entry.identity == identity)
                 else {
-                    self.status("That request is not pending in the current view", true);
+                    self.decision_notice("That request is not pending in the current view", true);
                     return Action::None;
                 };
                 if current.location.is_some() && !self.forms_fresh {
-                    self.status("Waiting for fresh Location Forms; nothing was sent", false);
+                    self.decision_notice(
+                        "Waiting for fresh Location Forms; nothing was sent",
+                        false,
+                    );
                     return Action::None;
                 }
                 if !current.same_content(&draft.request) {
-                    self.status("The request changed; reopen it before answering", true);
+                    self.decision_notice("The request changed; reopen it before answering", true);
                     return Action::None;
                 }
                 let action = draft.selected.and_then(|i| draft.request.actions.get(i));
@@ -4993,7 +5063,7 @@ impl App {
                     .iter()
                     .position(|candidate| Some(candidate) == action)
                 else {
-                    self.status("Choose an action with Tab before confirming", true);
+                    self.decision_notice("Choose an action with Tab before confirming", true);
                     return Action::None;
                 };
                 let answer = if current.actions[selected] == "Reply" {
@@ -5001,7 +5071,7 @@ impl App {
                         Some(structured) => match structured.answer() {
                             Ok(answer) => answer,
                             Err(error) => {
-                                self.status(error.to_string(), true);
+                                self.decision_notice(error.to_string(), true);
                                 return Action::None;
                             }
                         },
@@ -5013,25 +5083,29 @@ impl App {
                 return match current.control(selected, &answer) {
                     Ok(call) => Action::Control(Identity::Decision(identity), call, "Decision"),
                     Err(error) => {
-                        self.status(error.to_string(), true);
+                        self.decision_notice(error.to_string(), true);
                         Action::None
                     }
                 };
             }
-            key if draft.structured.is_some() => {
+            key => {
                 if let Some(structured) = &mut draft.structured {
-                    if matches!(key, Key::Ctrl('n' | 'p')) {
-                        draft.scroll = 0;
+                    match key {
+                        Key::Ctrl('n' | 'p') => draft.scroll = crate::review_dialog::Scroll::Row(0),
+                        Key::Up | Key::Down => {
+                            draft.scroll = crate::review_dialog::Scroll::FocusedOption
+                        }
+                        _ => {}
                     }
+                    draft.feedback = None;
                     structured.key(key);
+                } else if draft.request.plain_answer {
+                    draft.feedback = None;
+                    draft
+                        .answer
+                        .edit(if key == Key::Enter { Key::Newline } else { key });
                 }
             }
-            key if draft.request.input_hint.is_some() => {
-                draft
-                    .answer
-                    .edit(if key == Key::Enter { Key::Newline } else { key })
-            }
-            _ => {}
         }
         Action::None
     }
@@ -5169,7 +5243,8 @@ impl App {
         self.transcript.latest(id, epoch, synchronized.snapshot)?;
         self.transcript.pending = synchronized.pending;
         self.transcript.running = synchronized.running;
-        self.autonomy = synchronized.autonomy;
+        crate::actions::apply_autonomy(&mut self.autonomy, synchronized.autonomy);
+        crate::actions::reconcile_goal_draft(self);
         self.decisions.retain(|request| request.location.is_some());
         self.decisions.extend(synchronized.decisions);
         if let Some(draft) = &mut self.decision_draft
@@ -5180,6 +5255,8 @@ impl App {
         {
             if !draft.request.same_content(current) {
                 draft.structured = current.structured();
+                draft.scroll = crate::review_dialog::Scroll::Row(0);
+                draft.feedback = None;
                 draft.answer.clear();
                 draft.selected = None;
             }
@@ -6192,14 +6269,19 @@ async fn connected(
     app.rail_swarm = None;
     let mut swarm_read = 0u64;
     let mut attention_settings = app.settings.attention().clone();
-    let mut project_reads = 1u64;
-    {
-        let client = client.clone();
-        jobs.spawn(
-            async move { Reply::AttentionProjects(1, crate::projects::load(&client).await) },
-        );
-    }
+    let mut project_reads = 0u64;
+    let mut project_read_active = false;
+    let mut project_read_due = false;
     loop {
+        if project_read_due && !project_read_active {
+            project_read_due = false;
+            project_read_active = true;
+            let client = client.clone();
+            let read = project_reads;
+            jobs.spawn(async move {
+                Reply::AttentionProjects(read, crate::projects::load(&client).await)
+            });
+        }
         if let Some(swarm) = &mut app.rail_swarm
             && swarm.dirty
             && swarm.read.is_none()
@@ -6503,8 +6585,9 @@ async fn connected(
                 && let Some(id) = app.id.clone()
             {
                 let client = client.clone();
+                let version = crate::actions::goal_version(app, &op);
                 jobs.spawn(async move {
-                    let result = crate::actions::perform(&client, &id, &op).await;
+                    let result = crate::actions::perform(&client, &id, &op, version).await;
                     Reply::Act(id, op, result)
                 });
             } else if let Some((epoch, session, prompt)) = app.auto_prompt.as_ref()
@@ -6524,13 +6607,6 @@ async fn connected(
                 write(&mut jobs, client, Mutation::Woken, call);
             }
         }
-        if let Modal::Projects(state) = &mut app.modal
-            && app.id.is_some()
-            && !state.listening
-        {
-            state.listening = true;
-            state.events = crate::projects::subscribe(client).await;
-        }
         tokio::select! {
             biased;
             Some(event)=editor_rx.recv()=>{
@@ -6547,27 +6623,24 @@ async fn connected(
                     app.update_editor_selection(Some(selection));
                 }
             }
-            (kind, event)=async {match &mut app.modal {
-                Modal::Projects(state)=>(crate::projects::next(&mut state.events).await,None),
-                Modal::Board(board)=>{let event=match &mut board.events {Some(events)=>events.next().await.ok().flatten().and_then(|event|wire::decode(event).ok()),None=>None};(None,Some(event))},
-                _=>std::future::pending().await
-            }}, if matches!(&app.modal,Modal::Projects(state) if state.events.is_some()) || matches!(&app.modal,Modal::Board(board) if board.events.is_some())=>{
-                if let (Modal::Board(board),Some(event))=(&mut app.modal,event) {
-                    if let Some(event)=event {board.event(&event);} else {board.events=None;board.error=Some("Swarm event stream disconnected".into());}
+            event=async {
+                match &mut app.modal {
+                    Modal::Board(board) => board.events.as_mut().unwrap().next().await.ok().flatten().and_then(|event| wire::decode(event).ok()),
+                    _ => unreachable!(),
                 }
-                if let (Modal::Projects(state),Some(kind))=(&mut app.modal,kind) && crate::projects::refreshes(&kind) && !state.scheduled {
-                    state.scheduled=true;
-                    let client=client.clone();
-                    jobs.spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        Reply::Projects(crate::projects::load(&client).await)
-                    });
+            }, if matches!(&app.modal,Modal::Board(board) if board.events.is_some())=>{
+                if let Modal::Board(board)=&mut app.modal {
+                    if let Some(event)=event {board.event(&event);} else {board.events=None;board.error=Some("Swarm event stream disconnected".into());}
                 }
             }
             event=stream.next()=>{
                 let event=match event {Ok(Some(value))=>wire::decode(value),_=>return Ok(Flow::Lost)};
                 let Ok(event)=event else {return Ok(Flow::Lost);};
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost);}
+                if decision::location_form_changed(&event) {
+                    app.forms_fresh = false;
+                    needs_forms = true;
+                }
                 app.prediction_event(&event);
                 if wire::field(&event, "type") == Some("coordination.subagent.request.blocked") {
                     if app.rail_blockers.remember(&event) && let Some(swarm) = &mut app.rail_swarm {
@@ -6601,10 +6674,8 @@ async fn connected(
                 }
                 notification_event(app, &event);
                 if wire::field(&event,"type").is_some_and(|kind|kind.starts_with("coordination.") || kind=="server.connected") {
-                    let client=client.clone();
                     project_reads=project_reads.wrapping_add(1);
-                    let read=project_reads;
-                    jobs.spawn(async move {Reply::AttentionProjects(read, crate::projects::load(&client).await)});
+                    project_read_due=true;
                 }
                 if app.id.is_none() { continue; }
                 if wire::field(&event["data"],"sessionID")==app.id.as_deref() {
@@ -6739,6 +6810,7 @@ async fn connected(
                         }
                     }
                     Reply::AttentionProjects(read,result)=>{
+                        project_read_active=false;
                         if read!=project_reads {continue;}
                         if let Ok(snapshot)=&result {
                             app.apply_inline_projects(snapshot);
@@ -6799,9 +6871,7 @@ async fn connected(
                                 && state.project_ref().is_some_and(|state| state.id==project)
                         }).and_then(|state| state.settle(&write,result));
                         project_reads=project_reads.wrapping_add(1);
-                        let read=project_reads;
-                        let client=client.clone();
-                        jobs.spawn(async move {Reply::AttentionProjects(read,crate::projects::load(&client).await)});
+                        project_read_due=true;
                         if let Some(id)=open {
                             app.composer.tab=None;
                             if app.id.as_ref()!=Some(&id) {return Ok(Flow::Switch(id));}
@@ -6832,9 +6902,10 @@ async fn connected(
                         }
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
-                    Reply::Autonomy(result)=>{
+                    Reply::Autonomy(owner,result)=>{
+                        if app.id.as_ref() != Some(&owner) { continue; }
                         match result {Ok(value)=>{
-                            app.autonomy=value;
+                            crate::actions::apply_autonomy(&mut app.autonomy,value);
                             if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
                         },Err(error)=>app.status(error.to_string(),true)}
                     }
@@ -6939,7 +7010,8 @@ async fn connected(
                         match crate::actions::paged(app,loaded) {
                             crate::actions::Next::Act(op)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();
-                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op).await;Reply::Act(id,op,result)});
+                                let version=crate::actions::goal_version(app,&op);
+                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
                             },
                             crate::actions::Next::Older=>if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
@@ -7048,7 +7120,7 @@ async fn connected(
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 if matches!(&identity,Identity::Autonomy(..)) {
-                                    app.autonomy=result["data"].clone();
+                                    crate::actions::apply_autonomy(&mut app.autonomy,result["data"].clone());
                                     if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
                                 }
                                 if matches!(&identity,Identity::AutonomyDefault(..)) {
@@ -7062,6 +7134,12 @@ async fn connected(
                             }
                             (Mutation::Control(identity,label),Err(error))=>{
                                 if matches!(&identity,Identity::Model(..)|Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
+                                if let Identity::Decision(id) = &identity
+                                    && let Some(draft) = &mut app.decision_draft
+                                    && &draft.request.identity == id
+                                {
+                                    draft.feedback = Some((format!("{label} {}", error.description()), true));
+                                }
                                 if matches!(error,Settlement::Unknown) {app.uncertain.insert(identity);}
                                 needs_sync|=app.id.is_some();
                                 app.status(format!("{label} {}",error.description()),true);
@@ -7087,7 +7165,7 @@ async fn connected(
                     }
                     if Instant::now()>=next_refresh {
                         next_refresh=Instant::now()+Duration::from_secs(10);
-                        needs_forms|=!reading_forms;
+                        needs_forms |= !app.forms_fresh && !reading_forms;
                         if app.transcript.running {changes_dirty=true;}
                         if !app.fresh && app.busy.is_none() {needs_sync|=!syncing;}
                         if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=!syncing;}
@@ -7128,7 +7206,7 @@ async fn connected(
                             }
                             if let Some(owner)=app.id.clone() {
                                 let client=client.clone();
-                                jobs.spawn(async move {Reply::Autonomy(wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                                jobs.spawn(async move {Reply::Autonomy(owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
                             }
                         },
                         Action::Models=>{
@@ -7250,7 +7328,8 @@ async fn connected(
                         Action::Editor=>crate::drafting::edit_draft(app,terminal),
                         Action::Act(op)=>if let Some(id)=app.id.clone() {
                             let client=client.clone();
-                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op).await;Reply::Act(id,op,result)});
+                            let version=crate::actions::goal_version(app,&op);
+                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
                         },
                         Action::Create(_)=>app.status("Waiting for Location or Session state; no Session was created",false),
                         Action::Home(directory)=>return Ok(Flow::Home(directory)),
@@ -7393,6 +7472,26 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
             *needs_sync = true;
             app.fresh = false;
         }
+        Event::Applied | Event::Ignored
+            if kind == "session.autonomy.updated"
+                && event["durable"]["aggregateID"].as_str() == Some(id)
+                && event["sourceEpoch"].as_str() == Some(&app.epoch) =>
+        {
+            let data = &event["data"];
+            let mut state = data["state"].clone();
+            if data["sessionID"].as_str() == Some(id)
+                && state.is_object()
+                && data["revision"].as_u64() > app.autonomy["revision"].as_u64()
+            {
+                *needs_sync |= data["effectiveChanged"] == true
+                    || ["permissions", "guardrails", "answers", "defer"]
+                        .iter()
+                        .any(|key| app.autonomy[*key] != state[*key]);
+                state["effective"] = app.autonomy["effective"].clone();
+                state["revision"] = data["revision"].clone();
+                crate::actions::apply_autonomy(&mut app.autonomy, state);
+            }
+        }
         Event::Applied if kind.starts_with("session.execution.") => app.interrupt = None,
         _ => {}
     }
@@ -7404,6 +7503,9 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
     }
     if result != Event::Ignored || kind == "form.created" {
         app.recall.event(event);
+    }
+    if kind == "session.autonomy.updated" {
+        crate::actions::reconcile_goal_draft(app);
     }
     app.reconcile_receipt(false);
     true
@@ -7419,6 +7521,8 @@ fn create_identity(location: &Location) -> Identity {
 
 #[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod review_dialog_tests;
 
 #[cfg(test)]
 mod tests {
@@ -12659,10 +12763,11 @@ mod tests {
         app.modal = Modal::Decision;
         app.decision_draft = Some(DecisionDraft {
             structured: request.structured(),
+            feedback: None,
             request,
             answer: Editor::default(),
             selected: None,
-            scroll: 0,
+            scroll: crate::review_dialog::Scroll::Row(0),
         });
         assert!(
             matches!(app.edit(Key::Ctrl('o'),(100,30)),Action::OpenUrl(url) if url=="https://example.test/authorize")
@@ -12673,10 +12778,11 @@ mod tests {
         app.decisions = vec![request.clone()];
         app.decision_draft = Some(DecisionDraft {
             structured: request.structured(),
+            feedback: None,
             request,
             answer: Editor::default(),
             selected: None,
-            scroll: 0,
+            scroll: crate::review_dialog::Scroll::Row(0),
         });
         assert!(matches!(app.edit(Key::Ctrl('o'), (100, 30)), Action::None));
     }

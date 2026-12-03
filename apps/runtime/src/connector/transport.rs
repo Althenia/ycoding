@@ -653,7 +653,12 @@ async fn connect(
             continue;
         }
         let mut deadline = if driver.established {
-            Some(next_quota_refresh)
+            Some(
+                driver
+                    .notifications
+                    .next_deadline()
+                    .map_or(next_quota_refresh, |due| due.min(next_quota_refresh)),
+            )
         } else {
             None
         };

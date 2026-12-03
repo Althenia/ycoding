@@ -208,8 +208,96 @@ impl DecisionChange {
     }
 }
 
+/// A request is distinct from the retained goal. Only a successfully generated
+/// goal may supply goal authority or wake its owner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoalRequest {
+    pub generation: u64,
+    pub text: LosslessString,
+    pub max_no_progress: u64,
+    pub status: RequestStatus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestStatus {
+    Accepted,
+    Generating,
+    Active,
+    Failed(RequestFailure),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestFailure {
+    ModelUnavailable,
+    CalculationFailed,
+    Interrupted,
+    Superseded,
+}
+
+impl RequestStatus {
+    pub fn in_flight(self) -> bool {
+        matches!(self, Self::Accepted | Self::Generating)
+    }
+}
+
+impl GoalRequest {
+    fn encode(&self) -> JsonValue {
+        use ycoding_schema::ObjectEncoder;
+        let mut out = ObjectEncoder::new()
+            .field("generation", &(self.generation as f64))
+            .field("text", &self.text)
+            .field("maxNoProgress", &(self.max_no_progress as f64));
+        let phase = match self.status {
+            RequestStatus::Accepted => "accepted",
+            RequestStatus::Generating => "generating",
+            RequestStatus::Active => "active",
+            RequestStatus::Failed(code) => {
+                let code = match code {
+                    RequestFailure::ModelUnavailable => "model_unavailable",
+                    RequestFailure::CalculationFailed => "calculation_failed",
+                    RequestFailure::Interrupted => "interrupted",
+                    RequestFailure::Superseded => "superseded",
+                };
+                out = out.field("failure", code);
+                "failed"
+            }
+        };
+        out.field("status", phase).finish()
+    }
+
+    fn read(value: &JsonValue) -> Option<Self> {
+        let JsonValue::Object(fields) = value else {
+            return None;
+        };
+        let string = |key: &str| match fields.get(&key.into())? {
+            JsonValue::String(text) => Some(text),
+            _ => None,
+        };
+        let status = match string("status")?.as_str()? {
+            "accepted" => RequestStatus::Accepted,
+            "generating" => RequestStatus::Generating,
+            "active" => RequestStatus::Active,
+            "failed" => RequestStatus::Failed(match string("failure")?.as_str()? {
+                "model_unavailable" => RequestFailure::ModelUnavailable,
+                "calculation_failed" => RequestFailure::CalculationFailed,
+                "interrupted" => RequestFailure::Interrupted,
+                "superseded" => RequestFailure::Superseded,
+                _ => return None,
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            generation: integer(fields.get(&"generation".into())?).filter(|n| *n > 0)?,
+            text: string("text")?.clone(),
+            max_no_progress: integer(fields.get(&"maxNoProgress".into())?).filter(|n| *n > 0)?,
+            status,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
+    pub goal_request: Option<GoalRequest>,
     pub permissions: DecisionMode,
     pub guardrails: DecisionMode,
     pub answers: DecisionMode,
@@ -322,6 +410,9 @@ impl State {
             "answers".into(),
             JsonValue::String(self.answers.as_str().into()),
         );
+        if let Some(request) = &self.goal_request {
+            object.insert("goalRequest".into(), request.encode());
+        }
         if let Some(goal) = &self.goal {
             object.insert("goal".into(), encode_goal(goal));
         }
@@ -363,18 +454,30 @@ impl State {
         }
     }
 
+    pub(super) fn supersede_request(mut self) -> Self {
+        if let Some(request) = self.goal_request.as_mut()
+            && request.status.in_flight()
+        {
+            request.status = RequestStatus::Failed(RequestFailure::Superseded);
+        }
+        self
+    }
+
     pub fn resume_goal(&self) -> Option<Self> {
         let goal = self.goal.as_ref()?;
-        Some(Self {
-            goal: Some(Goal {
-                failure: None,
-                wait: None,
-                recovery: None,
-                phase: None,
-                ..goal.with_status(GoalStatus::Active)
-            }),
-            ..self.clone()
-        })
+        Some(
+            Self {
+                goal: Some(Goal {
+                    failure: None,
+                    wait: None,
+                    recovery: None,
+                    phase: None,
+                    ..goal.with_status(GoalStatus::Active)
+                }),
+                ..self.clone()
+            }
+            .supersede_request(),
+        )
     }
 
     pub fn stop_goal(&self) -> Self {
@@ -385,6 +488,7 @@ impl State {
             },
             _ => self.clone(),
         }
+        .supersede_request()
     }
 
     pub fn report(&self) -> Option<Self> {
@@ -453,6 +557,7 @@ impl State {
                 if same_active {
                     return None;
                 }
+                next = next.supersede_request();
                 next.goal = Some(Goal::new(trimmed, raw_text.as_deref(), *max_no_progress));
                 changed = true;
             }
@@ -587,6 +692,9 @@ fn decode(value: &JsonValue) -> Option<State> {
         Some(_) => return None,
     };
     Some(State {
+        goal_request: object
+            .get(&"goalRequest".into())
+            .and_then(GoalRequest::read),
         permissions: decision("permissions")?,
         guardrails: decision("guardrails")?,
         answers: decision("answers")?,

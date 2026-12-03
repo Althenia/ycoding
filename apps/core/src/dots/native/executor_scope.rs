@@ -244,13 +244,21 @@ impl ExecutorScopes {
             .push(configuration);
         let weak = Arc::downgrade(entry);
         let failed = weak.clone();
+        let session = entry
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .id
+            .clone();
         let events = self
             .0
             .host
             .0
             .options
             .backend
-            .subscribe(
+            .subscribe_types(
+                crate::event_feed::Scope::Session(session),
+                &["session.moved.1", "session.archived.2", "session.deleted.2"],
                 Arc::new(move |item| {
                     let Some(entry) = weak.upgrade() else { return };
                     if let crate::event_feed::Payload::Durable(event) = &item.payload {

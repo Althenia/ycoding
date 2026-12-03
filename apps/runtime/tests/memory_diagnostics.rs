@@ -11,7 +11,9 @@ fn bootstrap() -> &'static str {
 #[test]
 fn memory_sampling_belongs_to_post_install_server_bootstrap_not_request_or_location_scopes() {
     let source = bootstrap();
-    let installed = source.find("observability::install(").unwrap();
+    let installed = source
+        .find("observability::install_with_nonpersistent_fallback(")
+        .unwrap();
     let sampled = source
         .find("observability::memory::start(diagnostics.debug_enabled())")
         .unwrap();
@@ -34,17 +36,20 @@ fn every_post_start_early_failure_joins_sampling_before_closing_the_private_logg
         .split_once("let mut memory = match")
         .unwrap()
         .1
-        .split_once("if let Err(error) = prepare_store(config)")
+        .split_once("let existing_store = match prepare_store(config)")
         .unwrap()
         .0;
     assert!(startup.contains("diagnostics.close().map_err(message)"));
     assert!(!startup.contains("memory.close()"));
     for (start, end) in [
         (
-            "if let Err(error) = prepare_store(config)",
+            "let existing_store = match prepare_store(config)",
             "let store = match",
         ),
-        ("let store = match open_store(config)", "let attached ="),
+        (
+            "let store = match open_store(config, existing_store)",
+            "let attached =",
+        ),
     ] {
         let branch = source
             .split_once(start)

@@ -36,7 +36,7 @@ impl Runtime {
             .iter()
             .filter_map(|row| row.owner_session_id.as_ref())
             .collect::<BTreeSet<_>>();
-        let running = self.running()?;
+        let running = self.running(&scope)?;
         let mut nodes = Vec::new();
         let mut reviews = Vec::new();
         let mut waiting = BTreeSet::new();
@@ -369,17 +369,19 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) async fn advance_tasks(&self, group_id: &c::GroupId) -> Result<(), Error> {
+    pub(super) async fn advance_tasks(&self, group_id: &c::GroupId) -> Result<bool, Error> {
         let group = self.0.coordination.get(group_id)?;
         let snapshot = self.0.coordination.client().snapshot()?;
         let mut journal = journal(&snapshot, group_id)?;
         let mut busy = BTreeSet::new();
+        let mut changed = false;
         for entry in journal
             .tasks
             .iter_mut()
             .filter(|entry| entry.dispatched && !terminal(entry.task.state))
         {
             if let Some((state, result)) = self.assignment_outcome(&snapshot, &entry.task)? {
+                changed = true;
                 self.settle_assignment(group_id, &mut entry.task, state, result)
                     .await?;
             } else {
@@ -408,6 +410,7 @@ impl Runtime {
                     current
                 }
                 Ok(_) | Err(Error::Refused(_)) => {
+                    changed = true;
                     self.settle_assignment(group_id, &mut task, c::TaskState::Cancelled, None)
                         .await?;
                     continue;
@@ -415,11 +418,13 @@ impl Runtime {
                 Err(error) => return Err(error),
             };
             let Some(row) = snapshot.get::<SessionTable>(&key(target.as_lossless()))? else {
+                changed = true;
                 self.settle_assignment(group_id, &mut task, c::TaskState::Cancelled, None)
                     .await?;
                 continue;
             };
             if row.time_archived.is_some() {
+                changed = true;
                 self.settle_assignment(group_id, &mut task, c::TaskState::Cancelled, None)
                     .await?;
                 continue;
@@ -432,7 +437,7 @@ impl Runtime {
                     .iter()
                     .any(|id| !completed.contains(id))
                 || busy.contains(target)
-                || self.0.execution.active().contains(target)
+                || self.0.execution.is_active(target)
                 || self.0.sessions.has_pending(target)?
                 || self.send_gate(&current, owner, target).await?.is_some()
                 || !self
@@ -443,6 +448,7 @@ impl Runtime {
                 continue;
             }
             if !matches!(self.lookup(target, &task.task_id)?, Lookup::Vacant) {
+                changed = true;
                 self.settle_assignment(group_id, &mut task, c::TaskState::Cancelled, None)
                     .await?;
                 continue;
@@ -454,10 +460,12 @@ impl Runtime {
                     message_id: None,
                     summary: Some(clip(&error.to_string().into())),
                 };
+                changed = true;
                 self.settle_assignment(group_id, &mut task, c::TaskState::Failed, Some(result))
                     .await?;
                 continue;
             }
+            changed = true;
             self.task_event(
                 group_id,
                 receipt_id("dispatched", &task.task_id)?,
@@ -503,7 +511,7 @@ impl Runtime {
                 busy.insert(target.clone());
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn assignment_outcome(
@@ -618,11 +626,16 @@ impl Runtime {
         };
         self.0.coordination.invalidate(&scope.group_id)?;
         if advance {
-            self.0
+            let advanced = self
+                .0
                 .coordination
                 .with_ownership(&scope.group_id, self.advance_tasks(&scope.group_id))
-                .await?;
-            self.0.coordination.invalidate(&scope.group_id)?;
+                .await;
+            // An error after dispatch may also leave new durable receipts.
+            if !matches!(advanced, Ok(false)) {
+                self.0.coordination.invalidate(&scope.group_id)?;
+            }
+            advanced?;
         }
         Ok(())
     }

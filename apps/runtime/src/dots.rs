@@ -588,6 +588,50 @@ struct Backend {
     shutdown: crate::production::Shutdown,
 }
 impl Backend {
+    fn listen(
+        &self,
+        scope: event_feed::Scope,
+        types: Option<&[&str]>,
+        listener: native::Listener,
+        on_retire: native::Retirement,
+    ) -> Result<native::Subscription, access::Error> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let wake = {
+            let notify = notify.clone();
+            move || notify.notify_one()
+        };
+        let subscriber = match types {
+            Some(types) => self.events.subscribe_types(scope, types, wake),
+            None => self.events.subscribe(scope, None, wake),
+        }
+        .map_err(|_| access::Error::Unavailable)?;
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
+        let tasks = tasks.as_mut().ok_or(access::Error::Unavailable)?;
+        let task = tokio::spawn(async move {
+            loop {
+                if *stopped.borrow() {
+                    break;
+                }
+                match subscriber.next() {
+                    Ok(Some(item)) => listener(&item),
+                    Ok(None) => {
+                        tokio::select! { _ = notify.notified() => {}, _ = stopped.changed() => { break; } }
+                    }
+                    Err(_) => {
+                        tracing::error!("Native Dots event subscription overflowed");
+                        on_retire();
+                        break;
+                    }
+                }
+            }
+        });
+        tasks.push((stop.clone(), task));
+        Ok(native::Subscription::new(move || {
+            stop.send_replace(true);
+        }))
+    }
+
     fn watch_access(
         &self,
         mut changes: tokio::sync::watch::Receiver<u64>,
@@ -978,7 +1022,7 @@ impl native::Backend for Backend {
         Box::pin(async move { Ok((self.catalogs)(session, CatalogKind::Skills).await?.skills) })
     }
     fn active(&self, session: &session::Id) -> bool {
-        self.execution.active().contains(session)
+        self.execution.is_active(session)
     }
     fn prompt(
         &self,
@@ -1006,37 +1050,16 @@ impl native::Backend for Backend {
         listener: native::Listener,
         on_retire: native::Retirement,
     ) -> Result<native::Subscription, access::Error> {
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let wake = notify.clone();
-        let subscriber = self
-            .events
-            .subscribe(event_feed::Scope::Global, None, move || wake.notify_one())
-            .map_err(|_| access::Error::Unavailable)?;
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
-        let tasks = tasks.as_mut().ok_or(access::Error::Unavailable)?;
-        let task = tokio::spawn(async move {
-            loop {
-                if *stopped.borrow() {
-                    break;
-                }
-                match subscriber.next() {
-                    Ok(Some(item)) => listener(&item),
-                    Ok(None) => {
-                        tokio::select! { _ = notify.notified() => {}, _ = stopped.changed() => { break; } }
-                    }
-                    Err(_) => {
-                        tracing::error!("Native Dots event subscription overflowed");
-                        on_retire();
-                        break;
-                    }
-                }
-            }
-        });
-        tasks.push((stop.clone(), task));
-        Ok(native::Subscription::new(move || {
-            stop.send_replace(true);
-        }))
+        self.listen(event_feed::Scope::Global, None, listener, on_retire)
+    }
+    fn subscribe_types(
+        &self,
+        scope: event_feed::Scope,
+        types: &[&str],
+        listener: native::Listener,
+        on_retire: native::Retirement,
+    ) -> Result<native::Subscription, access::Error> {
+        self.listen(scope, Some(types), listener, on_retire)
     }
 }
 

@@ -141,6 +141,15 @@ impl Coordinator {
         }))
     }
 
+    pub fn is_active(&self, id: &session::Id) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .contains_key(id)
+    }
+
     pub fn active(&self) -> Vec<session::Id> {
         self.0
             .state

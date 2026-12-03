@@ -31,7 +31,7 @@ Sessions and subagents can select named profiles independently for the same prov
 
 ### 1. Terminal-first delivery
 
-The terminal application is the primary product and release surface.
+The terminal application is the primary product and release surface. Its native CLI can start, stop, restart and inspect the managed local runtime independently of a terminal session.
 
 Next-message prediction runs on request with `/suggest [hint]` in the TUI and web composer and uses bounded recent conversation text, the optional hint, and only the project or global memory scopes chosen in its dialog. TUI and web acceptance fills the composer without sending.
 

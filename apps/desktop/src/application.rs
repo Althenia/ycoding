@@ -256,6 +256,7 @@ struct ActiveTool {
 
 #[derive(Default, Clone, Copy)]
 struct Reads {
+    transcript: bool,
     rail: bool,
     chat: bool,
     page: bool,
@@ -265,6 +266,7 @@ struct Reads {
 
 impl Reads {
     const ALL: Self = Self {
+        transcript: true,
         rail: true,
         chat: true,
         page: true,
@@ -273,6 +275,7 @@ impl Reads {
     };
 
     fn union(&mut self, other: Self) {
+        self.transcript |= other.transcript;
         self.rail |= other.rail;
         self.chat |= other.chat;
         self.page |= other.page;
@@ -450,19 +453,23 @@ async fn run(
 ) {
     let (notice_tx, mut notices) = mpsc::unbounded_channel();
     let binding = workspace.clone();
-    let lifecycle = Arc::new(Lifecycle::new(backend, factory, move |notice| {
-        match &notice {
-            Notice::Ready { ready, client } => {
-                if binding.connect(ready.revision, client.clone()).is_err() {
-                    return;
+    let lifecycle = Arc::new(Lifecycle::buffered(
+        backend,
+        factory,
+        move |notice, permit| {
+            match &notice {
+                Notice::Ready { ready, client } => {
+                    if binding.connect(ready.revision, client.clone()).is_err() {
+                        return;
+                    }
                 }
+                Notice::State(_) => binding.disconnect(),
+                Notice::Event { revision, .. } if binding.revision() != Some(*revision) => return,
+                Notice::Event { .. } => {}
             }
-            Notice::State(_) => binding.disconnect(),
-            Notice::Event { revision, .. } if binding.revision() != Some(*revision) => return,
-            Notice::Event { .. } => {}
-        }
-        let _ = notice_tx.send(notice);
-    }));
+            let _ = notice_tx.send((notice, permit));
+        },
+    ));
     let mut jobs = JoinSet::new();
     let mut view = View::default();
     let mut pending_reads = Reads::default();
@@ -1282,7 +1289,7 @@ async fn run(
                 }
             }
             notice = notices.recv() => {
-                let Some(notice) = notice else { break; };
+                let Some((notice, _permit)) = notice else { break; };
                 match notice {
                     Notice::State(state) => {
                         if let Some(job) = view.editor_watch.take() { job.abort(); }
@@ -1329,6 +1336,19 @@ async fn run(
                         }
                         if lock(&snapshot).companion.as_ref().is_some_and(|data| companion_activity_event(value.as_ref(), data)) {
                             view.companion_activity_dirty = true;
+                        }
+                        let refresh_policy = if value.as_ref().is_none_or(|value| {
+                            let event = value.get("event").unwrap_or(value);
+                            matches!(event.get("type").or_else(|| event.get("typeName")).and_then(Value::as_str),
+                                Some("session.autonomy.updated" | "session.autonomy.updated.1"))
+                        }) {
+                            let mut state = lock(&snapshot);
+                            let data = Arc::make_mut(&mut state).companion.as_mut();
+                            data.and_then(|data| data.observe_autonomy(value.as_ref()).then(|| data.owner.clone()))
+                        } else { None };
+                        if let Some(owner) = refresh_policy {
+                            start_companion(&workspace, &snapshot, &mut view, &mut jobs,
+                                companion::Request { owner, query: companion::Query::Context });
                         }
                         if let Some(value) = value && crate::attention::is_attention(&value)
                         {
@@ -1562,7 +1582,7 @@ async fn run(
                                 if change.changes_policy() {
                                     state.notice = Some(match change {
                                         ui::SessionManage::StopGoal { .. } => "Session goal stopped.",
-                                        ui::SessionManage::SetGoal { .. } => "Session goal updated.",
+                                        ui::SessionManage::SetGoal { .. } => "Session goal accepted.",
                                         ui::SessionManage::ApplyAutonomy { .. } => "Session autonomy updated.",
                                         ui::SessionManage::SaveAutonomyDefault { .. } => "Autonomy default updated.",
                                         _ => "Review deferral updated.",
@@ -1573,7 +1593,8 @@ async fn run(
                                 state.session_action.note = Some(outcome.err().map_or_else(|| SESSION_ACTION_UNCONFIRMED.to_owned(), |error| error.to_string()));
                             }
                         });
-                        if owner && workspace.revision() == Some(revision) && change.changes_policy() {
+                        if owner && workspace.revision() == Some(revision) && change.changes_policy()
+                            && !(confirmed && matches!(change, ui::SessionManage::SetGoal { .. })) {
                             let owner = lock(&snapshot).companion.as_ref().and_then(|data| {
                                 matches!(&data.context, ui::Read::Ready(_)).then(|| data.owner.clone())
                             });
@@ -1722,7 +1743,8 @@ async fn run(
             continue;
         };
         if view.refresh.is_none()
-            && (pending_reads.rail
+            && (pending_reads.transcript
+                || pending_reads.rail
                 || pending_reads.chat
                 || pending_reads.page
                 || pending_reads.directories
@@ -2819,8 +2841,21 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
     if kind.is_empty() {
         return Reads::ALL;
     }
-    if kind == "session.interaction.changed" {
+    if matches!(
+        kind,
+        "session.interaction.changed" | "session.autonomy.updated" | "session.autonomy.updated.1"
+    ) {
         return Reads::default();
+    }
+    if matches!(
+        kind,
+        "session.text.delta" | "session.reasoning.delta" | "session.tool.input.delta"
+    ) && let Some(session) = session
+    {
+        return Reads {
+            transcript: Some(session) == selected,
+            ..Reads::default()
+        };
     }
     let rail = kind.starts_with("session.") || kind.starts_with("session_");
     let task_changed = matches!(kind, "session.task.updated" | "session.task.updated.1")
@@ -2834,6 +2869,7 @@ fn invalidation(value: Option<&Value>, selected: Option<&str>) -> Reads {
         && (selected == session || (rail && session.is_none()) || task_changed || family_guardrail);
     let directories = kind.starts_with("project.") || kind.starts_with("location.");
     Reads {
+        transcript: false,
         rail,
         chat,
         page: chat || directories,
@@ -2945,7 +2981,11 @@ async fn refresh_with_usage(
         });
     };
     let chat = async {
-        let Some(id) = request.selected.as_deref().filter(|_| request.reads.chat) else {
+        let Some(id) = request
+            .selected
+            .as_deref()
+            .filter(|_| request.reads.chat || request.reads.transcript)
+        else {
             return;
         };
         update(&snapshot, |state| {
@@ -2958,23 +2998,32 @@ async fn refresh_with_usage(
             if !matches!(state.chat.context_transcript, ui::Read::Ready(_)) {
                 state.chat.context_transcript = ui::Read::Loading;
             }
-            state.chat.requests = ui::Read::Loading;
-            state.chat.pending_inputs = ui::Read::Loading;
-            state.chat.files = ui::Read::Loading;
-            state.chat.revert = ui::Read::Loading;
+            if request.reads.chat {
+                state.chat.requests = ui::Read::Loading;
+                state.chat.pending_inputs = ui::Read::Loading;
+                state.chat.files = ui::Read::Loading;
+                state.chat.revert = ui::Read::Loading;
+            }
         });
-        let (session, transcript, pending, inputs, files, running) = tokio::join!(
+        let (session, transcript, details) = tokio::join!(
             async {
                 let lease = workspace.lease(Some(request.revision), false)?;
                 workspace.session_at(&lease, id).await
             },
             workspace.transcript(id),
-            workspace.pending(id),
-            workspace.pending_inputs(id),
-            workspace.file_changes(id),
             async {
-                let lease = workspace.lease(Some(request.revision), false)?;
-                workspace.running_at(&lease, id).await
+                if !request.reads.chat {
+                    return None;
+                }
+                Some(tokio::join!(
+                    workspace.pending(id),
+                    workspace.pending_inputs(id),
+                    workspace.file_changes(id),
+                    async {
+                        let lease = workspace.lease(Some(request.revision), false)?;
+                        workspace.running_at(&lease, id).await
+                    }
+                ))
             }
         );
         let mut changed_recent = None;
@@ -2991,28 +3040,33 @@ async fn refresh_with_usage(
                 .as_ref()
                 .ok()
                 .and_then(|record| record.item.model.clone());
-            if let Ok(session) = session {
-                state.chat.tool_session = Some(session_tools::Session::from(&session));
-                state.chat.revert = ui::Read::Ready(ui::AtRevision {
-                    revision: request.revision,
-                    value: session.item.revert.clone(),
-                });
-                let mut row = session_row(session.item);
-                row.status_known = running.is_ok();
-                row.running = running.unwrap_or(false);
-                row.waiting = pending.as_ref().is_ok_and(|pending| {
-                    !pending.value.data.permissions.is_empty()
-                        || !pending.value.data.forms.is_empty()
-                        || pending.value.data.questions.is_some()
-                        || pending.value.data.reviews.is_some()
-                        || pending.value.data.guardrails.is_some()
-                        || !pending.value.data.child_questions.is_empty()
-                });
-                state.chat.session = Some(row);
-            } else if let Err(error) = session {
-                state.chat.tool_session = None;
-                state.chat.revert = ui::Read::Failed(error.to_string());
-                state.notice = Some(error.to_string());
+            if let Some((pending, inputs, files, running)) = details {
+                if let Ok(session) = session {
+                    state.chat.tool_session = Some(session_tools::Session::from(&session));
+                    state.chat.revert = ui::Read::Ready(ui::AtRevision {
+                        revision: request.revision,
+                        value: session.item.revert.clone(),
+                    });
+                    let mut row = session_row(session.item);
+                    row.status_known = running.is_ok();
+                    row.running = running.unwrap_or(false);
+                    row.waiting = pending.as_ref().is_ok_and(|pending| {
+                        !pending.value.data.permissions.is_empty()
+                            || !pending.value.data.forms.is_empty()
+                            || pending.value.data.questions.is_some()
+                            || pending.value.data.reviews.is_some()
+                            || pending.value.data.guardrails.is_some()
+                            || !pending.value.data.child_questions.is_empty()
+                    });
+                    state.chat.session = Some(row);
+                } else if let Err(error) = session {
+                    state.chat.tool_session = None;
+                    state.chat.revert = ui::Read::Failed(error.to_string());
+                    state.notice = Some(error.to_string());
+                }
+                state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
+                state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
+                state.chat.files = to_read(files, |files| files.data);
             }
             let transcript = transcript.and_then(|mut transcript| {
                 if transcript.revision != request.revision || transcript.value.session_id != id {
@@ -3090,9 +3144,6 @@ async fn refresh_with_usage(
                 state.chat.context = ui::Read::Failed(error.clone());
                 state.chat.context_transcript = ui::Read::Failed(error.clone());
             }
-            state.chat.requests = to_read(pending, |pending| pending.data.into_rows());
-            state.chat.pending_inputs = to_read(inputs, |inputs| inputs.data);
-            state.chat.files = to_read(files, |files| files.data);
         });
         if let (Some(path), Some(recent)) = (recent_models_path, changed_recent) {
             let _ = preferences::save_recent_models(path, &recent);
@@ -4013,12 +4064,16 @@ impl Workspace {
                         "The Session goal changed. Refresh the Session before trying again.",
                     ));
                 }
+                let mut payload = json!({"goal":null});
+                if let Some(revision) = current["data"]["revision"].as_u64() {
+                    payload["expectedRevision"] = json!(revision);
+                }
                 let response = self
                     .mutate(
                         &lease,
                         "session.autonomy.set",
                         session_scope(id),
-                        json!({"params":params,"payload":{"goal":null}}),
+                        json!({"params":params,"payload":payload}),
                     )
                     .await?;
                 if session_goal_fields(&response).map_err(not_confirmed)?
@@ -4049,20 +4104,35 @@ impl Workspace {
                         "The Session goal changed. Refresh the Session before trying again.",
                     ));
                 }
+                let request = &current["data"]["goalRequest"];
+                let prior_generation = request["generation"].as_u64().unwrap_or(0);
+                let same = request["text"].as_str() == Some(goal_text)
+                    && (matches!(request["status"].as_str(), Some("accepted" | "generating"))
+                        || request["status"] == "active"
+                            && previous.is_some_and(|(_, status)| status == "active"));
+                let generation = if same {
+                    prior_generation
+                } else {
+                    prior_generation + 1
+                };
                 let response = self
                     .mutate(
                         &lease,
                         "session.autonomy.set",
                         session_scope(id),
-                        json!({"params":params,"payload":{"goal":goal_text}}),
+                        json!({"params":params,"payload":{"goal":goal_text, "generation":generation}}),
                     )
                     .await?;
-                if !session_goal_fields(&response)
-                    .map_err(not_confirmed)?
-                    .is_some_and(|(text, status)| !text.trim().is_empty() && status == "active")
+                let receipt = &response["data"]["goalRequest"];
+                if receipt["generation"].as_u64() != Some(generation)
+                    || receipt["text"].as_str() != Some(goal_text)
+                    || !matches!(
+                        receipt["status"].as_str(),
+                        Some("accepted" | "generating" | "active" | "failed")
+                    )
                 {
                     return Err(WorkspaceError::NotConfirmed(
-                        "The backend did not confirm the requested active goal. Refresh the Session.",
+                        "The backend did not confirm this goal request. Refresh the Session.",
                     ));
                 }
                 return Ok(lease.at(None));
@@ -5330,6 +5400,41 @@ fn tab_list(value: &Value, id: &str) -> Result<Value, WorkspaceError> {
 mod workspace_page_tests {
     use super::*;
     use crate::preferences::Mode;
+
+    #[tokio::test]
+    async fn background_text_fragments_do_not_refresh_visible_session_or_rail() {
+        let client = workspace_support::Script::new(|_| {
+            Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        for n in 0..32 {
+            let event = json!({"type":"session.text.delta","data":{"sessionID":format!("ses_other_{n}"),"assistantMessageID":"msg_stream","ordinal":0,"delta":"a"}});
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: invalidation(Some(&event), Some("ses_visible")),
+                    selected: Some("ses_visible".into()),
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+        }
+        assert_eq!(client.calls().len(), 0);
+    }
 
     #[test]
     fn reconnect_retains_only_read_only_session_content() {
@@ -7007,33 +7112,40 @@ mod workspace_page_tests {
     }
 
     #[tokio::test]
-    async fn context_set_goal_validates_owned_baseline_and_synthesized_active_result() {
-        use workspace_support::{json_domain, operation, request_data, success};
-        for active in [true, false] {
+    async fn context_set_goal_validates_owned_baseline_and_durable_receipt() {
+        use workspace_support::{json_domain, operation, success};
+        for matched in [true, false] {
             let client = workspace_support::Script::new(move |request| {
                 Box::pin(async move {
                     let op = operation(&request);
-                    let (goal, expected) = match op.diagnostic_name.as_str() {
+                    let (receipt, expected) = match op.diagnostic_name.as_str() {
                         "session.autonomy.get" => {
                             (Value::Null, json!({"params":{"sessionID":"ses_policy"}}))
                         }
                         "session.autonomy.set" => (
-                            json!({"text":"Synthesized objective", "status":if active { "active" } else { "stopped" },"iteration":0,"noProgress":0,"maxNoProgress":3}),
-                            json!({"params":{"sessionID":"ses_policy"},"payload":{"goal":"New goal"}}),
+                            json!({"text":"New goal","generation":if matched { 1 } else { 2 },"status":"accepted","maxNoProgress":3}),
+                            json!({"params":{"sessionID":"ses_policy"},"payload":{"goal":"New goal","generation":1}}),
                         ),
                         other => panic!("unexpected operation {other}"),
                     };
-                    assert_eq!(request_data(&request), json_domain(expected));
+                    assert_eq!(
+                        request.payload,
+                        ycoding_protocol::domain_json::encode(
+                            &op.request_type,
+                            &json_domain(expected),
+                            ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize
+                        )
+                        .unwrap()
+                    );
                     assert!(matches!(request.scope.target.as_ref(),
                         Some(ycoding_protocol::v5::scope::Target::Session(id)) if id == "ses_policy"));
                     let mut payload = json!({"data":{
                         "mode":"normal","permissions":"manual","guardrails":"auto","answers":"manual",
-                        "goal":goal,
                         "effective":{"permissions":"manual","guardrails":"auto","answers":"manual",
                             "inherited":{},"deferred":false,"guardrailsEnabled":true}
                     }});
-                    if goal.is_null() {
-                        payload["data"].as_object_mut().unwrap().remove("goal");
+                    if !receipt.is_null() {
+                        payload["data"]["goalRequest"] = receipt;
                     }
                     Ok(success(request, payload))
                 })
@@ -7071,7 +7183,7 @@ mod workspace_page_tests {
             let result = workspace
                 .manage_session(2, "ses_policy", set("  New goal  ", None))
                 .await;
-            if active {
+            if matched {
                 result.unwrap();
             } else {
                 assert!(matches!(result, Err(WorkspaceError::NotConfirmed(_))));
@@ -7868,11 +7980,12 @@ mod workspace_page_tests {
                 );
                 if step == 1 {
                     let payload = workspace_support::request_data(&request);
+                    let payload = ycoding_client::to_json(payload).unwrap();
+                    let actual: Value =
+                        serde_json::from_str(&ycoding_schema::stringify_json(&payload)).unwrap();
                     assert_eq!(
-                        payload,
-                        workspace_support::json_domain(
-                            json!({"params":{"sessionID":"ses_example"},"query":{"limit":100,"before":"cursor-1"}})
-                        )
+                        actual,
+                        json!({"params":{"sessionID":"ses_example"},"query":{"limit":100,"before":"cursor-1"}})
                     );
                 }
                 let messages = if step == 0 {

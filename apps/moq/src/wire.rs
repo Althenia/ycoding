@@ -145,11 +145,9 @@ pub(crate) fn subgroup_header(alias: u64) -> Bytes {
     buffer.freeze()
 }
 
-pub(crate) fn object_header(length: usize) -> Bytes {
-    let mut buffer = BytesMut::with_capacity(9);
-    varint(&mut buffer, 0);
-    varint(&mut buffer, length as u64);
-    buffer.freeze()
+pub(crate) fn object_header(buffer: &mut BytesMut, length: usize) {
+    varint(buffer, 0);
+    varint(buffer, length as u64);
 }
 
 pub(crate) struct Body(pub(crate) Bytes);
@@ -331,8 +329,18 @@ impl<R: RecvStream> Reader<R> {
     }
 
     pub(crate) async fn exact(&mut self, length: usize) -> Result<Bytes, ReadError<R::Error>> {
-        if self.buffer.len() < length {
-            self.buffer.reserve(length - self.buffer.len());
+        if length > 0 && self.buffer.is_empty() {
+            let chunk = self
+                .stream
+                .read_chunk(length)
+                .await
+                .map_err(ReadError::Transport)?
+                .ok_or(ReadError::Finished)?;
+            if chunk.len() == length {
+                return Ok(chunk);
+            }
+            self.buffer.reserve(length);
+            self.buffer.extend_from_slice(&chunk);
         }
         self.fill(length).await?;
         Ok(self.buffer.split_to(length).freeze())

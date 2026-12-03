@@ -1504,6 +1504,14 @@ impl Desktop {
             let mut panel = column().gap_1().child(title(POLICY_TITLE));
             if let Some(policy) = policy {
                 panel = panel.child(detail);
+                if let Some((text, status, failure)) = &policy.goal_request
+                    && status != "active"
+                {
+                    panel = panel.child(view::safe_text(&format!("Requested goal · {text}")));
+                    if let Some(reason) = failure {
+                        panel = panel.child(view::safe_text(&reason.replace('_', " ")));
+                    }
+                }
                 if let Some((goal, _)) = &policy.goal {
                     panel = panel.child(view::safe_text(goal));
                 }

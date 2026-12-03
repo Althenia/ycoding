@@ -19,6 +19,6 @@ pub use goal_state::{
 pub use service::{Applied, Changes, Error, Resolved, Service, Snapshot};
 pub(crate) use service::{effective_in, inherited_in, inherited_in_tx};
 pub use state::{
-    DEFAULT_MAX_NO_PROGRESS, DecisionChange, DecisionMode, Effective, Goal, GoalChange, GoalStatus,
-    Inherited, State,
+    DEFAULT_MAX_NO_PROGRESS, DecisionChange, DecisionMode, Effective, Goal, GoalChange,
+    GoalRequest, GoalStatus, Inherited, RequestFailure, RequestStatus, State,
 };

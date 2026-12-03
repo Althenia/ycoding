@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use ycoding_core::session::{
     execution::{Execution, Locations, Runner},
     pending::Request,
@@ -16,6 +16,7 @@ mod support;
 struct Failing {
     drains: Arc<Mutex<Vec<String>>>,
     gate: Arc<Semaphore>,
+    entered: Arc<Notify>,
     blocked: Arc<Mutex<bool>>,
 }
 
@@ -23,6 +24,7 @@ impl Runner for Failing {
     fn drain(&self, request: DrainRequest) -> RunFuture {
         let drains = self.drains.clone();
         let gate = self.gate.clone();
+        let entered = self.entered.clone();
         let blocked = *self.blocked.lock().unwrap();
         Box::pin(async move {
             drains.lock().unwrap().push(
@@ -33,6 +35,7 @@ impl Runner for Failing {
                     .unwrap_or_default(),
             );
             if blocked {
+                entered.notify_one();
                 gate.acquire().await.unwrap().forget();
             }
             Err(Error::Runner(session_error::Error {
@@ -80,9 +83,11 @@ async fn pre_promotion_failure_reschedules_a_bounded_successor_drain() {
     let drains = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(Semaphore::new(0));
     let blocked = Arc::new(Mutex::new(false));
+    let entered = Arc::new(Notify::new());
     let runner = Arc::new(Failing {
         drains: drains.clone(),
         gate: gate.clone(),
+        entered: entered.clone(),
         blocked: blocked.clone(),
     });
     let execution = Execution::install(
@@ -119,12 +124,9 @@ async fn pre_promotion_failure_reschedules_a_bounded_successor_drain() {
     *blocked.lock().unwrap() = true;
     prompt(execution, "ses_two", "third", 30).await;
     execution.wake(&two).unwrap();
-    for _ in 0..1000 {
-        if count("ses_two") == 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the blocked runner must enter its drain");
     assert_eq!(count("ses_two"), 1);
     execution.request_interrupt(&two).unwrap();
     gate.add_permits(1);

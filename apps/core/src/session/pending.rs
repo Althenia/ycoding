@@ -194,7 +194,15 @@ impl Service {
     }
 
     pub fn pending_list(&self, id: &session::Id) -> Result<Vec<Pending>, Error> {
-        let snapshot = self.client.snapshot()?;
+        let mut rows = Self::pending_rows(&self.client.snapshot()?, id)?;
+        rows.retain(|row| row.type_.as_str() != Some("compaction"));
+        Ok(rows)
+    }
+
+    pub(crate) fn pending_rows(
+        snapshot: &ycoding_store::Snapshot,
+        id: &session::Id,
+    ) -> Result<Vec<Pending>, Error> {
         let prefix = key(id.as_lossless());
         let mut after = None;
         let mut pending = Vec::new();
@@ -214,13 +222,9 @@ impl Service {
                 return Ok(pending);
             }
             after = rows.last().map(|row| row.cursor.clone());
-            pending.extend(
-                rows.into_iter()
-                    .map(|row| validate(row.record))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .filter(|row| row.type_.as_str() != Some("compaction")),
-            );
+            for row in rows {
+                pending.push(validate(row.record)?);
+            }
         }
     }
 

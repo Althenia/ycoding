@@ -84,6 +84,8 @@ mod rail;
 #[cfg(unix)]
 mod recall;
 #[cfg(unix)]
+mod review_dialog;
+#[cfg(unix)]
 mod services;
 #[cfg(unix)]
 mod session;
@@ -125,6 +127,15 @@ use std::{io, process::ExitCode};
 fn main() -> ExitCode {
     use launch::{Arguments, Invocation, USAGE, VERSION};
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "service") {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return launch::service::run(&args[1..]);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            eprintln!("ycoding: managed service controls require macOS or Linux");
+            return ExitCode::FAILURE;
+        }
+    }
     #[cfg(unix)]
     {
         let position = if args
@@ -182,7 +193,11 @@ fn main() -> ExitCode {
         Ok(Invocation::Help) => {
             print!("{USAGE}");
             #[cfg(unix)]
-            println!("\nDecision commands: ycoding decision <list|watch> --help");
+            {
+                println!("\nDecision commands: ycoding decision <list|watch> --help");
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                println!("Service commands: ycoding service <start|stop|restart|status>");
+            }
             return ExitCode::SUCCESS;
         }
         Ok(Invocation::Version) => {

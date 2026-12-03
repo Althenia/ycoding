@@ -196,7 +196,11 @@ The agent and skill catalogs resolve their normal sources independently of recur
 
 Durable events record facts. Projections and read models derive display state from ordered history. Public event streaming and local execution ownership remain separate concerns.
 
-The TUI applies events to a Solid store and reconciles canonical Client reads. A missing or evicted UI row is never durable state.
+Ratatui applies the native event feed to its selected Session. Projects shares that subscription. Global Form changes invalidate the active Location's Form list, which is also read on connect, explicit refresh and recovery from a failed read. Coordination invalidations share one in-flight Project inventory read with a trailing refresh.
+
+Desktop admits up to 64 event notices of at most 16 KiB each into its renderer queue. A stalled renderer applies backpressure to the native subscription while connection commands remain available. Text, reasoning and tool-input fragments refresh the selected transcript and its model information. Other Sessions' fragments leave the rail and selected page alone. An interrupted subscription reconciles through canonical reads.
+
+The Web client projects the selected Session through its Solid store. It batches live updates for up to 24 ms while timers run, drains a full 64-entry batch synchronously and combines consecutive ephemeral text or reasoning fragments for the same part up to 65,536 UTF-16 units. Durable events remain ordered. If a snapshot read outlives its 64-event replay window, the client keeps the live view and requests fresh canonical history. Subscription and snapshot completions belong to the issuing connection and admission request.
 
 ## State scopes
 

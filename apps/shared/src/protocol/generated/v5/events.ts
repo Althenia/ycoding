@@ -36,6 +36,12 @@ export const publicEvents = [
     type: "ycoding.v5.SessionLogItemValue1",
   },
   {
+    name: "session.autonomy.updated",
+    durable: true,
+    tag: 154,
+    type: "ycoding.v5.SessionLogItemValue86",
+  },
+  {
     name: "session.dots.access.changed",
     durable: true,
     tag: 131,
