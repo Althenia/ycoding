@@ -500,7 +500,8 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         )
         .await;
     assert!(
-        matches!(wrong_scope, Err(ycoding_client::Error::Server { type_name, .. }) if type_name == "ycoding.v5.InvalidRequestError")
+        matches!(&wrong_scope, Err(ycoding_client::Error::Server { type_name, .. }) if type_name == "ycoding.v5.InvalidRequestError"),
+        "unexpected wrong-scope result: {wrong_scope:?}"
     );
     let mut peer = runtime.open(placement).await;
     peer.call(
