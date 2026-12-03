@@ -16,6 +16,136 @@ const PROFILE: &str = "Claude fixture primary";
 const SELECTION: &str = r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"Claude fixture primary","variant":"low"}"#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_discovers_model_and_streams_text_and_usage() {
+    let mut fixture = Fixture::native().await;
+    fixture.enroll(PROFILE, "fixture-primary").await;
+    let models = fixture
+        .call(
+            "model.list",
+            Scope::Location(fixture.location.clone()),
+            r#"{"query":{}}"#,
+        )
+        .await;
+    assert!(
+        array(data(&models))
+            .iter()
+            .any(|model| text(field(model, "providerID")) == "anthropic"
+                && text(field(model, "id")) == ANTHROPIC)
+    );
+    let session = fixture.create().await;
+    fixture.select_initial(&session).await;
+    let mut events = fixture.events(&session).await;
+    fixture.prompt(&session, "msg_bridge_stream", ".").await;
+    let outcome = collect(&mut events, "session.execution.succeeded").await;
+    assert_answer(&outcome, "first answer", "stop", true);
+    let deltas = outcome
+        .iter()
+        .filter(|event| event_type(event) == "session.text.delta")
+        .map(|event| text(field(data(event), "delta")))
+        .collect::<Vec<_>>();
+    assert_eq!(deltas, ["first ", "answer"]);
+    let trace = fixture.trace();
+    let prompts = trace
+        .iter()
+        .filter(|row| optional(field(row, "wire"), "type").map(text) == Some("prompt"))
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(text(field(field(prompts[0], "wire"), "text")), ".");
+    let open = trace
+        .iter()
+        .find(|row| {
+            connection(row) == connection(prompts[0])
+                && optional(field(row, "wire"), "type").map(text) == Some("open")
+        })
+        .unwrap();
+    let wire = field(open, "wire");
+    assert_eq!(text(field(wire, "model")), ANTHROPIC);
+    assert_eq!(text(field(wire, "effort")), "low");
+    assert_eq!(text(field(wire, "outputTokens")), "1234");
+    assert!(text(field(wire, "system")).contains("CLAUDE_SYNTHETIC_SYSTEM"));
+    assert_eq!(field(wire, "tools"), &json("[]"));
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_rejects_unmatched_tool_callback_without_fallback() {
+    let mut fixture = Fixture::native().await;
+    fixture.enroll(PROFILE, "fixture-primary").await;
+    let session = fixture.create().await;
+    fixture.select_initial(&session).await;
+    fixture.scenario("unmatched_tool");
+    let mut events = fixture.events(&session).await;
+    fixture.prompt(&session, "msg_bridge_unmatched", ".").await;
+    let outcome = collect(&mut events, "session.execution.failed").await;
+    assert_eq!(
+        text(field(field(data(outcome.last().unwrap()), "error"), "type")),
+        "provider.invalid-output"
+    );
+    for kind in [
+        "session.tool.input.started",
+        "session.step.rerouted",
+        "session.execution.succeeded",
+    ] {
+        assert!(
+            outcome.iter().all(|event| event_type(event) != kind),
+            "{kind}"
+        );
+    }
+    let trace = fixture.trace();
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|row| text(field(row, "scenario")) == "unmatched_tool"
+                && optional(field(row, "wire"), "type").map(text) == Some("prompt"))
+            .count(),
+        1
+    );
+    assert!(
+        trace
+            .iter()
+            .all(|row| optional(field(row, "wire"), "type").map(text) != Some("tool_result"))
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_rejects_foreign_stream_identity_and_model() {
+    let mut fixture = Fixture::native().await;
+    fixture.enroll(PROFILE, "fixture-primary").await;
+    for scenario in [
+        "different_stream_identity",
+        "different_stream_model",
+        "different_stream_mode",
+        "unexpected_native_tool",
+    ] {
+        fixture.scenario("normal");
+        let session = fixture.create().await;
+        fixture.select_initial(&session).await;
+        fixture.scenario(scenario);
+        let mut events = fixture.events(&session).await;
+        fixture
+            .prompt(&session, &format!("msg_bridge_{scenario}"), ".")
+            .await;
+        let outcome = collect(&mut events, "session.execution.failed").await;
+        assert_eq!(
+            text(field(field(data(outcome.last().unwrap()), "error"), "type")),
+            "provider.invalid-output",
+            "{scenario}"
+        );
+        assert!(
+            outcome.iter().all(|event| !matches!(
+                event_type(event),
+                "session.step.rerouted"
+                    | "session.tool.input.started"
+                    | "session.execution.succeeded"
+            )),
+            "{scenario}"
+        );
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_acp_keeps_adapter_slash_commands_in_model_text() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -440,6 +570,14 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    async fn native() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(native: bool) -> Self {
         let directory = launcher::Directory::new();
         let project = directory.0.join("project");
         let config = directory.0.join("config/ycoding");
@@ -454,8 +592,9 @@ impl Fixture {
         script(
             &adapter,
             &format!(
-                "#!/bin/sh\nexec '{}' --ignored --exact peer::acp_peer --nocapture 3>&1 >/dev/null\n",
-                executable.display()
+                "#!/bin/sh\nexec '{}' --ignored --exact peer::{} --nocapture 3>&1 >/dev/null\n",
+                executable.display(),
+                if native { "bridge_peer" } else { "acp_peer" }
             ),
         );
         script(
@@ -487,7 +626,7 @@ exec '{}' --ignored --exact peer::cli_peer --nocapture 3>&1 >/dev/null
         command.current_dir(&project)
             .env("PATH", "/usr/bin:/bin")
             .env("YCODING_CLAUDE_EXECUTABLE", &cli)
-            .env("YCODING_CLAUDE_AGENT_ACP", &adapter)
+            .env(if native { "YCODING_CLAUDE_AGENT_BRIDGE" } else { "YCODING_CLAUDE_AGENT_ACP" }, &adapter)
             .env("YCODING_MODELS_PATH", &catalog)
             .env("YCODING_PASSWORD", PASSWORD)
             .env("YCODING_CONFIG_CONTENT", r#"{"capabilities":{"tools":{"enabled":false},"mcp":{"enabled":false},"plugins":{"enabled":false},"skills":{"enabled":false},"builtin_instructions":{"enabled":false},"home_roots":false},"efficiency":{"title":"off","goal_synthesis":"local"},"agents":{"god":{"request":{"body":{"max_tokens":1234}}}},"permissions":[{"action":"shell","resource":"*","effect":"allow"}]}"#);

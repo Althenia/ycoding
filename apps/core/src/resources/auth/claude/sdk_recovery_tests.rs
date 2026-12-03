@@ -2,13 +2,24 @@ use super::*;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+#[test]
+fn claude_discovers_the_native_sdk_bridge_without_an_acp_adapter() {
+    let environment = BTreeMap::from([
+        ("PATH".into(), "/".into()),
+        ("YCODING_CLAUDE_AGENT_BRIDGE".into(), "/bin/sh".into()),
+        ("YCODING_CLAUDE_EXECUTABLE".into(), "/bin/sh".into()),
+    ]);
+    assert!(Sdk::locate(&environment).is_ok());
+}
+
 fn sdk() -> Sdk {
     let environment = BTreeMap::from([
         ("YCODING_CLAUDE_AGENT_ACP".into(), "/bin/sh".into()),
         ("YCODING_CLAUDE_EXECUTABLE".into(), "/bin/sh".into()),
     ]);
     Sdk {
-        adapter: Adapter::locate(&environment).unwrap(),
+        adapter: Backend::Acp(Adapter::locate(&environment).unwrap()),
         sessions: Default::default(),
     }
 }

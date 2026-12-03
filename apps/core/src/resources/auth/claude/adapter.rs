@@ -28,7 +28,7 @@ pub(super) struct Adapter {
 
 pub(super) struct Binding {
     pub directory: PathBuf,
-    executable: PathBuf,
+    pub executable: PathBuf,
     pub version: String,
 }
 
