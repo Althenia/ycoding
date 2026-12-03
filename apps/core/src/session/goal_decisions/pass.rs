@@ -274,6 +274,20 @@ impl GoalDecisions {
         };
         let mode = mode_of(&effective, reference.kind);
         let (_, attempted) = self.known(owner, &id, &key, Change::Insert);
+        if reference.kind == Kind::Question
+            && reference.action.as_str() == Some(crate::tools::policy::questions::spending::ACTION)
+        {
+            self.waiting(
+                owner,
+                requirement,
+                candidate,
+                &key,
+                "explicit-decision:purchase-spend",
+                "This payment requires a decision from the Session owner.",
+            )
+            .await;
+            return false;
+        }
         if candidate.assessed_by_yolo && mode == DecisionMode::Yolo && attempted == 0 {
             self.waiting(
                 owner,

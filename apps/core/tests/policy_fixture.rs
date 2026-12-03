@@ -12,6 +12,12 @@ impl Default for Fixture {
             ycoding_store::Metadata::new([19; 16], 1),
         )
         .unwrap();
+        Self::with_store(store)
+    }
+}
+
+impl Fixture {
+    pub fn with_store(store: ycoding_store::Store) -> Self {
         store
             .submit(|tx| {
                 tx.put::<ycoding_store::project::ProjectTable>(&ycoding_store::project::Project {

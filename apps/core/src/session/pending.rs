@@ -437,6 +437,12 @@ impl Service {
     ) -> Result<(Pending, bool), Error> {
         self.client
             .submit(move |tx| match admission {
+                Some(CheckedAdmission::GoalDecision(check)) => {
+                    if !check(tx)? {
+                        return Err(Error::Rejected("goal decision authority changed"));
+                    }
+                    admit_in(tx, &request, &caused_by)
+                }
                 Some(CheckedAdmission::Native(native)) => {
                     native.gate.with(tx, Some(&request.session_id), |tx| {
                         admit_in(tx, &request, &caused_by)
@@ -502,6 +508,7 @@ pub(crate) fn admit_in(
 }
 
 pub(crate) enum CheckedAdmission {
+    GoalDecision(super::orchestration::Atomic),
     Native(Box<crate::dots::Admission>),
     Coordination(Box<crate::coordination::Admission>),
     AppTurn {

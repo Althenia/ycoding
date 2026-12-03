@@ -12,6 +12,7 @@ use ycoding_core::platform::{
 const TARGET: &str = "10000000-0000-4000-8000-000000000001";
 const LEASE: &str = "10000000-0000-4000-8000-000000000002";
 const ELEMENT: &str = "10000000-0000-4000-8000-000000000003";
+const SECOND_ELEMENT: &str = "10000000-0000-4000-8000-000000000006";
 const CALL: &str = "10000000-0000-4000-8000-000000000004";
 
 #[test]
@@ -48,7 +49,7 @@ impl Driver for Fixture {
                 }
                 Operation::Attach => json!({"id":LEASE}),
                 Operation::Observe => {
-                    json!({"revision":self.revision.fetch_add(1,Ordering::SeqCst)+1,"pathname":"/","elements":[{"id":ELEMENT,"role":"button","label":"Save","editable":false}]})
+                    json!({"revision":self.revision.fetch_add(1,Ordering::SeqCst)+1,"pathname":"/","elements":[{"id":ELEMENT,"role":"button","label":"Save","editable":false},{"id":SECOND_ELEMENT,"role":"button","label":"Expand","editable":false}]})
                 }
                 Operation::Perform => self.result.lock().unwrap().clone(),
                 Operation::Resume => json!(true),
@@ -250,6 +251,173 @@ async fn navigation_cannot_leave_the_granted_path_and_runs_consume_revisions() {
             .unwrap()
             .iter()
             .any(|(op, _)| *op == Operation::Perform)
+    );
+    authority.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pending_platform_confirmation_cannot_be_downgraded_by_a_question_or_action_flag() {
+    let (authority, native, driver) = fixture();
+    let generation = activate(&authority, &native).await;
+    authority.observe("ses_fixture", &generation).await.unwrap();
+    let action = json!({"platform":"chrome","type":"click","elementID":ELEMENT,"destructive":true});
+    let legacy = json!({"platform":"chrome","type":"click","elementID":ELEMENT});
+    authority
+        .confirmation("ses_fixture", &generation, 1, action.clone())
+        .unwrap();
+    let old = native.pending()[0].clone();
+    assert!(native.reject(old["candidateID"].as_str().unwrap()));
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, legacy.clone())
+            .await["reason"],
+        "confirmation_required"
+    );
+    authority
+        .confirmation("ses_fixture", &generation, 1, action.clone())
+        .unwrap();
+    let current = native.pending()[0].clone();
+    native
+        .inventory(current["candidateID"].as_str().unwrap())
+        .await;
+    let proof = |candidate: &Value, owner: &str| json!({"candidateID":candidate["candidateID"],"sessionID":owner,"targetID":TARGET,"authorization":"synthetic-platform-consent"});
+    assert!(!native.approve(proof(&old, "ses_fixture")).await);
+    assert!(!native.approve(proof(&current, "ses_other")).await);
+    assert_eq!(
+        authority
+            .run(
+                "ses_fixture",
+                &generation,
+                1,
+                json!({"mode":"script","source":"return 1"})
+            )
+            .await
+            .unwrap()["outcome"],
+        "refused"
+    );
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, action.clone())
+            .await["reason"],
+        "confirmation_required"
+    );
+    let dispatched = || {
+        driver
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| matches!(op, Operation::Perform | Operation::Run))
+            .count()
+    };
+    assert_eq!(dispatched(), 0);
+    assert!(native.approve(proof(&current, "ses_fixture")).await);
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, legacy)
+            .await["reason"],
+        "confirmation_required"
+    );
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, action.clone())
+            .await["outcome"],
+        "applied"
+    );
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, action)
+            .await["reason"],
+        "stale"
+    );
+    assert_eq!(dispatched(), 1);
+    authority.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_driver_required_approval_fences_a_legacy_action_until_native_confirmation() {
+    let (authority, native, driver) = fixture();
+    let generation = activate(&authority, &native).await;
+    authority.observe("ses_fixture", &generation).await.unwrap();
+    let action = json!({"platform":"chrome","type":"click","elementID":ELEMENT});
+    let next_call = "10000000-0000-4000-8000-000000000005";
+    *driver.result.lock().unwrap() = json!({"outcome":"refused","reason":"confirmation_required"});
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, action.clone())
+            .await["reason"],
+        "confirmation_required"
+    );
+    let runs = || {
+        driver
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| *op == Operation::Perform)
+            .count()
+    };
+    assert_eq!(runs(), 1);
+    *driver.result.lock().unwrap() = json!({"outcome":"applied"});
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, next_call, action.clone())
+            .await["reason"],
+        "confirmation_required"
+    );
+    assert_eq!(runs(), 1);
+    authority
+        .confirmation("ses_fixture", &generation, 1, action.clone())
+        .unwrap();
+    let offer = native.pending()[0].clone();
+    native
+        .inventory(offer["candidateID"].as_str().unwrap())
+        .await;
+    assert!(native.approve(json!({"candidateID":offer["candidateID"],"sessionID":"ses_fixture","targetID":TARGET,"authorization":"synthetic-native-proof"})).await);
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, next_call, action.clone())
+            .await["outcome"],
+        "applied"
+    );
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, next_call, action)
+            .await["reason"],
+        "stale"
+    );
+    assert_eq!(runs(), 2);
+    authority.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unrelated_control_remains_usable_while_an_element_awaits_confirmation() {
+    let (authority, native, driver) = fixture();
+    let generation = activate(&authority, &native).await;
+    authority.observe("ses_fixture", &generation).await.unwrap();
+    let protected =
+        json!({"platform":"chrome","type":"click","elementID":ELEMENT,"destructive":true});
+    authority
+        .confirmation("ses_fixture", &generation, 1, protected)
+        .unwrap();
+    let offer = native.pending()[0].clone();
+    let sibling = json!({"platform":"chrome","type":"click","elementID":SECOND_ELEMENT});
+    assert_eq!(
+        authority
+            .perform("ses_fixture", &generation, 1, CALL, sibling)
+            .await["outcome"],
+        "applied"
+    );
+    assert!(!native.approve(json!({"candidateID":offer["candidateID"],"sessionID":"ses_fixture","targetID":TARGET,"authorization":"obsolete"})).await);
+    assert_eq!(
+        driver
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| *op == Operation::Perform)
+            .count(),
+        1
     );
     authority.shutdown().await.unwrap();
 }

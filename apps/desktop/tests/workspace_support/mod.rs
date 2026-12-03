@@ -66,6 +66,15 @@ pub fn request_data(request: &v5::Request) -> Domain {
     domain_json::decode(&operation(request).request_type, &request.payload).unwrap()
 }
 
+pub fn assert_request_data(request: &v5::Request, expected: Value) {
+    let ty = &operation(request).request_type;
+    let bytes = domain_json::encode(ty, &json_domain(expected), 1024 * 1024).unwrap();
+    assert_eq!(
+        request_data(request),
+        domain_json::decode(ty, &bytes).unwrap()
+    );
+}
+
 pub fn get<'a>(domain: &'a Domain, key: &str) -> &'a Domain {
     let Domain::Object(fields) = domain else {
         panic!("expected object")

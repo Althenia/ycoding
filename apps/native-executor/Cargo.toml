@@ -11,3 +11,11 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 ycoding-client = { path = "../client" }
 ycoding-schema = { path = "../schema" }
+
+[dev-dependencies]
+prost.workspace = true
+tokio-tungstenite.workspace = true
+ycoding-core = { path = "../core" }
+ycoding-moq = { path = "../moq" }
+ycoding-protocol = { path = "../protocol" }
+ycoding-runtime = { path = "../runtime" }

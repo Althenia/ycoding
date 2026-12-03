@@ -55,7 +55,7 @@ pub async fn reply(
     let session = invocation.session(&request.params.session_id)?;
     let (_, services) = invocation.core()?.locations.session(&session)?;
     let services = pending_owner(&invocation, &services, &session, &request.params.request_id)?;
-    let id = owned(&services, &session, &request.params.request_id)?;
+    let id = convert::identifier::<question::Id>(&request.params.request_id)?;
     let answers = request
         .payload
         .answers
@@ -63,10 +63,16 @@ pub async fn reply(
         .iter()
         .map(|answer| answer.items.iter().map(convert::domain).collect())
         .collect::<Result<_, _>>()?;
-    services
-        .questions
-        .reply(&id, answers)
-        .map_err(|error| failure(error, &request.params.request_id))?;
+    if invocation.mcp.is_some() {
+        services
+            .questions
+            .settle_delegated_for_session(&session, &id, Some(answers))
+    } else {
+        services
+            .questions
+            .settle_for_session(&session, &id, Some(answers))
+    }
+    .map_err(|error| failure(error, &request.params.request_id))?;
     Ok(v5::SessionQuestionReplyResult { data: v5::Empty {} })
 }
 
@@ -77,27 +83,16 @@ pub async fn reject(
     let session = invocation.session(&request.params.session_id)?;
     let (_, services) = invocation.core()?.locations.session(&session)?;
     let services = pending_owner(&invocation, &services, &session, &request.params.request_id)?;
-    let id = owned(&services, &session, &request.params.request_id)?;
-    services
-        .questions
-        .reject(&id)
-        .map_err(|error| failure(error, &request.params.request_id))?;
+    let id = convert::identifier::<question::Id>(&request.params.request_id)?;
+    if invocation.mcp.is_some() {
+        services
+            .questions
+            .settle_delegated_for_session(&session, &id, None)
+    } else {
+        services.questions.settle_for_session(&session, &id, None)
+    }
+    .map_err(|error| failure(error, &request.params.request_id))?;
     Ok(v5::SessionQuestionRejectResult { data: v5::Empty {} })
-}
-
-fn owned(
-    services: &crate::locations::ServiceSet,
-    session: &SessionId,
-    requested: &v5::LosslessString,
-) -> Result<question::Id, Failure> {
-    let id = convert::identifier::<question::Id>(requested)?;
-    services
-        .questions
-        .list()
-        .iter()
-        .any(|pending| pending.id == id && &pending.session_id == session)
-        .then_some(id)
-        .ok_or_else(|| missing(requested))
 }
 
 fn pending_owner(
