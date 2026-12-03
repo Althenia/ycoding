@@ -167,13 +167,24 @@ impl Adapter {
     pub async fn discover(&self, binding: &Binding) -> Result<Value, Error> {
         let spawn = self.spawn(binding, None)?;
         let request = session_request(&spawn.cwd, None, None, Vec::new());
-        let inspected =
-            acp::discover(&spawn, request, true)
-                .await
-                .map_err(|error| match error {
-                    acp::Error::AuthenticationRequired => Error::ClaudeCliUnauthenticated,
-                    _ => FAILED,
-                })?;
+        let inspected = acp::discover(&spawn, request, true).await.map_err(
+            |error| match error {
+                acp::Error::AuthenticationRequired => Error::ClaudeCliUnauthenticated,
+                acp::Error::Entitlement => Error::ClaudeAgent(
+                    "Claude Agent ACP could not verify subscription status during model discovery",
+                ),
+                acp::Error::Startup => {
+                    Error::ClaudeAgent("Claude Agent ACP could not start for model discovery")
+                }
+                acp::Error::Protocol => Error::ClaudeAgent(
+                    "Claude Agent ACP did not complete the model discovery protocol",
+                ),
+                acp::Error::Cleanup => {
+                    Error::ClaudeAgent("Claude Agent ACP did not shut down after model discovery")
+                }
+                _ => FAILED,
+            },
+        )?;
         verify(inspected.initialization)?;
         if !inspected.auth_before.as_ref().is_some_and(subscription)
             || !inspected.auth_after.as_ref().is_some_and(subscription)

@@ -660,12 +660,7 @@ impl Registry {
                         .accounts
                         .sdk_unavailable()
                         .map(LosslessString::from)
-                        .or_else(|| {
-                            row.id()
-                                .as_str()
-                                .and_then(|id| host.accounts.discovery_error(id))
-                                .map(LosslessString::from)
-                        }),
+                        .or_else(|| host.accounts.discovery_error(row).map(LosslessString::from)),
                 };
                 (connection::CredentialStatus::Connected, message)
             }

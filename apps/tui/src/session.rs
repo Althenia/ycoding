@@ -3413,19 +3413,16 @@ impl App {
                             self.modal = Modal::None;
                         }
                     }
-                    Key::Ctrl('u') if matches!(stage, Stage::Variant(model, _) if model["agy"] != true || model["slug"].is_string()) => {
-                        if let Stage::Variant(model, profile) = stage {
-                            let current = self
-                                .preferred_models
+                    Key::Ctrl('u')
+                        if stage.can_clear_variant(
+                            &self.models,
+                            &self.services.antigravity_models,
+                            self.preferred_models
                                 .get(&self.id)
-                                .unwrap_or(&self.transcript.info["model"]);
-                            if current["providerID"] != model["providerID"]
-                                || current["id"] != model["id"]
-                                || current["profile"].as_str() != profile.as_deref()
-                                || !current["variant"].is_string()
-                            {
-                                return Action::None;
-                            }
+                                .unwrap_or(&self.transcript.info["model"]),
+                        ) =>
+                    {
+                        if let Stage::Variant(model, profile) = stage {
                             let input = json!({"providerID":model["providerID"],"modelID":model["id"],"profile":profile});
                             crate::cycle::select(self, &input, Some(None));
                             self.modal = Modal::None;

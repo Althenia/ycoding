@@ -186,7 +186,47 @@ fn claude_invalid_requests_keep_only_safe_diagnostics() {
         let error = stream
             .raw(&frame, "claude-test", "2.1.334", &BTreeMap::new())
             .unwrap_err();
-        assert_eq!(error, AiError::output(expected), "{name}");
+        let expected = if name == "unrelated provider error" {
+            AiError::output(expected)
+        } else {
+            AiError::invalid(expected)
+        };
+        assert_eq!(error, expected, "{name}");
+    }
+}
+
+#[test]
+fn claude_invalid_requests_keep_safe_fields_from_structured_stream_errors() {
+    for (kind, message, expected) in [
+        (
+            "invalid_request_error",
+            "system: fixture-private-body",
+            AiError::invalid(
+                "The Claude service rejected the system prompt field (HTTP status: unknown; upstream type: invalid_request_error; rejected field: system)",
+            ),
+        ),
+        (
+            "invalid_request_error",
+            "fixture_private_field: system: fixture-private-body",
+            AiError::invalid(
+                "The Claude service rejected the request as invalid (HTTP status: unknown; upstream type: invalid_request_error; rejected field: unknown)",
+            ),
+        ),
+        (
+            "overloaded_error",
+            "system: fixture-private-body",
+            AiError::output("The Claude service could not complete the request"),
+        ),
+    ] {
+        let error = Stream::new(true)
+            .raw(
+                &json!({"type":"stream_event","event":{"type":"error","error":{"type":kind,"message":message},"request_id":"fixture-private-id"}}),
+                "claude-test",
+                "2.1.334",
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(error, expected);
     }
 }
 

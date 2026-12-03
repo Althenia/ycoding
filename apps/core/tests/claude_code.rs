@@ -251,8 +251,9 @@ esac
 #[tokio::test]
 async fn cli_inventory_stays_with_the_selected_subscription_profile() {
     use std::os::unix::fs::PermissionsExt;
+    use ycoding_core::resources::auth::integration::Registry;
     use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
-    use ycoding_schema::model::ProfileName;
+    use ycoding_schema::{connection, model::ProfileName};
 
     let profiles = Profiles::new();
     profiles.write(A, "fixture-claude-a", FRESH);
@@ -278,9 +279,13 @@ while IFS= read -r request; do
   case "$request" in
     *'"method":"initialize"'*) result='{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.114.0"},"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]}' ;;
     *'"method":"auth/status"'*)
+      if [ -f "$CLAUDE_CONFIG_DIR/fail-auth" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture-private-adapter-output"}}\n' "$id"
+        continue
+      fi
       case "$CLAUDE_CONFIG_DIR" in
         */11111111-1111-4111-8111-111111111111) identity=account ;;
-        *) identity=api_key ;;
+        *) if [ -f "$CLAUDE_CONFIG_DIR/ready" ]; then identity=account; else identity=api_key; fi ;;
       esac
       result=$(printf '{"state":"authenticated","accounts":[{"active":true,"label":"Fixture","_meta":{"claudeCode":{"kind":"%s","plan":"max"}}}]}' "$identity") ;;
     *'"method":"session/new"'*)
@@ -315,12 +320,23 @@ done
     let credentials = credential::Service::new(store.client());
     let good = selected(&credentials, A, "Personal").await;
     let wrong = selected(&credentials, B, "Wrong").await;
-    let saved = vec![good, wrong];
+    let saved = vec![good, wrong.clone()];
     let raw = parse_json(include_str!(
         "fixtures/model-catalog/models-dev-reasoning.json"
     ))
     .unwrap();
     let mut catalog = Catalog::new(models_dev::normalize(&raw).unwrap());
+    let claude_host = host(&store, accounts.clone(), credentials.clone());
+    let registry = Registry::prepared(
+        credentials.clone(),
+        Default::default(),
+        Default::default(),
+        Some(claude_host.clone()),
+    );
+    let endpoints = catalog.clone();
+    let _registered = registry
+        .transform(move |draft| draft.register_endpoints(&endpoints))
+        .unwrap();
     let mut inventory = AccountCatalog::new(Default::default(), BTreeMap::new()).unwrap();
     inventory.claude = Some(accounts.clone());
     inventory
@@ -369,7 +385,73 @@ done
             .get(&provider, &id, Some(&ProfileName("Wrong".into())), &saved)
             .is_none()
     );
+    let connection = |label| {
+        registry
+            .get(&"anthropic".into())
+            .unwrap()
+            .unwrap()
+            .connections
+            .into_iter()
+            .find_map(|info| match info {
+                connection::Info::Credential(info) if info.label.as_str() == Some(label) => {
+                    Some(info)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let failed = connection("Wrong");
+    assert_eq!(failed.status, Some(connection::CredentialStatus::Connected));
+    assert!(failed.message.is_some());
+    assert!(connection("Personal").message.is_none());
+
+    std::fs::write(root.join(B).join("fail-auth"), "").unwrap();
+    inventory
+        .reconcile(&mut catalog, &credentials, 101, false)
+        .await
+        .unwrap();
+    let failed = connection("Wrong");
+    assert_eq!(failed.status, Some(connection::CredentialStatus::Connected));
+    assert_eq!(
+        failed.message.as_ref().and_then(|message| message.as_str()),
+        Some("Claude Agent ACP could not verify subscription status during model discovery")
+    );
+    assert!(connection("Personal").message.is_none());
+
+    let replacement = selected(&credentials, B, "Wrong").await;
+    assert_eq!(replacement.id(), wrong.id());
+    assert_ne!(replacement.account_generation(), wrong.account_generation());
+    assert!(connection("Wrong").message.is_none());
+    std::fs::remove_file(root.join(B).join("fail-auth")).unwrap();
+    std::fs::write(root.join(B).join("ready"), "").unwrap();
+    inventory
+        .reconcile(&mut catalog, &credentials, 102, false)
+        .await
+        .unwrap();
+    let saved = credentials.all().unwrap();
+    let listed = catalog.available(&saved);
+    for model_id in [id, "claude-toggle".into()] {
+        let profiles = listed
+            .iter()
+            .find(|model| model.id == model_id && model.provider_id == provider)
+            .and_then(|model| model.profiles.as_deref())
+            .unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert!(
+            profiles
+                .iter()
+                .any(|profile| { profile.name.0.as_str() == Some("Personal") && !profile.active })
+        );
+        assert!(
+            profiles
+                .iter()
+                .any(|profile| { profile.name.0.as_str() == Some("Wrong") && profile.active })
+        );
+    }
+    assert!(connection("Wrong").message.is_none());
     assert!(fixture.requests.lock().unwrap().is_empty());
+    registry.shutdown().await.unwrap();
+    claude_host.quota.shutdown().await.unwrap();
     accounts.shutdown().await.unwrap();
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
@@ -2543,7 +2625,13 @@ while IFS= read -r request; do
   case "$request" in
     *'"method":"initialize"'*) result='{"protocolVersion":1,"agentInfo":{"name":"@agentclientprotocol/claude-agent-acp","version":"0.114.0"},"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"mode":{"override":{}}}}},"authMethods":[]}' ;;
     *'"method":"auth/status"'*) result='{"state":"authenticated","accounts":[{"active":true,"label":"Fixture","_meta":{"claudeCode":{"kind":"account","plan":"max"}}}]}' ;;
-    *'"method":"session/new"'*) result='{"sessionId":"11111111-1111-4111-8111-111111111111","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-budget","options":[{"value":"claude-budget","name":"Fixture Claude"}]}]}' ;;
+    *'"method":"session/new"'*)
+      if [ -f "$CLAUDE_CONFIG_DIR/ready" ]; then
+        model=claude-budget; name='Fixture Claude'
+      else
+        model=unverified-model; name='Unverified model'
+      fi
+      result=$(printf '{"sessionId":"11111111-1111-4111-8111-111111111111","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"%s","options":[{"value":"%s","name":"%s"}]}]}' "$model" "$model" "$name") ;;
     *) exit 3 ;;
   esac
   printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
@@ -2553,21 +2641,38 @@ done
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    let model_for_personal = |catalog: &Catalog| {
+        catalog.get(
+            &provider,
+            &id,
+            Some(&ProfileName("Personal".into())),
+            &saved,
+        )
+    };
     inventory
         .reconcile(&mut catalog, &credentials, 100, false)
         .await
         .unwrap();
-    assert!(
-        catalog
-            .get(
-                &provider,
-                &id,
-                Some(&ProfileName("Personal".into())),
-                &saved
-            )
-            .is_some()
+    assert!(model_for_personal(&catalog).is_none());
+    let failure = message_for_personal();
+
+    std::fs::write(root.join(A).join("ready"), "").unwrap();
+    inventory
+        .reconcile(&mut catalog, &credentials, 101, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            failure.as_deref(),
+            model_for_personal(&catalog).is_some(),
+            message_for_personal(),
+        ),
+        (
+            Some("Claude Code model discovery found no models with verified catalog metadata"),
+            true,
+            None,
+        )
     );
-    assert_eq!(message_for_personal(), None);
 
     registry.shutdown().await.unwrap();
     claude_host.quota.shutdown().await.unwrap();

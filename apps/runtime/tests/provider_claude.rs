@@ -344,10 +344,10 @@ async fn claude_acp_failed_turns_do_not_replay_or_publish_success() {
         let error = field(data(failed.last().unwrap()), "error");
         assert_eq!(
             text(field(error, "type")),
-            if scenario == "rpc_auth_required" {
-                "provider.auth"
-            } else {
-                "provider.invalid-output"
+            match scenario {
+                "invalid_request" => "provider.invalid-request",
+                "rpc_auth_required" => "provider.auth",
+                _ => "provider.invalid-output",
             },
             "{scenario}"
         );
