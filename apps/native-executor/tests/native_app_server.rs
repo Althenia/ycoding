@@ -604,6 +604,14 @@ async fn direct_mcp_fixture(host: &production_owner::Host) {
         )
         .await;
     assert_eq!(bad_arguments["error"]["code"], -32602, "{bad_arguments}");
+    // Give the approval scenario its own app-server request budget.
+    peer.close().await;
+    let mut peer = runtime.open(placement).await;
+    peer.call(
+        "thread/resume",
+        json!({"threadId":THREAD,"excludeTurns":true}),
+    )
+    .await;
     let params = json!({"threadId":THREAD,"server":"fixture",
         "tool":"echo","arguments":{"text":"fixture"},"_meta":{"thread_id":THREAD,"threadId":THREAD}});
     let permissions = || {
