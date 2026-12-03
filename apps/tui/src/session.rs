@@ -2114,26 +2114,30 @@ impl App {
             self.draft = draft;
         }
         self.reset();
-        if self
-            .parked_uploads
-            .get(&id)
-            .is_some_and(|(upload, _, _)| upload.location == self.location)
-            && let Some((upload, receipt, error)) = self.parked_uploads.remove(&id)
-        {
-            self.upload = Some(upload);
-            self.receipt = Some(receipt);
-            self.send_error = Some(error);
-        }
         self.selection = Selection::Exact(id);
     }
 
-    fn home(&mut self, directory: String) {
+    fn bind_location(&mut self, location: Location) {
+        if self.location == location {
+            return;
+        }
+        self.location = location;
+        self.branch = None;
+        self.list.clear();
+        self.catalog = crate::target::Catalog::default();
+        self.agents.clear();
+        self.models.clear();
+        self.providers.clear();
         self.commands.clear();
         self.skill_catalog.clear();
-        self.location = Location {
+        self.mcp.clear();
+    }
+
+    fn home(&mut self, directory: String) {
+        self.bind_location(Location {
             directory,
             workspace_id: None,
-        };
+        });
         self.landing();
     }
 
@@ -5353,6 +5357,17 @@ impl App {
             ));
         }
         self.transcript.latest(id, epoch, snapshot)?;
+        if self.receipt.is_none()
+            && self
+                .parked_uploads
+                .get(id)
+                .is_some_and(|(upload, _, _)| upload.location == self.location)
+            && let Some((upload, receipt, error)) = self.parked_uploads.remove(id)
+        {
+            self.upload = Some(upload);
+            self.receipt = Some(receipt);
+            self.send_error = Some(error);
+        }
         self.session_sync_error = None;
         Ok(())
     }
@@ -5635,7 +5650,7 @@ pub(crate) async fn run(
                 return Err(error);
             }
         };
-        app.location = location;
+        app.bind_location(location);
         if app.selection == Selection::Latest {
             if let Some(id) = id {
                 app.switch(id)
@@ -5767,6 +5782,28 @@ async fn open(
     mut id: Option<String>,
     latest: bool,
 ) -> io::Result<(Location, Option<String>, Subscription)> {
+    let location = if let Some(id) = id.as_deref() {
+        let result = wire::read(
+            client,
+            "session.get",
+            Scope::Session(id.into()),
+            json!({"params":{"sessionID":id}}),
+        )
+        .await?;
+        let session = &result["data"];
+        if wire::field(session, "id") != Some(id) {
+            return Err(io::Error::other("the backend returned a different Session"));
+        }
+        let saved = &session["location"];
+        Location {
+            directory: wire::field(saved, "directory")
+                .ok_or_else(|| io::Error::other("Session Location did not resolve"))?
+                .to_owned(),
+            workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
+        }
+    } else {
+        location
+    };
     let mut location_query = json!({"directory":location.directory});
     if let Some(workspace) = &location.workspace_id {
         location_query["workspace"] = json!(workspace);

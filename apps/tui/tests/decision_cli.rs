@@ -86,6 +86,7 @@ struct Fixture {
     review_form: bool,
     saved_session: bool,
     fail_saved_session: bool,
+    saved_session_directory: Option<&'static str>,
 }
 
 impl Fixture {
@@ -101,19 +102,33 @@ impl Fixture {
             return None;
         }
         if self.saved_session {
+            let mut session = session(ROOT);
+            session["title"] = json!("Saved Neon Session");
+            session["model"] =
+                json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"low"});
+            if let Some(directory) = self.saved_session_directory {
+                session["location"]["directory"] = json!(directory);
+            }
             return match name {
-                "location.get" => Some(Ok(
-                    json!({"data":{"directory":"/synthetic","project":{"id":"global","directory":"/synthetic"}}}),
-                )),
+                "location.get" => {
+                    let requested = request["query"]["location"]["directory"].as_str().unwrap();
+                    let directory = self
+                        .saved_session_directory
+                        .filter(|path| *path == requested)
+                        .unwrap_or("/synthetic");
+                    Some(Ok(
+                        json!({"data":{"directory":directory,"project":{"id":"global","directory":directory}}}),
+                    ))
+                }
+                "session.get" => {
+                    assert_eq!(*request, json!({"params":{"sessionID":ROOT}}));
+                    Some(Ok(json!({"data":session})))
+                }
                 "session.snapshot" => {
                     assert_eq!(
                         *request,
                         json!({"params":{"sessionID":ROOT},"query":{"limit":100}})
                     );
-                    let mut session = session(ROOT);
-                    session["title"] = json!("Saved Neon Session");
-                    session["model"] =
-                        json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"low"});
                     Some(Ok(json!({"data":{"session":session,"sourceEpoch":SOURCE,
                         "messages":[{"id":"msg_saved","type":"user","text":"Recover this saved transcript","time":{"created":0}}],
                         "watermark":{"type":"log.synced","aggregateID":ROOT,"seq":2}}})))

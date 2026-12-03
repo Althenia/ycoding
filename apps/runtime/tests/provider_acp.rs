@@ -207,8 +207,14 @@ async fn routed_children(selection: &str, provider: &str) {
             .iter()
             .filter(|event| kind(event) == Some("session.tool.success"))
             .count(),
-        5
+        if provider == "Antigravity" { 6 } else { 5 }
     );
+    if provider == "Antigravity" {
+        assert!(history.iter().any(|event| {
+            kind(event) == Some("session.tool.success")
+                && stringify_json(event).contains("provider-inspected-violet")
+        }));
+    }
     assert!(
         !history
             .iter()
@@ -522,6 +528,23 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         );
         fields.insert("agents".into(), parse_json(r#"{"worker":{"mode":"subagent","description":"Offline routing check","model":"openai/gpt-6.2-sol-fast"}}"#).unwrap());
         fields.insert("providers".into(), parse_json(&format!(r#"{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"synthetic-only","baseURL":{}}},"models":{{"gpt-6.2-sol-fast":{{"name":"Synthetic Sol Fast","limit":{{"context":128000,"output":8192}},"capabilities":{{"tools":true,"input":["text"],"output":["text"]}}}}}}}}}}"#,quoted(endpoint))).unwrap());
+        let tools = bin.join("synthetic-tools");
+        std::fs::write(&tools, format!("#!/bin/sh\nexec '{exe}' --ignored --exact fixture::provider_mcp_fixture --nocapture 3>&1 >/dev/null\n")).unwrap();
+        std::fs::set_permissions(&tools, std::fs::Permissions::from_mode(0o700)).unwrap();
+        fields.insert(
+            "mcp".into(),
+            parse_json(&format!(
+                r#"{{"servers":{{"fixture":{{"type":"local","command":[{}],"codemode":true}}}}}}"#,
+                quoted(tools.to_str().unwrap())
+            ))
+            .unwrap(),
+        );
+        let Some(JsonValue::Array(permissions)) = fields.get_mut(&"permissions".into()) else {
+            unreachable!();
+        };
+        permissions.push(
+            parse_json(r#"{"action":"fixture_inspect","resource":"*","effect":"allow"}"#).unwrap(),
+        );
     }
     let mut command = directory.command("0.1.0", "dev");
     if project_configuration {

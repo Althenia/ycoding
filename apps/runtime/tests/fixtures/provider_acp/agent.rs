@@ -214,6 +214,48 @@ fn provider_acp_fixture_login() {
     }
 }
 
+#[test]
+#[ignore = "spawned as a local MCP server by the provider ACP acceptance test"]
+fn provider_mcp_fixture() {
+    let mut out = File::options().write(true).open("/dev/fd/3").unwrap();
+    for line in std::io::stdin().lock().lines() {
+        let input = parse_json(&line.unwrap()).unwrap();
+        let Some(id) = optional(&input, "id") else {
+            assert_eq!(string(field(&input, "method")), "notifications/initialized");
+            continue;
+        };
+        let id = stringify_json(id);
+        let result = match string(field(&input, "method")) {
+            "server/discover" => {
+                send(
+                    &mut out,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#
+                    ),
+                );
+                continue;
+            }
+            "initialize" => {
+                r#"{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}"#
+            }
+            "tools/list" => {
+                r#"{"tools":[{"name":"inspect","description":"Inspect a synthetic value.","inputSchema":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}}]}"#
+            }
+            "tools/call" => {
+                let params = field(&input, "params");
+                assert_eq!(string(field(params, "name")), "inspect");
+                assert_eq!(string(field(field(params, "arguments"), "value")), "violet");
+                r#"{"content":[{"type":"text","text":"provider-inspected-violet"}]}"#
+            }
+            method => panic!("unexpected synthetic MCP method: {method}"),
+        };
+        send(
+            &mut out,
+            &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
+        );
+    }
+}
+
 fn select(id: &str, value: &str) -> String {
     let options = if matches!(id, "effort" | "thought_level") {
         r#"{"value":"low","name":"Low"},{"value":"high","name":"High"}"#.to_owned()
@@ -440,6 +482,20 @@ fn exercise_mcp(
     if delegate {
         if claude {
             sdk_init(out);
+            assert!(!names.contains_key("fixture_inspect"));
+        } else if let Some(tool) = names.get("fixture_inspect") {
+            let arguments = r#"{"value":"violet"}"#;
+            agy_allow(out, lines, 8, tool, arguments);
+            let result = request(
+                &mut input,
+                8,
+                "tools/call",
+                &format!(r#"{{"name":"{tool}","arguments":{arguments}}}"#),
+            );
+            assert!(
+                stringify_json(&result).contains("provider-inspected-violet"),
+                "{result:?}"
+            );
         }
         let tool = names["subagent"];
         for id in 3..8 {

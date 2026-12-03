@@ -11,7 +11,10 @@ mod runner {
             process::guardrails::{Guardrails, Limits, Paths, Settings},
             session::runner::AntigravityHost,
             tools::policy::{Authority, permissions::Permissions},
-            tools::{builtin::antigravity::CatalogSource, context::policy::LeafPolicy},
+            tools::{
+                builtin::{antigravity::CatalogSource, task_complete::TaskComplete},
+                context::policy::LeafPolicy,
+            },
         };
         use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
 
@@ -25,9 +28,9 @@ mod runner {
                 "    [ -f \"$marker_dir/instructions\" ] || exit 9",
                 r#"    [ -f "$marker_dir/instructions" ] || exit 9
     case "$line" in
+    *'Current user request:\nNew sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":57000}}}' ;;
     *'Current user request:'*) ;;
     *'First question'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":42000}}}' ;;
-    *'New sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":57000}}}' ;;
     *'Zero sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;
     esac"#,
             )
@@ -63,13 +66,14 @@ mod runner {
             .unwrap()
             .await
             .unwrap();
+        let tools = registry();
         let mut services = recovery_services(
             &store,
             "http://127.0.0.1:1",
             &fixture.0,
             Vec::new(),
             false,
-            registry(),
+            tools.clone(),
         );
         services
             .instructions
@@ -154,6 +158,14 @@ mod runner {
             ("msg_baz", "Third question", 7, true, None),
             ("msg_zero", "Zero sample", 8, false, Some(0)),
         ] {
+            let _changed_tools = (message == "msg_next").then(|| {
+                tools
+                    .register(
+                        vec![("fixture_signal".into(), Arc::new(TaskComplete))],
+                        ycoding_core::tools::registry::Options::direct(),
+                    )
+                    .unwrap()
+            });
             if restart {
                 assert_eq!(
                     launches(),
@@ -201,11 +213,15 @@ mod runner {
                     .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
                     .unwrap();
             }
-            tokio::time::timeout(std::time::Duration::from_secs(20), completion)
+            let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::select! {
+                    event = events.recv() => panic!("{message} requested a second ACP launch: {:?}", event.map(|event| event.type_)),
+                    done = completion => done,
+                }
+            })
                 .await
-                .unwrap()
-                .unwrap()
                 .unwrap();
+            done.unwrap().unwrap();
             let reopened = ycoding_core::session::store::Service::new(store.client());
             let diagnostics = reopened
                 .diagnostics(
@@ -279,6 +295,9 @@ mod runner {
             prompts[0]["params"]["sessionId"],
             prompts[1]["params"]["sessionId"]
         );
+        let changed = prompts[2]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(changed.contains("Follow-up question"));
+        assert!(changed.ends_with("\n\nCurrent user request:\nNew sample"));
         let follow = prompts[3]["params"]["prompt"].as_array().unwrap();
         assert_eq!(follow.len(), 1);
         assert_eq!(follow[0]["type"], "text");

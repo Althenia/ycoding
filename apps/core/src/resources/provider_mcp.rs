@@ -376,7 +376,6 @@ impl Bridge {
                 if let Ok(service) = handler.clone().serve((read, write)).await {
                     let _ = service.waiting().await;
                 }
-                break;
             }
         });
         Ok(Self {
@@ -478,6 +477,35 @@ mod tests {
             input.read_to_end(&mut output).await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[tokio::test]
+    async fn relay_reconnects_to_the_same_bridge_after_stdio_eof() {
+        let bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime")).unwrap();
+        let socket = &bridge.relay.env[0].1;
+        let capability = &bridge.relay.env[1].1;
+        for _ in 0..2 {
+            let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+            stream.write_all(capability.as_bytes()).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = BufReader::new(read);
+            write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n").await.unwrap();
+            let mut line = String::new();
+            assert_ne!(
+                read.read_line(&mut line).await.unwrap(),
+                0,
+                "relay exited before MCP initialization"
+            );
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&line)
+                    .unwrap()
+                    .get("result")
+                    .is_some()
+            );
+            write.shutdown().await.unwrap();
+            line.clear();
+            assert_eq!(read.read_line(&mut line).await.unwrap(), 0);
+        }
     }
 
     #[tokio::test]

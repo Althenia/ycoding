@@ -531,7 +531,7 @@ YCoding does not auto-load `.ycoding/tool/*.ts` or `.ycoding/tools/*.ts`.
 
 `capabilities.tools` allows or denies tools by registered name, including MCP tools named `<server>_<tool>`, through the same catalog filter that permission rules use; see [capability toggles](./configuration.md#capability-toggles) for the built-in tool names.
 
-The `execute` catalog exposes visible built-in, plugin, and MCP tools. Search for an intent and copy the exact returned path and signature; a catalog entry does not grant permission. Calls use the same leaf permission and guardrail checks as direct calls. A plugin registration or MCP server with `codemode: false` also advertises direct definitions, which remain available if `execute` is disabled separately.
+The `execute` catalog exposes visible built-in, plugin, and MCP tools. Search for an intent and copy the exact returned path and signature; a catalog entry does not grant permission. Calls use the same leaf permission and guardrail checks as direct calls. A plugin registration or MCP server with `codemode: false` also advertises direct definitions, which remain available if `execute` is disabled separately. The Antigravity subscription route also lists Code Mode tools individually on its private MCP relay while Code Mode is enabled; it uses the same permissions, capabilities, and guardrails as the rest of the Session.
 
 For example, first discover the local read and search tools and an MCP issue lookup:
 
