@@ -79,7 +79,7 @@ components:
 
 Transcript tables keep their Markdown pipes, header delimiter, and body rows. Wrap long lines to the transcript width without adding a box or separators between records. Nested quotations retain a visible marker for each level.
 
-After model selection, use the same variant picker as the standalone shortcut. Keep an unfocused variant name in the normal text color even when it has the selection check.
+After model selection, use the same variant picker as the standalone shortcut. Keep an unfocused variant name in the normal text color even when it has the selection check. An open model picker reads profiles and effort levels from the current catalog for the selected provider and model. Removed routes cannot be selected.
 
 The Select variant dialog shows Search and one plain row for each offered variant. Mark the explicitly selected variant with `✓` and highlight the focused row across its width. Do not attach model context or account metadata to variant rows. Show `ctrl+u Clear selection` when the selection can be cleared and `⌃t cycle` when offered variants can be cycled; both shortcuts act on that model and profile. Preserve unavailable stale selections without inventing offered variants.
 

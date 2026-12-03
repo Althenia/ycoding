@@ -12,6 +12,48 @@ pub(crate) enum Stage {
     Variant(Value, Option<String>),
 }
 
+fn model_ref(model: &Value) -> Value {
+    json!({"providerID":model["providerID"], "id":model["id"]})
+}
+
+impl Stage {
+    fn model<'a>(&self, models: &'a [Value], cli: &'a [Value]) -> Option<&'a Value> {
+        let (Self::Profile(target) | Self::Variant(target, _)) = self else {
+            return None;
+        };
+        if target["agy"] == true {
+            return cli.iter().find(|model| *model == target);
+        }
+        models.iter().find(|model| {
+            model["providerID"] == target["providerID"]
+                && model["id"] == target["id"]
+                && model["status"] != "deprecated"
+        })
+    }
+
+    pub(crate) fn can_clear_variant(
+        &self,
+        models: &[Value],
+        cli: &[Value],
+        current: &Value,
+    ) -> bool {
+        let Self::Variant(_, profile) = self else {
+            return false;
+        };
+        self.model(models, cli).is_some_and(|model| {
+            current["providerID"] == model["providerID"]
+                && current["id"] == model["id"]
+                && current["profile"].as_str() == profile.as_deref()
+                && current["variant"].is_string()
+                && match profile {
+                    Some(name) => profiles(model).any(|p| p["name"] == *name),
+                    None if model["agy"] == true => model["slug"].is_string(),
+                    None => model["enabled"] == true,
+                }
+        })
+    }
+}
+
 pub(crate) enum Pick {
     Model(Value),
     Profile(Value, Option<String>),
@@ -193,16 +235,12 @@ fn render_picker(
     let crate::session::Modal::Models { stage, .. } = &app.modal else {
         return None;
     };
-    if let Stage::Variant(model, profile) = stage {
+    if matches!(stage, Stage::Variant(..)) {
         let current = app
             .preferred_models
             .get(&app.id)
             .unwrap_or(&app.transcript.info["model"]);
-        let clear = current["providerID"] == model["providerID"]
-            && current["id"] == model["id"]
-            && current["profile"].as_str() == profile.as_deref()
-            && current["variant"].is_string()
-            && (model["agy"] != true || model["slug"].is_string());
+        let clear = stage.can_clear_variant(&app.models, &app.services.antigravity_models, current);
         let has_variants = !options_with_cli(
             &app.models,
             stage,
@@ -332,13 +370,13 @@ pub(crate) fn choose_catalog_model(
         }
     };
     let Some(profile) = sole_route else {
-        return Err(Stage::Profile(model));
+        return Err(Stage::Profile(model_ref(&model)));
     };
     if current["providerID"] == model["providerID"]
         && (current["id"] == model["id"] || current["profile"].is_string())
         && current["profile"].as_str() != profile.as_deref()
     {
-        return Err(Stage::Profile(model));
+        return Err(Stage::Profile(model_ref(&model)));
     }
     advance(model, profile, current, preference)
 }
@@ -349,14 +387,9 @@ pub(crate) fn advance(
     current: &Value,
     preference: Option<&crate::cycle::Preference>,
 ) -> Result<Value, Stage> {
-    let next = Stage::Variant(model, profile);
-    let choices = options(&[], &next, "", None, &[]);
-    let Stage::Variant(model, profile) = &next else {
-        unreachable!()
-    };
     let mut target = json!({"providerID":model["providerID"],"modelID":model["id"]});
-    if let Some(profile) = profile {
-        target["profile"] = json!(profile);
+    if let Some(name) = &profile {
+        target["profile"] = json!(name);
     }
     let current_variant = (current["providerID"] == model["providerID"]
         && current["id"] == model["id"]
@@ -368,21 +401,23 @@ pub(crate) fn advance(
             .and_then(|preference| preference.variant.get(&crate::cycle::key(&target)))
             .and_then(Value::as_str)
     });
+    let next = Stage::Variant(model_ref(&model), profile);
+    let choices = options(std::slice::from_ref(&model), &next, "", None, &[]);
+    if choices.is_empty() {
+        let mut selection = model_ref(&model);
+        if let Some(name) = target.get("profile") {
+            selection["profile"] = name.clone();
+        }
+        return Ok(selection);
+    }
     if let Some(variant) = remembered {
-        for choice in &choices {
-            if let Pick::Selection(value) = &choice.pick
+        for choice in choices {
+            if let Pick::Selection(value) = choice.pick
                 && value["variant"].as_str() == Some(variant)
             {
-                return Ok(value.clone());
+                return Ok(value);
             }
         }
-    }
-    if choices.is_empty() {
-        let mut value = json!({"providerID": model["providerID"], "id": model["id"]});
-        if let Some(profile) = profile {
-            value["profile"] = json!(profile);
-        }
-        return Ok(value);
     }
     Err(next)
 }
@@ -823,7 +858,10 @@ pub(crate) fn options_with_cli(
             rows = catalog_rows(&scoped, &[], None, providers, !filter.trim().is_empty());
         }
         Stage::Provider { loading: true, .. } => {}
-        Stage::Profile(model) => {
+        Stage::Profile(_) => {
+            let Some(model) = stage.model(models, cli) else {
+                return rows;
+            };
             if model["enabled"] == true {
                 rows.push(OptionRow::new(
                     "Provider default",
@@ -837,11 +875,11 @@ pub(crate) fn options_with_cli(
                 ));
             }
         }
-        Stage::Variant(model, profile) => {
+        Stage::Variant(_, profile) => {
+            let Some(model) = stage.model(models, cli) else {
+                return rows;
+            };
             if model["agy"] == true {
-                if !cli.contains(model) {
-                    return rows;
-                }
                 for variant in model["variants"].as_array().into_iter().flatten() {
                     if let (Some(name), Some(slug)) = (
                         field(variant, "id"),
@@ -864,7 +902,8 @@ pub(crate) fn options_with_cli(
                     Some(name) => profiles(model)
                         .find(|profile| profile["name"] == *name)
                         .and_then(|profile| profile["variants"].as_array()),
-                    None => model["variants"].as_array(),
+                    None if model["enabled"] == true => model["variants"].as_array(),
+                    None => None,
                 };
                 for variant in variants.into_iter().flatten() {
                     if let Some(id) = variant.as_str().or_else(|| field(variant, "id")) {
@@ -1348,6 +1387,38 @@ mod tests {
     }
 
     #[test]
+    fn open_profile_and_variant_pickers_follow_the_current_model_catalog() {
+        let size = (110, 32);
+        let mut app = routed_picker();
+        app.press(Key::Paste("canonical".into()), size);
+        app.press(Key::Enter, size);
+        assert!(rendered_picker(&app, size).join("\n").contains("team-west"));
+
+        app.models[0]["profiles"] = json!([{"name":"new-team","active":true,"variants":["low"]}]);
+        let rows = rendered_picker(&app, size).join("\n");
+        assert!(
+            rows.contains("new-team") && !rows.contains("team-west"),
+            "{rows}"
+        );
+        app.press(Key::Paste("new-team".into()), size);
+        app.press(Key::Enter, size);
+        assert!(
+            rendered_picker(&app, size)
+                .join("\n")
+                .contains("Select variant")
+        );
+
+        app.models[0]["profiles"][0]["variants"] = json!(["high"]);
+        let rows = rendered_picker(&app, size);
+        assert!(rows.iter().any(|row| row.trim() == "high"));
+        assert!(!rows.iter().any(|row| row.trim() == "low"));
+        app.models.remove(0);
+        app.press(Key::Enter, size);
+        assert!(matches!(app.modal, Modal::Models { .. }));
+        assert!(!app.preferred_models.contains_key(&app.id));
+    }
+
+    #[test]
     fn first_stage_model_rows_keep_context_and_full_width_mouse_targets() {
         for size in [(120, 42), (36, 12)] {
             let mut app = routed_picker();
@@ -1532,7 +1603,9 @@ mod tests {
     #[test]
     fn variant_picker_renders_checked_and_focused_rows_independently() {
         let mut app = routed_picker();
-        let model = json!({"providerID":"p","id":"m","variants":["low","medium","high"]});
+        let model =
+            json!({"providerID":"p","id":"m","enabled":true,"variants":["low","medium","high"]});
+        app.models = vec![model.clone()];
         app.transcript.info["model"] = json!({"providerID":"p","id":"m","variant":"low"});
         app.modal = Modal::Models {
             selected: 1,
@@ -1656,10 +1729,11 @@ mod tests {
         };
         app.press(crate::terminal::Key::Ctrl('u'), (100, 30));
         assert!(app.preferred_models[&app.id].get("variant").is_none());
+        app.models[0]["variants"] = json!([]);
         app.modal = crate::session::Modal::Models {
             selected: 0,
             filter: crate::terminal::Editor::default(),
-            stage: Stage::Variant(json!({"providerID":"p","id":"m","variants":[]}), None),
+            stage: Stage::Variant(model_ref(&app.models[0]), None),
         };
         app.press(crate::terminal::Key::Ctrl('t'), (100, 30));
         assert!(matches!(app.modal, crate::session::Modal::Models { .. }));
@@ -1726,8 +1800,8 @@ mod tests {
     fn profile_without_variants_does_not_offer_default_provider_variants() {
         let model =
             json!({"providerID":"p","id":"m","variants":["fast"],"profiles":[{"name":"team"}]});
-        let stage = Stage::Variant(model, Some("team".into()));
-        let rows = options(&[], &stage, "", None, &[]);
+        let stage = Stage::Variant(model_ref(&model), Some("team".into()));
+        let rows = options(&[model], &stage, "", None, &[]);
         assert!(rows.is_empty());
     }
 

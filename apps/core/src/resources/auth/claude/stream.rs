@@ -387,6 +387,7 @@ fn provider_error(message: &Value) -> Error {
 }
 
 fn invalid_request(message: &Value, status: Option<u64>) -> Error {
+    let status = status.filter(|status| (100..=599).contains(status));
     let field = rejected_field(message, status);
     let reason = match field {
         Some("thinking.budget_tokens" | "thinking.enabled.budget_tokens") => {
@@ -399,9 +400,6 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
         Some("tools[].custom.input_schema") => "The Claude service rejected a tool input schema",
         _ => "The Claude service rejected the request as invalid",
     };
-    let http_status = status
-        .filter(|status| (100..=599).contains(status))
-        .map_or_else(|| "unknown".to_owned(), |status| status.to_string());
     let upstream_type = message["api_error_type"]
         .as_str()
         .or_else(|| message["error"]["type"].as_str())
@@ -421,35 +419,53 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
             )
         })
         .unwrap_or("unknown");
-    Error::output(format!(
-        "{reason} (HTTP status: {http_status}; upstream type: {upstream_type}; rejected field: {})",
-        field.unwrap_or("unknown")
+    let rejected_field = field.unwrap_or("unknown");
+    tracing::debug!(
+        http_status = status,
+        upstream_type,
+        rejected_field,
+        "Claude service rejected a request as invalid"
+    );
+    let http_status = status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
+    Error::invalid(format!(
+        "{reason} (HTTP status: {http_status}; upstream type: {upstream_type}; rejected field: {rejected_field})"
     ))
 }
 
-fn rejected_field(message: &Value, status: Option<u64>) -> Option<&str> {
-    let status = status.filter(|status| (400..=499).contains(status))?;
-    if message["type"] != "assistant" || message["is_api_error_message"] != true {
-        return None;
-    }
-    let part = &message["message"]["content"][0];
-    if part["type"] != "text" {
-        return None;
-    }
-    let (code, text) = part["text"]
-        .as_str()?
-        .strip_prefix("API Error: ")?
-        .split_once(' ')?;
-    if code.len() != 3 || code.parse::<u64>().ok() != Some(status) {
-        return None;
-    }
+fn rejected_field(message: &Value, status: Option<u64>) -> Option<&'static str> {
+    let text = match message["type"].as_str()? {
+        "error"
+            if matches!(
+                message["error"]["type"].as_str(),
+                Some("invalid_request_error" | "request_too_large")
+            ) =>
+        {
+            message["error"]["message"].as_str()?
+        }
+        "assistant" if message["is_api_error_message"] == true => {
+            let status = status.filter(|status| (400..=499).contains(status))?;
+            let part = &message["message"]["content"][0];
+            if part["type"] != "text" {
+                return None;
+            }
+            let (code, text) = part["text"]
+                .as_str()?
+                .strip_prefix("API Error: ")?
+                .split_once(' ')?;
+            if code.len() != 3 || code.parse::<u64>().ok() != Some(status) {
+                return None;
+            }
+            text
+        }
+        _ => return None,
+    };
     match text.split_once(':')?.0 {
-        field @ ("thinking.budget_tokens"
-        | "thinking.enabled.budget_tokens"
-        | "max_tokens"
-        | "model"
-        | "metadata"
-        | "system") => Some(field),
+        "thinking.budget_tokens" => Some("thinking.budget_tokens"),
+        "thinking.enabled.budget_tokens" => Some("thinking.enabled.budget_tokens"),
+        "max_tokens" => Some("max_tokens"),
+        "model" => Some("model"),
+        "metadata" => Some("metadata"),
+        "system" => Some("system"),
         field
             if field.len() <= 192
                 && field

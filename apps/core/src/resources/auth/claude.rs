@@ -1,4 +1,5 @@
 use super::{Client, Error, Status, base64, now, oauth_secret, random_bytes};
+use crate::resources::credential;
 use icu_normalizer::ComposingNormalizer;
 use ring::digest;
 use serde_json::Value;
@@ -20,6 +21,7 @@ use tokio::{
     sync::watch,
     task::JoinHandle,
 };
+use ycoding_schema::LosslessString;
 use ycoding_store::resources::Secret;
 
 mod adapter;
@@ -496,7 +498,7 @@ struct State {
     labels: BTreeMap<String, String>,
     pending: BTreeMap<String, watch::Receiver<Option<Resolution>>>,
     tasks: Vec<JoinHandle<()>>,
-    discovery_errors: BTreeMap<String, String>,
+    discovery_errors: BTreeMap<LosslessString, (i64, String)>,
 }
 // Erase the nested ACP transport types so auto-trait checking on outer service graphs stays shallow.
 #[derive(Clone)]
@@ -581,24 +583,44 @@ impl Store {
     pub(crate) fn sdk_unavailable(&self) -> Option<&'static str> {
         self.resolve_sdk().err()
     }
-    pub(crate) fn record_discovery_error(&self, credential_id: &str, message: String) {
+    pub(crate) fn retain_discovery_errors(&self, saved: &[credential::Info]) {
         if let Ok(mut state) = self.0.state.lock() {
+            state.discovery_errors.retain(|id, (generation, _)| {
+                saved.iter().any(|selected| {
+                    selected.id() == id && selected.account_generation() == *generation
+                })
+            });
+        }
+    }
+    pub(crate) fn update_discovery_error(
+        &self,
+        selected: &credential::Info,
+        error: Option<String>,
+    ) {
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
+        let id = selected.id();
+        let generation = selected.account_generation();
+        if state
+            .discovery_errors
+            .get(id)
+            .is_some_and(|(previous, _)| *previous > generation)
+        {
+            return;
+        }
+        if let Some(message) = error {
             state
                 .discovery_errors
-                .insert(credential_id.to_owned(), message);
+                .insert(id.clone(), (generation, message));
+        } else {
+            state.discovery_errors.remove(id);
         }
     }
-    pub(crate) fn clear_discovery_error(&self, credential_id: &str) {
-        if let Ok(mut state) = self.0.state.lock() {
-            state.discovery_errors.remove(credential_id);
-        }
-    }
-    pub(crate) fn discovery_error(&self, credential_id: &str) -> Option<String> {
-        self.0
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.discovery_errors.get(credential_id).cloned())
+    pub(crate) fn discovery_error(&self, selected: &credential::Info) -> Option<String> {
+        let state = self.0.state.lock().ok()?;
+        let (generation, message) = state.discovery_errors.get(selected.id())?;
+        (*generation == selected.account_generation()).then(|| message.clone())
     }
     pub(crate) fn cli_source(&self) -> &Source {
         &self.0.source
