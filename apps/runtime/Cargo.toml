@@ -19,8 +19,6 @@ ycoding-moq = { path = "../moq" }
 ycoding-protocol = { path = "../protocol" }
 
 [dev-dependencies]
-native-executor = { path = "../native-executor" }
 redb.workspace = true
-serde_json.workspace = true
 tracing-subscriber.workspace = true
 ycoding-client = { path = "../client" }

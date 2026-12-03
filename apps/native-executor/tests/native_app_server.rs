@@ -1,3 +1,4 @@
+#[path = "../../runtime/tests/support/mod.rs"]
 mod support;
 
 use native_executor::{native::Native, server::serve};
