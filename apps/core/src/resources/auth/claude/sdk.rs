@@ -1,7 +1,6 @@
 use super::{
     Error, Source,
-    adapter::{Adapter, Binding, PREFIX},
-    bridge,
+    adapter::{Adapter, Binding, PREFIX, Session as AcpSession},
     stream::{Stream, invalid},
 };
 use crate::resources::catalog::object;
@@ -31,23 +30,8 @@ pub(crate) const PACKAGE: &str = "@ycoding-ai/ai/providers/claude-agent";
 
 #[derive(Clone)]
 pub(crate) struct Sdk {
-    adapter: Backend,
+    adapter: Adapter,
     sessions: Arc<Mutex<BTreeMap<ycoding_schema::LosslessString, SessionSlot>>>,
-}
-
-#[derive(Clone)]
-enum Backend {
-    Sdk(bridge::Adapter),
-    Acp(Adapter),
-}
-
-impl Backend {
-    async fn bind(&self, source: &Source, selected: &credential::Info) -> Result<Binding, Error> {
-        match self {
-            Self::Sdk(adapter) => adapter.bind(source, selected).await,
-            Self::Acp(adapter) => adapter.bind(source, selected).await,
-        }
-    }
 }
 
 type SessionSlot = Arc<Slot>;
@@ -79,29 +63,13 @@ struct Session {
 }
 
 struct Native {
-    connection: Connection,
+    session: AcpSession,
     bridge: Option<provider_mcp::Bridge>,
     tools: BTreeMap<String, String>,
     version: String,
     initialized: bool,
-    turn: Option<Active>,
+    turn: Option<Turn>,
     observations: Vec<String>,
-}
-
-enum Connection {
-    Sdk(bridge::Session),
-    Acp(super::adapter::Session),
-}
-
-enum Active {
-    Sdk(SdkStep),
-    Acp(Turn),
-}
-
-struct SdkStep {
-    stream: Stream,
-    calls: VecDeque<(String, String, Value)>,
-    awaiting: Option<(String, String)>,
 }
 
 struct Turn {
@@ -113,12 +81,8 @@ struct Turn {
 
 impl Sdk {
     pub(super) fn locate(env: &BTreeMap<String, String>) -> Result<Self, &'static str> {
-        let adapter = match bridge::Adapter::locate(env)? {
-            Some(adapter) => Backend::Sdk(adapter),
-            None => Backend::Acp(Adapter::locate(env)?),
-        };
         Ok(Self {
-            adapter,
+            adapter: Adapter::locate(env)?,
             sessions: Default::default(),
         })
     }
@@ -197,43 +161,21 @@ impl Sdk {
             .adapter
             .bind(host.accounts.cli_source(), selected)
             .await?;
-        match &self.adapter {
-            Backend::Sdk(adapter) => {
-                adapter
-                    .open(
-                        &binding,
-                        bridge::Open {
-                            model: Some(model),
-                            effort: effort(info),
-                            system: None,
-                            output_tokens: None,
-                            tools: &[],
-                            resume: None,
-                        },
-                        context,
-                        &policy,
-                    )
-                    .await?
-                    .close(false)
-                    .await?;
-            }
-            Backend::Acp(adapter) => {
-                let runtime = std::env::current_exe().map_err(|_| Error::ClaudeCliIncompatible)?;
-                adapter
-                    .open(
-                        &binding,
-                        model,
-                        effort(info),
-                        None,
-                        None,
-                        Vec::new(),
-                        (context, policy, runtime),
-                    )
-                    .await?
-                    .close(false)
-                    .await?;
-            }
-        }
+        let runtime = std::env::current_exe().map_err(|_| Error::ClaudeCliIncompatible)?;
+        self.adapter
+            .open(
+                &binding,
+                model,
+                effort(info),
+                None,
+                false,
+                None,
+                Vec::new(),
+                (context, policy, runtime),
+            )
+            .await?
+            .close(false)
+            .await?;
         host.credentials
             .current_account(selected)
             .map_err(|_| Error::Rejected)?;
@@ -248,17 +190,9 @@ impl Sdk {
     ) -> Result<Vec<model::Info>, Error> {
         let binding = self.adapter.bind(source, selected).await?;
         tokio::time::timeout(Duration::from_secs(30), async {
-            let native = matches!(self.adapter, Backend::Sdk(_));
-            let options = match &self.adapter {
-                Backend::Sdk(adapter) => adapter.discover(&binding).await?,
-                Backend::Acp(adapter) => adapter.discover(&binding).await?,
-            };
+            let options = self.adapter.discover(&binding).await?;
             let mut discovered = BTreeMap::new();
-            let inventory = if native {
-                options.as_array().map(Vec::as_slice).unwrap_or_default()
-            } else {
-                config_values(&options, "model")
-            };
+            let inventory = config_values(&options, "model");
             for row in inventory {
                 let Some(value) = row["value"].as_str().filter(|value| *value != "default") else {
                     continue;
@@ -271,9 +205,6 @@ impl Sdk {
                 let resolved = row["resolvedModel"].as_str().unwrap_or(value);
                 let exact = eligible().find(|model| model.model_id.as_str() == Some(resolved));
                 let candidate = || {
-                    if native {
-                        return None;
-                    }
                     let name = row["name"].as_str().map(model_label)?;
                     if inventory
                         .iter()
@@ -302,14 +233,7 @@ impl Sdk {
                 info.capabilities.tools = true;
                 info.capabilities.input = vec!["text".into()];
                 info.capabilities.output = vec!["text".into()];
-                let variants = if native {
-                    row["supportedEffortLevels"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                } else if exact.is_some()
+                let variants = if exact.is_some()
                     && config_option(&options, "model")["currentValue"] == value
                 {
                     config_values(&options, "effort")
@@ -410,8 +334,6 @@ pub(crate) fn model(
     let mut model = route.model(info.id.clone());
     model.defaults.context_limit =
         (info.limit.context.get() > 0).then_some(info.limit.context.get() as f64);
-    model.defaults.output_limit =
-        (info.limit.output.get() > 0).then_some(info.limit.output.get() as f64);
     model.supports_temperature = false;
     Ok(model)
 }
@@ -557,13 +479,6 @@ impl AgentAttempt {
         let mut native = if let Some(native) = current {
             native
         } else {
-            if matches!(self.sdk.adapter, Backend::Sdk(_))
-                && history.iter().any(|message| message["role"] != "user")
-            {
-                return Err(AiError::invalid(
-                    "Claude Agent SDK cannot resume this transcript without its matching live session",
-                ));
-            }
             let prompt = crate::resources::acp::current_user_prompt(
                 &history,
                 &input.current_user_inputs,
@@ -658,37 +573,8 @@ impl AgentAttempt {
         let context = self.context.as_ref().ok_or_else(invalid)?;
         let policy = self.policy.as_ref().ok_or_else(invalid)?;
         let system = envelope["system"].as_str();
+        let system_mode = envelope["systemMode"].as_str();
         let output_tokens = envelope["outputTokens"].as_str();
-        let adapter = match &self.sdk.adapter {
-            Backend::Sdk(adapter) => {
-                let session = adapter
-                    .open(
-                        binding,
-                        bridge::Open {
-                            model: Some(&self.resolved),
-                            effort: self.effort.as_deref(),
-                            system,
-                            output_tokens,
-                            tools: &definitions,
-                            resume: None,
-                        },
-                        context,
-                        policy,
-                    )
-                    .await
-                    .map_err(cli_error)?;
-                return Ok(Native {
-                    connection: Connection::Sdk(session),
-                    bridge: None,
-                    tools,
-                    version: binding.version.clone(),
-                    initialized: false,
-                    turn: None,
-                    observations: Vec::new(),
-                });
-            }
-            Backend::Acp(adapter) => adapter,
-        };
         let definitions = definitions
             .iter()
             .map(|tool| {
@@ -710,7 +596,7 @@ impl AgentAttempt {
             None
         } else {
             Some(
-                provider_mcp::Bridge::open(&definitions, &runtime)
+                provider_mcp::Bridge::open_for_claude(&definitions, &runtime)
                     .map_err(|_| AiError::output("Claude Code tool relay could not start"))?,
             )
         };
@@ -732,12 +618,15 @@ impl AgentAttempt {
             })
             .into_iter()
             .collect();
-        let session = adapter
+        let session = self
+            .sdk
+            .adapter
             .open(
                 binding,
                 &self.resolved,
                 self.effort.as_deref(),
                 system,
+                system_mode == Some("preset"),
                 output_tokens,
                 mcp,
                 (context, policy.clone(), runtime),
@@ -745,7 +634,7 @@ impl AgentAttempt {
             .await
             .map_err(cli_error)?;
         Ok(Native {
-            connection: Connection::Acp(session),
+            session,
             bridge,
             tools,
             version: binding.version.clone(),
@@ -771,41 +660,17 @@ impl Native {
         } else {
             prompt
         };
-        self.turn = Some(match &mut self.connection {
-            Connection::Sdk(session) => {
-                session.prompt(prompt).await.map_err(cli_error)?;
-                Active::Sdk(SdkStep {
-                    stream: Stream::native(self.initialized),
-                    calls: VecDeque::new(),
-                    awaiting: None,
-                })
-            }
-            Connection::Acp(session) => Active::Acp(Turn {
-                request: tokio::spawn(session.prompt(prompt)),
-                stream: Stream::new(self.initialized),
-                proposals: VecDeque::new(),
-                awaiting: None,
-            }),
+        self.turn = Some(Turn {
+            request: tokio::spawn(self.session.prompt(prompt)),
+            stream: Stream::new(self.initialized),
+            proposals: VecDeque::new(),
+            awaiting: None,
         });
         Ok(())
     }
 
     async fn advance(&mut self, model: &str) -> Result<Vec<Value>, AiError> {
-        if let (Connection::Sdk(session), Some(Active::Sdk(step))) =
-            (&mut self.connection, &mut self.turn)
-        {
-            let (frames, ended) = step
-                .advance(session, model, &self.version, &self.tools)
-                .await?;
-            if ended {
-                self.turn = None;
-                self.initialized = true;
-            }
-            return Ok(frames);
-        }
-        let (Connection::Acp(session), Some(Active::Acp(turn))) =
-            (&mut self.connection, &mut self.turn)
-        else {
+        let Some(turn) = self.turn.as_mut() else {
             return Err(invalid());
         };
         if turn.awaiting.is_some() {
@@ -855,7 +720,7 @@ impl Native {
             }
             tokio::select! {
                 biased;
-                next = session.next() => {
+                next = self.session.next() => {
                     if let Some(frame) = next.map_err(cli_error)? {
                         let frames = turn.stream.raw(&frame, model, &self.version, &self.tools)?;
                         if !frames.is_empty() { return Ok(frames); }
@@ -869,7 +734,7 @@ impl Native {
                     })?;
                     let response = serde_json::to_value(response).map_err(|_| invalid())?;
                     let reason = response["stopReason"].as_str().ok_or_else(invalid)?;
-                    let Some(Active::Acp(mut turn)) = self.turn.take() else { return Err(invalid()); };
+                    let Some(mut turn) = self.turn.take() else { return Err(invalid()); };
                     for proposal in turn.proposals.drain(..) {
                         let _ = proposal.reply.send(Err("Unbound Claude Code tool call".into()));
                     }
@@ -893,98 +758,17 @@ impl Native {
     }
 
     async fn close(mut self, interrupt: bool) {
-        if let Some(Active::Acp(turn)) = self.turn.take() {
+        if let Some(turn) = self.turn.take() {
             turn.request.abort();
         }
-        let _ = match self.connection {
-            Connection::Acp(session) => session.close(interrupt).await,
-            Connection::Sdk(session) => session.close(interrupt).await,
-        };
+        let _ = self.session.close(interrupt).await;
     }
 
     async fn resume(&mut self, tail: &[Value], has_steer: bool) -> Result<Vec<String>, AiError> {
-        match (&mut self.connection, &mut self.turn) {
-            (Connection::Sdk(session), Some(Active::Sdk(step))) => {
-                let (id, name) = step.awaiting.take().ok_or_else(invalid)?;
-                let (text, error, observations) = tool_continuation(tail, has_steer, &id, &name)?;
-                session
-                    .tool_result(&id, text, error)
-                    .await
-                    .map_err(cli_error)?;
-                Ok(observations)
-            }
-            (Connection::Acp(_), Some(Active::Acp(turn))) => {
-                turn.resume(tail, has_steer, &self.tools)
-            }
-            _ => Err(invalid()),
-        }
-    }
-}
-
-impl SdkStep {
-    async fn advance(
-        &mut self,
-        session: &mut bridge::Session,
-        model: &str,
-        version: &str,
-        tools: &BTreeMap<String, String>,
-    ) -> Result<(Vec<Value>, bool), AiError> {
-        if self.awaiting.is_some() {
+        let Some(turn) = self.turn.as_mut() else {
             return Err(invalid());
-        }
-        loop {
-            if self.calls.iter().any(|(id, name, args)| {
-                self.stream.knows_call(id) && !self.stream.matches(id, name, args, tools)
-            }) {
-                return Err(invalid());
-            }
-            if let Some(index) = self
-                .calls
-                .iter()
-                .position(|(id, name, args)| self.stream.matches(id, name, args, tools))
-            {
-                let (id, name, args) = self.calls.remove(index).ok_or_else(invalid)?;
-                let frames = self.stream.admit(&id, &name, &args, tools)?;
-                self.awaiting = Some((id, tools.get(&name).ok_or_else(invalid)?.clone()));
-                return Ok((frames, false));
-            }
-            match session.next().await.map_err(cli_error)? {
-                bridge::Frame::Event { message } => {
-                    let mut frames = self.stream.raw(&message, model, version, tools)?;
-                    if message["type"] == "result" {
-                        if !self.calls.is_empty() || self.stream.has_pending_calls() {
-                            return Err(invalid());
-                        }
-                        let stop = message["stop_reason"].as_str().ok_or_else(invalid)?;
-                        frames.push(std::mem::take(&mut self.stream).finish(stop)?);
-                        return Ok((frames, true));
-                    }
-                    if !frames.is_empty() {
-                        return Ok((frames, false));
-                    }
-                }
-                bridge::Frame::Tool {
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    if id.is_empty()
-                        || id.len() > 128
-                        || !tools.contains_key(&name)
-                        || !arguments.is_object()
-                        || self.calls.len() >= 32
-                        || self.calls.iter().any(|(queued, ..)| queued == &id)
-                    {
-                        return Err(invalid());
-                    }
-                    let frames = self.stream.prepare_callback(tools)?;
-                    self.calls.push_back((id, name, arguments));
-                    if !frames.is_empty() {
-                        return Ok((frames, false));
-                    }
-                }
-            }
-        }
+        };
+        turn.resume(tail, has_steer, &self.tools)
     }
 }
 
@@ -1213,22 +997,38 @@ impl Protocol for AgentProtocol {
             .iter()
             .filter(|_| request.tool_choice != Some(llm::ToolChoice::None))
             .map(|tool| {
-                object(&[
+                Ok(object(&[
                     ("name", tool.name.encode()),
                     ("description", tool.description.encode()),
-                    (
-                        "inputSchema",
-                        ycoding_ai::anthropic::tool_input_schema(&tool.input_schema),
-                    ),
-                ])
+                    ("inputSchema", claude_tool_input_schema(&tool.input_schema)?),
+                ]))
             })
-            .collect();
+            .collect::<Result<Vec<_>, AiError>>()?;
+        let preset_mode = request
+            .provider_options
+            .as_ref()
+            .and_then(|options| crate::resources::catalog::field(options, "claudeAgent"))
+            .and_then(|agent| crate::resources::catalog::field(agent, "systemPromptMode"))
+            .and_then(|mode| match mode {
+                JsonValue::String(value) => value.as_str(),
+                _ => None,
+            })
+            == Some("preset");
+        if preset_mode {
+            const RUNTIME_INFO: &str = "<runtime_info>You are running in YCoding through the Claude Code harness. Mention this only when asked.</runtime_info>";
+            if system.first().copied() != Some(RUNTIME_INFO) {
+                system.insert(0, RUNTIME_INFO);
+            }
+        }
         let mut fields = vec![
             ("history", JsonValue::Array(history)),
             ("tools", JsonValue::Array(tools)),
         ];
         if !system.is_empty() {
             fields.push(("system", system.join("\n\n").encode()));
+        }
+        if preset_mode {
+            fields.push(("systemMode", "preset".encode()));
         }
         if let Some(tokens) = output_tokens {
             if tokens < 1.0 || tokens.fract() != 0.0 || tokens > i32::MAX as f64 {
@@ -1466,4 +1266,281 @@ impl StreamParser for AgentResult {
             Err(AiError::missing_terminal())
         }
     }
+}
+
+pub(super) fn claude_tool_input_schema(schema: &JsonValue) -> Result<JsonValue, AiError> {
+    let raw: Value = serde_json::from_str(&ycoding_schema::stringify_json(schema))
+        .map_err(|_| AiError::invalid("Invalid tool input schema for Claude Code"))?;
+    let sanitized = sanitize_claude_schema(&raw);
+    let mut map = match sanitized {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let defs = map
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen_refs = Vec::new();
+    while let Some(reference) = map.get("$ref").and_then(Value::as_str).map(str::to_owned) {
+        map.remove("$ref");
+        let Some(name) = reference.strip_prefix("#/$defs/") else {
+            break;
+        };
+        if seen_refs.iter().any(|seen| seen == name) {
+            break;
+        }
+        seen_refs.push(name.to_owned());
+        if let Some(target) = defs.get(name).and_then(Value::as_object) {
+            for (key, value) in target {
+                map.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    for _ in 0..8 {
+        if let Some(all_of) = map.remove("allOf").and_then(|value| match value {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }) {
+            merge_all_of_branches(&mut map, &all_of, &defs);
+            continue;
+        }
+        let union = map
+            .remove("anyOf")
+            .or_else(|| map.remove("oneOf"))
+            .and_then(|value| match value {
+                Value::Array(items) => Some(items),
+                _ => None,
+            });
+        if let Some(variants) = union {
+            flatten_object_union(&mut map, &variants, &defs);
+            continue;
+        }
+        break;
+    }
+    for unsupported in ["$ref", "anyOf", "oneOf", "allOf", "discriminator"] {
+        map.remove(unsupported);
+    }
+    map.insert("type".to_owned(), Value::String("object".to_owned()));
+    if !matches!(map.get("properties"), Some(Value::Object(_))) {
+        map.insert("properties".to_owned(), Value::Object(Default::default()));
+    }
+    ycoding_schema::parse_json(&Value::Object(map).to_string())
+        .map_err(|_| AiError::invalid("Invalid Claude Code tool schema"))
+}
+
+fn sanitize_claude_schema(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_claude_schema).collect()),
+        Value::Object(map) => {
+            let mut result = serde_json::Map::new();
+            let has_items = map.contains_key("items");
+            let has_enum = map.contains_key("enum");
+            for (key, field) in map {
+                match key.as_str() {
+                    "discriminator" | "unevaluatedItems" => {}
+                    "prefixItems" => {
+                        if !has_items && let Some(items) = field.as_array() {
+                            let converted = match items.as_slice() {
+                                [] => json!({}),
+                                [single] => sanitize_claude_schema(single),
+                                many => json!({
+                                    "anyOf": many.iter().map(sanitize_claude_schema).collect::<Vec<_>>()
+                                }),
+                            };
+                            result.insert("items".to_owned(), converted);
+                        }
+                    }
+                    "const" if !has_enum => {
+                        result.insert("enum".to_owned(), Value::Array(vec![field.clone()]));
+                    }
+                    _ => {
+                        result.insert(key.clone(), sanitize_claude_schema(field));
+                    }
+                }
+            }
+            Value::Object(result)
+        }
+        _ => value.clone(),
+    }
+}
+
+fn resolve_branch_object(
+    branch: &Value,
+    defs: &serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut current = branch.as_object()?.clone();
+    let mut visited = Vec::new();
+    while let Some(reference) = current
+        .get("$ref")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        current.remove("$ref");
+        let name = reference.strip_prefix("#/$defs/")?;
+        if visited.iter().any(|seen| seen == name) {
+            return None;
+        }
+        visited.push(name.to_owned());
+        let target = defs.get(name)?.as_object()?;
+        for (key, value) in target {
+            current.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    Some(current)
+}
+
+fn is_disallowed_marker(value: &Value) -> bool {
+    matches!(value.as_object(), Some(map) if map.len() == 1 && map.get("not") == Some(&json!({})))
+}
+
+fn push_property_variant(properties: &mut BTreeMap<String, Vec<Value>>, key: &str, value: &Value) {
+    if is_disallowed_marker(value) {
+        return;
+    }
+    let list = properties.entry(key.to_owned()).or_default();
+    let serialized = value.to_string();
+    if !list
+        .iter()
+        .any(|existing| existing.to_string() == serialized)
+    {
+        list.push(value.clone());
+    }
+}
+
+fn merge_all_of_branches(
+    map: &mut serde_json::Map<String, Value>,
+    branches: &[Value],
+    defs: &serde_json::Map<String, Value>,
+) {
+    let mut properties: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if let Some(existing) = map.get("properties").and_then(Value::as_object) {
+        for (key, value) in existing {
+            push_property_variant(&mut properties, key, value);
+        }
+    }
+    let mut required: Vec<String> = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for branch in branches {
+        let Some(branch_map) = resolve_branch_object(branch, defs) else {
+            continue;
+        };
+        if let Some(branch_props) = branch_map.get("properties").and_then(Value::as_object) {
+            for (key, value) in branch_props {
+                push_property_variant(&mut properties, key, value);
+            }
+        }
+        if let Some(branch_req) = branch_map.get("required").and_then(Value::as_array) {
+            for name in branch_req.iter().filter_map(Value::as_str) {
+                if !required.iter().any(|existing| existing == name) {
+                    required.push(name.to_owned());
+                }
+            }
+        }
+    }
+    if !properties.is_empty() {
+        let merged = properties
+            .into_iter()
+            .map(|(key, mut values)| {
+                let value = if values.len() == 1 {
+                    values.remove(0)
+                } else {
+                    json!({ "anyOf": values })
+                };
+                (key, value)
+            })
+            .collect();
+        map.insert("properties".to_owned(), Value::Object(merged));
+    }
+    if !required.is_empty() {
+        map.insert(
+            "required".to_owned(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
+fn flatten_object_union(
+    map: &mut serde_json::Map<String, Value>,
+    variants: &[Value],
+    defs: &serde_json::Map<String, Value>,
+) {
+    let resolved = variants
+        .iter()
+        .filter_map(|variant| resolve_branch_object(variant, defs))
+        .filter(|variant| {
+            variant.get("type").and_then(Value::as_str) == Some("object")
+                || variant.contains_key("properties")
+        })
+        .collect::<Vec<_>>();
+    let mut properties: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if let Some(existing) = map.get("properties").and_then(Value::as_object) {
+        for (key, value) in existing {
+            push_property_variant(&mut properties, key, value);
+        }
+    }
+    for variant in &resolved {
+        if let Some(variant_props) = variant.get("properties").and_then(Value::as_object) {
+            for (key, value) in variant_props {
+                push_property_variant(&mut properties, key, value);
+            }
+        }
+    }
+    let existing_required = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut required = existing_required;
+    if let Some(first) = resolved.first()
+        && let Some(first_required) = first.get("required").and_then(Value::as_array)
+    {
+        for name in first_required.iter().filter_map(Value::as_str) {
+            let shared = resolved.iter().all(|variant| {
+                variant
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|req| req.iter().any(|item| item.as_str() == Some(name)))
+            });
+            if shared && !required.iter().any(|item| item == name) {
+                required.push(name.to_owned());
+            }
+        }
+    }
+    let merged = properties
+        .into_iter()
+        .map(|(key, mut values)| {
+            let value = if values.len() == 1 {
+                values.remove(0)
+            } else {
+                json!({ "anyOf": values })
+            };
+            (key, value)
+        })
+        .collect();
+    map.insert("properties".to_owned(), Value::Object(merged));
+    if required.is_empty() {
+        map.remove("required");
+    } else {
+        map.insert(
+            "required".to_owned(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
+    map.remove("additionalProperties");
 }

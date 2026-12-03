@@ -55,7 +55,13 @@ fn provider_acp_fixture() {
                 server = servers.first().cloned();
                 if server.is_some() {
                     let instructions = if claude {
-                        stringify_json(field(params, "systemPrompt"))
+                        assert!(optional(params, "systemPrompt").is_none());
+                        let meta = field(params, "_meta");
+                        let system = field(meta, "systemPrompt");
+                        assert_eq!(string(field(system, "type")), "preset");
+                        assert_eq!(string(field(system, "preset")), "claude_code");
+                        assert_eq!(field(system, "snapshot"), &JsonValue::Bool(false));
+                        string(field(system, "append")).to_owned()
                     } else {
                         let meta = field(params, "_meta");
                         let provider = field(meta, "antigravity");

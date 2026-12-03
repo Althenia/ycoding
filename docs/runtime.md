@@ -190,7 +190,7 @@ Custom-provider dialogs own their deferred input focus. A newer focus request re
 
 ### Tools for downstream agents
 
-When the resolved model route receives tools through MCP, YCoding offers the Session's eligible built-ins, plugin tools, and tools from configured MCP servers on the private `ycoding` server. Antigravity and both Claude Code adapters use this catalog. Eligible Code Mode tools have individual MCP definitions and remain available through `execute`. The same Session policy controls discovery and invocation: Project and managed-child tools remain scoped to their roles, and permissions, capabilities, approvals, and guardrails still apply. Provider limits can affect which listed tools the downstream agent presents to its model.
+When the resolved model route receives tools through MCP, YCoding offers the Session's eligible built-ins, plugin tools, and tools from configured MCP servers on the private `ycoding` server. Antigravity and Claude Code ACP adapters use this catalog. Eligible Code Mode tools have individual MCP definitions and remain available through `execute`. The same Session policy controls discovery and invocation: Project and managed-child tools remain scoped to their roles, and permissions, capabilities, approvals, and guardrails still apply. Provider limits can affect which listed tools the downstream agent presents to its model.
 
 Recall runs inside the Session, and the filesystem watcher runs inside the Location. Neither is a separate registered tool. The MCP server publishes Session tools, not the machine's Session, CLI, or administrative APIs.
 

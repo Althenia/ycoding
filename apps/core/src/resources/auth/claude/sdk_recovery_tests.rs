@@ -2,24 +2,13 @@ use super::*;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
-#[test]
-fn claude_discovers_the_native_sdk_bridge_without_an_acp_adapter() {
-    let environment = BTreeMap::from([
-        ("PATH".into(), "/".into()),
-        ("YCODING_CLAUDE_AGENT_BRIDGE".into(), "/bin/sh".into()),
-        ("YCODING_CLAUDE_EXECUTABLE".into(), "/bin/sh".into()),
-    ]);
-    assert!(Sdk::locate(&environment).is_ok());
-}
-
 fn sdk() -> Sdk {
     let environment = BTreeMap::from([
         ("YCODING_CLAUDE_AGENT_ACP".into(), "/bin/sh".into()),
         ("YCODING_CLAUDE_EXECUTABLE".into(), "/bin/sh".into()),
     ]);
     Sdk {
-        adapter: Backend::Acp(Adapter::locate(&environment).unwrap()),
+        adapter: Adapter::locate(&environment).unwrap(),
         sessions: Default::default(),
     }
 }
@@ -530,4 +519,150 @@ fn claude_stream_surfaces_stream_event_errors() {
         error,
         AiError::output("The Claude service could not complete the request")
     );
+}
+
+fn contains_key_recursive(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| contains_key_recursive(item, needle)),
+        Value::Object(map) => {
+            map.contains_key(needle)
+                || map
+                    .values()
+                    .any(|item| contains_key_recursive(item, needle))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn claude_tool_input_schema_flattens_root_unions_and_compiles_for_all_complex_tools() {
+    let tools = [
+        (
+            "task_complete",
+            include_str!("../../../tools/builtin/task-complete.tool.json"),
+        ),
+        (
+            "question",
+            include_str!("../../../tools/builtin/question.tool.json"),
+        ),
+        (
+            "subagent",
+            include_str!("../../../tools/builtin/subagent.tool.json"),
+        ),
+        (
+            "subagent_report",
+            include_str!("../../../tools/builtin/subagent-report.tool.json"),
+        ),
+        (
+            "subagent_control",
+            include_str!("../../../tools/builtin/subagent-control.tool.json"),
+        ),
+        (
+            "project",
+            include_str!("../../../tools/builtin/project.tool.json"),
+        ),
+        (
+            "decision",
+            include_str!("../../../tools/builtin/decision.tool.json"),
+        ),
+        (
+            "interaction",
+            include_str!("../../../tools/builtin/interaction.tool.json"),
+        ),
+        (
+            "browser",
+            include_str!("../../../tools/builtin/browser.tool.json"),
+        ),
+        (
+            "computer",
+            include_str!("../../../tools/builtin/computer.tool.json"),
+        ),
+    ];
+    let mut schemas = tools
+        .into_iter()
+        .map(|(name, raw)| {
+            let parsed: Value = serde_json::from_str(raw).unwrap();
+            (name, parsed["inputSchema"].clone())
+        })
+        .collect::<Vec<_>>();
+    schemas.push((
+        "worktree",
+        json!({"oneOf":[{"type":"object","properties":{"action":{"type":"string","const":"list"}},"required":["action"],"additionalProperties":false},{"type":"object","properties":{"action":{"type":"string","const":"create"},"name":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"}},"required":["action","name"],"additionalProperties":false}],"discriminator":{"propertyName":"action"}}),
+    ));
+    for (name, input) in schemas {
+        let json_input = ycoding_schema::parse_json(&input.to_string()).unwrap();
+        let lowered = super::claude_tool_input_schema(&json_input).unwrap();
+        let value: Value = serde_json::from_str(&ycoding_schema::stringify_json(&lowered)).unwrap();
+        let root = value.as_object().unwrap();
+        assert_eq!(
+            root.get("type").and_then(Value::as_str),
+            Some("object"),
+            "{name}"
+        );
+        assert!(
+            root.get("properties").is_some_and(Value::is_object),
+            "{name}"
+        );
+        for forbidden in ["$ref", "anyOf", "oneOf", "allOf", "discriminator"] {
+            assert!(!root.contains_key(forbidden), "{name} root had {forbidden}");
+        }
+        assert!(
+            !contains_key_recursive(&value, "prefixItems"),
+            "{name} still contains prefixItems"
+        );
+        assert!(
+            !contains_key_recursive(&value, "discriminator"),
+            "{name} still contains discriminator"
+        );
+        let validator = jsonschema::options().offline().build(&value);
+        assert!(validator.is_ok(), "{name} failed jsonschema: {validator:?}");
+        if name == "task_complete" {
+            assert!(validator.unwrap().is_valid(&json!({})));
+        }
+    }
+}
+
+#[test]
+fn claude_agent_protocol_uses_preset_append_mode_and_unwraps_json_400_diagnostics() {
+    let mut request = Request::new(Route::anthropic().model("claude-sonnet-4-6"));
+    request.system = vec!["CLAUDE_SYNTHETIC_SYSTEM".into()];
+    request.messages = vec![llm::Message::user("hello")];
+    request.provider_options = Some(
+        ycoding_schema::parse_json(r#"{"claudeAgent":{"systemPromptMode":"preset"}}"#).unwrap(),
+    );
+    let lowered: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AgentProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(lowered["systemMode"], "preset");
+    let system = lowered["system"].as_str().unwrap();
+    assert!(system.contains("<runtime_info>"));
+    assert!(system.contains("CLAUDE_SYNTHETIC_SYSTEM"));
+
+    let mut stream = Stream::default();
+    stream_frame(
+        &mut stream,
+        json!({"type":"system","subtype":"init","model":"claude-test","claude_code_version":"2.1.334","apiKeySource":"none","permissionMode":"default","tools":[]}),
+    );
+    let error = stream
+        .raw(
+            &json!({
+                "type":"result",
+                "subtype":"success",
+                "is_error":true,
+                "api_error_status":400,
+                "api_error_type":"invalid_request_error",
+                "result":r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"thinking.display: Extra inputs are not permitted (fixture-private)"}}"#
+            }),
+            "claude-test",
+            "2.1.334",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    let expected = AiError::invalid(
+        "The Claude service rejected the thinking configuration (HTTP status: 400; upstream type: invalid_request_error; rejected field: thinking)",
+    );
+    assert_eq!(error, expected);
 }

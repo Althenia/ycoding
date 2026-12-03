@@ -134,6 +134,13 @@ impl Adapter {
     fn spawn(&self, binding: &Binding, output_tokens: Option<&str>) -> Result<Spawn, Error> {
         let workspace = Arc::new(Workspace::new()?);
         let mut environment = self.environment.clone();
+        for removed in [
+            "CLAUDE_CODE_SIMPLE",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "MCP_TOOL_TIMEOUT",
+        ] {
+            environment.remove(removed);
+        }
         for (key, value) in [
             ("CLAUDE_AGENT_ACP_PROTOCOL", "v1"),
             (
@@ -144,11 +151,20 @@ impl Adapter {
                 "CLAUDE_CODE_EXECUTABLE",
                 binding.executable.to_str().ok_or(FAILED)?,
             ),
+            ("CLAUDE_CODE_ENTRYPOINT", "ycoding"),
+            ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
             ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK", "1"),
             ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK", "1"),
+            ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+            ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "1"),
+            ("CLAUDE_CODE_ENABLE_AWAY_SUMMARY", "0"),
+            ("DISABLE_AUTO_COMPACT", "1"),
             ("ENABLE_TOOL_SEARCH", "false"),
+            ("MAX_MCP_OUTPUT_TOKENS", "200000"),
+            ("CLAUDE_CODE_POLISHED_DEWDROP", "drop"),
+            ("CLAUDE_CODE_THINKING_DISPLAY", "summarized"),
         ] {
             environment.insert(key.to_owned(), value.to_owned());
         }
@@ -166,7 +182,7 @@ impl Adapter {
 
     pub async fn discover(&self, binding: &Binding) -> Result<Value, Error> {
         let spawn = self.spawn(binding, None)?;
-        let request = session_request(&spawn.cwd, None, None, Vec::new());
+        let request = session_request(&spawn.cwd, None, None, None, false, Vec::new());
         let inspected = acp::discover(&spawn, request, true).await.map_err(
             |error| match error {
                 acp::Error::AuthenticationRequired => Error::ClaudeCliUnauthenticated,
@@ -202,13 +218,14 @@ impl Adapter {
         model: &str,
         effort: Option<&str>,
         system: Option<&str>,
+        system_preset: bool,
         output_tokens: Option<&str>,
         mcp: Vec<schema::McpServer>,
         launch: (&Context, LeafPolicy, PathBuf),
     ) -> Result<Session, Error> {
         let (context, policy, runtime) = launch;
         let spawn = self.spawn(binding, output_tokens)?;
-        let request = session_request(&spawn.cwd, Some(model), system, mcp);
+        let request = session_request(&spawn.cwd, Some(model), effort, system, system_preset, mcp);
         let host = Host::new(spawn, runtime, policy);
         let connection = host.connect(context).await.map_err(|error| match error {
             acp::Error::Permission => {
@@ -238,22 +255,34 @@ impl Adapter {
             if !subscription(&auth) {
                 return Err(Error::ClaudeCliNonSubscription);
             }
-            let mut options = vec![
+            let options = vec![
                 ("mode".to_owned(), "default".to_owned()),
                 ("model".to_owned(), model.to_owned()),
             ];
-            if let Some(effort) = effort {
-                options.push(("effort".to_owned(), effort.to_owned()));
-            }
-            let _ = connection
+            let updated = connection
                 .client
                 .configure(&id, &options, Some(config))
                 .await
                 .map_err(|_| {
-                    Error::ClaudeAgent(
-                        "Claude Code did not confirm the selected mode, model or effort",
-                    )
+                    Error::ClaudeAgent("Claude Code did not confirm the selected mode or model")
                 })?;
+            if let Some(effort) = effort
+                && updated
+                    .iter()
+                    .any(|option| option.id.0.as_ref() == "effort")
+            {
+                let _ = connection
+                    .client
+                    .configure(
+                        &id,
+                        &[("effort".to_owned(), effort.to_owned())],
+                        Some(updated),
+                    )
+                    .await
+                    .map_err(|_| {
+                        Error::ClaudeAgent("Claude Code did not confirm the selected effort")
+                    })?;
+            }
             let titled = send_request(
                 &connection,
                 "session/set_title",
@@ -309,32 +338,52 @@ fn verify(initialized: schema::InitializeResponse) -> Result<(), Error> {
 fn session_request(
     directory: &Path,
     model: Option<&str>,
+    effort: Option<&str>,
     system: Option<&str>,
+    system_preset: bool,
     mcp: Vec<schema::McpServer>,
 ) -> schema::NewSessionRequest {
     let mut options = json!({
         "tools":[], "skills":[], "settingSources":[], "strictMcpConfig":true,
         "allowDangerouslySkipPermissions":false, "persistSession":false, "promptSuggestions":false,
-        "settings":{"disableAllHooks":true,"disableClaudeAiConnectors":true,"fallbackModel":[]},
+        "settings":{"disableAllHooks":true},
+        "thinking":{"type":"adaptive","display":"summarized"},
         "extraArgs":{"disable-slash-commands":null}, "verbatimPrompts":true
     });
     if let Some(model) = model {
-        options["settings"]["availableModels"] = json!([model]);
+        options["model"] = json!(model);
+    }
+    if let Some(effort) = effort {
+        options["effort"] = json!(effort);
     }
     if mcp.is_empty() {
         options["disallowedTools"] = json!(["*"]);
     } else {
         options["allowedTools"] = json!([format!("{PREFIX}*")]);
     }
-    let meta = json!({"claudeCode":{"options":options,"emitRawSDKMessages":[
+    let mut meta = json!({"claudeCode":{"options":options,"emitRawSDKMessages":[
         {"type":"stream_event"},{"type":"assistant"},{"type":"system"},{"type":"result"}
     ]}});
+    if model.is_some() && system_preset {
+        let mut preset = json!({
+            "type": "preset",
+            "preset": "claude_code",
+            "snapshot": false
+        });
+        if let Some(append) = system.filter(|text| !text.is_empty()) {
+            preset["append"] = json!(append);
+        }
+        meta["systemPrompt"] = preset;
+    }
     let request = schema::NewSessionRequest::new(directory)
         .mcp_servers(mcp)
         .meta(meta.as_object().cloned());
-    if model.is_some() {
+    if model.is_some()
+        && !system_preset
+        && let Some(text) = system
+    {
         request.system_prompt(
-            schema::SystemPrompt::new(vec![schema::ContentBlock::from(system.unwrap_or(""))])
+            schema::SystemPrompt::new(vec![schema::ContentBlock::from(text)])
                 .mode(schema::SystemPromptMode::Override),
         )
     } else {
@@ -393,6 +442,10 @@ impl Session {
                 }
                 Ok(None)
             }
+            Incoming::Request(message, reply) if message.method == "session/request_permission" => {
+                respond_permission_request(&self.id, &message.params, reply)?;
+                Ok(None)
+            }
             Incoming::Request(_, reply) => {
                 (*reply)
                     .respond_with_error(agent_client_protocol::Error::method_not_found())
@@ -418,6 +471,57 @@ impl Session {
         .await;
         self.connection.shutdown().await.map_err(|_| FAILED)
     }
+}
+
+fn permission_outcome(
+    session_id: &schema::SessionId,
+    params: &Value,
+) -> Result<Value, agent_client_protocol::Error> {
+    let expected = serde_json::to_value(session_id)
+        .map_err(|_| agent_client_protocol::Error::internal_error())?;
+    if params["sessionId"] != expected {
+        return Err(agent_client_protocol::Error::invalid_params());
+    }
+    let call = &params["toolCall"];
+    let claude_meta = call.pointer("/_meta/claudeCode");
+    let is_ycoding_mcp = claude_meta
+        .and_then(|meta| meta.get("mcpServer"))
+        .and_then(|server| server.get("name"))
+        .and_then(Value::as_str)
+        == Some("ycoding")
+        || claude_meta
+            .and_then(|meta| meta.get("toolName"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.starts_with(PREFIX));
+    let desired_kind = if is_ycoding_mcp {
+        "allow_once"
+    } else {
+        "reject_once"
+    };
+    let option_id = params["options"].as_array().and_then(|options| {
+        options
+            .iter()
+            .find(|option| option["kind"] == desired_kind)
+            .and_then(|option| option["optionId"].as_str())
+    });
+    Ok(match option_id {
+        Some(option_id) => json!({
+            "outcome": { "outcome": "selected", "optionId": option_id }
+        }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
+    })
+}
+
+fn respond_permission_request(
+    session_id: &schema::SessionId,
+    params: &Value,
+    reply: Box<agent_client_protocol::v1::Responder<Value>>,
+) -> Result<(), Error> {
+    match permission_outcome(session_id, params) {
+        Ok(outcome) => (*reply).respond(outcome),
+        Err(error) => (*reply).respond_with_error(error),
+    }
+    .map_err(|_| FAILED)
 }
 
 fn subscription(auth: &Value) -> bool {
@@ -460,7 +564,45 @@ fn version(value: &str) -> Option<(u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::version;
+    use super::{permission_outcome, schema, version};
+    use serde_json::json;
+
+    #[test]
+    fn permission_outcome_allows_only_ycoding_mcp_tools() {
+        let session = schema::SessionId::new("ses_claude");
+        let options = json!([
+            {"optionId": "allow", "kind": "allow_once"},
+            {"optionId": "reject", "kind": "reject_once"}
+        ]);
+        let ycoding_call = json!({
+            "sessionId": "ses_claude",
+            "toolCall": {
+                "toolCallId": "toolu_1",
+                "rawInput": {"path": "README.md"},
+                "_meta": {"claudeCode": {"toolName": "mcp__ycoding__tool_0", "mcpServer": {"name": "ycoding"}}}
+            },
+            "options": options
+        });
+        assert_eq!(
+            permission_outcome(&session, &ycoding_call).unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+        );
+        let native_call = json!({
+            "sessionId": "ses_claude",
+            "toolCall": {"toolCallId": "toolu_2", "title": "Run Bash"},
+            "options": options
+        });
+        assert_eq!(
+            permission_outcome(&session, &native_call).unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject"}})
+        );
+        let wrong_session = json!({
+            "sessionId": "ses_other",
+            "toolCall": {"toolCallId": "toolu_3"},
+            "options": options
+        });
+        assert!(permission_outcome(&session, &wrong_session).is_err());
+    }
 
     #[test]
     fn version_accepts_semver_prerelease_and_build_metadata() {

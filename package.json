@@ -26,7 +26,6 @@
   },
   "workspaces": {
     "packages": [
-      "apps/claude-agent-bridge",
       "apps/web",
       "apps/shared"
     ],

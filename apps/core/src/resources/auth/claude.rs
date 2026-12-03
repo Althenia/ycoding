@@ -25,7 +25,6 @@ use ycoding_schema::LosslessString;
 use ycoding_store::resources::Secret;
 
 mod adapter;
-mod bridge;
 mod cli;
 pub(crate) mod sdk;
 mod stream;

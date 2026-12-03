@@ -2208,20 +2208,38 @@ impl Local {
                     }
                 })
             });
-            prepared.system = super::generate::system_with_paths(
-                agent,
-                &services.models.catalog(),
-                &selection,
-                &saved,
-                assembly.initial,
-                local
-                    .0
-                    .instructions
+            let is_claude_agent = prepared.model.route.id.as_str() == "claude-agent";
+            prepared.system = if is_claude_agent {
+                agent
+                    .system
                     .as_ref()
-                    .and_then(|context| context.system_prompt_paths.as_ref())
-                    .or(standalone_paths.as_ref()),
-            )
-            .map_err(|failure| error("prompt.unavailable", &failure.to_string()))?;
+                    .filter(|system| !system.is_empty())
+                    .map(|system| {
+                        crate::instructions::join(
+                            &["# Agent role (from YCoding)".into(), system.clone()],
+                            "\n",
+                        )
+                    })
+                    .into_iter()
+                    .chain(Some(assembly.initial).filter(|initial| !initial.is_empty()))
+                    .map(Into::into)
+                    .collect()
+            } else {
+                super::generate::system_with_paths(
+                    agent,
+                    &services.models.catalog(),
+                    &selection,
+                    &saved,
+                    assembly.initial,
+                    local
+                        .0
+                        .instructions
+                        .as_ref()
+                        .and_then(|context| context.system_prompt_paths.as_ref())
+                        .or(standalone_paths.as_ref()),
+                )
+                .map_err(|failure| error("prompt.unavailable", &failure.to_string()))?
+            };
             let metadata_key = prepared
                 .model
                 .route
@@ -2238,6 +2256,14 @@ impl Local {
                         .finish(),
                     &[("store", JsonValue::Bool(efficiency.responses_stored))],
                 ));
+            }
+            if is_claude_agent {
+                with_provider_field(
+                    &mut prepared.provider_options,
+                    "claudeAgent",
+                    "systemPromptMode",
+                    JsonValue::String("preset".into()),
+                );
             }
             let accounts = match &account_identity {
                 Some(digest) => services.store.provider_accounts(&session.id, digest)?,
@@ -2992,6 +3018,14 @@ impl Local {
                 ));
                 prepared.provider_options =
                     Some(with_openai(cache.provider_options, &openai_options));
+            }
+            if is_claude_agent {
+                with_provider_field(
+                    &mut prepared.provider_options,
+                    "claudeAgent",
+                    "systemPromptMode",
+                    JsonValue::String("preset".into()),
+                );
             }
             let continuation_plan = ContinuationPlan {
                 fingerprint,
@@ -5200,6 +5234,25 @@ fn stateless(request: &llm::Request) -> bool {
             if provider.get(&"store".into()) == Some(&JsonValue::Bool(false))
     )
 }
+fn with_provider_field(
+    target: &mut Option<JsonValue>,
+    namespace: &str,
+    key: &str,
+    value: JsonValue,
+) {
+    let mut root = match target.take() {
+        Some(JsonValue::Object(map)) => map,
+        _ => ycoding_schema::JsonObject::new(),
+    };
+    let mut entry = match root.get(&namespace.into()) {
+        Some(JsonValue::Object(map)) => map.clone(),
+        _ => ycoding_schema::JsonObject::new(),
+    };
+    entry.insert(key.into(), value);
+    root.insert(namespace.into(), JsonValue::Object(entry));
+    *target = Some(JsonValue::Object(root));
+}
+
 fn with_openai(options: JsonValue, entries: &[(&str, JsonValue)]) -> JsonValue {
     let JsonValue::Object(fields) = options else {
         return options;
