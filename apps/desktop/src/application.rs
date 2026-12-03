@@ -9161,11 +9161,11 @@ mod workspace_page_tests {
                         }}),
                     )),
                     "dots.allow" => {
-                        assert_eq!(
-                            request_data(&request),
-                            workspace_support::json_domain(json!({
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({
                                 "payload":{"expectedRevision":17,"expectedProfile":"fixture-profile","expectedBinding":BINDING}
-                            }))
+                            }),
                         );
                         Ok(success(
                             request,
@@ -9275,7 +9275,7 @@ mod workspace_page_tests {
 
     #[tokio::test]
     async fn dots_allow_notice_uses_only_known_readiness_from_the_matching_result() {
-        use workspace_support::{json_domain, operation, request_data};
+        use workspace_support::{json_domain, operation};
         use ycoding_protocol::{domain_json, v5};
         const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         const INVALID: &str = "ycoding.v5.InvalidRequestError";
@@ -9392,7 +9392,7 @@ mod workspace_page_tests {
                     } else {
                         json!({"enabled":false,"expectedRevision":17})
                     };
-                    assert_eq!(request_data(&request), json_domain(json!({"payload":body})));
+                    workspace_support::assert_request_data(&request, json!({"payload":body}));
                     if variant == "transport" {
                         return Err(crate::client::ClientError::Unavailable);
                     }
@@ -9468,7 +9468,7 @@ mod workspace_page_tests {
 
     #[tokio::test]
     async fn dots_failed_attachment_rearms_only_after_a_fresh_status_read() {
-        use workspace_support::{operation, request_data, success};
+        use workspace_support::{operation, success};
         use ycoding_protocol::{domain_json, v5};
         const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let access_enabled = std::sync::atomic::AtomicBool::new(false);
@@ -9500,11 +9500,11 @@ mod workspace_page_tests {
                     )),
                     "dots.allow" => {
                         let revision = if previously_enabled { 18 } else { 17 };
-                        assert_eq!(
-                            request_data(&request),
-                            workspace_support::json_domain(json!({
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({
                                 "payload":{"expectedRevision":revision,"expectedProfile":"fixture-profile","expectedBinding":BINDING}
-                            }))
+                            }),
                         );
                         if previously_enabled {
                             return Ok(success(
@@ -9603,7 +9603,7 @@ mod workspace_page_tests {
 
     #[tokio::test]
     async fn dots_repair_accepts_only_the_scoped_receipt_without_guessing_attachment() {
-        use workspace_support::{operation, request_data, success};
+        use workspace_support::{operation, success};
         const BINDING: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         const OTHER: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
         for (returned_revision, returned_profile, returned_binding, confirmed) in [
@@ -9630,11 +9630,11 @@ mod workspace_page_tests {
                             json!({"data":status(18, "fixture-profile", BINDING, false)}),
                         )),
                         "dots.allow" => {
-                            assert_eq!(
-                                request_data(&request),
-                                workspace_support::json_domain(json!({
+                            workspace_support::assert_request_data(
+                                &request,
+                                json!({
                                     "payload":{"expectedRevision":18,"expectedProfile":"fixture-profile","expectedBinding":BINDING}
-                                }))
+                                }),
                             );
                             Ok(success(
                                 request,
