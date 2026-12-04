@@ -177,6 +177,15 @@ enum Action {
     Pairing(u64, ui::ModelSource, ui::Pairing, bool),
     Stash,
     Tool(session_tools::Event),
+    DotThreadQuestionOption {
+        request_id: String,
+        question_id: String,
+        label: String,
+    },
+    DotThreadAnswer {
+        thread_id: String,
+        request_id: String,
+    },
 }
 
 #[derive(Default)]
@@ -204,6 +213,8 @@ struct Desktop {
     update_relaunch: ui::UpdateRelaunch,
     draft: DraftEditor,
     drafts: DraftSlots,
+    dot_send_handled: Option<(String, u64)>,
+    dot_question_choices: HashMap<(String, String), Vec<String>>,
     reset_composer_undo: bool,
     caret: usize,
     selection: usize,
@@ -488,6 +499,8 @@ impl Desktop {
             update_relaunch: ui::UpdateRelaunch::default(),
             draft: DraftEditor::default(),
             drafts,
+            dot_send_handled: None,
+            dot_question_choices: HashMap::new(),
             reset_composer_undo: false,
             caret: 0,
             selection: 0,
@@ -607,7 +620,10 @@ impl Desktop {
         }
         if matches!(
             intent,
-            Intent::SelectSession { .. } | Intent::OpenTeamChild { .. } | Intent::NewChat
+            Intent::SelectSession { .. }
+                | Intent::OpenTeamChild { .. }
+                | Intent::NewChat
+                | Intent::OpenDotThread(_)
         ) {
             self.pane = Pane::Transcript;
             self.park_review();
@@ -615,6 +631,8 @@ impl Desktop {
             self.find = false;
             self.inputs.remove("find");
             self.scroll.scroll_to_bottom();
+            self.dot_question_choices.clear();
+            self.dot_send_handled = None;
         }
         if intent == Intent::Refresh {
             self.sent_requests.clear();
@@ -631,7 +649,8 @@ impl Desktop {
             } => Some((*revision, child_id.clone())),
             _ => None,
         };
-        let navigating = opening.is_some() || intent == Intent::NewChat;
+        let navigating =
+            opening.is_some() || matches!(intent, Intent::NewChat | Intent::OpenDotThread(_));
         if self.write(intent) && navigating {
             self.opening_session = opening;
         }
@@ -765,6 +784,16 @@ impl Desktop {
             .then(|| snapshot.review_answer_result.clone())
             .flatten();
         self.state = snapshot;
+        if let Some(dot) = &self.state.dot_thread
+            && matches!(dot.send_outcome, Some(ui::DotSendOutcome::Confirmed { .. }))
+            && self.dot_send_handled.as_ref() != Some(&(dot.thread_id.clone(), dot.send_attempt))
+        {
+            self.dot_send_handled = Some((dot.thread_id.clone(), dot.send_attempt));
+            self.draft.clear();
+            self.draft_sync = true;
+            self.caret = 0;
+            self.selection = 0;
+        }
         if let Some(result) = review_result {
             self.settle_review_answer(result);
         }
@@ -1594,6 +1623,9 @@ impl Desktop {
             {
                 ()
             }
+            Action::Compose if self.state.page == Page::Chat && self.state.dot_thread.is_some() => {
+                self.send_dot_thread()
+            }
             Action::Compose if self.has_tool_command() => self.send(window, cx),
             Action::Compose => match self.draft.action(&self.state) {
                 ComposerAction::Stop => {
@@ -1693,6 +1725,12 @@ impl Desktop {
                         window.focus_prev(cx);
                     } else if !self.select_completion(command, window, cx) {
                         match command {
+                            InputCommand::Enter
+                                if self.state.page == Page::Chat
+                                    && self.state.dot_thread.is_some() =>
+                            {
+                                self.send_dot_thread()
+                            }
                             InputCommand::Enter
                                 if matches!(
                                     self.draft.action(&self.state),
@@ -2029,7 +2067,86 @@ impl Desktop {
             }
             Action::Stash => self.stash(window, cx),
             Action::Tool(event) => self.handle_tool(event, window, cx),
+            Action::DotThreadQuestionOption {
+                request_id,
+                question_id,
+                label,
+            } => {
+                let entry = self
+                    .dot_question_choices
+                    .entry((request_id, question_id))
+                    .or_default();
+                if let Some(pos) = entry.iter().position(|existing| existing == &label) {
+                    entry.remove(pos);
+                } else {
+                    entry.push(label);
+                }
+            }
+            Action::DotThreadAnswer {
+                thread_id,
+                request_id,
+            } => {
+                let Some(dot) = &self.state.dot_thread else {
+                    return;
+                };
+                let Some(request) = dot
+                    .requests
+                    .iter()
+                    .find(|item| item.request_id == request_id)
+                else {
+                    return;
+                };
+                let mut answers = std::collections::BTreeMap::new();
+                for question in &request.questions {
+                    let mut values = self
+                        .dot_question_choices
+                        .get(&(request_id.clone(), question.question_id.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let typed = self
+                        .field_text(&format!(
+                            "dot-question-{}-{}",
+                            request_id, question.question_id
+                        ))
+                        .trim()
+                        .to_owned();
+                    if !typed.is_empty() && !values.contains(&typed) {
+                        values.push(typed);
+                    }
+                    if !values.is_empty() {
+                        answers.insert(question.question_id.clone(), values);
+                    }
+                }
+                if answers.is_empty() {
+                    self.notice =
+                        Some("Choose an option or enter an answer before sending.".into());
+                    return;
+                }
+                self.dispatch(Intent::RespondDotThreadRequest {
+                    thread_id,
+                    request_id,
+                    decision: None,
+                    answers: Some(answers),
+                });
+            }
         }
+    }
+
+    fn send_dot_thread(&mut self) {
+        let Some(dot) = &self.state.dot_thread else {
+            return;
+        };
+        if dot.sending || self.state.connection.revision() != Some(dot.revision) {
+            return;
+        }
+        let text = self.draft.text().to_owned();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.dispatch(Intent::SendDotThreadMessage {
+            thread_id: dot.thread_id.clone(),
+            text,
+        });
     }
 
     fn edit_endpoint(&mut self) {
@@ -2971,11 +3088,15 @@ impl Desktop {
             )
             .child(
                 title(&view::safe_text(if state.page == Page::Chat {
-                    state
-                        .chat
-                        .session
-                        .as_ref()
-                        .map_or("New chat", |session| session.title.as_str())
+                    if let Some(dot) = &state.dot_thread {
+                        dot.title()
+                    } else {
+                        state
+                            .chat
+                            .session
+                            .as_ref()
+                            .map_or("New chat", |session| session.title.as_str())
+                    }
                 } else {
                     state.page.label()
                 }))
@@ -2983,6 +3104,63 @@ impl Desktop {
                 .min_w_0()
                 .when(state.page == Page::Chat, |title| title.text_size(px(16.)))
                 .truncate(),
+            )
+            .when_some(
+                (state.page == Page::Chat)
+                    .then(|| state.dot_thread.as_ref())
+                    .flatten(),
+                |header, dot| {
+                    let status = dot
+                        .thread
+                        .as_ref()
+                        .and_then(|summary| summary.status_label());
+                    let active_turn = dot.active_turn_id().map(str::to_owned);
+                    let thread_id = dot.thread_id.clone();
+                    header
+                        .child(gpui_view::dot_thread_badge(
+                            "header-dot-thread-badge",
+                            palette,
+                        ))
+                        .when_some(status, |header, status| {
+                            header.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(status),
+                            )
+                        })
+                        .child(
+                            self.button(
+                                "dot-thread-refresh",
+                                if dot.loading {
+                                    "Refreshing…"
+                                } else {
+                                    "Refresh"
+                                },
+                                None,
+                                Action::Intent(Intent::RefreshDotThread),
+                            )
+                            .flex_none(),
+                        )
+                        .when_some(active_turn, |header, turn_id| {
+                            header.child(if dot.interrupting {
+                                disabled("Interrupting…").into_any_element()
+                            } else {
+                                self.button(
+                                    "dot-thread-interrupt",
+                                    "Interrupt",
+                                    None,
+                                    Action::Intent(Intent::InterruptDotThread {
+                                        thread_id: thread_id.clone(),
+                                        turn_id,
+                                    }),
+                                )
+                                .flex_none()
+                                .into_any_element()
+                            })
+                        })
+                },
             )
             .when_some(
                 crate::companion::Owner::current(&state).and_then(|owner| {
@@ -3018,7 +3196,9 @@ impl Desktop {
                     .child(backend_status),
             )
             .when(
-                state.page == Page::Chat && !self.companion_full_changes(),
+                state.page == Page::Chat
+                    && state.dot_thread.is_none()
+                    && !self.companion_full_changes(),
                 |header| {
                     header
                         .child(
@@ -3286,6 +3466,11 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> AnyElement {
         let state = self.state.clone();
+        if let Some(dot) = state.dot_thread.clone()
+            && state.connection.revision() == Some(dot.revision)
+        {
+            return self.dot_thread_chat(&dot, window, cx, palette);
+        }
         let mut body = column().flex_1().min_h_0();
         let revision = state.connection.revision();
         let mut tools = div().flex().gap_1().flex_wrap();
@@ -3458,6 +3643,245 @@ impl Desktop {
             .child(gpui_view::pending_inputs(&state, submit))
             .child(composer)
             .into_any_element()
+    }
+
+    fn dot_thread_chat(
+        &mut self,
+        dot: &ui::DotThreadView,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+        palette: presentation::ShellPalette,
+    ) -> AnyElement {
+        let mut body = column()
+            .id("dot-thread-view")
+            .scene_probe("dot-thread-view")
+            .debug_selector(|| "dot-thread-view".into())
+            .flex_1()
+            .min_h_0()
+            .gap_2();
+        if let Some(error) = &dot.error {
+            body = body.child(
+                div()
+                    .id("dot-thread-error")
+                    .role(Role::Status)
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .bg(rgb(palette.raised))
+                    .border_1()
+                    .border_color(rgb(palette.coral_graphic))
+                    .child(view::safe_text(error)),
+            );
+        }
+        if let Some(notice) = &dot.notice {
+            body = body.child(
+                div()
+                    .id("dot-thread-notice")
+                    .role(Role::Status)
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .bg(rgb(palette.raised))
+                    .border_1()
+                    .border_color(rgb(palette.subtle))
+                    .child(view::safe_text(notice)),
+            );
+        }
+        body = body.child(gpui_view::dot_thread_turns(dot, palette));
+        if !dot.requests.is_empty() {
+            let mut cards = div()
+                .id("dot-thread-requests")
+                .scene_probe("dot-thread-requests")
+                .debug_selector(|| "dot-thread-requests".into())
+                .role(Role::Group)
+                .aria_label("Pending Dot requests")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .max_h(px(260.))
+                .overflow_y_scroll();
+            for request in &dot.requests {
+                let busy = dot.responding_request_id.is_some();
+                let heading = match request.kind.as_str() {
+                    "command-approval" => "Command approval".to_owned(),
+                    "file-change-approval" => "File change approval".to_owned(),
+                    "permissions-approval" => "Permissions approval".to_owned(),
+                    "user-input" => "Input requested".to_owned(),
+                    other => view::safe_text(other),
+                };
+                let mut card = div()
+                    .id(format!("dot-request-{}", request.request_id))
+                    .debug_selector({
+                        let id = format!("dot-request-{}", request.request_id);
+                        move || id.clone()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgb(palette.raised))
+                    .border_1()
+                    .border_color(rgb(palette.subtle))
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading));
+                if let Some(reason) = &request.reason {
+                    card = card.child(view::safe_text(reason));
+                }
+                if let Some(command) = &request.command {
+                    card = card.child(format!("Command: {}", view::safe_text(command)));
+                }
+                if let Some(cwd) = &request.cwd {
+                    card = card.child(format!("Directory: {}", view::safe_text(cwd)));
+                }
+                match request.kind.as_str() {
+                    "command-approval" | "file-change-approval" => {
+                        let mut actions = div().flex().flex_wrap().gap_1();
+                        for (decision, label) in [
+                            ("accept", "Accept"),
+                            ("acceptForSession", "Accept for session"),
+                            ("decline", "Decline"),
+                            ("cancel", "Cancel"),
+                        ] {
+                            let id = format!("dot-request-{}-{decision}", request.request_id);
+                            if busy {
+                                actions = actions.child(disabled(label));
+                            } else {
+                                actions = actions.child(self.button(
+                                    id,
+                                    label,
+                                    None,
+                                    Action::Intent(Intent::RespondDotThreadRequest {
+                                        thread_id: dot.thread_id.clone(),
+                                        request_id: request.request_id.clone(),
+                                        decision: Some(decision.into()),
+                                        answers: None,
+                                    }),
+                                ));
+                            }
+                        }
+                        card = card.child(actions);
+                    }
+                    "permissions-approval" => {
+                        card = card
+                            .child("Permission profile approvals cannot be answered from YCoding.");
+                    }
+                    "user-input" => {
+                        for question in &request.questions {
+                            let mut qbox = div().flex().flex_col().gap_1();
+                            if let Some(header) = &question.header {
+                                qbox = qbox.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.secondary_ink))
+                                        .child(view::safe_text(header)),
+                                );
+                            }
+                            qbox = qbox.child(view::safe_text(&question.question));
+                            if !question.options.is_empty() {
+                                let selected = self
+                                    .dot_question_choices
+                                    .get(&(
+                                        request.request_id.clone(),
+                                        question.question_id.clone(),
+                                    ))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let mut options = div().flex().flex_wrap().gap_1();
+                                for (index, option) in question.options.iter().enumerate() {
+                                    let pressed = selected.contains(&option.label);
+                                    options = options.child(self.button(
+                                        format!(
+                                            "dot-question-opt-{}-{}-{index}",
+                                            request.request_id, question.question_id
+                                        ),
+                                        view::safe_text(&option.label),
+                                        Some(pressed),
+                                        Action::DotThreadQuestionOption {
+                                            request_id: request.request_id.clone(),
+                                            question_id: question.question_id.clone(),
+                                            label: option.label.clone(),
+                                        },
+                                    ));
+                                }
+                                qbox = qbox.child(options);
+                            }
+                            let field_id = format!(
+                                "dot-question-{}-{}",
+                                request.request_id, question.question_id
+                            );
+                            qbox = qbox.child(self.field(
+                                &field_id,
+                                "Enter answer",
+                                "",
+                                Some(Action::DotThreadAnswer {
+                                    thread_id: dot.thread_id.clone(),
+                                    request_id: request.request_id.clone(),
+                                }),
+                                window,
+                                cx,
+                            ));
+                            card = card.child(qbox);
+                        }
+                        let submit_button = if busy {
+                            disabled("Sending answer…").into_any_element()
+                        } else {
+                            self.button(
+                                format!("dot-request-{}-answer", request.request_id),
+                                "Send answers",
+                                None,
+                                Action::DotThreadAnswer {
+                                    thread_id: dot.thread_id.clone(),
+                                    request_id: request.request_id.clone(),
+                                },
+                            )
+                            .into_any_element()
+                        };
+                        card = card.child(submit_button);
+                    }
+                    _ => {}
+                }
+                cards = cards.child(card);
+            }
+            body = body.child(cards);
+        }
+        let input = if self.appearance_dialog.is_some() {
+            div()
+                .truncate()
+                .child(view::safe_text(self.draft.text()))
+                .into_any_element()
+        } else {
+            self.composer.view().into_any_element()
+        };
+        let send_enabled = !dot.sending && !self.draft.text().trim().is_empty();
+        let send_label = if dot.sending { "Sending…" } else { "Send" };
+        let composer = column()
+            .scene_probe("composer-dock")
+            .flex_none()
+            .bg(rgb(palette.raised))
+            .border_t_1()
+            .border_color(rgb(palette.divider))
+            .pt_2()
+            .child(composer_frame(input, palette.divider))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .child(self.button(
+                        "focus-composer",
+                        "Message draft",
+                        None,
+                        Action::FocusComposer,
+                    ))
+                    .child(if send_enabled {
+                        self.button("compose", send_label, None, Action::Compose)
+                            .into_any_element()
+                    } else {
+                        disabled(send_label).into_any_element()
+                    }),
+            );
+        body.child(composer).into_any_element()
     }
 
     fn composer(&self, palette: presentation::ShellPalette) -> Div {

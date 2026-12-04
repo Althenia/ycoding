@@ -554,6 +554,16 @@ pub fn visible<T>(read: &Read<AtRevision<T>>, revision: Option<u64>) -> Option<&
     }
 }
 
+pub fn visible_dot_threads(state: &State, revision: u64) -> Vec<&crate::ui::DotThreadSummary> {
+    let Some(threads) = visible(&state.dot_threads, Some(revision)) else {
+        return Vec::new();
+    };
+    threads
+        .iter()
+        .filter(|thread| thread.matches_search(&state.dot_threads_search))
+        .collect()
+}
+
 pub fn unavailable<T>(read: &Read<AtRevision<T>>, item: &str) -> String {
     match read {
         Read::Loading => format!("Loading {item}…"),

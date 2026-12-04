@@ -1,5 +1,7 @@
 use super::{
-    core_adapter::DirectMcpEndpoint,
+    core_adapter::{DirectMcpEndpoint, StdioContext},
+    dot_events::{self, DotEventRouter},
+    dot_projects::{self, DotProjects},
     error::{HandlerError, RpcError},
     handler::{Boxed, HttpContext, HttpOutcome},
     types::{HttpHeader, HttpRequestParams, HttpResponse},
@@ -7,7 +9,9 @@ use super::{
 use crate::{
     Dispatcher, Environment, Locations,
     connector::mcp::{self, DirectFuture, DirectTools, direct_catalog, direct_outcome},
+    convert,
 };
+use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -31,12 +35,18 @@ use ycoding_core::{
         tool_invocation,
     },
 };
+use ycoding_protocol::{OPERATIONS, v5};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub struct Runtime {
+    sessions: store::Service,
+    dispatcher: Arc<Dispatcher>,
+    environment: Arc<Environment>,
     service: external::Service,
     events: Option<super::native_events::Runtime>,
+    dot_events: Option<DotEventRouter>,
+    dot_projects: DotProjects,
 }
 
 impl Runtime {
@@ -47,12 +57,17 @@ impl Runtime {
         environment: Arc<Environment>,
     ) -> Self {
         Self {
+            sessions: sessions.clone(),
+            dispatcher: dispatcher.clone(),
+            environment: environment.clone(),
             service: external::Service::new(
                 sessions,
                 Arc::new(mcp::DirectControls::new(dispatcher, environment)),
                 Arc::new(Resolver { locations }),
             ),
             events: None,
+            dot_events: None,
+            dot_projects: DotProjects::new(),
         }
     }
 
@@ -61,9 +76,33 @@ impl Runtime {
         self
     }
 
+    pub fn with_dot_events(mut self, dot_events: DotEventRouter) -> Self {
+        self.dot_events = Some(dot_events);
+        self
+    }
+
     pub fn endpoint(&self, executor: Executor) -> Arc<dyn DirectMcpEndpoint> {
+        self.endpoint_with_environment(executor, "local".into())
+    }
+
+    pub fn endpoint_with_environment(
+        &self,
+        executor: Executor,
+        environment_id: String,
+    ) -> Arc<dyn DirectMcpEndpoint> {
+        let dot_events = self.dot_events.clone().or_else(|| {
+            self.environment
+                .services
+                .core
+                .as_ref()
+                .map(|core| DotEventRouter::local(core.events.clone(), self.sessions.clone()))
+        });
         Arc::new(Endpoint {
             executor,
+            sessions: self.sessions.clone(),
+            dispatcher: self.dispatcher.clone(),
+            environment: self.environment.clone(),
+            environment_id,
             connection_id: format!("dots-mcp-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
             authority: tokio::sync::OnceCell::new(),
             service: self.service.clone(),
@@ -71,6 +110,8 @@ impl Runtime {
                 .events
                 .as_ref()
                 .map(super::native_events::Runtime::connection),
+            dot_events,
+            dot_projects: self.dot_projects.clone(),
             active: Arc::new(ActiveRequests::default()),
             next_read: AtomicU64::new(1),
         })
@@ -147,10 +188,16 @@ impl SessionResolver for Resolver {
 
 struct Endpoint {
     executor: Executor,
+    sessions: store::Service,
+    dispatcher: Arc<Dispatcher>,
+    environment: Arc<Environment>,
+    environment_id: String,
     connection_id: String,
     authority: tokio::sync::OnceCell<Arc<Authority>>,
     service: external::Service,
     events: Option<super::native_events::Connection>,
+    dot_events: Option<DotEventRouter>,
+    dot_projects: DotProjects,
     active: Arc<ActiveRequests>,
     next_read: AtomicU64,
 }
@@ -251,16 +298,38 @@ impl Endpoint {
         request_id: &JsonValue,
         name: &str,
         arguments: &JsonValue,
+        context: &StdioContext,
     ) -> (JsonValue, bool) {
         let wire_id = stringify_json(request_id);
         let target = field(arguments, "sessionID")
             .and_then(text)
             .and_then(|id| session::Id::new(id).ok());
-        let grant = match target.as_ref() {
+        if let Some(target) = target.as_ref()
+            && !mcp::direct_unresolved_root(name)
+            && !mcp::DirectControls::is_mutating(name)
+        {
+            match self
+                .authority()
+                .await
+                .and_then(|authority| authority.current())
+            {
+                Ok(()) => {}
+                Err(error) => return failure(error),
+            }
+            if matches!(self.sessions.get(target), Ok(None)) {
+                return session_not_found(target);
+            }
+        }
+        let grant_target = if dot_events::matches_tool(name) || dot_projects::matches_tool(name) {
+            None
+        } else {
+            target.as_ref()
+        };
+        let grant = match grant_target {
             Some(target) if mcp::direct_unresolved_root(name) => {
                 self.grant_unresolved_root(target).await
             }
-            _ => self.grant(target.as_ref()).await,
+            other => self.grant(other).await,
         };
         let grant = match grant {
             Ok(grant) => grant,
@@ -299,6 +368,42 @@ impl Endpoint {
         ) else {
             return invalid("JSON-RPC request ID is already active");
         };
+        if dot_events::matches_tool(name) {
+            let Some(router) = self.dot_events.as_ref() else {
+                return failure(Failure::Cancelled);
+            };
+            let native_pair = match (&self.events, self.authority().await) {
+                (Some(connection), Ok(authority)) => Some((connection, authority.as_ref())),
+                _ => None,
+            };
+            if let Some(outcome) = router
+                .call(name, arguments, context, native_pair, cancellation.clone())
+                .await
+            {
+                return outcome;
+            }
+        }
+        if dot_projects::matches_tool(name) {
+            let external = crate::dispatch::ExternalAdmission::new(grant.admission().clone(), None);
+            let lifecycle = grant.lifecycle().clone();
+            if let Some(outcome) = self
+                .dot_projects
+                .call(
+                    name,
+                    arguments,
+                    context,
+                    &self.environment_id,
+                    &self.dispatcher,
+                    &self.environment,
+                    self.dot_events.as_ref(),
+                    Some(external),
+                    Some(lifecycle),
+                )
+                .await
+            {
+                return outcome;
+            }
+        }
         self.invoke_granted(grant, id, name, arguments, target, cancellation)
             .await
     }
@@ -439,10 +544,16 @@ impl Drop for Endpoint {
     }
 }
 
-impl DirectTools for Endpoint {
+struct ScopedEndpoint<'a> {
+    endpoint: &'a Endpoint,
+    context: StdioContext,
+}
+
+impl DirectTools for ScopedEndpoint<'_> {
     fn authorize(&self) -> DirectFuture<'_, bool> {
         Box::pin(async move {
-            self.authority()
+            self.endpoint
+                .authority()
                 .await
                 .and_then(|authority| authority.current())
                 .is_ok()
@@ -451,11 +562,12 @@ impl DirectTools for Endpoint {
 
     fn list(&self) -> DirectFuture<'_, Result<JsonValue, ()>> {
         Box::pin(async move {
-            let grant = match self.grant(None).await {
+            let grant = match self.endpoint.grant(None).await {
                 Ok(grant) => grant,
                 Err(_) => return Err(()),
             };
             let mut tools = match self
+                .endpoint
                 .service
                 .catalog(None, None, grant.current(), grant.cancelled())
                 .await
@@ -467,11 +579,11 @@ impl DirectTools for Endpoint {
                 .iter()
                 .map(|tool| tool.name.clone())
                 .collect::<BTreeSet<_>>();
-            let wrappers = wrapper_definitions();
-            if wrappers.iter().any(|tool| !names.insert(tool.name.clone())) {
+            let extra = extra_definitions();
+            if extra.iter().any(|tool| !names.insert(tool.name.clone())) {
                 return Err(());
             }
-            tools.extend(wrappers);
+            tools.extend(extra);
             tools.sort_by(|left, right| left.name.cmp(&right.name));
             Ok(direct_catalog(tools))
         })
@@ -483,29 +595,39 @@ impl DirectTools for Endpoint {
         name: &'a str,
         arguments: &'a JsonValue,
     ) -> DirectFuture<'a, (JsonValue, bool)> {
-        Box::pin(async move { self.invoke(request_id, name, arguments).await })
+        Box::pin(async move {
+            self.endpoint
+                .invoke(request_id, name, arguments, &self.context)
+                .await
+        })
     }
 
     fn cancel<'a>(&'a self, request_id: &'a JsonValue) -> DirectFuture<'a, ()> {
         Box::pin(async move {
             let wire_id = stringify_json(request_id);
-            let Some(active) = self.active.cancel(&wire_id) else {
+            let Some(active) = self.endpoint.active.cancel(&wire_id) else {
                 return;
             };
             let id = active.id;
-            let Ok(grant) = self.grant(None).await else {
+            let Ok(grant) = self.endpoint.grant(None).await else {
                 return;
             };
             let Ok(principal) = grant.principal(&id) else {
                 return;
             };
-            let _ = self.service.cancel(&principal, &id, grant.current()).await;
+            let _ = self
+                .endpoint
+                .service
+                .cancel(&principal, &id, grant.current())
+                .await;
         })
     }
 
     fn event_capability(&self) -> DirectFuture<'_, bool> {
         Box::pin(async move {
-            let (Some(events), Ok(authority)) = (&self.events, self.authority().await) else {
+            let (Some(events), Ok(authority)) =
+                (&self.endpoint.events, self.endpoint.authority().await)
+            else {
                 return false;
             };
             events.capability(authority).await
@@ -522,8 +644,16 @@ impl DirectTools for Endpoint {
         >,
     > {
         Box::pin(async move {
-            let events = self.events.as_ref().ok_or_else(event_unavailable)?;
-            let authority = self.authority().await.map_err(|_| event_unavailable())?;
+            let events = self
+                .endpoint
+                .events
+                .as_ref()
+                .ok_or_else(event_unavailable)?;
+            let authority = self
+                .endpoint
+                .authority()
+                .await
+                .map_err(|_| event_unavailable())?;
             events.list(authority).await
         })
     }
@@ -540,8 +670,16 @@ impl DirectTools for Endpoint {
         >,
     > {
         Box::pin(async move {
-            let events = self.events.as_ref().ok_or_else(event_unavailable)?;
-            let authority = self.authority().await.map_err(|_| event_unavailable())?;
+            let events = self
+                .endpoint
+                .events
+                .as_ref()
+                .ok_or_else(event_unavailable)?;
+            let authority = self
+                .endpoint
+                .authority()
+                .await
+                .map_err(|_| event_unavailable())?;
             events.subscribe(authority, input).await
         })
     }
@@ -552,11 +690,508 @@ impl DirectTools for Endpoint {
         input: ycoding_core::ycoding_schema::mcp_events::Unsubscribe,
     ) -> DirectFuture<'a, Result<(), ycoding_core::ycoding_schema::mcp_events::Failure>> {
         Box::pin(async move {
-            let events = self.events.as_ref().ok_or_else(event_unavailable)?;
-            let authority = self.authority().await.map_err(|_| event_unavailable())?;
+            let events = self
+                .endpoint
+                .events
+                .as_ref()
+                .ok_or_else(event_unavailable)?;
+            let authority = self
+                .endpoint
+                .authority()
+                .await
+                .map_err(|_| event_unavailable())?;
             events.unsubscribe(authority, input).await
         })
     }
+}
+
+pub(crate) struct LocalDirectTools {
+    dispatcher: Arc<Dispatcher>,
+    environment: Arc<Environment>,
+    controls: mcp::DirectControls,
+    dot_events: Option<DotEventRouter>,
+    dot_projects: DotProjects,
+    active: Arc<ActiveRequests>,
+    next_read: AtomicU64,
+}
+
+impl LocalDirectTools {
+    pub(crate) fn all_definitions() -> Vec<ToolDefinition> {
+        let mut tools = mcp::DirectControls::definitions();
+        let mut names = tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<BTreeSet<_>>();
+        let extra = extra_definitions();
+        for tool in extra {
+            if names.insert(tool.name.clone()) {
+                tools.push(tool);
+            }
+        }
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        tools
+    }
+
+    pub(crate) fn new(
+        dispatcher: Arc<Dispatcher>,
+        environment: Arc<Environment>,
+        dot_events: Option<DotEventRouter>,
+    ) -> Self {
+        let controls = mcp::DirectControls::new(dispatcher.clone(), environment.clone());
+        let dot_events = dot_events.or_else(|| {
+            environment
+                .services
+                .core
+                .as_ref()
+                .map(|core| DotEventRouter::local(core.events.clone(), core.sessions.clone()))
+        });
+        Self {
+            dispatcher,
+            environment,
+            controls,
+            dot_events,
+            dot_projects: DotProjects::new(),
+            active: Arc::new(ActiveRequests::default()),
+            next_read: AtomicU64::new(1),
+        }
+    }
+
+    fn environment_id(&self) -> String {
+        let Some(core) = self.environment.services.core.as_ref() else {
+            return "local".into();
+        };
+        let path = core.state.join(crate::dots::carrier::EXECUTOR_STATE_FILE);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| ycoding_core::ycoding_schema::parse_json(&raw).ok())
+            .and_then(|value| {
+                field(&value, "executorID")
+                    .and_then(text)
+                    .map(str::to_owned)
+            })
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| "local".into())
+    }
+
+    async fn invoke_local_native(
+        &self,
+        request_id: &LosslessString,
+        name: &str,
+        arguments: &JsonValue,
+    ) -> (JsonValue, bool) {
+        let Some(sid) = field(arguments, "sessionID").and_then(text) else {
+            return invalid("sessionID must name a Session");
+        };
+        let Ok(target) = session::Id::new(sid) else {
+            return invalid("sessionID must name a Session");
+        };
+        let Some(op_name) = (match name {
+            "session_rename" => Some("session.rename"),
+            "session_archive" => Some("session.archive"),
+            "session_unarchive" => Some("session.unarchive"),
+            "session_remove" => Some("session.remove"),
+            _ => None,
+        }) else {
+            return invalid("Unknown local native control");
+        };
+        let Some(descriptor) = OPERATIONS
+            .iter()
+            .find(|descriptor| descriptor.diagnostic_name == op_name)
+        else {
+            return failure(Failure::Defect("Operation is unavailable".into()));
+        };
+        let payload = match name {
+            "session_rename" => {
+                let Some(title) = field(arguments, "input")
+                    .and_then(|input| field(input, "title"))
+                    .and_then(text)
+                else {
+                    return invalid("input.title must be nonempty text");
+                };
+                v5::SessionRenameRequest {
+                    params: v5::SessionRenameRequestParams {
+                        session_id: convert::text(sid),
+                    },
+                    payload: v5::SessionRenameRequestPayload {
+                        title: convert::text(title),
+                    },
+                }
+                .encode_to_vec()
+            }
+            "session_archive" => v5::SessionArchiveRequest {
+                params: v5::SessionArchiveRequestParams {
+                    session_id: convert::text(sid),
+                },
+            }
+            .encode_to_vec(),
+            "session_unarchive" => v5::SessionUnarchiveRequest {
+                params: v5::SessionUnarchiveRequestParams {
+                    session_id: convert::text(sid),
+                },
+            }
+            .encode_to_vec(),
+            "session_remove" => v5::SessionRemoveRequest {
+                params: v5::SessionRemoveRequestParams {
+                    session_id: convert::text(sid),
+                },
+            }
+            .encode_to_vec(),
+            _ => return invalid("Unknown local native control"),
+        };
+        let req_id = request_id.as_str().unwrap_or("local-native").to_owned();
+        let settled = self
+            .dispatcher
+            .invoke(
+                self.environment.clone(),
+                "local-direct-mcp".into(),
+                v5::Request {
+                    request_id: req_id,
+                    operation_id: descriptor.operation_id,
+                    scope: v5::Scope {
+                        target: Some(v5::scope::Target::Session(
+                            target.as_lossless().as_str().unwrap_or("").to_owned(),
+                        )),
+                    },
+                    payload,
+                },
+            )
+            .await;
+        match settled {
+            Some(crate::Settled::Result(result)) => match result.outcome {
+                Some(v5::result::Outcome::Success(_)) => {
+                    direct_outcome(external::Outcome::Completed(ToolOutput {
+                        structured: ObjectEncoder::new().finish(),
+                        content: Vec::new(),
+                    }))
+                }
+                Some(v5::result::Outcome::Error(error)) => direct_outcome(
+                    external::Outcome::Failed(ycoding_core::ycoding_schema::session_error::Error {
+                        r#type: error.type_name.into(),
+                        message: "Session lifecycle operation failed".into(),
+                    }),
+                ),
+                _ => failure(Failure::Defect("Operation returned no result".into())),
+            },
+            Some(_) => direct_outcome(external::Outcome::Completed(ToolOutput {
+                structured: ObjectEncoder::new().finish(),
+                content: Vec::new(),
+            })),
+            None => failure(Failure::Defect("Operation is unavailable".into())),
+        }
+    }
+
+    async fn invoke_local_session_tool(
+        &self,
+        id: &LosslessString,
+        name: &str,
+        arguments: &JsonValue,
+        cancellation: Cancellation,
+    ) -> (JsonValue, bool) {
+        let Some(core) = self.environment.services.core.as_ref() else {
+            return failure(Failure::Defect("Core is not ready".into()));
+        };
+        let Some(target) = field(arguments, "sessionID")
+            .and_then(text)
+            .and_then(|sid| session::Id::new(sid).ok())
+        else {
+            return invalid("sessionID must name a Session");
+        };
+        if matches!(core.sessions.get(&target), Ok(None)) {
+            return session_not_found(&target);
+        }
+        let resolver = Resolver {
+            locations: core.locations.clone(),
+        };
+        let always_current: CurrentCheck = Arc::new(|| Box::pin(async { Ok(()) }));
+        let base = mcp::DirectControls::definitions()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<BTreeSet<_>>();
+        if name == "session_tools_list" {
+            return match resolver
+                .catalog(&target, always_current, cancellation)
+                .await
+            {
+                Ok(scope) => {
+                    let tools = scope
+                        .materialization
+                        .definitions
+                        .into_iter()
+                        .filter(|tool| !base.contains(&tool.name))
+                        .collect();
+                    direct_outcome(external::Outcome::Completed(ToolOutput {
+                        structured: direct_catalog(tools),
+                        content: Vec::new(),
+                    }))
+                }
+                Err(_) => invalid("Session tools are unavailable"),
+            };
+        }
+        let Some(tool_name) = field(arguments, "name").and_then(text) else {
+            return invalid("name must be nonempty text");
+        };
+        let Some(input) = field(arguments, "input") else {
+            return invalid("input must be an object");
+        };
+        let source = tool_invocation::Source::External(tool_invocation::ExternalSource {
+            invocation_id: id.clone(),
+        });
+        let scope = match resolver
+            .resolve(&target, source, always_current, cancellation.clone())
+            .await
+        {
+            Ok(scope) => scope,
+            Err(_) => return invalid("Session tools are unavailable"),
+        };
+        let available = scope
+            .materialization
+            .definitions
+            .iter()
+            .any(|tool| tool.name.as_str() == Some(tool_name) && !base.contains(&tool.name));
+        if !available {
+            return invalid("name is not an available Session tool");
+        }
+        match scope
+            .materialization
+            .invoke(tool_name, input.clone(), scope.context)
+            .await
+        {
+            Ok(settlement) => {
+                let outcome = settlement
+                    .output
+                    .map(external::Outcome::Completed)
+                    .or_else(|| settlement.error.map(external::Outcome::Failed))
+                    .unwrap_or_else(|| {
+                        external::Outcome::Completed(
+                            ToolOutput::from_result(&settlement.result).unwrap_or(ToolOutput {
+                                structured: settlement.result.to_json(),
+                                content: Vec::new(),
+                            }),
+                        )
+                    });
+                direct_outcome(outcome)
+            }
+            Err(error) => direct_outcome(external::Outcome::Failed(
+                ycoding_core::ycoding_schema::session_error::Error {
+                    r#type: "tool.failed".into(),
+                    message: format!("{error:?}").into(),
+                },
+            )),
+        }
+    }
+}
+
+impl DirectTools for LocalDirectTools {
+    fn authorize(&self) -> DirectFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    fn list(&self) -> DirectFuture<'_, Result<JsonValue, ()>> {
+        Box::pin(async move { Ok(direct_catalog(Self::all_definitions())) })
+    }
+
+    fn call<'a>(
+        &'a self,
+        request_id: &'a JsonValue,
+        name: &'a str,
+        arguments: &'a JsonValue,
+    ) -> DirectFuture<'a, (JsonValue, bool)> {
+        Box::pin(async move {
+            let wire_id = stringify_json(request_id);
+            let fresh_read = format!(
+                "local-mcp-read-{}",
+                self.next_read.fetch_add(1, Ordering::Relaxed)
+            );
+            let id = match mcp::direct_application_id(name, arguments, &fresh_read) {
+                Ok(id) => id,
+                Err(()) => return invalid("requestID must be nonempty text"),
+            };
+            let cancellation = Cancellation::default();
+            let retirement = tokio::spawn(std::future::pending());
+            let Ok(_active) = self.active.begin(
+                wire_id,
+                Active {
+                    id: id.clone(),
+                    cancellation: cancellation.clone(),
+                },
+                retirement,
+            ) else {
+                return invalid("JSON-RPC request ID is already active");
+            };
+            let target = field(arguments, "sessionID")
+                .and_then(text)
+                .and_then(|sid| session::Id::new(sid).ok());
+            if let Some(target) = target.as_ref()
+                && !mcp::DirectControls::is_mutating(name)
+                && let Some(core) = self.environment.services.core.as_ref()
+                && matches!(core.sessions.get(target), Ok(None))
+            {
+                return session_not_found(target);
+            }
+            let context = StdioContext::default();
+            if dot_events::matches_tool(name) {
+                let Some(router) = self.dot_events.as_ref() else {
+                    return failure(Failure::Defect("Event router is unavailable".into()));
+                };
+                if let Some(outcome) = router
+                    .call(name, arguments, &context, None, cancellation.clone())
+                    .await
+                {
+                    return outcome;
+                }
+            }
+            if dot_projects::matches_tool(name) {
+                let env_id = self.environment_id();
+                if let Some(outcome) = self
+                    .dot_projects
+                    .call(
+                        name,
+                        arguments,
+                        &context,
+                        &env_id,
+                        &self.dispatcher,
+                        &self.environment,
+                        self.dot_events.as_ref(),
+                        None,
+                        None,
+                    )
+                    .await
+                {
+                    return outcome;
+                }
+            }
+            if matches!(name, "session_tools_list" | "session_tool_call") {
+                return self
+                    .invoke_local_session_tool(&id, name, arguments, cancellation)
+                    .await;
+            }
+            if mcp::direct_unresolved_root(name) {
+                return self.invoke_local_native(&id, name, arguments).await;
+            }
+            match self
+                .controls
+                .invoke_local(&id, name, arguments, cancellation)
+                .await
+            {
+                Some(outcome) => direct_outcome(outcome),
+                None => invalid(&format!("Unknown tool: {name}")),
+            }
+        })
+    }
+
+    fn cancel<'a>(&'a self, request_id: &'a JsonValue) -> DirectFuture<'a, ()> {
+        Box::pin(async move {
+            let wire_id = stringify_json(request_id);
+            let _ = self.active.cancel(&wire_id);
+        })
+    }
+}
+
+struct BuiltinYcodingAppTool {
+    definition: ToolDefinition,
+    local_mcp: Arc<std::sync::OnceLock<Arc<LocalDirectTools>>>,
+}
+
+impl ycoding_core::tools::registry::Tool for BuiltinYcodingAppTool {
+    fn definition(&self, name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            ..self.definition.clone()
+        }
+    }
+
+    fn permission(&self) -> Option<&str> {
+        None
+    }
+
+    fn settle(
+        &self,
+        input: JsonValue,
+        context: ycoding_core::tools::context::Context,
+    ) -> ycoding_core::tools::registry::ToolFuture<'_> {
+        let name = self.definition.name.as_str().unwrap_or("").to_owned();
+        let local_mcp = self.local_mcp.clone();
+        Box::pin(async move {
+            let Some(local) = local_mcp.get().cloned() else {
+                return Err(Failure::message(
+                    "Local ycoding_app MCP tools are unavailable",
+                ));
+            };
+            let wire_id = JsonValue::String(
+                format!(
+                    "builtin-ycoding-app-{}",
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                )
+                .into(),
+            );
+            let mut arguments = input;
+            if let JsonValue::Object(ref mut map) = arguments
+                && map.get(&"requestID".into()).is_none()
+                && mcp::DirectControls::is_mutating(&name)
+            {
+                let req_id = format!(
+                    "ycoding-app-{}-{}",
+                    context.session_id.as_lossless().as_str().unwrap_or("ses"),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                map.insert("requestID".into(), JsonValue::String(req_id.into()));
+            }
+            let (result, _) = local.call(&wire_id, &name, &arguments).await;
+            let is_error = field(&result, "isError") == Some(&JsonValue::Bool(true));
+            if is_error {
+                let message = field(&result, "content")
+                    .and_then(|content| match content {
+                        JsonValue::Array(items) => items.first(),
+                        _ => None,
+                    })
+                    .and_then(|item| field(item, "text"))
+                    .and_then(text)
+                    .unwrap_or("ycoding_app tool failed");
+                return Err(Failure::message(message));
+            }
+            let structured = field(&result, "structuredContent")
+                .cloned()
+                .unwrap_or(result);
+            Ok(ToolOutput {
+                structured,
+                content: Vec::new(),
+            })
+        })
+    }
+}
+
+pub(crate) fn register_builtin_ycoding_app(
+    registry: &ycoding_core::tools::registry::Registry,
+    local_mcp: Arc<std::sync::OnceLock<Arc<LocalDirectTools>>>,
+) -> Result<
+    ycoding_core::tools::registry::Registration,
+    ycoding_core::tools::registry::RegistrationError,
+> {
+    let tools = LocalDirectTools::all_definitions()
+        .into_iter()
+        .filter(|definition| {
+            !matches!(
+                definition.name.as_str(),
+                Some("session_tools_list" | "session_tool_call")
+            )
+        })
+        .map(|definition| {
+            let name = definition.name.as_str().unwrap_or("").to_owned();
+            let tool: Arc<dyn ycoding_core::tools::registry::Tool> =
+                Arc::new(BuiltinYcodingAppTool {
+                    definition,
+                    local_mcp: local_mcp.clone(),
+                });
+            (name, tool)
+        })
+        .collect::<Vec<_>>();
+    registry.register_batch(vec![(
+        tools,
+        ycoding_core::tools::registry::Options {
+            namespace: Some("ycoding_app".into()),
+            codemode: true,
+        },
+    )])
 }
 
 fn event_unavailable() -> ycoding_core::ycoding_schema::mcp_events::Failure {
@@ -604,8 +1239,12 @@ impl DirectMcpEndpoint for Endpoint {
                     ))
                 })
                 .collect::<Result<Vec<_>, HandlerError>>()?;
+            let scoped = ScopedEndpoint {
+                endpoint: self,
+                context: StdioContext::default(),
+            };
             let response = mcp::handle_direct(
-                self,
+                &scoped,
                 mcp::Request {
                     body: body.into(),
                     headers,
@@ -627,9 +1266,26 @@ impl DirectMcpEndpoint for Endpoint {
         })
     }
 
-    fn stdio_message<'a>(&'a self, line: String) -> Boxed<'a, Option<String>> {
-        Box::pin(async move { mcp::handle_direct_stdio(self, &line).await })
+    fn stdio_message<'a>(
+        &'a self,
+        line: String,
+        context: StdioContext,
+    ) -> Boxed<'a, Option<String>> {
+        Box::pin(async move {
+            let scoped = ScopedEndpoint {
+                endpoint: self,
+                context,
+            };
+            mcp::handle_direct_stdio(&scoped, &line).await
+        })
     }
+}
+
+fn extra_definitions() -> Vec<ToolDefinition> {
+    let mut definitions = wrapper_definitions();
+    definitions.extend(dot_events::definitions());
+    definitions.extend(dot_projects::definitions());
+    definitions
 }
 
 fn wrapper_definitions() -> Vec<ToolDefinition> {
@@ -710,6 +1366,19 @@ fn invalid(message: &str) -> (JsonValue, bool) {
         ycoding_core::ycoding_schema::session_error::Error {
             r#type: "tool.invalid_arguments".into(),
             message: message.into(),
+        },
+    ))
+}
+
+fn session_not_found(target: &session::Id) -> (JsonValue, bool) {
+    direct_outcome(external::Outcome::Failed(
+        ycoding_core::ycoding_schema::session_error::Error {
+            r#type: "tool.session_not_found".into(),
+            message: format!(
+                "Session {} does not exist",
+                target.as_lossless().as_str().unwrap_or("")
+            )
+            .into(),
         },
     ))
 }
@@ -1472,6 +2141,38 @@ mod tests {
                 )
                 .await;
 
+            let missing_read = harness
+                .call_err(
+                    33,
+                    "session_get",
+                    ObjectEncoder::new()
+                        .field("sessionID", "ses_does_not_exist_1")
+                        .finish(),
+                )
+                .await;
+            assert_eq!(
+                at(&missing_read, &["structuredContent", "error", "code"]).and_then(text),
+                Some("tool.session_not_found"),
+                "nonexistent session read should return tool.session_not_found: {}",
+                stringify_json(&missing_read)
+            );
+
+            let missing_tools = harness
+                .call_err(
+                    34,
+                    "session_tools_list",
+                    ObjectEncoder::new()
+                        .field("sessionID", "ses_does_not_exist_1")
+                        .finish(),
+                )
+                .await;
+            assert_eq!(
+                at(&missing_tools, &["structuredContent", "error", "code"]).and_then(text),
+                Some("tool.session_not_found"),
+                "nonexistent session_tools_list should return tool.session_not_found: {}",
+                stringify_json(&missing_tools)
+            );
+
             let pending_message = harness
                 .call_err(
                     10,
@@ -1856,12 +2557,15 @@ mod tests {
                             launcher.to_string_lossy().into_owned().into(),
                             "--stdio".into(),
                         ],
-                        cwd: harness.data.to_string_lossy().into_owned().into(),
+                        cwd: harness.project.to_string_lossy().into_owned().into(),
                         env: vec![],
                         tty: false,
                         pipe_stdin: true,
                         arg0: None,
-                        metadata: None,
+                        metadata: Some(crate::dots::carrier::executor_rpc::types::ExecMetadata {
+                            thread_id: Some("thr_stdio_capture_1".into()),
+                            tool_call_id: Some("call_stdio_1".into()),
+                        }),
                         env_policy: None,
                         shell_snapshot: None,
                         sandbox: None,
@@ -2043,11 +2747,13 @@ mod tests {
             }
             for excluded in [
                 "health_stop",
-                "dots_get",
+                "dots_allow",
                 "dots_set",
+                "dots_attach",
+                "dots_detach",
+                "dots_remove",
                 "remote_get",
                 "remote_set",
-                "credential_update",
                 "pty_connect_token",
             ] {
                 assert!(
@@ -2241,6 +2947,34 @@ mod tests {
                 stringify_json(&health)
             );
 
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &53.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "events_list")
+                            .field("arguments", &ObjectEncoder::new().finish())
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, events_listed) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_eq!(
+                at(
+                    &events_listed,
+                    &["result", "structuredContent", "currentThreadID"]
+                )
+                .and_then(text),
+                Some("thr_stdio_capture_1"),
+                "stdio MCP must capture calling thread_id from process/start metadata: {}",
+                stringify_json(&events_listed)
+            );
+
             harness.host.access.set(false, 1).await.unwrap();
             send_line(
                 ObjectEncoder::new()
@@ -2276,6 +3010,57 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!terminated.running);
+        }
+
+        #[tokio::test]
+        async fn builtin_ycoding_app_registration_exposes_codemode_tools_without_external_recursion()
+         {
+            use ycoding_core::tools::registry::Registry;
+            let dir =
+                std::env::temp_dir().join(format!("ycoding-builtin-app-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let roots = ycoding_core::resources::config::Roots::development(&dir).unwrap();
+            let resources = Arc::new(ycoding_core::resources::tool_output_store::Store::new(
+                &roots,
+            ));
+            let collator: Arc<ycoding_core::tools::code_mode::Collation> =
+                Arc::new(|left, right| left.cmp(right));
+            let registry = Registry::new(
+                resources,
+                None,
+                ycoding_core::resources::image::Limits::default(),
+                collator,
+            );
+            let local_mcp: Arc<std::sync::OnceLock<Arc<LocalDirectTools>>> = Arc::default();
+            let _registration = register_builtin_ycoding_app(&registry, local_mcp).unwrap();
+            let available = registry.available(&[]);
+            assert!(available.contains("ycoding_app_events_list"));
+            assert!(available.contains("ycoding_app_session_list"));
+            assert!(available.contains("ycoding_app_project_promote_master"));
+            assert!(available.contains("ycoding_app_dot_session_ensure"));
+            assert!(!available.contains("ycoding_app_session_tools_list"));
+            assert!(!available.contains("ycoding_app_session_tool_call"));
+            let normal = registry.materialize(&[]);
+            assert!(
+                normal
+                    .definitions
+                    .iter()
+                    .any(|def| def.name.as_str() == Some("execute")),
+                "codemode ycoding_app tools must materialize execute in normal Sessions"
+            );
+            let external = registry.materialize_external(&[]);
+            assert!(
+                !external
+                    .definitions
+                    .iter()
+                    .any(|def| def.name.as_str() == Some("execute")
+                        || def
+                            .name
+                            .as_str()
+                            .is_some_and(|n| n.starts_with("ycoding_app_"))),
+                "external session_tools_list must not recursively expose ycoding_app"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

@@ -40,6 +40,8 @@ mod diff;
 #[cfg(unix)]
 mod dock;
 #[cfg(unix)]
+mod dot_thread;
+#[cfg(unix)]
 mod drafting;
 #[cfg(unix)]
 mod editor_buffer;
@@ -66,6 +68,8 @@ mod launch;
 mod listing;
 #[cfg(unix)]
 mod mcp;
+#[cfg(unix)]
+mod mcp_stdio;
 #[cfg(unix)]
 mod message;
 #[cfg(unix)]
@@ -148,28 +152,25 @@ fn main() -> ExitCode {
     }
     #[cfg(unix)]
     {
-        let position = if args
-            .first()
-            .is_some_and(|arg| arg == "api" || arg == "decision")
-        {
+        let is_cli_subcommand =
+            |arg: &std::ffi::OsString| arg == "api" || arg == "decision" || arg == "mcp";
+        let position = if args.first().is_some_and(is_cli_subcommand) {
             Some(0)
         } else if args.first().is_some_and(|arg| arg == "--standalone")
-            && args.get(1).is_some_and(|arg| arg == "decision")
+            && args
+                .get(1)
+                .is_some_and(|arg| arg == "decision" || arg == "mcp" || arg == "api")
         {
             Some(1)
         } else if args.first().is_some_and(|arg| arg == "--server")
-            && args
-                .get(2)
-                .is_some_and(|arg| arg == "api" || arg == "decision")
+            && args.get(2).is_some_and(is_cli_subcommand)
         {
             Some(2)
         } else if args
             .first()
             .and_then(|arg| arg.to_str())
             .is_some_and(|arg| arg.starts_with("--server="))
-            && args
-                .get(1)
-                .is_some_and(|arg| arg == "api" || arg == "decision")
+            && args.get(1).is_some_and(is_cli_subcommand)
         {
             Some(1)
         } else {
@@ -179,6 +180,25 @@ fn main() -> ExitCode {
             let command = args.remove(position);
             if command == "decision" {
                 return decision_cli::run(args);
+            }
+            if command == "mcp" {
+                return match mcp_stdio::parse(args) {
+                    Ok(mcp_stdio::Invocation::Help) => {
+                        print!("{}", mcp_stdio::HELP);
+                        ExitCode::SUCCESS
+                    }
+                    Ok(mcp_stdio::Invocation::Run(options)) => {
+                        if let Err(error) = mcp_stdio::run(options) {
+                            eprintln!("ycoding: MCP bridge failed: {error}");
+                            return ExitCode::FAILURE;
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("ycoding: MCP bridge failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                };
             }
             match api::parse(args) {
                 Ok(api::Invocation::Help) => {
@@ -205,6 +225,7 @@ fn main() -> ExitCode {
             #[cfg(unix)]
             {
                 println!("\nDecision commands: ycoding decision <list|watch> --help");
+                println!("MCP stdio bridge: ycoding mcp --help");
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 println!("Service commands: ycoding service <start|stop|restart|status>");
             }

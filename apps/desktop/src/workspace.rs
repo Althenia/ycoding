@@ -572,6 +572,13 @@ impl Workspace {
             Some(v5::result::Outcome::Error(error)) if matching && name == "dots.allow" => {
                 return Err(after(dots_allow_remediation(&error).unwrap_or(FAILED)));
             }
+            Some(v5::result::Outcome::Error(error))
+                if matching
+                    && name == "dots.thread.respond"
+                    && error.type_name == "ycoding.v5.ConflictError" =>
+            {
+                return Ok(json!({"data":{"outcome":"stale"}}));
+            }
             _ => return Err(after(FAILED)),
         };
         if !matching || success.type_name != descriptor.result_type {
@@ -2118,6 +2125,213 @@ impl Workspace {
                 .map(|directory| (directory, None))
                 .ok_or(WorkspaceError::Read("Choose a directory first.")),
         }
+    }
+
+    fn dot_location_scope(&self, directory: Option<&str>) -> v5::scope::Target {
+        if let Some(path) = directory.filter(|path| validate_directory(path).is_ok()) {
+            return location_scope(path);
+        }
+        if let Some(path) = self
+            .default_directory
+            .as_deref()
+            .filter(|path| validate_directory(path).is_ok())
+        {
+            return location_scope(path);
+        }
+        if let Some(path) = std::env::current_dir()
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| validate_directory(path).is_ok())
+        {
+            return location_scope(&path);
+        }
+        if let Some(path) = std::env::home_dir()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| validate_directory(path).is_ok())
+        {
+            return location_scope(&path);
+        }
+        location_scope("/")
+    }
+
+    pub async fn dot_threads(
+        &self,
+        revision: u64,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<Vec<crate::dot_thread::DotThreadSummary>>, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "dots.threads",
+                self.dot_location_scope(directory),
+                json!({}),
+            )
+            .await?;
+        let threads = crate::dot_thread::parse_threads(&response).map_err(WorkspaceError::Read)?;
+        Ok(lease.at(threads))
+    }
+
+    pub async fn dot_thread_read(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<crate::dot_thread::DotThreadReadResult>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return Err(WorkspaceError::Read("Invalid Dot thread ID."));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "dots.thread.read",
+                self.dot_location_scope(directory),
+                json!({"params":{"threadID":thread_id},"query":{}}),
+            )
+            .await?;
+        let read = crate::dot_thread::parse_thread_read(&response).map_err(WorkspaceError::Read)?;
+        Ok(lease.at(read))
+    }
+
+    pub async fn dot_thread_requests(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<Vec<crate::dot_thread::DotPendingRequest>>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return Err(WorkspaceError::Read("Invalid Dot thread ID."));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "dots.thread.requests",
+                self.dot_location_scope(directory),
+                json!({"params":{"threadID":thread_id}}),
+            )
+            .await?;
+        let requests =
+            crate::dot_thread::parse_requests(&response).map_err(WorkspaceError::Read)?;
+        Ok(lease.at(requests))
+    }
+
+    pub async fn dot_thread_send(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        text: &str,
+        client_message_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<crate::dot_thread::DotSendResult>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return Err(WorkspaceError::NotSent("Invalid Dot thread ID."));
+        }
+        if text.trim().is_empty() || text.len() > 32_768 {
+            return Err(WorkspaceError::NotSent(
+                "Enter a message of at most 32768 bytes.",
+            ));
+        }
+        if !crate::dot_thread::valid_thread_id(client_message_id) {
+            return Err(WorkspaceError::NotSent("Invalid client message ID."));
+        }
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "dots.thread.send",
+                self.dot_location_scope(directory),
+                json!({
+                    "params":{"threadID":thread_id},
+                    "payload":{"text":text,"clientMessageID":client_message_id,"mode":"send"}
+                }),
+            )
+            .await?;
+        let result =
+            crate::dot_thread::parse_send(&response).map_err(WorkspaceError::NotConfirmed)?;
+        Ok(lease.at(result))
+    }
+
+    pub async fn dot_thread_interrupt(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        turn_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<String>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id)
+            || !crate::dot_thread::valid_thread_id(turn_id)
+        {
+            return Err(WorkspaceError::NotSent("Invalid Dot thread or turn ID."));
+        }
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "dots.thread.interrupt",
+                self.dot_location_scope(directory),
+                json!({
+                    "params":{"threadID":thread_id},
+                    "payload":{"turnID":turn_id}
+                }),
+            )
+            .await?;
+        let outcome =
+            crate::dot_thread::parse_interrupt(&response).map_err(WorkspaceError::NotConfirmed)?;
+        Ok(lease.at(outcome))
+    }
+
+    pub async fn dot_thread_respond(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        request_id: &str,
+        decision: Option<&str>,
+        answers: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<crate::dot_thread::DotRespondOutcome>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id)
+            || !crate::dot_thread::valid_thread_id(request_id)
+        {
+            return Err(WorkspaceError::NotSent("Invalid Dot thread or request ID."));
+        }
+        let payload = match (decision, answers) {
+            (Some(decision), None) if crate::dot_thread::valid_decision(decision) => {
+                json!({"decision":decision})
+            }
+            (None, Some(answers)) if crate::dot_thread::valid_answers(answers) => {
+                json!({"answers":answers})
+            }
+            _ => {
+                return Err(WorkspaceError::NotSent(
+                    "Provide a valid decision or non-empty answers.",
+                ));
+            }
+        };
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "dots.thread.respond",
+                self.dot_location_scope(directory),
+                json!({
+                    "params":{"threadID":thread_id,"requestID":request_id},
+                    "payload":payload
+                }),
+            )
+            .await?;
+        if response
+            .get("data")
+            .and_then(|data| data.get("outcome"))
+            .and_then(Value::as_str)
+            == Some("stale")
+        {
+            return Ok(lease.at(crate::dot_thread::DotRespondOutcome::Stale));
+        }
+        let outcome =
+            crate::dot_thread::parse_respond(&response).map_err(WorkspaceError::NotConfirmed)?;
+        Ok(lease.at(outcome))
     }
 }
 

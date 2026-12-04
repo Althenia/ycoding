@@ -165,6 +165,8 @@ fn update(snapshot: &Snapshot, update: impl FnOnce(&mut ui::State)) {
 #[derive(Default)]
 struct View {
     selected: Option<String>,
+    dot_thread: Option<String>,
+    dot_thread_request: u64,
     search: String,
     refresh: Option<AbortHandle>,
     active_reads: Reads,
@@ -337,6 +339,32 @@ enum Job {
         revision: u64,
         session_id: String,
         outcome: Result<(), WorkspaceError>,
+    },
+    DotThreadLoaded {
+        token: u64,
+        revision: u64,
+        thread_id: String,
+        read: Result<AtRevision<crate::dot_thread::DotThreadReadResult>, WorkspaceError>,
+        requests: Result<AtRevision<Vec<ui::DotPendingRequest>>, WorkspaceError>,
+    },
+    DotThreadSent {
+        token: u64,
+        revision: u64,
+        thread_id: String,
+        outcome: Result<AtRevision<crate::dot_thread::DotSendResult>, WorkspaceError>,
+    },
+    DotThreadInterrupted {
+        token: u64,
+        revision: u64,
+        thread_id: String,
+        outcome: Result<AtRevision<String>, WorkspaceError>,
+    },
+    DotThreadResponded {
+        token: u64,
+        revision: u64,
+        thread_id: String,
+        request_id: String,
+        outcome: Result<AtRevision<crate::dot_thread::DotRespondOutcome>, WorkspaceError>,
     },
     Send {
         draft: ui::Draft,
@@ -769,7 +797,8 @@ async fn run(
                     }
                     Intent::FindSessions(search) => {
                         view.cancel_refresh(&mut pending_reads);
-                        view.search = search;
+                        view.search = search.clone();
+                        update(&snapshot, |state| state.dot_threads_search = search);
                         cursor = None;
                         pending_reads.rail = true;
                     }
@@ -1083,19 +1112,224 @@ async fn run(
                         };
                         jobs.spawn(async move { Job::Project { revision, outcome: workspace.change_project(revision, native).await.map(drop) } });
                     }
+                    Intent::OpenDotThread(thread_id) => {
+                        let Some(revision) = workspace.revision() else { continue; };
+                        if !crate::dot_thread::valid_thread_id(&thread_id) { continue; }
+                        if let Some(job) = view.attachment_job.take() { job.abort(); }
+                        view.attachment_request = view.attachment_request.wrapping_add(1);
+                        view.cancel_refresh(&mut pending_reads);
+                        view.model_request = view.model_request.wrapping_add(1);
+                        view.selected = None;
+                        view.dot_thread = Some(thread_id.clone());
+                        update(&snapshot, |state| {
+                            clear_chat(state);
+                            clear_session_action(state);
+                            state.page = ui::Page::Chat;
+                            state.models = ui::Read::Unavailable;
+                            let summary = crate::view::visible(&state.dot_threads, Some(revision))
+                                .and_then(|items| {
+                                    items
+                                        .iter()
+                                        .find(|item| item.thread_id == thread_id)
+                                        .cloned()
+                                });
+                            state.dot_thread = Some(ui::DotThreadView {
+                                revision,
+                                thread_id: thread_id.clone(),
+                                thread: summary,
+                                loading: true,
+                                ..ui::DotThreadView::default()
+                            });
+                        });
+                        spawn_dot_thread_load(&workspace, &snapshot, &mut view, &mut jobs, revision, thread_id);
+                    }
+                    Intent::RefreshDotThread => {
+                        let Some(revision) = workspace.revision() else { continue; };
+                        let Some(thread_id) = view.dot_thread.clone() else { continue; };
+                        update(&snapshot, |state| {
+                            if let Some(dot) = &mut state.dot_thread
+                                && dot.revision == revision
+                                && dot.thread_id == thread_id
+                            {
+                                dot.loading = true;
+                                dot.error = None;
+                            }
+                        });
+                        spawn_dot_thread_load(&workspace, &snapshot, &mut view, &mut jobs, revision, thread_id);
+                    }
+                    Intent::SendDotThreadMessage { thread_id, text } => {
+                        let Some(revision) = workspace.revision() else { continue; };
+                        if view.dot_thread.as_deref() != Some(thread_id.as_str()) { continue; }
+                        if text.trim().is_empty() { continue; }
+                        let mut allowed = false;
+                        let mut directory = None;
+                        update(&snapshot, |state| {
+                            directory = active_dot_directory(state);
+                            if let Some(dot) = &mut state.dot_thread
+                                && dot.revision == revision
+                                && dot.thread_id == thread_id
+                                && !dot.sending
+                            {
+                                dot.sending = true;
+                                dot.send_attempt = dot.send_attempt.saturating_add(1);
+                                dot.send_outcome = Some(ui::DotSendOutcome::Pending);
+                                dot.error = None;
+                                dot.notice = None;
+                                allowed = true;
+                            }
+                        });
+                        if !allowed { continue; }
+                        let client_message_id = match new_id("") {
+                            Ok(id) => id,
+                            Err(error) => {
+                                update(&snapshot, |state| {
+                                    if let Some(dot) = &mut state.dot_thread
+                                        && dot.revision == revision
+                                        && dot.thread_id == thread_id
+                                    {
+                                        dot.sending = false;
+                                        dot.send_outcome = Some(ui::DotSendOutcome::Failed(error.to_string()));
+                                        dot.error = Some(error.to_string());
+                                    }
+                                });
+                                continue;
+                            }
+                        };
+                        let token = view.dot_thread_request;
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .dot_thread_send(
+                                    revision,
+                                    &thread_id,
+                                    &text,
+                                    &client_message_id,
+                                    directory.as_deref(),
+                                )
+                                .await;
+                            Job::DotThreadSent {
+                                token,
+                                revision,
+                                thread_id,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::InterruptDotThread { thread_id, turn_id } => {
+                        let Some(revision) = workspace.revision() else { continue; };
+                        if view.dot_thread.as_deref() != Some(thread_id.as_str()) { continue; }
+                        let mut allowed = false;
+                        let mut directory = None;
+                        update(&snapshot, |state| {
+                            directory = active_dot_directory(state);
+                            if let Some(dot) = &mut state.dot_thread
+                                && dot.revision == revision
+                                && dot.thread_id == thread_id
+                                && !dot.interrupting
+                            {
+                                dot.interrupting = true;
+                                dot.error = None;
+                                dot.notice = None;
+                                allowed = true;
+                            }
+                        });
+                        if !allowed { continue; }
+                        let token = view.dot_thread_request;
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .dot_thread_interrupt(
+                                    revision,
+                                    &thread_id,
+                                    &turn_id,
+                                    directory.as_deref(),
+                                )
+                                .await;
+                            Job::DotThreadInterrupted {
+                                token,
+                                revision,
+                                thread_id,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::RespondDotThreadRequest {
+                        thread_id,
+                        request_id,
+                        decision,
+                        answers,
+                    } => {
+                        let Some(revision) = workspace.revision() else { continue; };
+                        if view.dot_thread.as_deref() != Some(thread_id.as_str()) { continue; }
+                        let mut allowed = false;
+                        let mut directory = None;
+                        update(&snapshot, |state| {
+                            directory = active_dot_directory(state);
+                            if let Some(dot) = &mut state.dot_thread
+                                && dot.revision == revision
+                                && dot.thread_id == thread_id
+                                && dot.responding_request_id.is_none()
+                                && dot
+                                    .requests
+                                    .iter()
+                                    .any(|request| request.request_id == request_id)
+                            {
+                                dot.responding_request_id = Some(request_id.clone());
+                                dot.error = None;
+                                dot.notice = None;
+                                allowed = true;
+                            }
+                        });
+                        if !allowed { continue; }
+                        let token = view.dot_thread_request;
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .dot_thread_respond(
+                                    revision,
+                                    &thread_id,
+                                    &request_id,
+                                    decision.as_deref(),
+                                    answers.as_ref(),
+                                    directory.as_deref(),
+                                )
+                                .await;
+                            Job::DotThreadResponded {
+                                token,
+                                revision,
+                                thread_id,
+                                request_id,
+                                outcome,
+                            }
+                        });
+                    }
                     Intent::NewChat => {
                         if let Some(job) = view.attachment_job.take() { job.abort(); }
                         view.attachment_request = view.attachment_request.wrapping_add(1);
                         view.cancel_refresh(&mut pending_reads);
                         view.model_request = view.model_request.wrapping_add(1);
                         view.selected = None;
-                        update(&snapshot, |state| { clear_chat(state); clear_session_action(state); state.page = ui::Page::Chat; state.models = ui::Read::Unavailable; });
+                        view.dot_thread = None;
+                        view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
+                        update(&snapshot, |state| { clear_chat(state); clear_session_action(state); state.dot_thread = None; state.page = ui::Page::Chat; state.models = ui::Read::Unavailable; });
                         pending_reads.chat = true;
                         pending_reads.directories = true;
                     }
                     Intent::Refresh => {
                         view.usage_force_refresh |= lock(&snapshot).page == ui::Page::Usage;
                         pending_reads = Reads::ALL;
+                        if let Some(revision) = workspace.revision()
+                            && let Some(thread_id) = view.dot_thread.clone()
+                        {
+                            spawn_dot_thread_load(
+                                &workspace,
+                                &snapshot,
+                                &mut view,
+                                &mut jobs,
+                                revision,
+                                thread_id,
+                            );
+                        }
                     }
                     Intent::Stop { revision, session_id } => {
                         view.start_stop(&workspace, &mut jobs, revision, session_id);
@@ -1686,6 +1920,226 @@ async fn run(
                             pending_reads.chat = true;
                         }
                     }
+                    Some(Ok(Job::DotThreadLoaded {
+                        token,
+                        revision,
+                        thread_id,
+                        read,
+                        requests,
+                    })) => {
+                        if token == view.dot_thread_request
+                            && workspace.revision() == Some(revision)
+                            && view.dot_thread.as_deref() == Some(thread_id.as_str())
+                        {
+                            publish(&workspace, &snapshot, revision, |state| {
+                                if let Some(dot) = &mut state.dot_thread
+                                    && dot.revision == revision
+                                    && dot.thread_id == thread_id
+                                {
+                                    dot.loading = false;
+                                    match read {
+                                        Ok(data) if data.revision == revision => {
+                                            dot.thread = Some(data.value.thread);
+                                            dot.turns = data.value.turns;
+                                            dot.error = None;
+                                        }
+                                        Ok(_) => {
+                                            dot.error = Some(workspace::CHANGED.to_owned());
+                                        }
+                                        Err(error) => {
+                                            dot.error = Some(error.to_string());
+                                        }
+                                    }
+                                    match requests {
+                                        Ok(data) if data.revision == revision => {
+                                            dot.requests = data.value;
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => {
+                                            if dot.notice.is_none() && dot.error.is_none() {
+                                                dot.notice = Some(format!(
+                                                    "Pending requests unavailable: {error}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Some(Ok(Job::DotThreadSent {
+                        token,
+                        revision,
+                        thread_id,
+                        outcome,
+                    })) => {
+                        if token == view.dot_thread_request
+                            && workspace.revision() == Some(revision)
+                            && view.dot_thread.as_deref() == Some(thread_id.as_str())
+                        {
+                            let mut refresh = false;
+                            publish(&workspace, &snapshot, revision, |state| {
+                                if let Some(dot) = &mut state.dot_thread
+                                    && dot.revision == revision
+                                    && dot.thread_id == thread_id
+                                {
+                                    dot.sending = false;
+                                    match outcome {
+                                        Ok(result) if result.revision == revision => {
+                                            if result.value.admission == "unknown" {
+                                                dot.send_outcome = Some(ui::DotSendOutcome::Unknown);
+                                                dot.notice = Some(
+                                                    "Delivery could not be confirmed (unknown). Your draft was kept; refresh the thread before resending."
+                                                        .to_owned(),
+                                                );
+                                            } else {
+                                                let admission = result.value.admission.clone();
+                                                dot.send_outcome = Some(ui::DotSendOutcome::Confirmed {
+                                                    admission: result.value.admission,
+                                                    turn_id: result.value.turn_id,
+                                                });
+                                                dot.notice = Some(format!("Message {admission}."));
+                                                dot.error = None;
+                                                refresh = true;
+                                            }
+                                        }
+                                        Ok(_) => {
+                                            let msg = workspace::CHANGED.to_owned();
+                                            dot.send_outcome = Some(ui::DotSendOutcome::Failed(msg.clone()));
+                                            dot.error = Some(msg);
+                                        }
+                                        Err(error) => {
+                                            let msg = error.to_string();
+                                            dot.send_outcome = Some(ui::DotSendOutcome::Failed(msg.clone()));
+                                            dot.error = Some(msg);
+                                        }
+                                    }
+                                }
+                            });
+                            if refresh {
+                                spawn_dot_thread_load(
+                                    &workspace,
+                                    &snapshot,
+                                    &mut view,
+                                    &mut jobs,
+                                    revision,
+                                    thread_id,
+                                );
+                            }
+                        }
+                    }
+                    Some(Ok(Job::DotThreadInterrupted {
+                        token,
+                        revision,
+                        thread_id,
+                        outcome,
+                    })) => {
+                        if token == view.dot_thread_request
+                            && workspace.revision() == Some(revision)
+                            && view.dot_thread.as_deref() == Some(thread_id.as_str())
+                        {
+                            let mut refresh = false;
+                            publish(&workspace, &snapshot, revision, |state| {
+                                if let Some(dot) = &mut state.dot_thread
+                                    && dot.revision == revision
+                                    && dot.thread_id == thread_id
+                                {
+                                    dot.interrupting = false;
+                                    match outcome {
+                                        Ok(result) if result.revision == revision => {
+                                            if result.value == "interrupted" {
+                                                dot.notice = Some("Turn interrupted.".to_owned());
+                                                refresh = true;
+                                            } else {
+                                                dot.notice = Some(
+                                                    "Interrupt outcome was unknown. Refresh the thread to verify its state."
+                                                        .to_owned(),
+                                                );
+                                            }
+                                        }
+                                        Ok(_) => {
+                                            dot.error = Some(workspace::CHANGED.to_owned());
+                                        }
+                                        Err(error) => {
+                                            dot.error = Some(error.to_string());
+                                        }
+                                    }
+                                }
+                            });
+                            if refresh {
+                                spawn_dot_thread_load(
+                                    &workspace,
+                                    &snapshot,
+                                    &mut view,
+                                    &mut jobs,
+                                    revision,
+                                    thread_id,
+                                );
+                            }
+                        }
+                    }
+                    Some(Ok(Job::DotThreadResponded {
+                        token,
+                        revision,
+                        thread_id,
+                        request_id,
+                        outcome,
+                    })) => {
+                        if token == view.dot_thread_request
+                            && workspace.revision() == Some(revision)
+                            && view.dot_thread.as_deref() == Some(thread_id.as_str())
+                        {
+                            let mut refresh = false;
+                            publish(&workspace, &snapshot, revision, |state| {
+                                if let Some(dot) = &mut state.dot_thread
+                                    && dot.revision == revision
+                                    && dot.thread_id == thread_id
+                                    && dot.responding_request_id.as_deref()
+                                        == Some(request_id.as_str())
+                                {
+                                    dot.responding_request_id = None;
+                                    match outcome {
+                                        Ok(result) if result.revision == revision => match result.value {
+                                            crate::dot_thread::DotRespondOutcome::Sent => {
+                                                dot.notice = Some("Response sent.".to_owned());
+                                                refresh = true;
+                                            }
+                                            crate::dot_thread::DotRespondOutcome::Unknown => {
+                                                dot.notice = Some(
+                                                    "Response outcome was unknown. Refreshing pending requests."
+                                                        .to_owned(),
+                                                );
+                                                refresh = true;
+                                            }
+                                            crate::dot_thread::DotRespondOutcome::Stale => {
+                                                dot.notice = Some(
+                                                    "This request was already answered or is no longer pending. Refreshing pending requests."
+                                                        .to_owned(),
+                                                );
+                                                refresh = true;
+                                            }
+                                        },
+                                        Ok(_) => {
+                                            dot.error = Some(workspace::CHANGED.to_owned());
+                                        }
+                                        Err(error) => {
+                                            dot.error = Some(error.to_string());
+                                        }
+                                    }
+                                }
+                            });
+                            if refresh {
+                                spawn_dot_thread_load(
+                                    &workspace,
+                                    &snapshot,
+                                    &mut view,
+                                    &mut jobs,
+                                    revision,
+                                    thread_id,
+                                );
+                            }
+                        }
+                    }
                     Some(Ok(Job::Send { draft,progress,outcome })) if view.pending_draft.as_ref() == Some(&draft) => {
                         if let Some(editor) = &progress.editor {
                             update(&snapshot, |state| {
@@ -2010,6 +2464,8 @@ fn connection_ready(
     }
     view.attachment_request = view.attachment_request.wrapping_add(1);
     view.model_request = view.model_request.wrapping_add(1);
+    view.dot_thread = None;
+    view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
         state.connection.mode = Some(mode);
         state.connection.phase = ui::ConnectionPhase::Ready {
@@ -2017,6 +2473,8 @@ fn connection_ready(
             version,
             pid,
         };
+        state.dot_threads = ui::Read::Unavailable;
+        state.dot_thread = None;
         state.chat = ui::Chat {
             selected_session: view.selected.clone(),
             ..Default::default()
@@ -2054,8 +2512,11 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
     view.cancel_refresh(pending);
     view.model_request = view.model_request.wrapping_add(1);
     view.selected = Some(session_id);
+    view.dot_thread = None;
+    view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
         clear_chat(state);
+        state.dot_thread = None;
         state.chat.selected_session = view.selected.clone();
         state.attachment = None;
         clear_session_action(state);
@@ -2064,6 +2525,47 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
     });
     pending.chat = true;
     pending.transcript_history = true;
+}
+
+fn active_dot_directory(state: &ui::State) -> Option<String> {
+    state
+        .chat
+        .session
+        .as_ref()
+        .and_then(|session| session.directory.clone())
+        .or_else(|| {
+            state
+                .opened_directory
+                .as_ref()
+                .map(|dir| dir.value.path.clone())
+        })
+}
+
+fn spawn_dot_thread_load(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    view: &mut View,
+    jobs: &mut JoinSet<Job>,
+    revision: u64,
+    thread_id: String,
+) {
+    view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
+    let token = view.dot_thread_request;
+    let directory = active_dot_directory(&lock(snapshot));
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        let (read, requests) = tokio::join!(
+            workspace.dot_thread_read(revision, &thread_id, directory.as_deref()),
+            workspace.dot_thread_requests(revision, &thread_id, directory.as_deref()),
+        );
+        Job::DotThreadLoaded {
+            token,
+            revision,
+            thread_id,
+            read,
+            requests,
+        }
+    });
 }
 
 fn save_attachment(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2793,6 +3295,8 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.connection.mode = mode;
         state.connection.phase = phase;
         state.sessions = ui::Read::Unavailable;
+        state.dot_threads = ui::Read::Unavailable;
+        state.dot_thread = None;
         let previous = std::mem::take(&mut state.chat);
         if reconnecting {
             state.chat.session = previous.session.map(|mut session| {
@@ -2972,17 +3476,53 @@ async fn refresh_with_usage(
         if !request.reads.rail {
             return;
         }
+        let dot_directory = active_dot_directory(&lock(&snapshot));
         if !append {
             update(&snapshot, |state| state.sessions = ui::Read::Loading);
         }
-        let (sessions, (running, waiting)) = tokio::join!(
+        let dot_threads_future = async {
+            if append {
+                None
+            } else {
+                Some(
+                    workspace
+                        .dot_threads(request.revision, dot_directory.as_deref())
+                        .await,
+                )
+            }
+        };
+        let (sessions, (running, waiting), dot_threads) = tokio::join!(
             workspace.sessions(PageInput {
                 search: request.search.clone(),
                 cursor: request.cursor.clone(),
             }),
-            workspace.directory_activity(request.revision)
+            workspace.directory_activity(request.revision),
+            dot_threads_future,
         );
         publish(&workspace, &snapshot, request.revision, |state| {
+            state.dot_threads_search = request.search.clone();
+            if let Some(dot_threads) = dot_threads {
+                match dot_threads {
+                    Ok(threads) if threads.revision == request.revision => {
+                        if let Some(active) = &mut state.dot_thread
+                            && active.revision == request.revision
+                            && let Some(updated) = threads
+                                .value
+                                .iter()
+                                .find(|item| item.thread_id == active.thread_id)
+                        {
+                            active.thread = Some(updated.clone());
+                        }
+                        state.dot_threads = ui::Read::Ready(ui::AtRevision {
+                            revision: threads.revision,
+                            value: threads.value,
+                        });
+                    }
+                    _ => {
+                        state.dot_threads = ui::Read::Unavailable;
+                    }
+                }
+            }
             state.sessions = to_read(sessions, |page| {
                 let mut items = previous;
                 for item in page.items {
@@ -9815,5 +10355,561 @@ mod workspace_page_tests {
                 .is_err()
         );
         assert_eq!(client.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dot_threads_load_with_revision_fencing_and_omit_gracefully_on_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dots_enabled = Arc::new(AtomicBool::new(true));
+        let enabled_flag = dots_enabled.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let enabled = enabled_flag.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str()
+                {
+                    "session.list" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[{"id":"ses_local","projectID":"prj_1","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":10},"title":"Local Session","location":{"directory":"/work"}}],"cursor":{}}}),
+                    )),
+                    "session.outstanding" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":[],"running":[],"failed":[],"lost":[]}),
+                    )),
+                    "decision.list" => Ok(workspace_support::success(request, json!({"data":[]}))),
+                    "dots.threads" if enabled => {
+                        assert!(matches!(
+                            request.scope.target,
+                            Some(ycoding_protocol::v5::scope::Target::Location(_))
+                        ));
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{
+                                "dotID":"dot_1",
+                                "rootThreadID":"thr_root",
+                                "threads":[
+                                    {"threadID":"thr_root","kind":"root","status":"idle","updatedAt":1796400200},
+                                    {"threadID":"thr_renewal","kind":"task","name":"Renewal Notice report summary design","status":"idle","updatedAt":1796400400},
+                                    {"threadID":"thr_smoke","kind":"task","name":"Fresh V native smoke test","status":"active","updatedAt":1796400500}
+                                ],
+                                "tasks":[]
+                            }}),
+                        ))
+                    }
+                    "dots.threads" => Err(crate::client::ClientError::Unavailable),
+                    _ => Err(crate::client::ClientError::Unavailable),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(3, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            3,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+        );
+        refresh(
+            workspace.clone(),
+            snapshot.clone(),
+            Refresh {
+                revision: 3,
+                reads: Reads {
+                    rail: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        )
+        .await;
+        let state = lock(&snapshot).clone();
+        assert!(matches!(
+            &state.sessions,
+            ui::Read::Ready(page) if page.revision == 3 && page.value.items.len() == 1
+        ));
+        let threads = crate::view::visible_dot_threads(&state, 3);
+        assert_eq!(
+            threads
+                .iter()
+                .map(|thread| thread.title())
+                .collect::<Vec<_>>(),
+            [
+                "Fresh V native smoke test",
+                "Renewal Notice report summary design",
+                "Root Dot thread",
+            ]
+        );
+        assert!(crate::view::visible_dot_threads(&state, 4).is_empty());
+
+        dots_enabled.store(false, Ordering::SeqCst);
+        refresh(
+            workspace.clone(),
+            snapshot.clone(),
+            Refresh {
+                revision: 3,
+                reads: Reads {
+                    rail: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        )
+        .await;
+        let state = lock(&snapshot).clone();
+        assert_eq!(state.dot_threads, ui::Read::Unavailable);
+        assert!(state.notice.is_none());
+        assert!(matches!(
+            &state.sessions,
+            ui::Read::Ready(page) if page.revision == 3 && page.value.items.len() == 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn dot_thread_conversation_lifecycle_send_interrupt_respond_and_return_to_session() {
+        use crate::client::{
+            Acquisition, Cancellation, Client, ClientError, ClientEvent, ClientFuture, Endpoint,
+            Health, ManagedRegistration,
+        };
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use ycoding_protocol::{domain_json, v5};
+
+        struct Backend;
+        impl crate::backend::Backend for Backend {
+            fn version(&self) -> &str {
+                APP_VERSION
+            }
+            fn prepare(
+                &self,
+            ) -> ClientFuture<
+                '_,
+                Result<crate::resources::VerifiedRuntime, crate::backend::BackendError>,
+            > {
+                panic!("unexpected backend prepare")
+            }
+            fn spawn(
+                &self,
+                _: &crate::resources::VerifiedRuntime,
+            ) -> Result<crate::backend::Spawned, crate::backend::BackendError> {
+                panic!("unexpected backend spawn")
+            }
+        }
+        struct Transport {
+            script: Arc<workspace_support::Script>,
+            connected: AtomicBool,
+        }
+        impl Client for Transport {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment")
+            }
+            fn request(
+                &self,
+                request: v5::Request,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                self.script.request(request, cancel)
+            }
+            fn next_event(
+                &self,
+                cancel: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                if !self.connected.swap(true, Ordering::SeqCst) {
+                    return Box::pin(async {
+                        Ok(Some(ClientEvent::Connected {
+                            source_epoch: "source".into(),
+                            connection_epoch: "connection".into(),
+                        }))
+                    });
+                }
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(ClientError::Cancelled)
+                })
+            }
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct Factory(Arc<Transport>);
+        impl ClientFactory for Factory {
+            fn acquire<'a>(
+                &'a self,
+                _: &'a Endpoint,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+                Box::pin(async {
+                    Ok(Acquisition {
+                        health: Health {
+                            version: APP_VERSION.into(),
+                            pid: 42,
+                            source_epoch: "source".into(),
+                        },
+                        client: self.0.clone(),
+                    })
+                })
+            }
+            fn discover_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+                panic!("unexpected discovery")
+            }
+            fn ensure_managed<'a>(
+                &'a self,
+                _: &'a crate::resources::VerifiedRuntime,
+                _: &'a Path,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<(), ClientError>> {
+                panic!("unexpected managed start")
+            }
+        }
+
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let respond_calls = Arc::new(AtomicUsize::new(0));
+        let send_counter = send_calls.clone();
+        let respond_counter = respond_calls.clone();
+        let script = workspace_support::Script::new(move |request| {
+            let send_counter = send_counter.clone();
+            let respond_counter = respond_counter.clone();
+            Box::pin(async move {
+                let op = workspace_support::operation(&request);
+                match op.diagnostic_name.as_str() {
+                    "session.list" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"data":[{"id":"ses_local","projectID":"prj_1","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":10},"title":"Local Session","location":{"directory":"/work"}}],"cursor":{}}}),
+                    )),
+                    "session.outstanding" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":[],"running":[],"failed":[],"lost":[]}),
+                    )),
+                    "decision.list" => Ok(workspace_support::success(request, json!({"data":[]}))),
+                    "session.get" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{"id":"ses_local","projectID":"prj_1","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":10},"title":"Local Session","location":{"directory":"/work"}}}),
+                    )),
+                    "dots.threads" => Ok(workspace_support::success(
+                        request,
+                        json!({"data":{
+                            "dotID":"dot_1",
+                            "rootThreadID":"thr_root",
+                            "threads":[
+                                {"threadID":"thr_smoke","kind":"task","name":"Fresh V native smoke test","status":"active","updatedAt":1796400500}
+                            ],
+                            "tasks":[]
+                        }}),
+                    )),
+                    "dots.thread.read" => {
+                        let input = workspace_support::request_data(&request);
+                        assert_eq!(
+                            workspace_support::get(
+                                workspace_support::get(&input, "params"),
+                                "threadID"
+                            ),
+                            &workspace_support::json_domain(json!("thr_smoke"))
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{
+                                "thread":{"threadID":"thr_smoke","kind":"task","name":"Fresh V native smoke test","status":"active","updatedAt":1796400500},
+                                "turns":[
+                                    {
+                                        "turnID":"turn_1",
+                                        "status":"inProgress",
+                                        "items":[
+                                            {"itemID":"i1","type":"userMessage","text":"Run smoke test"},
+                                            {"itemID":"i2","type":"agentMessage","text":"Running checks"}
+                                        ]
+                                    }
+                                ]
+                            }}),
+                        ))
+                    }
+                    "dots.thread.requests" => {
+                        let pending = if respond_counter.load(Ordering::SeqCst) == 0 {
+                            json!([
+                                {
+                                    "requestID":"req_1",
+                                    "threadID":"thr_smoke",
+                                    "turnID":"turn_1",
+                                    "kind":"command-approval",
+                                    "reason":"Run tests",
+                                    "command":"cargo test",
+                                    "cwd":"/work"
+                                }
+                            ])
+                        } else if respond_counter.load(Ordering::SeqCst) == 1 {
+                            json!([
+                                {
+                                    "requestID":"req_stale",
+                                    "threadID":"thr_smoke",
+                                    "turnID":"turn_1",
+                                    "kind":"command-approval",
+                                    "command":"echo stale"
+                                }
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{"threadID":"thr_smoke","requests":pending}}),
+                        ))
+                    }
+                    "dots.thread.send" => {
+                        let call = send_counter.fetch_add(1, Ordering::SeqCst);
+                        let input = workspace_support::request_data(&request);
+                        assert_eq!(
+                            workspace_support::get(
+                                workspace_support::get(&input, "payload"),
+                                "mode"
+                            ),
+                            &workspace_support::json_domain(json!("send"))
+                        );
+                        if call == 0 {
+                            Ok(workspace_support::success(
+                                request,
+                                json!({"data":{"admission":"started","turnID":"turn_2"}}),
+                            ))
+                        } else {
+                            Ok(workspace_support::success(
+                                request,
+                                json!({"data":{"admission":"unknown"}}),
+                            ))
+                        }
+                    }
+                    "dots.thread.interrupt" => {
+                        let input = workspace_support::request_data(&request);
+                        assert_eq!(
+                            workspace_support::get(
+                                workspace_support::get(&input, "payload"),
+                                "turnID"
+                            ),
+                            &workspace_support::json_domain(json!("turn_1"))
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!({"data":{"outcome":"interrupted"}}),
+                        ))
+                    }
+                    "dots.thread.respond" => {
+                        let call = respond_counter.fetch_add(1, Ordering::SeqCst);
+                        if call == 0 {
+                            let input = workspace_support::request_data(&request);
+                            assert_eq!(
+                                workspace_support::get(
+                                    workspace_support::get(&input, "payload"),
+                                    "decision"
+                                ),
+                                &workspace_support::json_domain(json!("accept"))
+                            );
+                            Ok(workspace_support::success(
+                                request,
+                                json!({"data":{"outcome":"sent"}}),
+                            ))
+                        } else {
+                            let payload = domain_json::encode(
+                                "ycoding.v5.ConflictError",
+                                &workspace_support::json_domain(json!({
+                                    "_tag":"ConflictError",
+                                    "message":"This request was already answered or is no longer pending."
+                                })),
+                                4096,
+                            )
+                            .unwrap();
+                            Ok(v5::Result {
+                                request_id: request.request_id,
+                                operation_id: op.operation_id,
+                                settlement: op.settlement,
+                                outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                                    type_name: "ycoding.v5.ConflictError".into(),
+                                    payload,
+                                })),
+                            })
+                        }
+                    }
+                    _ => Err(ClientError::Unavailable),
+                }
+            })
+        });
+
+        let app = DesktopApplication::start(
+            Arc::new(Backend),
+            Arc::new(Factory(Arc::new(Transport {
+                script: script.clone(),
+                connected: AtomicBool::new(false),
+            }))),
+            PathBuf::from("/dev/null/preferences"),
+            Some("/work".into()),
+        )
+        .unwrap();
+        app.submit(Intent::Connect(ui::Selection::Shared {
+            endpoint: Some("https://example.test".into()),
+        }))
+        .unwrap();
+
+        let wait = |predicate: Box<dyn Fn(&ui::State) -> bool>| {
+            let app = &app;
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let state = app.snapshot();
+                        if predicate(&state) {
+                            break state;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let ready = wait(Box::new(|state| {
+            state.connection.revision().is_some()
+                && matches!(&state.dot_threads, ui::Read::Ready(items) if !items.value.is_empty())
+        }))
+        .await;
+        let revision = ready.connection.revision().unwrap();
+
+        app.submit(Intent::OpenDotThread("thr_smoke".into()))
+            .unwrap();
+        let opened = wait(Box::new(|state| {
+            state
+                .dot_thread
+                .as_ref()
+                .is_some_and(|dot| !dot.loading && dot.turns.len() == 1 && dot.requests.len() == 1)
+        }))
+        .await;
+        let dot = opened.dot_thread.as_ref().unwrap();
+        assert_eq!(dot.title(), "Fresh V native smoke test");
+        assert_eq!(dot.active_turn_id(), Some("turn_1"));
+        assert_eq!(dot.requests[0].request_id, "req_1");
+
+        app.submit(Intent::SendDotThreadMessage {
+            thread_id: "thr_smoke".into(),
+            text: "First prompt".into(),
+        })
+        .unwrap();
+        let confirmed = wait(Box::new(|state| {
+            state.dot_thread.as_ref().is_some_and(|dot| {
+                !dot.sending
+                    && matches!(
+                        &dot.send_outcome,
+                        Some(ui::DotSendOutcome::Confirmed { admission, turn_id })
+                            if admission == "started" && turn_id.as_deref() == Some("turn_2")
+                    )
+            })
+        }))
+        .await;
+        assert_eq!(confirmed.dot_thread.as_ref().unwrap().send_attempt, 1);
+
+        app.submit(Intent::SendDotThreadMessage {
+            thread_id: "thr_smoke".into(),
+            text: "Uncertain prompt".into(),
+        })
+        .unwrap();
+        let unknown = wait(Box::new(|state| {
+            state.dot_thread.as_ref().is_some_and(|dot| {
+                !dot.sending
+                    && dot.send_attempt == 2
+                    && dot.send_outcome == Some(ui::DotSendOutcome::Unknown)
+            })
+        }))
+        .await;
+        assert!(unknown.dot_thread.as_ref().unwrap().notice.is_some());
+        assert_eq!(send_calls.load(Ordering::SeqCst), 2);
+
+        app.submit(Intent::InterruptDotThread {
+            thread_id: "thr_smoke".into(),
+            turn_id: "turn_1".into(),
+        })
+        .unwrap();
+        wait(Box::new(|state| {
+            state.dot_thread.as_ref().is_some_and(|dot| {
+                !dot.interrupting && dot.notice.as_deref() == Some("Turn interrupted.")
+            })
+        }))
+        .await;
+
+        app.submit(Intent::RespondDotThreadRequest {
+            thread_id: "thr_smoke".into(),
+            request_id: "req_1".into(),
+            decision: Some("accept".into()),
+            answers: None,
+        })
+        .unwrap();
+        let after_accept = wait(Box::new(|state| {
+            state.dot_thread.as_ref().is_some_and(|dot| {
+                dot.responding_request_id.is_none()
+                    && dot
+                        .requests
+                        .first()
+                        .is_some_and(|request| request.request_id == "req_stale")
+            })
+        }))
+        .await;
+        assert_eq!(
+            after_accept.dot_thread.as_ref().unwrap().requests[0].request_id,
+            "req_stale"
+        );
+
+        app.submit(Intent::RespondDotThreadRequest {
+            thread_id: "thr_smoke".into(),
+            request_id: "req_stale".into(),
+            decision: Some("decline".into()),
+            answers: None,
+        })
+        .unwrap();
+        let after_stale = wait(Box::new(|state| {
+            state
+                .dot_thread
+                .as_ref()
+                .is_some_and(|dot| dot.responding_request_id.is_none() && dot.requests.is_empty())
+        }))
+        .await;
+        assert!(
+            after_stale
+                .dot_thread
+                .as_ref()
+                .unwrap()
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("no longer pending"))
+        );
+
+        app.submit(Intent::SelectSession {
+            revision,
+            session_id: "ses_local".into(),
+        })
+        .unwrap();
+        let local = wait(Box::new(|state| {
+            state.dot_thread.is_none()
+                && state.chat.selected_session.as_deref() == Some("ses_local")
+        }))
+        .await;
+        assert!(local.dot_thread.is_none());
+
+        app.submit(Intent::OpenDotThread("thr_smoke".into()))
+            .unwrap();
+        wait(Box::new(|state| state.dot_thread.is_some())).await;
+        app.submit(Intent::NewChat).unwrap();
+        wait(Box::new(|state| state.dot_thread.is_none())).await;
+        app.shutdown();
     }
 }

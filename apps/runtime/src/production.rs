@@ -111,6 +111,7 @@ pub struct Composed {
     closed: std::sync::atomic::AtomicBool,
     _registration: Registration,
     _meeting: Option<Registration>,
+    _ycoding_app: Registration,
     _session_tools: Option<Registration>,
 }
 
@@ -560,20 +561,23 @@ impl Core {
             .map_err(|_| unavailable("Project runtime"))?;
         let tasks_started = Instant::now();
         if started.recover {
-            orchestration
-                .recover_restart()
-                .await
-                .map_err(|_| unavailable("managed task recovery"))?;
+            orchestration.recover_restart().await.map_err(|error| {
+                tracing::error!(?error, "managed task recovery failed");
+                unavailable("managed task recovery")
+            })?;
         } else {
-            orchestration
-                .reconcile_stale()
-                .await
-                .map_err(|_| unavailable("stale tasks"))?;
+            orchestration.reconcile_stale().await.map_err(|error| {
+                tracing::error!(?error, "stale task reconciliation failed");
+                unavailable("stale tasks")
+            })?;
         }
         orchestration
             .dispatch_notifications()
             .await
-            .map_err(|_| unavailable("notification outbox"))?;
+            .map_err(|error| {
+                tracing::error!(?error, "notification outbox startup dispatch failed");
+                unavailable("notification outbox")
+            })?;
         reviews
             .reconcile(crate::ids::now_millis())
             .await
@@ -956,6 +960,7 @@ impl Core {
             antigravity: Some(factory.antigravity.clone()),
             remote: Some(remote),
             dots: Some(dots),
+            local_mcp: factory.globals.local_mcp.clone(),
             publisher,
             credentials,
             browser: Some(browser),
@@ -1914,6 +1919,9 @@ impl Factory {
                 })
                 .transpose()
                 .map_err(|_| unavailable("meeting history tool"))?;
+            let ycoding_app_tools =
+                crate::dots::register_builtin_ycoding_app(&registry, self.globals.local_mcp.clone())
+                    .map_err(|_| unavailable("ycoding_app tools"))?;
             let providers = self.globals.providers.at(&directory);
             let preparation = ycoding_core::resources::auth::Preparation {
                 providers: Some(providers.clone()),
@@ -2452,6 +2460,7 @@ impl Factory {
                 closed: std::sync::atomic::AtomicBool::new(false),
                 _registration: registration,
                 _meeting: meeting_history,
+                _ycoding_app: ycoding_app_tools,
                 _session_tools: session_registration,
             };
             let committed = async {

@@ -678,6 +678,82 @@ async fn phase_recovered_child_question(family: &Family, runtimes: &Runtimes) {
     assert_eq!(runtimes.sessions.pending_list(&member_id).unwrap().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detaching_member_ignores_settled_external_subagent_notification_without_assistant_fields()
+{
+    let family = family().await;
+    let runtimes = runtime(&family);
+    let member_id = family
+        .fixture
+        .session("ses_external_member", None, 0, false, None);
+    family.fixture.session(
+        "ses_external_child",
+        Some("ses_external_member"),
+        0,
+        false,
+        None,
+    );
+    family
+        .coordination
+        .add_member(&family.group, member_id.clone(), None, true)
+        .await
+        .unwrap();
+    let source = ycoding_schema::tool_invocation::Source::External(
+        ycoding_schema::tool_invocation::ExternalSource {
+            invocation_id: "req_external_member".into(),
+        },
+    );
+    let invocation_id = ycoding_schema::LosslessString::from("inv_external_child");
+    let launch =
+        ycoding_core::session::orchestration::Launch::new(&member_id, &source, &invocation_id);
+    family
+        .fixture
+        .store
+        .submit(move |tx| {
+            let mut child = task("ses_external_child", "ses_external_member", "completed");
+            child.parent_assistant_message_id = None;
+            child.tool_call_id = None;
+            child.source = Some(Document::from_domain(&source)?);
+            child.invocation_id = Some(invocation_id.clone());
+            child.revision = 2;
+            TaskTable::put(tx, &child)?;
+            ycoding_store::session::PendingTable::insert(
+                tx,
+                &ycoding_store::session::Pending {
+                    id: launch
+                        .notification(
+                            2,
+                            &ycoding_schema::session_orchestration::NotificationType::Completed,
+                        )
+                        .into_lossless(),
+                    session_id: "ses_external_member".into(),
+                    type_: "synthetic".into(),
+                    data: parse_json(
+                        r#"{"text":"Subagent finished","description":"Subagent notification","metadata":{"source":"subagent_notification","childID":"ses_external_child","revision":2,"type":"completed"}}"#,
+                    )
+                    .unwrap(),
+                    delivery: Some("steer".into()),
+                    admitted_seq: 1,
+                    time_created: 1,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let detached = runtimes
+        .runtime
+        .remove(
+            &family.master,
+            coordination::runtime::MemberInput {
+                session_id: member_id.clone(),
+            },
+            Some(&family.group),
+        )
+        .await;
+    assert!(detached.is_ok(), "detach should succeed: {detached:?}");
+}
+
 fn runtime(family: &Family) -> Runtimes {
     let sessions = SessionStore::new(family.fixture.store.client());
     let jobs = job::Jobs::new();

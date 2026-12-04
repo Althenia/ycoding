@@ -3,6 +3,8 @@ pub mod composition;
 pub mod control;
 pub mod core_adapter;
 pub mod direct_mcp;
+pub mod dot_events;
+pub mod dot_projects;
 pub mod error;
 pub mod handler;
 pub mod json;

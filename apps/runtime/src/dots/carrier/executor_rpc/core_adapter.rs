@@ -37,6 +37,12 @@ const STDIO_MAX_ACCEPTED_WRITES: usize = 4096;
 const STDIO_MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const STDIO_MAX_LINE_BYTES: usize = 256 * 1024;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StdioContext {
+    pub thread_id: Option<String>,
+    pub cwd: Option<String>,
+}
+
 pub trait DirectMcpEndpoint: Send + Sync {
     fn request<'a>(
         &'a self,
@@ -44,7 +50,11 @@ pub trait DirectMcpEndpoint: Send + Sync {
         ctx: HttpContext,
     ) -> Boxed<'a, Result<HttpOutcome, HandlerError>>;
 
-    fn stdio_message<'a>(&'a self, line: String) -> Boxed<'a, Option<String>>;
+    fn stdio_message<'a>(
+        &'a self,
+        line: String,
+        context: StdioContext,
+    ) -> Boxed<'a, Option<String>>;
 }
 pub type DirectMcpFactory =
     Arc<dyn Fn(Executor) -> Result<Arc<dyn DirectMcpEndpoint>, HandlerError> + Send + Sync>;
@@ -504,6 +514,7 @@ struct StdioState {
 struct StdioMcpProcess {
     process_id: Text,
     session_id: String,
+    context: StdioContext,
     endpoint: Arc<dyn DirectMcpEndpoint>,
     notifier: Option<Notifier>,
     changed: Notify,
@@ -514,12 +525,14 @@ impl StdioMcpProcess {
     fn new(
         process_id: Text,
         session_id: String,
+        context: StdioContext,
         endpoint: Arc<dyn DirectMcpEndpoint>,
         notifier: Option<Notifier>,
     ) -> Arc<Self> {
         Arc::new(Self {
             process_id,
             session_id,
+            context,
             endpoint,
             notifier,
             changed: Notify::new(),
@@ -624,7 +637,11 @@ impl StdioMcpProcess {
         for line in lines {
             let process = self.clone();
             let handle = tokio::spawn(async move {
-                if let Some(reply) = process.endpoint.stdio_message(line).await {
+                if let Some(reply) = process
+                    .endpoint
+                    .stdio_message(line, process.context.clone())
+                    .await
+                {
                     let mut framed = reply.into_bytes();
                     framed.push(b'\n');
                     process.push_stdout(&framed);
@@ -933,9 +950,22 @@ impl ExecutorHandler for CoreHandler {
                     )));
                 }
                 let session_notifier = locked(&self.notifiers).get(&ctx.session_id).cloned();
+                let stdio_context = StdioContext {
+                    thread_id: params
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.thread_id.clone())
+                        .filter(|thread_id| !thread_id.trim().is_empty()),
+                    cwd: params
+                        .cwd
+                        .to_utf8()
+                        .ok()
+                        .filter(|cwd| !cwd.trim().is_empty()),
+                };
                 let process = StdioMcpProcess::new(
                     params.process_id.clone(),
                     ctx.session_id.clone(),
+                    stdio_context,
                     endpoint,
                     session_notifier,
                 );

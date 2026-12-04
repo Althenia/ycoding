@@ -52,6 +52,7 @@ pub(crate) struct Shared {
     moq: Moq,
     pub dispatcher: Arc<Dispatcher>,
     pub environment: Arc<Environment>,
+    local_mcp: Arc<crate::dots::LocalMcp>,
     pub shutdown: watch::Sender<bool>,
     drain: mpsc::Sender<()>,
     boot: u128,
@@ -184,6 +185,7 @@ pub(crate) async fn serve_managed(
         .route("/api/pty/{id}/connect", get(managed_pty))
         .route("/api/health", get(managed_health))
         .route("/health", get(managed_health))
+        .route("/mcp", post(managed_mcp))
         .route("/api/service/stop", post(managed_stop))
         .with_state(managed.clone());
     Ok((
@@ -224,6 +226,7 @@ pub async fn serve_with(
         .route("/api/pty/{id}/connect", get(crate::pty_stream::upgrade))
         .route("/api/health", get(health))
         .route("/health", get(health))
+        .route("/mcp", post(mcp_http))
         .route("/api/service/stop", post(stop))
         .with_state(shared);
     Ok(start(
@@ -340,11 +343,19 @@ fn shared(
         dots.install_direct_mcp(dispatcher.clone(), environment.clone())
             .map_err(|error| io::Error::other(format!("Direct MCP runtime: {error:?}")))?;
     }
+    let local_mcp = Arc::new(crate::dots::local_mcp(
+        dispatcher.clone(),
+        environment.clone(),
+    ));
+    if let Some(core) = environment.services.core.as_ref() {
+        let _ = core.local_mcp.set(local_mcp.clone());
+    }
     Ok(Arc::new(Shared {
         interaction,
         moq,
         dispatcher,
         environment,
+        local_mcp,
         shutdown,
         drain,
         boot: SystemTime::now()
@@ -796,6 +807,303 @@ async fn upgrade(
         })
 }
 
+async fn mcp_http(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    if !shared.environment.services.auth.authorized(&headers) {
+        return unauthorized_json();
+    }
+    serve_local_mcp(&shared.local_mcp, &body).await
+}
+
+async fn managed_mcp(
+    State(managed): State<Arc<Managed>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !managed.auth.authorized(&headers) {
+        return unauthorized_json();
+    }
+    match managed.current() {
+        Ok(shared) => serve_local_mcp(&shared.local_mcp, &body).await,
+        Err(status) => status.into_response(),
+    }
+}
+
+fn unauthorized_json() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (WWW_AUTHENTICATE, "Basic realm=\"Secure Area\""),
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+        ],
+        r#"{"_tag":"UnauthorizedError","message":"Authentication required"}"#,
+    )
+        .into_response()
+}
+
+async fn serve_local_mcp(tools: &crate::dots::LocalMcp, body: &[u8]) -> Response {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: request body is not UTF-8"}}"#,
+        )
+            .into_response();
+    };
+    match crate::connector::mcp::handle_direct_stdio(tools, text).await {
+        Some(reply) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            reply,
+        )
+            .into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
 fn registration_error(error: RegistrationError) -> io::Error {
     io::Error::other(format!("{error:?}"))
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use ycoding_core::ycoding_schema::{JsonValue, ObjectEncoder, parse_json, stringify_json};
+
+    fn basic_header(username: &str, password: &str) -> String {
+        let raw = format!("{username}:{password}");
+        let encoded = crate::dots::carrier::wire::encode_base64(raw.as_bytes());
+        let token = encoded.as_str();
+        format!("Basic {token}")
+    }
+
+    fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+        match value {
+            JsonValue::Object(map) => map.get(&key.into()),
+            _ => None,
+        }
+    }
+
+    fn text(value: Option<&JsonValue>) -> Option<&str> {
+        match value? {
+            JsonValue::String(value) => value.as_str(),
+            _ => None,
+        }
+    }
+
+    async fn post_mcp(address: SocketAddr, auth: Option<&str>, body: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(auth) = auth {
+            request.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let response = String::from_utf8(raw).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authenticated_local_mcp_endpoint_serves_initialize_list_call_and_rejects_unauthenticated()
+     {
+        let auth = crate::LocalAuth::with_password("secret-token");
+        let services = Services {
+            identity: Identity {
+                version: "mcp-test".into(),
+                pid: std::process::id() as u64,
+                source_epoch: "mcp-test-epoch".into(),
+            },
+            auth,
+            cors: Vec::new(),
+            budgets: Default::default(),
+            core: None,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = serve(listener, services).await.unwrap();
+        let address = server.address();
+        let header = basic_header("ycoding", "secret-token");
+
+        let init_body = stringify_json(
+            &ObjectEncoder::new()
+                .field("jsonrpc", "2.0")
+                .field("id", &1.0)
+                .field("method", "initialize")
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("protocolVersion", "2025-11-25")
+                        .field("capabilities", &ObjectEncoder::new().finish())
+                        .field(
+                            "clientInfo",
+                            &ObjectEncoder::new()
+                                .field("name", "local-test")
+                                .field("version", "1.0")
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .finish(),
+        );
+
+        let (unauth_status, _) = post_mcp(address, None, &init_body).await;
+        assert_eq!(unauth_status, 401);
+
+        let (wrong_status, _) =
+            post_mcp(address, Some(&basic_header("ycoding", "wrong")), &init_body).await;
+        assert_eq!(wrong_status, 401);
+
+        let (ok_status, ok_body) = post_mcp(address, Some(&header), &init_body).await;
+        assert_eq!(ok_status, 200);
+        let initialized = parse_json(&ok_body).unwrap();
+        assert_eq!(
+            text(
+                field(&initialized, "result")
+                    .and_then(|r| field(r, "serverInfo"))
+                    .and_then(|s| field(s, "name"))
+            ),
+            Some("ycoding_app")
+        );
+
+        let notif_body = stringify_json(
+            &ObjectEncoder::new()
+                .field("jsonrpc", "2.0")
+                .field("method", "notifications/initialized")
+                .finish(),
+        );
+        let (notif_status, notif_reply) = post_mcp(address, Some(&header), &notif_body).await;
+        assert_eq!(notif_status, 202);
+        assert!(notif_reply.is_empty());
+
+        let list_body = stringify_json(
+            &ObjectEncoder::new()
+                .field("jsonrpc", "2.0")
+                .field("id", &2.0)
+                .field("method", "tools/list")
+                .field("params", &ObjectEncoder::new().finish())
+                .finish(),
+        );
+        let (list_status, list_reply) = post_mcp(address, Some(&header), &list_body).await;
+        assert_eq!(list_status, 200);
+        let listed = parse_json(&list_reply).unwrap();
+        let Some(JsonValue::Array(tools)) =
+            field(&listed, "result").and_then(|r| field(r, "tools"))
+        else {
+            panic!("missing tools array");
+        };
+        let names = tools
+            .iter()
+            .filter_map(|tool| text(field(tool, "name")))
+            .collect::<std::collections::BTreeSet<_>>();
+        for expected in [
+            "health_get",
+            "dots_get",
+            "events_list",
+            "events_subscribe",
+            "events_subscriptions",
+            "events_unsubscribe",
+            "events_wait",
+            "dot_session_ensure",
+            "project_promote_master",
+            "project_member_create",
+            "project_member_delete",
+            "session_tools_list",
+            "session_tool_call",
+        ] {
+            assert!(names.contains(expected), "local /mcp missing {expected}");
+        }
+
+        let call_body = stringify_json(
+            &ObjectEncoder::new()
+                .field("jsonrpc", "2.0")
+                .field("id", &3.0)
+                .field("method", "tools/call")
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("name", "health_get")
+                        .field("arguments", &ObjectEncoder::new().finish())
+                        .finish(),
+                )
+                .finish(),
+        );
+        let (call_status, call_reply) = post_mcp(address, Some(&header), &call_body).await;
+        assert_eq!(call_status, 200);
+        let called = parse_json(&call_reply).unwrap();
+        assert_ne!(
+            field(&called, "result").and_then(|r| field(r, "isError")),
+            Some(&JsonValue::Bool(true)),
+            "health_get failed: {call_reply}"
+        );
+        assert_eq!(
+            text(
+                field(&called, "result")
+                    .and_then(|r| field(r, "structuredContent"))
+                    .and_then(|s| field(s, "data"))
+                    .and_then(|d| field(d, "version"))
+            ),
+            Some("mcp-test")
+        );
+
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_router_exposes_authenticated_mcp_endpoint() {
+        let auth = crate::LocalAuth::with_password("managed-secret");
+        let identity = Identity {
+            version: "managed-mcp-test".into(),
+            pid: std::process::id() as u64,
+            source_epoch: "managed-mcp-epoch".into(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, managed) = serve_managed(listener, identity.clone(), auth.clone(), Vec::new())
+            .await
+            .unwrap();
+        let address = server.address();
+        let header = basic_header("ycoding", "managed-secret");
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+        let (unauth_status, _) = post_mcp(address, None, ping_body).await;
+        assert_eq!(unauth_status, 401);
+
+        let (starting_status, _) = post_mcp(address, Some(&header), ping_body).await;
+        assert_eq!(starting_status, 503);
+
+        managed
+            .ready(
+                Services {
+                    identity,
+                    auth,
+                    cors: Vec::new(),
+                    budgets: Default::default(),
+                    core: None,
+                },
+                || {},
+            )
+            .unwrap();
+
+        let (ready_status, ready_body) = post_mcp(address, Some(&header), ping_body).await;
+        assert_eq!(ready_status, 200);
+        let parsed = parse_json(&ready_body).unwrap();
+        assert!(field(&parsed, "result").is_some());
+
+        managed.stopping().unwrap();
+        server.shutdown().await.unwrap();
+    }
 }

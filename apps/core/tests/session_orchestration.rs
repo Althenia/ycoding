@@ -3033,3 +3033,49 @@ async fn a_repeated_mcp_completion_reuses_one_deterministic_notice_id() {
         Some("msg_mcp_notice_59a7ce5a2066dfba69c2123e")
     );
 }
+
+#[tokio::test]
+async fn external_source_subagent_settles_and_dispatches_notification_outbox() {
+    let harness = harness();
+    let source = ycoding_schema::tool_invocation::Source::External(
+        ycoding_schema::tool_invocation::ExternalSource {
+            invocation_id: "req_external_1".into(),
+        },
+    );
+    let mut launch_input = input(
+        &harness,
+        "ses_one",
+        "inv_external_1",
+        "Inspect repo",
+        1,
+        "[]",
+    );
+    launch_input.source = source.clone();
+    let task = harness.service.launch(launch_input).await.unwrap();
+    harness
+        .service
+        .settle(
+            &task.session_id,
+            Settlement::Completed {
+                excerpt: Some("Finished".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(harness.service.dispatch_notifications().await.unwrap(), 1);
+    assert_eq!(harness.service.dispatch_notifications().await.unwrap(), 0);
+
+    let expected_id = Launch::new(
+        &id("ses_one"),
+        &source,
+        &LosslessString::from("inv_external_1"),
+    )
+    .notification(
+        2,
+        &ycoding_schema::session_orchestration::NotificationType::Completed,
+    );
+    let pending = harness.sessions.pending_list(&id("ses_one")).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(&pending[0].id, expected_id.as_lossless());
+}

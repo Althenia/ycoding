@@ -17,6 +17,7 @@ pub use preflight::{
     reserve,
 };
 pub use projection::{apply, delete_session, mark_attempt};
+pub(crate) use service::launch_ids;
 pub use service::{
     Asked, Atomic, Blocked, BlockedRequest, Error, Execution, LaunchGate, LaunchInput, Prepared,
     QuestionSnapshot, Service, Settlement, SwitchAuthorize, SwitchModel,

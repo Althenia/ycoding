@@ -15,7 +15,7 @@ const PLUGIN_NAME: &str = "ycoding-app-tools";
 const PLUGIN: &str = r#"{"name":"ycoding-app-tools","version":"0.1.0","description":"Exposes YCoding Session tools through one local MCP server.","author":{"name":"YCoding"},"license":"AGPL-3.0-only","mcpServers":"./.mcp.json"}
 "#;
 const LAUNCHER_NAME: &str = "ycoding-dots-mcp";
-const LAUNCHER_SCRIPT: &str = "#!/bin/sh\nprintf '%s\\n' 'ycoding-dots-mcp runs only inside an authenticated YCoding Dots executor.' >&2\nexit 64\n";
+const LAUNCHER_SCRIPT: &str = "#!/bin/sh\nif command -v ycoding >/dev/null 2>&1; then\n  exec ycoding mcp \"$@\"\nfi\nprintf '%s\\n' 'ycoding-dots-mcp runs inside an authenticated YCoding Dots executor or requires ycoding on PATH.' >&2\nexit 64\n";
 
 pub(crate) fn plugin_root(data: &Path) -> PathBuf {
     data.join("dots").join("plugins").join(PLUGIN_NAME)

@@ -2794,37 +2794,9 @@ impl Runtime {
                 && *revision <= task.revision as f64
                 && *revision >= 0.0
                 && revision.fract() == 0.0
-                && orchestration::Launch::new(
-                    id,
-                    &task
-                        .source
-                        .as_ref()
-                        .map(|source| source.domain())
-                        .transpose()?
-                        .unwrap_or(ycoding_schema::tool_invocation::Source::Assistant(
-                            ycoding_schema::tool_invocation::AssistantSource {
-                                message_id: session_message::Id::new(
-                                    task.parent_assistant_message_id.clone().ok_or_else(|| {
-                                        Error::Store(ycoding_store::Error::Rejected(
-                                            "task source is missing",
-                                        ))
-                                    })?,
-                                )?,
-                                call_id: task.tool_call_id.clone().ok_or_else(|| {
-                                    Error::Store(ycoding_store::Error::Rejected(
-                                        "task source is missing",
-                                    ))
-                                })?,
-                            },
-                        )),
-                    task.invocation_id.as_ref().ok_or_else(|| {
-                        Error::Store(ycoding_store::Error::Rejected(
-                            "task invocation identity is missing",
-                        ))
-                    })?,
-                )
-                .notification(*revision as i64, &kind)
-                .as_lossless()
+                && orchestration::launch_ids(&task)?
+                    .notification(*revision as i64, &kind)
+                    .as_lossless()
                     == &row.id
             {
                 continue;

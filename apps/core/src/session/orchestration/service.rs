@@ -2757,34 +2757,40 @@ pub(super) fn restart_lost_id(session_id: &LosslessString, revision: i64) -> Los
     format!("evt_task_restart_lost_{}_{revision}", text_of(session_id)).into()
 }
 
-pub(super) fn launch_ids(row: &ycoding_store::session::Task) -> Result<Launch, Error> {
-    let source = row
+pub(crate) fn launch_ids(
+    row: &ycoding_store::session::Task,
+) -> Result<Launch, ycoding_store::Error> {
+    let source = match row
         .source
         .as_ref()
         .map(|source| source.domain())
         .transpose()?
-        .unwrap_or(ycoding_schema::tool_invocation::Source::Assistant(
+    {
+        Some(source) => source,
+        None => ycoding_schema::tool_invocation::Source::Assistant(
             ycoding_schema::tool_invocation::AssistantSource {
                 message_id: session_message::Id::new(
-                    row.parent_assistant_message_id.clone().ok_or_else(|| {
-                        Error::Store(ycoding_store::Error::Rejected("task source is missing"))
-                    })?,
+                    row.parent_assistant_message_id
+                        .clone()
+                        .ok_or(ycoding_store::Error::Rejected("task source is missing"))?,
                 )
-                .map_err(|error| Error::Store(ycoding_store::Error::Record(Box::new(error))))?,
-                call_id: row.tool_call_id.clone().ok_or_else(|| {
-                    Error::Store(ycoding_store::Error::Rejected("task source is missing"))
-                })?,
+                .map_err(|error| ycoding_store::Error::Record(Box::new(error)))?,
+                call_id: row
+                    .tool_call_id
+                    .clone()
+                    .ok_or(ycoding_store::Error::Rejected("task source is missing"))?,
             },
-        ));
-    Ok(Launch::new(
-        &session_id(&row.parent_id)?,
-        &source,
-        row.invocation_id.as_ref().ok_or_else(|| {
-            Error::Store(ycoding_store::Error::Rejected(
-                "task invocation identity is missing",
-            ))
-        })?,
-    ))
+        ),
+    };
+    let parent_id = session::Id::new(row.parent_id.clone())
+        .map_err(|error| ycoding_store::Error::Record(Box::new(error)))?;
+    let invocation_id = row
+        .invocation_id
+        .as_ref()
+        .ok_or(ycoding_store::Error::Rejected(
+            "task invocation identity is missing",
+        ))?;
+    Ok(Launch::new(&parent_id, &source, invocation_id))
 }
 
 pub(super) fn session_id(id: &LosslessString) -> Result<session::Id, Error> {
@@ -2983,5 +2989,82 @@ fn sleep_choice(
         reason: Reason::LowConfidence,
         choice: Some(options[index].clone()),
         confidence: Some(confidence),
+    }
+}
+
+#[cfg(test)]
+mod launch_ids_tests {
+    use super::*;
+    use ycoding_schema::{model, tool_invocation};
+    use ycoding_store::session::{Document, Task};
+
+    fn sample_task(
+        source: Option<tool_invocation::Source>,
+        parent_assistant_message_id: Option<&str>,
+        tool_call_id: Option<&str>,
+    ) -> Task {
+        let model_ref = model::Ref {
+            provider_id: ycoding_schema::provider::Id("openai".into()),
+            id: "gpt-5".into(),
+            variant: None,
+            profile: None,
+        };
+        Task {
+            session_id: "ses_task_1".into(),
+            parent_id: "ses_parent".into(),
+            parent_assistant_message_id: parent_assistant_message_id.map(LosslessString::from),
+            tool_call_id: tool_call_id.map(LosslessString::from),
+            source: source.map(|value| Document::from_domain(&value).unwrap()),
+            invocation_id: Some("inv_external_1".into()),
+            input_id: "msg_input_1".into(),
+            description: "External subagent".into(),
+            agent: "worker".into(),
+            model: Document::from_domain(&model_ref).unwrap(),
+            prompt_digest: "digest".into(),
+            background: 1,
+            delivery: "steer".into(),
+            state: "completed".into(),
+            progress: None,
+            progress_time: None,
+            question_id: None,
+            question: None,
+            question_data: None,
+            question_time: None,
+            attempt_started: 0,
+            owner_pid: None,
+            owner_started: None,
+            revision: 1,
+            time_created: 1,
+            time_updated: 2,
+            usage_anchor: None,
+        }
+    }
+
+    #[test]
+    fn external_source_task_resolves_launch_ids_without_assistant_fields() {
+        let source = tool_invocation::Source::External(tool_invocation::ExternalSource {
+            invocation_id: "req_dot_1".into(),
+        });
+        let row = sample_task(Some(source.clone()), None, None);
+        let ids = launch_ids(&row).expect("external source task must resolve launch_ids");
+        let expected = Launch::new(
+            &session::Id::new("ses_parent").unwrap(),
+            &source,
+            &LosslessString::from("inv_external_1"),
+        );
+        assert_eq!(ids.child_id, expected.child_id);
+        assert_eq!(
+            ids.notification(
+                1,
+                &ycoding_schema::session_orchestration::NotificationType::Completed
+            ),
+            expected.notification(
+                1,
+                &ycoding_schema::session_orchestration::NotificationType::Completed
+            )
+        );
+
+        let missing = sample_task(None, None, None);
+        assert!(launch_ids(&missing).is_err());
     }
 }

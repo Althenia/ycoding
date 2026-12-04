@@ -10,6 +10,7 @@ mod command_palette_tests;
 pub mod commands;
 pub mod companion;
 pub mod connection;
+pub mod dot_thread;
 pub mod editor_context;
 pub mod folders;
 #[cfg(target_os = "macos")]

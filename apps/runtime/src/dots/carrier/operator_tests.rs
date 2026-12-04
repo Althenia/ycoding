@@ -89,6 +89,10 @@ fn embedded_skill_is_a_compact_native_mcp_workflow() {
     assert!(SKILL.contains("session_tools_list"));
     assert!(SKILL.contains("session_tool_call"));
     assert!(SKILL.contains("events/subscribe"));
+    assert!(SKILL.contains("events_subscribe"));
+    assert!(SKILL.contains("events_wait"));
+    assert!(SKILL.contains("dot_session_ensure"));
+    assert!(SKILL.contains("project_promote_master"));
 }
 
 #[tokio::test]
@@ -188,6 +192,11 @@ async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
         Some(&ycoding_schema::JsonValue::Bool(true))
     );
     assert!(directory.launcher().is_file());
+    let launcher_script = std::fs::read_to_string(directory.launcher()).unwrap();
+    assert!(
+        launcher_script.contains("exec ycoding mcp"),
+        "launcher script should fall back to exec ycoding mcp outside CCA"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

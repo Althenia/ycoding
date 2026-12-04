@@ -27,8 +27,10 @@ Use the built-in `ycoding_app` MCP server (`mcp__ycoding_app__*` tools, provisio
 3. Call `mcp__ycoding_app__session_tools_list` with `sessionID` to discover the model tools available in that Session now. Do not guess tool names or schemas.
 4. Call `mcp__ycoding_app__session_tool_call` with the exact returned tool name, input, Session ID, and a fresh `requestID`. This preserves the Session tool context and external invocation source. `subagent_control` is available only when the selected Session exposes it.
 
-## Session lifecycle and controls
+## Session lifecycle, Dot Sessions, and Projects
 
+- Bind the current Dot thread to its canonical YCoding root Session with `mcp__ycoding_app__dot_session_ensure` (reuses the persisted `dots.cca.thread.<env>.<thread_id>` mapping and adopts the Dot thread name when `title` is omitted).
+- Promote the Dot thread's Session (auto-ensuring it if `sessionID` is omitted) or an explicit root Session to Project Master with `mcp__ycoding_app__project_promote_master` (creates a new Project when `groupID` is omitted, or updates an existing Project while keeping the previous Master as a member by default). Create and attach a member root Session with `mcp__ycoding_app__project_member_create`, or detach and permanently remove one with `mcp__ycoding_app__project_member_delete`.
 - Create a YCoding root Session with `mcp__ycoding_app__session_create` using a client-generated Session ID and an existing absolute directory admitted by native Dot authority. Created Sessions are tagged with the `dots-executor` origin and appear in YCoding's normal TUI, Desktop, and Web session pickers with their `Dots` badge. Fork an existing Session with `mcp__ycoding_app__session_fork` or relocate a root with `mcp__ycoding_app__session_move`.
 - Admit work through `mcp__ycoding_app__session_prompt` and retain its returned message ID. Wait for an active Session to become idle with `mcp__ycoding_app__session_wait`. Steer or remove a pending admitted input with `mcp__ycoding_app__session_pending_steer` or `mcp__ycoding_app__session_pending_remove`, supplying that message ID in `input.params.messageID`.
 - Inspect activity and replies with `mcp__ycoding_app__session_family_activity`, `mcp__ycoding_app__session_outstanding`, `mcp__ycoding_app__session_snapshot`, `mcp__ycoding_app__session_messages`, `mcp__ycoding_app__session_message`, `mcp__ycoding_app__session_context`, `mcp__ycoding_app__session_file_change_list`, `mcp__ycoding_app__session_captured_inputs`, `mcp__ycoding_app__session_pending_list`, `mcp__ycoding_app__session_todo_list`, `mcp__ycoding_app__session_subagent_list`, and bounded `mcp__ycoding_app__session_log`.
@@ -46,9 +48,16 @@ Read durable outcomes with `mcp__ycoding_app__session_wait`, `mcp__ycoding_app__
 
 ## Events and alerts
 
-Use the direct MCP event methods when the server advertises event capability: `events/list`, `events/subscribe`, and `events/unsubscribe`. Subscribe only to the selected Session and retain the returned subscription receipt. Event delivery informs the Dot; it does not approve a permission, guardrail, review, form, or question.
+Use the event-driven MCP tools instead of polling:
+- `mcp__ycoding_app__events_list`: inspect supported event names, delivery modes (`dot_thread`, `wait`, `webhook`), current calling `threadID`, and active subscriptions.
+- `mcp__ycoding_app__events_subscribe`: register push wake delivery to the calling Dot thread (`target: "current"`), the Dot root thread (`target: "dot"`), a specific `threadID`, or a webhook (`delivery.mode: "webhook"`). Omit `sessionID` for machine-wide subscriptions across all Sessions; pass `sessionID` with `includeDescendants: true` for a Session family. Subscriptions retire automatically when Dots access turns Off.
+- `mcp__ycoding_app__events_subscriptions` / `mcp__ycoding_app__events_unsubscribe`: inspect or cancel active subscriptions.
+- `mcp__ycoding_app__events_wait`: zero-polling live wait on the runtime Feed for matching events (`timeoutMs`, `maxEvents`).
+- Protocol-level `events/list`, `events/subscribe`, and `events/unsubscribe` remain available for webhook subscribers. Event delivery informs the Dot; it approves nothing and answers no decision.
 
-If event capability is unavailable, report that live delivery is unavailable. Do not replace it with polling loops, a TUI, or CLI-only control.
+## Local standalone access
+
+Outside the CCA executor, `ycoding mcp` (or authenticated `POST /mcp` on the local `ycoding-runtime` service) exposes the same `ycoding_app` catalog, event tools, and Project Master tools.
 
 ## CLI fallback
 

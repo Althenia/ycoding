@@ -33,6 +33,31 @@ use ycoding_core::{
 };
 use ycoding_protocol::{domain_json, v5};
 
+pub(crate) type LocalMcp = carrier::executor_rpc::direct_mcp::LocalDirectTools;
+
+pub(crate) fn local_mcp(
+    dispatcher: Arc<crate::Dispatcher>,
+    environment: Arc<crate::Environment>,
+) -> LocalMcp {
+    let dot_events = environment
+        .services
+        .core
+        .as_ref()
+        .and_then(|core| core.dots.as_ref())
+        .map(|dots| dots.dot_events());
+    LocalMcp::new(dispatcher, environment, dot_events)
+}
+
+pub(crate) fn register_builtin_ycoding_app(
+    registry: &ycoding_core::tools::registry::Registry,
+    local_mcp: Arc<OnceLock<Arc<LocalMcp>>>,
+) -> Result<
+    ycoding_core::tools::registry::Registration,
+    ycoding_core::tools::registry::RegistrationError,
+> {
+    carrier::executor_rpc::direct_mcp::register_builtin_ycoding_app(registry, local_mcp)
+}
+
 pub struct Services {
     pub access: access::Access,
     pub host: native::Host,
@@ -45,6 +70,7 @@ pub struct Services {
     shutdown: crate::production::Shutdown,
     direct_mcp: Arc<OnceLock<Arc<carrier::executor_rpc::direct_mcp::Runtime>>>,
     native_events: carrier::executor_rpc::native_events::Runtime,
+    dot_events: carrier::executor_rpc::dot_events::DotEventRouter,
 }
 pub(crate) struct Catalog {
     pub skills: Vec<native::Skill>,
@@ -277,6 +303,7 @@ async fn start_native_executor(
                 sessions: sessions.clone(),
                 owner,
             });
+            let environment_id = opened.environment_id.clone();
             let serving = rpc::composition::Composition {
                 host,
                 expected: opened.configuration.clone(),
@@ -297,7 +324,9 @@ async fn start_native_executor(
                 direct_mcp: Some(Arc::new(move |executor| {
                     direct_runtime
                         .get()
-                        .map(|runtime| runtime.endpoint(executor))
+                        .map(|runtime| {
+                            runtime.endpoint_with_environment(executor, environment_id.clone())
+                        })
                         .ok_or_else(|| {
                             rpc::error::HandlerError::Rpc(rpc::error::RpcError::new(
                                 -32001,
@@ -361,6 +390,10 @@ async fn start_native_executor(
 }
 
 impl Services {
+    pub(crate) fn dot_events(&self) -> carrier::executor_rpc::dot_events::DotEventRouter {
+        self.dot_events.clone()
+    }
+
     pub(crate) fn install_direct_mcp(
         &self,
         dispatcher: Arc<crate::Dispatcher>,
@@ -374,7 +407,8 @@ impl Services {
                     dispatcher,
                     environment,
                 )
-                .with_events(self.native_events.clone()),
+                .with_events(self.native_events.clone())
+                .with_dot_events(self.dot_events.clone()),
             ))
             .map_err(|_| Failure::Conflict("Direct MCP runtime is already installed".into()))
     }
@@ -651,19 +685,28 @@ impl Services {
                     ))),
                 };
                 match started {
-                    Ok((transport, attachment, conversation)) => Ok(Self {
-                        access,
-                        host,
-                        conversation,
-                        registry,
-                        _registration: registration,
-                        backend,
-                        transport,
-                        attachment,
-                        shutdown: crate::production::Shutdown::default(),
-                        direct_mcp,
-                        native_events,
-                    }),
+                    Ok((transport, attachment, conversation)) => {
+                        let dot_events = carrier::executor_rpc::dot_events::DotEventRouter::new(
+                            settings.events.clone(),
+                            conversation.clone(),
+                            settings.sessions.clone(),
+                            host.clone(),
+                        );
+                        Ok(Self {
+                            access,
+                            host,
+                            conversation,
+                            registry,
+                            _registration: registration,
+                            backend,
+                            transport,
+                            attachment,
+                            shutdown: crate::production::Shutdown::default(),
+                            direct_mcp,
+                            native_events,
+                            dot_events,
+                        })
+                    }
                     Err(primary) => {
                         host.close();
                         let registry = registry.shutdown().await;
@@ -698,14 +741,16 @@ impl Services {
         self.shutdown
             .run(|| {
                 self.attachment.release();
-                let (executor, host, registry, backend, conversation) = (
+                let (executor, host, registry, backend, conversation, dot_events) = (
                     self.transport.executor.clone(),
                     self.host.clone(),
                     self.registry.clone(),
                     self.backend.clone(),
                     self.conversation.clone(),
+                    self.dot_events.clone(),
                 );
                 async move {
+                    dot_events.shutdown().await;
                     let conversation = conversation.close().await.map_err(conversation_failure);
                     let executor = executor.shutdown().await;
                     host.close();

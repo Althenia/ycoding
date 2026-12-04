@@ -202,6 +202,7 @@ pub(crate) struct App {
     pub(crate) inline_projects: Option<Box<crate::projects::Projects>>,
     inline_project_epoch: u64,
     pub switcher: crate::switcher::State,
+    pub dot_thread: Option<crate::dot_thread::State>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -851,6 +852,7 @@ enum Reply {
     System(crate::system::Outcome),
     Skills(crate::skills::Outcome),
     Switcher(crate::switcher::Outcome),
+    DotThread(crate::dot_thread::Outcome),
     Integrations(io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
     Clipboard(
@@ -1059,6 +1061,7 @@ enum Action {
     System(crate::system::Op),
     Skills(crate::skills::Op),
     Manage(crate::switcher::Op),
+    DotThread(crate::dot_thread::Op),
     Integrations,
     Suspend,
 }
@@ -1895,6 +1898,7 @@ impl App {
             inline_projects: None,
             inline_project_epoch: 0,
             switcher: crate::switcher::State::default(),
+            dot_thread: None,
         }
     }
 
@@ -2277,7 +2281,8 @@ impl App {
         }
     }
 
-    fn switch(&mut self, id: String) {
+    pub(crate) fn switch(&mut self, id: String) {
+        self.dot_thread = None;
         if self.id.as_ref() == Some(&id) {
             self.modal = Modal::None;
             return;
@@ -2329,6 +2334,7 @@ impl App {
     }
 
     fn landing(&mut self) {
+        self.dot_thread = None;
         self.park_upload();
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.take() {
@@ -3268,6 +3274,12 @@ impl App {
                 key
             }
             Key::Wheel { up, row, col } if (2..dimensions.1.saturating_sub(1)).contains(&row) => {
+                if matches!(self.modal, Modal::None)
+                    && let Some(dot) = self.dot_thread.as_mut()
+                {
+                    dot.scroll_by(up, 3);
+                    return Action::None;
+                }
                 if matches!(self.modal, Modal::None) {
                     let rail = crate::rail::placement(self, dimensions.0).filter(|placement| {
                         col >= dimensions
@@ -3345,6 +3357,9 @@ impl App {
             Key::Click { .. } if crate::connect::clickable(self) => key,
             Key::Click { .. } if crate::services::clickable(self) => key,
             Key::Click { row, col } => {
+                if matches!(self.modal, Modal::None) && self.dot_thread.is_some() {
+                    return Action::None;
+                }
                 if matches!(self.modal, Modal::None) {
                     use crate::terminal::Hit;
                     if view::project_identity_hit(self, dimensions, row, col)
@@ -3598,6 +3613,23 @@ impl App {
                 return self.workspace_key(&key, Some(action), dimensions.0);
             }
             let commands = self.keymap.commands(true, &key);
+            if matches!(self.modal, Modal::None) && self.dot_thread.is_some() {
+                if commands.contains(&"command_list") {
+                    self.modal = Modal::Commands(crate::dialog::Select::default());
+                    return Action::None;
+                }
+                if commands.contains(&"session_list") {
+                    return self.run(Command::Sessions, dimensions.0);
+                }
+                return match crate::dot_thread::key(self, key, dimensions) {
+                    crate::dot_thread::Next::None => Action::None,
+                    crate::dot_thread::Next::Op(op) => Action::DotThread(op),
+                    crate::dot_thread::Next::Exit => {
+                        self.dot_thread = None;
+                        Action::None
+                    }
+                };
+            }
             if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
                 return action;
             }
@@ -3653,6 +3685,23 @@ impl App {
             };
         }
         let commands = self.keymap.commands(false, &key);
+        if matches!(self.modal, Modal::None) && self.dot_thread.is_some() {
+            if commands.contains(&"command_list") {
+                self.modal = Modal::Commands(crate::dialog::Select::default());
+                return Action::None;
+            }
+            if commands.contains(&"session_list") {
+                return self.run(Command::Sessions, dimensions.0);
+            }
+            return match crate::dot_thread::key(self, key, dimensions) {
+                crate::dot_thread::Next::None => Action::None,
+                crate::dot_thread::Next::Op(op) => Action::DotThread(op),
+                crate::dot_thread::Next::Exit => {
+                    self.dot_thread = None;
+                    Action::None
+                }
+            };
+        }
         if let Some(action) = self.autocomplete_key(&commands, dimensions.0) {
             return action;
         }
@@ -3778,10 +3827,19 @@ impl App {
                         && !self.receipt.as_ref().is_some_and(|item| {
                             matches!(item.state, SendState::Uncertain | SendState::NeedWake)
                         })
-                        && let Some(id) =
+                        && let Some(picked) =
                             crate::switcher::chosen(self, &select.filter.text(), index)
                     {
-                        return Action::Switch(id);
+                        return match picked {
+                            crate::switcher::Chosen::Session(id) => {
+                                self.dot_thread = None;
+                                Action::Switch(id)
+                            }
+                            crate::switcher::Chosen::DotThread(summary) => {
+                                self.modal = Modal::None;
+                                Action::DotThread(crate::dot_thread::open(self, summary))
+                            }
+                        };
                     }
                     Action::None
                 }
@@ -7867,6 +7925,12 @@ async fn connected(
                             jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,op).await)});
                         }
                     },
+                    Reply::DotThread(outcome)=>{
+                        if let Some(op)=crate::dot_thread::apply(app,outcome) {
+                            let client=client.clone(); let location=app.location.clone();
+                            jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
+                        }
+                    }
                     Reply::Integrations(result)=>if let Some(requests)=app.integrations(result) {
                         service_jobs(&mut jobs,client,&app.location,requests);
                     },
@@ -8014,7 +8078,11 @@ async fn connected(
                     match action {
                         Action::Quit=>return Ok(Flow::Quit),
                         Action::Switch(id) if app.id.as_ref()!=Some(&id)=>return Ok(Flow::Switch(id)),
-                        Action::Switch(_)=>app.modal=Modal::None,
+                        Action::Switch(_)=>{app.dot_thread=None; app.modal=Modal::None;},
+                        Action::DotThread(op)=>{
+                            let client=client.clone(); let location=app.location.clone();
+                            jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
+                        }
                         Action::List if !listing=>{
                             listing=true;
                             {let client=client.clone(); let location=app.location.clone();

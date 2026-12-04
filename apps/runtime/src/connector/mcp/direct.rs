@@ -18,7 +18,7 @@ pub(crate) fn application_id(
     input: &JsonValue,
     wire_id: &str,
 ) -> Result<LosslessString, ()> {
-    if !native::matches(name) && direct_spec(name).is_none_or(|spec| !spec.tool.mutation) {
+    if !Controls::is_mutating(name) {
         return Ok(wire_id.into());
     }
     match input {
@@ -74,15 +74,44 @@ pub(crate) fn catalog(definitions: Vec<ToolDefinition>) -> JsonValue {
         definitions
             .into_iter()
             .map(|definition| {
+                let annotations = tool_annotations(definition.name.as_str().unwrap_or(""));
                 ObjectEncoder::new()
                     .field("name", &definition.name)
                     .field("description", &definition.description)
                     .field("inputSchema", &definition.input_schema)
                     .optional("outputSchema", &definition.output_schema)
+                    .field("annotations", &annotations)
                     .finish()
             })
             .collect(),
     )
+}
+
+fn tool_annotations(name: &str) -> JsonValue {
+    let (read_only, destructive, idempotent) = match name {
+        "session_tools_list" | "events_list" | "events_subscriptions" | "events_wait" => {
+            (true, false, true)
+        }
+        "events_subscribe"
+        | "events_unsubscribe"
+        | "dot_session_ensure"
+        | "project_promote_master"
+        | "project_member_create"
+        | "session_rename"
+        | "session_archive"
+        | "session_unarchive" => (false, false, true),
+        "session_remove" | "project_member_delete" | "session_tool_call" => (false, true, false),
+        _ => match direct_spec(name) {
+            Some(spec) => (!spec.tool.mutation, spec.tool.mutation, !spec.tool.mutation),
+            None => (false, true, false),
+        },
+    };
+    ObjectEncoder::new()
+        .field("readOnlyHint", &read_only)
+        .field("destructiveHint", &destructive)
+        .field("idempotentHint", &idempotent)
+        .field("openWorldHint", &false)
+        .finish()
 }
 
 pub(crate) struct Controls {
@@ -104,6 +133,56 @@ impl Controls {
             environment,
             home,
         }
+    }
+
+    pub(crate) fn is_mutating(name: &str) -> bool {
+        match name {
+            "session_tools_list" | "events_list" | "events_subscriptions" | "events_wait" => false,
+            "session_tool_call"
+            | "events_subscribe"
+            | "events_unsubscribe"
+            | "dot_session_ensure"
+            | "project_promote_master"
+            | "project_member_create"
+            | "project_member_delete" => true,
+            _ => native::matches(name) || direct_spec(name).is_some_and(|spec| spec.tool.mutation),
+        }
+    }
+
+    pub(crate) fn definitions() -> Vec<ToolDefinition> {
+        definitions()
+    }
+
+    pub(crate) async fn invoke_local(
+        &self,
+        request_id: &LosslessString,
+        name: &str,
+        arguments: &JsonValue,
+        cancellation: Cancellation,
+    ) -> Option<external::Outcome> {
+        let spec = direct_spec(name)?;
+        let input = control_input(spec, arguments);
+        if let Err(error) = call::validate_direct(spec, &input) {
+            return Some(external::Outcome::Failed(
+                ycoding_core::ycoding_schema::session_error::Error {
+                    r#type: "tool.invalid_arguments".into(),
+                    message: format!("{error:?}").into(),
+                },
+            ));
+        }
+        Some(
+            call::run_direct(
+                self.dispatcher.clone(),
+                self.environment.clone(),
+                self.home.as_deref(),
+                request_id,
+                spec,
+                &input,
+                cancellation,
+                None,
+            )
+            .await,
+        )
     }
 }
 
@@ -176,7 +255,7 @@ impl external::Controls for Controls {
                 spec,
                 &control_input(spec, &request.input),
                 cancellation,
-                external,
+                Some(external),
             )
             .await)
         })
@@ -709,5 +788,127 @@ mod tests {
                 "{name} accepted invalid input"
             );
         }
+    }
+
+    #[test]
+    fn direct_catalog_exposes_dots_and_config_parity_without_local_consent_mutations() {
+        let direct_names = definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<BTreeSet<_>>();
+        let relay_names = catalog::tools()
+            .iter()
+            .map(|tool| tool.name)
+            .collect::<BTreeSet<_>>();
+        for expected in [
+            "dots_get",
+            "dots_threads",
+            "dots_thread_read",
+            "dots_thread_send",
+            "dots_thread_interrupt",
+            "dots_thread_requests",
+            "dots_thread_respond",
+            "dots_task_updates",
+            "dots_resume",
+            "mcp_configure",
+            "provider_configure",
+            "credential_activate",
+            "credential_refresh",
+            "credential_remove",
+            "credential_update",
+            "integration_connect_key",
+            "integration_oauth_connect",
+            "integration_oauth_status",
+            "integration_oauth_complete",
+            "integration_oauth_cancel",
+        ] {
+            assert!(
+                direct_names.contains(&LosslessString::from(expected)),
+                "missing direct tool {expected}"
+            );
+            assert!(
+                direct_spec(expected).is_some(),
+                "missing direct spec {expected}"
+            );
+            assert!(
+                !relay_names.contains(expected),
+                "browser relay must not expose direct-only tool {expected}"
+            );
+        }
+        for excluded in [
+            "dots_allow",
+            "dots_set",
+            "dots_attach",
+            "dots_detach",
+            "dots_remove",
+        ] {
+            assert!(
+                !direct_names.contains(&LosslessString::from(excluded)),
+                "local-only consent operation {excluded} must stay excluded"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_catalog_emits_standard_mcp_annotations() {
+        let JsonValue::Array(tools) = catalog(definitions()) else {
+            panic!("direct catalog must return a JSON array");
+        };
+        assert!(!tools.is_empty());
+        for tool in &tools {
+            let name = get(tool, "name")
+                .and_then(|value| match value {
+                    JsonValue::String(name) => name.as_str(),
+                    _ => None,
+                })
+                .expect("tool name");
+            let annotations = get(tool, "annotations")
+                .unwrap_or_else(|| panic!("tool {name} missing annotations"));
+            assert_eq!(
+                get(annotations, "openWorldHint"),
+                Some(&JsonValue::Bool(false)),
+                "tool {name} must set openWorldHint=false"
+            );
+            let expected_read_only = if native::matches(name) {
+                false
+            } else {
+                direct_spec(name).is_some_and(|spec| !spec.tool.mutation)
+            };
+            assert_eq!(
+                get(annotations, "readOnlyHint"),
+                Some(&JsonValue::Bool(expected_read_only)),
+                "tool {name} readOnlyHint mismatch"
+            );
+            assert!(
+                matches!(
+                    get(annotations, "destructiveHint"),
+                    Some(JsonValue::Bool(_))
+                ),
+                "tool {name} missing destructiveHint"
+            );
+            assert!(
+                matches!(get(annotations, "idempotentHint"), Some(JsonValue::Bool(_))),
+                "tool {name} missing idempotentHint"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_validation_allows_location_parameter() {
+        let spec = direct_spec("fs_list").expect("fs_list direct spec");
+        let input = object([
+            ("directory", string("/tmp")),
+            (
+                "input",
+                object([(
+                    "query",
+                    object([("location", object([("directory", string("/tmp"))]))]),
+                )]),
+            ),
+        ]);
+        assert!(
+            call::validate_direct(spec, &input).is_ok(),
+            "direct MCP should allow location query parameter"
+        );
     }
 }

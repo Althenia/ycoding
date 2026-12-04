@@ -1793,6 +1793,9 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         }
         _ => {}
     }
+    if matches!(modal, Modal::None) && app.dot_thread.is_some() {
+        return crate::dot_thread::frame(app, size);
+    }
     if matches!(modal, Modal::None)
         && !crate::actions::engaged(app)
         && let Some(route) = app.frontend_route()

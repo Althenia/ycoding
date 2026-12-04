@@ -1363,11 +1363,136 @@ const DIRECT_ROWS: &[Row] = &[
         "Append a local telemetry record.",
         &[],
     ),
+    (
+        "dots_get",
+        Some("dots.get"),
+        "Read the local Dots status, connection state, and attached computer metadata.",
+        &[],
+    ),
+    (
+        "dots_threads",
+        Some("dots.threads"),
+        "List the Dot root and task threads visible to this machine.",
+        &[],
+    ),
+    (
+        "dots_thread_read",
+        Some("dots.thread.read"),
+        "Read one Dot thread summary and recent turns.",
+        &[],
+    ),
+    (
+        "dots_thread_send",
+        Some("dots.thread.send"),
+        "Send or queue a message in a Dot thread.",
+        &[],
+    ),
+    (
+        "dots_thread_interrupt",
+        Some("dots.thread.interrupt"),
+        "Interrupt the active turn of a Dot thread.",
+        &[],
+    ),
+    (
+        "dots_thread_requests",
+        Some("dots.thread.requests"),
+        "List pending interactive requests on a Dot thread.",
+        &[],
+    ),
+    (
+        "dots_thread_respond",
+        Some("dots.thread.respond"),
+        "Respond to a pending interactive request on a Dot thread. Send only a response the user authorized.",
+        &[],
+    ),
+    (
+        "dots_task_updates",
+        Some("dots.task.updates"),
+        "Read updates for a Dot task.",
+        &[],
+    ),
+    (
+        "dots_resume",
+        Some("dots.resume"),
+        "Resume the Dot runtime.",
+        &[],
+    ),
+    (
+        "mcp_configure",
+        Some("mcp.configure"),
+        "Configure an MCP server in global or project configuration at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "provider_configure",
+        Some("provider.configure"),
+        "Configure a model provider in global or project configuration at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "credential_activate",
+        Some("credential.activate"),
+        "Activate a stored credential at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "credential_refresh",
+        Some("credential.refresh"),
+        "Refresh a stored credential at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "credential_remove",
+        Some("credential.remove"),
+        "Remove a stored credential at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "credential_update",
+        Some("credential.update"),
+        "Update the label of a stored credential at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "integration_connect_key",
+        Some("integration.connect.key"),
+        "Connect an integration using an API key at an existing absolute directory. Send only a key the user supplied.",
+        &[],
+    ),
+    (
+        "integration_oauth_connect",
+        Some("integration.oauth.connect"),
+        "Start an OAuth connection attempt for an integration at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "integration_oauth_status",
+        Some("integration.oauth.status"),
+        "Read the status of an integration OAuth connection attempt at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "integration_oauth_complete",
+        Some("integration.oauth.complete"),
+        "Complete an integration OAuth connection attempt at an existing absolute directory.",
+        &[],
+    ),
+    (
+        "integration_oauth_cancel",
+        Some("integration.oauth.cancel"),
+        "Cancel an integration OAuth connection attempt at an existing absolute directory.",
+        &[],
+    ),
 ];
 
-static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| ROWS.iter().map(build).collect());
-static DIRECT_SPECS: LazyLock<Vec<Spec>> =
-    LazyLock::new(|| ROWS.iter().chain(DIRECT_ROWS).map(build).collect());
+static SPECS: LazyLock<Vec<Spec>> =
+    LazyLock::new(|| ROWS.iter().map(|row| build(row, false)).collect());
+static DIRECT_SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| {
+    ROWS.iter()
+        .chain(DIRECT_ROWS)
+        .map(|row| build(row, true))
+        .collect()
+});
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     SPECS
         .iter()
@@ -1399,7 +1524,7 @@ pub(super) fn direct_spec(name: &str) -> Option<&'static Spec> {
     DIRECT_SPECS.iter().find(|spec| spec.tool.name == name)
 }
 
-fn build(row: &Row) -> Spec {
+fn build(row: &Row, allow_location: bool) -> Spec {
     let (name, operation, description, rules) = *row;
     let descriptor = operation.map(|operation| {
         OPERATIONS
@@ -1421,7 +1546,7 @@ fn build(row: &Row) -> Spec {
         descriptor,
         schema: JsonValue::Null,
     };
-    spec.schema = arguments(&spec);
+    spec.schema = arguments(&spec, allow_location);
     spec
 }
 
@@ -1494,7 +1619,7 @@ fn defaultable(field: &domain_json::Field) -> bool {
         })
 }
 
-fn arguments(spec: &Spec) -> JsonValue {
+fn arguments(spec: &Spec, allow_location: bool) -> JsonValue {
     let session = pattern("ses", 128, true);
     let mut properties = Vec::new();
     let mut required = Vec::new();
@@ -1521,7 +1646,7 @@ fn arguments(spec: &Spec) -> JsonValue {
         }
         Scope::Machine | Scope::Global => {}
     }
-    if let Some((schema, needed)) = input(spec) {
+    if let Some((schema, needed)) = input(spec, allow_location) {
         properties.push(("input", schema));
         if needed {
             required.push("input");
@@ -1530,11 +1655,11 @@ fn arguments(spec: &Spec) -> JsonValue {
     record(properties, required)
 }
 
-fn input(spec: &Spec) -> Option<(JsonValue, bool)> {
+fn input(spec: &Spec, allow_location: bool) -> Option<(JsonValue, bool)> {
     if spec.tool.name == DIRECTORY {
         let model = domain_json::message("ycoding.v5.session_create_Request_payload")
             .and_then(|payload| payload.fields.iter().find(|field| field.name == "model"))
-            .map(|field| message_schema(field.target, "", spec, &mut Vec::new()))
+            .map(|field| message_schema(field.target, "", spec, allow_location, &mut Vec::new()))
             .unwrap_or(JsonValue::Object(Default::default()));
         return Some((
             record(
@@ -1631,7 +1756,7 @@ fn input(spec: &Spec) -> Option<(JsonValue, bool)> {
                         .map(|item| {
                             (
                                 item.name,
-                                field_schema(item, "params", spec, &mut Vec::new()),
+                                field_schema(item, "params", spec, allow_location, &mut Vec::new()),
                             )
                         })
                         .collect(),
@@ -1646,7 +1771,13 @@ fn input(spec: &Spec) -> Option<(JsonValue, bool)> {
             )
         } else {
             (
-                message_schema(field.target, field.name, spec, &mut Vec::new()),
+                message_schema(
+                    field.target,
+                    field.name,
+                    spec,
+                    allow_location,
+                    &mut Vec::new(),
+                ),
                 field.required && !defaultable(field),
             )
         };
@@ -1662,7 +1793,13 @@ fn input(spec: &Spec) -> Option<(JsonValue, bool)> {
     Some((record(properties, required), needed))
 }
 
-fn message_schema(name: &str, path: &str, spec: &Spec, stack: &mut Vec<String>) -> JsonValue {
+fn message_schema(
+    name: &str,
+    path: &str,
+    spec: &Spec,
+    allow_location: bool,
+    stack: &mut Vec<String>,
+) -> JsonValue {
     if name == "ycoding.v5.LosslessString" {
         return object([("type", string("string"))]);
     }
@@ -1679,13 +1816,16 @@ fn message_schema(name: &str, path: &str, spec: &Spec, stack: &mut Vec<String>) 
         if field.name == "entries" && field.kind == 11 {
             let value = domain_json::message(field.target)
                 .and_then(|entry| entry.fields.iter().find(|item| item.name == "value"))
-                .map(|item| field_schema(item, path, spec, stack))
+                .map(|item| field_schema(item, path, spec, allow_location, stack))
                 .unwrap_or(JsonValue::Object(Default::default()));
             object([("type", string("object")), ("additionalProperties", value)])
         } else {
             object([
                 ("type", string("array")),
-                ("items", scalar_schema(field, path, spec, stack)),
+                (
+                    "items",
+                    scalar_schema(field, path, spec, allow_location, stack),
+                ),
             ])
         }
     } else if message.oneofs.len() == 1 && message.fields.iter().all(|field| field.oneof.is_some())
@@ -1709,7 +1849,7 @@ fn message_schema(name: &str, path: &str, spec: &Spec, stack: &mut Vec<String>) 
                                         .unwrap_or(JsonValue::Null),
                                 )]);
                             }
-                            scalar_schema(field, path, spec, stack)
+                            scalar_schema(field, path, spec, allow_location, stack)
                         })
                         .collect(),
                 ),
@@ -1721,15 +1861,23 @@ fn message_schema(name: &str, path: &str, spec: &Spec, stack: &mut Vec<String>) 
             message
                 .fields
                 .iter()
-                .filter(|field| field.name != "location" && !absent(spec, &join(path, field.name)))
-                .map(|field| (field.name, field_schema(field, path, spec, stack)))
+                .filter(|field| {
+                    (allow_location || field.name != "location")
+                        && !absent(spec, &join(path, field.name))
+                })
+                .map(|field| {
+                    (
+                        field.name,
+                        field_schema(field, path, spec, allow_location, stack),
+                    )
+                })
                 .collect(),
             message
                 .fields
                 .iter()
                 .filter(|field| {
                     (field.required || required(spec, &join(path, field.name)))
-                        && field.name != "location"
+                        && (allow_location || field.name != "location")
                 })
                 .map(|field| field.name)
                 .collect(),
@@ -1743,9 +1891,10 @@ fn field_schema(
     field: &domain_json::Field,
     path: &str,
     spec: &Spec,
+    allow_location: bool,
     stack: &mut Vec<String>,
 ) -> JsonValue {
-    let item = scalar_schema(field, path, spec, stack);
+    let item = scalar_schema(field, path, spec, allow_location, stack);
     if field.repeated {
         return object([("type", string("array")), ("items", item)]);
     }
@@ -1756,6 +1905,7 @@ fn scalar_schema(
     field: &domain_json::Field,
     path: &str,
     spec: &Spec,
+    allow_location: bool,
     stack: &mut Vec<String>,
 ) -> JsonValue {
     let path = join(path, field.name);
@@ -1783,7 +1933,7 @@ fn scalar_schema(
         };
     }
     match field.kind {
-        11 => message_schema(field.target, &path, spec, stack),
+        11 => message_schema(field.target, &path, spec, allow_location, stack),
         14 => {
             let values = domain_json::enumeration(field.target)
                 .map(|item| {

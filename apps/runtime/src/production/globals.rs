@@ -20,6 +20,7 @@ pub(super) struct Globals {
     pub coordination: ycoding_core::coordination::Service,
     pub coordination_runtime:
         Arc<std::sync::OnceLock<ycoding_core::coordination::runtime::Runtime>>,
+    pub local_mcp: Arc<std::sync::OnceLock<Arc<crate::dots::LocalMcp>>>,
     pub catalog: Arc<catalog::models_dev::Service>,
     pub providers: model::ProviderContext,
     pub preparation: auth::Preparation,
@@ -242,6 +243,7 @@ impl Globals {
             usage_views: views,
             coordination,
             coordination_runtime: Arc::default(),
+            local_mcp: Arc::default(),
             catalog,
             providers,
             preparation,

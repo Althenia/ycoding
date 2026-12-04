@@ -13,6 +13,7 @@ const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<session::SessionTable>(),
         TableDeclaration::of::<session::MessageTable>(),
         TableDeclaration::of::<session::PendingTable>(),
+        TableDeclaration::of::<session::AdmissionReceiptTable>(),
         TableDeclaration::of::<session::TaskTable>(),
         TableDeclaration::of::<session::NotificationTable>(),
         TableDeclaration::of::<session::TodoTable>(),

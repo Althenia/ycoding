@@ -1,5 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+pub use crate::dot_thread::{
+    DotPendingRequest, DotQuestionOption, DotRequestQuestion, DotSendOutcome, DotThreadSummary,
+    DotThreadView, DotTurn, DotTurnItem,
+};
+
 pub trait Application {
     fn submit(&self, intent: Intent) -> Result<(), &'static str>;
     fn snapshot(&self) -> Arc<State>;
@@ -95,6 +100,9 @@ pub struct State {
     pub backend_settings_notice: Option<String>,
     pub page: Page,
     pub sessions: Read<AtRevision<SessionPage>>,
+    pub dot_threads: Read<AtRevision<Vec<DotThreadSummary>>>,
+    pub dot_threads_search: String,
+    pub dot_thread: Option<DotThreadView>,
     pub chat: Chat,
     pub review_answer_result: Option<ChildAnswerResult>,
     pub workspace: Read<AtRevision<Vec<DisplayRow>>>,
@@ -1467,5 +1475,21 @@ pub enum Intent {
     ChangeMember {
         revision: u64,
         change: MemberChange,
+    },
+    OpenDotThread(String),
+    RefreshDotThread,
+    SendDotThreadMessage {
+        thread_id: String,
+        text: String,
+    },
+    InterruptDotThread {
+        thread_id: String,
+        turn_id: String,
+    },
+    RespondDotThreadRequest {
+        thread_id: String,
+        request_id: String,
+        decision: Option<String>,
+        answers: Option<BTreeMap<String, Vec<String>>>,
     },
 }

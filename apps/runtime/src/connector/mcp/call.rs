@@ -73,7 +73,7 @@ pub(super) async fn run_direct(
     spec: &Spec,
     arguments: &JsonValue,
     cancellation: Cancellation,
-    external: crate::dispatch::ExternalAdmission,
+    external: Option<crate::dispatch::ExternalAdmission>,
 ) -> external::Outcome {
     match execute_direct(
         dispatcher,
@@ -123,11 +123,6 @@ pub(super) fn validate_direct(
         let session = get(arguments, "sessionID").and_then(text);
         let input = request_input(spec, get(arguments, "input"))?;
         let input = inject(spec, defaults(spec, input), session)?;
-        if located(&descriptor.request_type, &input) {
-            return Err(Problem::Invalid(
-                "MCP tools cannot select a Location".into(),
-            ));
-        }
         domain_json::encode(&descriptor.request_type, &input, REQUEST_BYTES)
             .map_err(|error| Problem::Invalid(error.0.into()))?;
         Ok(())
@@ -152,7 +147,7 @@ async fn execute_direct(
     spec: &Spec,
     arguments: &JsonValue,
     cancellation: Cancellation,
-    external: crate::dispatch::ExternalAdmission,
+    external: Option<crate::dispatch::ExternalAdmission>,
 ) -> Result<JsonValue, Problem> {
     let arguments = top_level(spec, arguments)?;
     if spec.tool.name == DIRECTORY {
@@ -162,14 +157,20 @@ async fn execute_direct(
         let request_id = request_id
             .to_utf8()
             .map_err(|_| Problem::Invalid("request identity must be well-formed text".into()))?;
+        let connection_id = if external.is_some() {
+            "dots-direct-mcp"
+        } else {
+            "local-direct-mcp"
+        };
         return tokio::select! {
             result = directory_with(
                 environment,
-                "dots-direct-mcp".into(),
+                connection_id.into(),
                 home,
                 request_id,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                Some(external),
+                external,
+                true,
                 get(arguments, "input"),
             ) => result,
             _ = cancellation.cancelled() => Err(Problem::Unknown),
@@ -181,11 +182,6 @@ async fn execute_direct(
     let session = get(arguments, "sessionID").and_then(text);
     let input = request_input(spec, get(arguments, "input"))?;
     let input = inject(spec, defaults(spec, input), session)?;
-    if located(&descriptor.request_type, &input) {
-        return Err(Problem::Invalid(
-            "MCP tools cannot select a Location".into(),
-        ));
-    }
     let payload = domain_json::encode(&descriptor.request_type, &input, REQUEST_BYTES)
         .map_err(|error| Problem::Invalid(error.0.into()))?;
     let target = match (spec.scope, session) {
@@ -225,15 +221,24 @@ async fn execute_direct(
     };
     let mutation = spec.tool.mutation;
     let mut task = tokio::spawn(async move {
-        dispatcher
-            .invoke_external(
-                environment.clone(),
-                "dots-direct-mcp".into(),
-                request,
-                external,
-            )
-            .await
-            .map(|settled| (settled, environment))
+        let settled = match external {
+            Some(external) => {
+                dispatcher
+                    .invoke_external(
+                        environment.clone(),
+                        "dots-direct-mcp".into(),
+                        request,
+                        external,
+                    )
+                    .await
+            }
+            None => {
+                dispatcher
+                    .invoke(environment.clone(), "local-direct-mcp".into(), request)
+                    .await
+            }
+        };
+        settled.map(|settled| (settled, environment))
     });
     let (settled, environment) = tokio::select! {
         result = &mut task => result
@@ -667,6 +672,7 @@ async fn directory(cx: &Context, input: Option<&JsonValue>) -> Result<JsonValue,
         format!("mcp-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
         cx.access.cancellation(),
         None,
+        false,
         input,
     )
     .await
@@ -679,6 +685,7 @@ async fn directory_with(
     request_id: String,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     external: Option<crate::dispatch::ExternalAdmission>,
+    direct: bool,
     input: Option<&JsonValue>,
 ) -> Result<JsonValue, Problem> {
     let input = input.map(domain).unwrap_or(Domain::Object(vec![]));
@@ -752,7 +759,7 @@ async fn directory_with(
             .validate(&environment)
             .map_err(|_| Problem::Cancelled)?;
     }
-    let directory = admitted_direct_directory(external.is_some(), home, Path::new(&directory))?;
+    let directory = admitted_direct_directory(direct, home, Path::new(&directory))?;
     let session_id = session::Id::decode(&JsonValue::String(id.as_str().into()))
         .map_err(|_| Problem::Invalid("input.id is not a Session ID".into()))?;
     if let Some(recorded) = core.sessions.get(&session_id).map_err(|_| {
@@ -769,7 +776,6 @@ async fn directory_with(
             "The Session ID belongs to another Location or Session family".into(),
         ));
     }
-    let native = external.is_some();
     let invocation = Invocation {
         environment: environment.clone(),
         connection_id,
@@ -790,7 +796,7 @@ async fn directory_with(
                 parent_id: None,
                 agent: agent.as_deref().map(convert::text),
                 model,
-                location: native.then(|| v5::LocationRef {
+                location: direct.then(|| v5::LocationRef {
                     directory: convert::text(&directory),
                     workspace_id: None,
                 }),

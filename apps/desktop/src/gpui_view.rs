@@ -539,6 +539,226 @@ pub(crate) fn dots_origin_badge(
         .child("Dots")
 }
 
+pub(crate) fn dot_thread_badge(
+    id: &str,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let owned = id.to_owned();
+    div()
+        .scene_probe(&owned)
+        .debug_selector({
+            let selector = owned.clone();
+            move || selector.clone()
+        })
+        .id(owned)
+        .flex_none()
+        .self_center()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(palette.subtle))
+        .bg(rgb(palette.raised))
+        .text_size(px(12.))
+        .text_color(rgb(palette.secondary_ink))
+        .child("Dot")
+}
+
+pub fn dot_thread_turns(
+    dot: &ui::DotThreadView,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let mut list = div()
+        .id("dot-thread-turns")
+        .scene_probe("dot-thread-turns")
+        .debug_selector(|| "dot-thread-turns".into())
+        .role(Role::Group)
+        .aria_label("Dot thread turns")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .gap_3()
+        .overflow_y_scroll();
+    if dot.loading && dot.turns.is_empty() {
+        return list.child("Loading Dot thread…");
+    }
+    if dot.turns.is_empty() {
+        return list.child("No turns in this Dot thread yet.");
+    }
+    for turn in &dot.turns {
+        let mut turn_box = div()
+            .id(format!("dot-turn-{}", turn.turn_id))
+            .debug_selector({
+                let id = format!("dot-turn-{}", turn.turn_id);
+                move || id.clone()
+            })
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0();
+        for item in &turn.items {
+            match item {
+                ui::DotTurnItem::UserMessage {
+                    item_id,
+                    text,
+                    truncated,
+                } => {
+                    let body = if *truncated {
+                        format!("{}\n[Truncated]", crate::view::safe_text(text))
+                    } else {
+                        crate::view::safe_text(text)
+                    };
+                    turn_box = turn_box.child(
+                        div().flex().justify_end().min_w_0().child(
+                            div()
+                                .id(format!("dot-item-{item_id}"))
+                                .debug_selector({
+                                    let id = format!("dot-item-{item_id}");
+                                    move || id.clone()
+                                })
+                                .max_w(px(720.))
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(rgb(palette.current))
+                                .text_color(rgb(palette.current_ink))
+                                .child(body),
+                        ),
+                    );
+                }
+                ui::DotTurnItem::AgentMessage {
+                    item_id,
+                    text,
+                    truncated,
+                } => {
+                    let body = if *truncated {
+                        format!("{}\n[Truncated]", crate::view::safe_text(text))
+                    } else {
+                        crate::view::safe_text(text)
+                    };
+                    turn_box = turn_box.child(
+                        div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child("Dot"),
+                            )
+                            .child(div().text_color(rgb(palette.ink)).child(body)),
+                    );
+                }
+                ui::DotTurnItem::CommandExecution {
+                    item_id,
+                    command,
+                    exit_code,
+                } => {
+                    let status = match exit_code {
+                        Some(code) => format!("Command · exit {code}"),
+                        None => "Command".into(),
+                    };
+                    turn_box = turn_box.child(
+                        div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(rgb(palette.raised))
+                            .border_1()
+                            .border_color(rgb(palette.subtle))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(status),
+                            )
+                            .child(crate::view::safe_text(command)),
+                    );
+                }
+                ui::DotTurnItem::FileChange { item_id, paths } => {
+                    let summary = if paths.is_empty() {
+                        "File changes".into()
+                    } else {
+                        paths
+                            .iter()
+                            .map(|path| crate::view::safe_text(path))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    turn_box = turn_box.child(
+                        div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(rgb(palette.raised))
+                            .border_1()
+                            .border_color(rgb(palette.subtle))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child("File changes"),
+                            )
+                            .child(summary),
+                    );
+                }
+                ui::DotTurnItem::Other { item_id, item_type } => {
+                    turn_box = turn_box.child(
+                        div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(format!("Activity: {}", crate::view::safe_text(item_type))),
+                    );
+                }
+            }
+        }
+        if let Some(status) = turn
+            .status
+            .as_deref()
+            .filter(|status| *status != "completed")
+        {
+            turn_box = turn_box.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(format!("Turn status: {}", crate::view::safe_text(status))),
+            );
+        }
+        list = list.child(turn_box);
+    }
+    list
+}
+
 pub fn session_rail(
     state: &ui::State,
     searched: bool,
@@ -588,7 +808,74 @@ pub fn session_rail(
         ));
     }
     panel = panel.child(filters);
-    if let Some(empty) = rail.empty {
+    let dot_threads = crate::view::visible_dot_threads(state, revision);
+    if !dot_threads.is_empty() {
+        let mut group = div()
+            .id("dot-threads-group")
+            .scene_probe("dot-threads-group")
+            .debug_selector(|| "dot-threads-group".into())
+            .role(Role::Group)
+            .aria_label("Dot threads")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child("Dot threads");
+        for thread in &dot_threads {
+            let thread_id = thread.thread_id.clone();
+            let open = submit.clone();
+            let selected = state
+                .dot_thread
+                .as_ref()
+                .is_some_and(|active| active.revision == revision && active.thread_id == thread_id);
+            let title = crate::view::safe_text(thread.title());
+            let label = match thread.status_label() {
+                Some(status) => format!("{title}, Dot thread, {status}"),
+                None => format!("{title}, Dot thread"),
+            };
+            let row = div()
+                .scene_probe(&format!("dot-thread-row-{thread_id}"))
+                .flex()
+                .items_center()
+                .relative()
+                .min_w_0()
+                .gap_2()
+                .when(selected, |row| {
+                    row.rounded(gpui::px(6.))
+                        .bg(rgb(palette.current))
+                        .text_color(rgb(palette.current_ink))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_2()
+                                .bottom_2()
+                                .w(gpui::px(2.))
+                                .rounded_full()
+                                .bg(rgb(palette.current_ink)),
+                        )
+                })
+                .child(
+                    action_button(
+                        format!("dot-thread-{thread_id}"),
+                        title,
+                        label,
+                        Some(selected),
+                        Rc::new(move || open(Intent::OpenDotThread(thread_id.clone()))),
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
+                .child(dot_thread_badge(
+                    &format!("dot-thread-badge-{}", thread.thread_id),
+                    palette,
+                ));
+            group = group.child(row);
+        }
+        panel = panel.child(group);
+    }
+    if let Some(empty) = rail.empty
+        && (dot_threads.is_empty() || !searched)
+    {
         panel = panel.child(empty);
     }
     for section in rail.sections {
