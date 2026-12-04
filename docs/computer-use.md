@@ -1,6 +1,8 @@
 # Native computer use
 
-These operations describe the legacy `computer` tool and its macOS helper. The built-in model tool is `interaction`, which uses the YCoding Interaction helper described in the next section. The legacy operation names and configuration below do not apply to `interaction`.
+Use the built-in `computer` tool for routine macOS desktop work. It does not request an Interaction window grant or show the Interaction Stop panel. YCoding permissions still apply independently of the macOS Accessibility grant.
+
+Use `interaction` on macOS when the user explicitly requests a native window grant. This route requires local approval for the exact window and keeps the Stop panel visible while the grant is active.
 
 ## YCoding Interaction helper on macOS
 
@@ -104,14 +106,7 @@ While a Session holds a desktop claim, Core records that control Session locally
 
 The native macOS runtime resolves `YCoding Interaction.app/Contents/MacOS/ycoding-interaction` beside the installed frontend, not beside the extracted Rust runtime. The CLI release archive contains the frontend, the signed Interaction bundle (`app.ycoding.interaction`), and the Chrome extension. macOS displays the helper as **YCoding Interaction** in Privacy & Security. For `desktop.list`, an absent helper, a failed launch, and an invalid reply have distinct diagnostics.
 
-Source development is explicit and does not write beside the user's Bun executable or compile native code during runtime startup:
-
-```sh
-bun run build:computer-use
-bun dev
-```
-
-On macOS, the first command compiles and signs the standalone development helper used by the Bun source runtime (ad-hoc unless `YCODING_MACOS_SIGNING_IDENTITY` names a code-signing identity in the build user's keychain). A Bun source process resolves this helper under `packages/core/.cache/computer-use/`. YCoding does not compile it automatically. The build requires the macOS command-line developer tools and supports host `arm64` or `x64`.
+On macOS, `bun script/build-interaction-macos.ts <absolute-app-path> [signing-identity]` builds the helper from `script/interaction-macos`. It requires the macOS command-line developer tools and Swift compiler. The runtime does not compile the helper at startup.
 
 The native runtime starts the signed Interaction bundle through LaunchServices in computer-control mode. It passes a private control directory and the runtime PID. The service listens on `computer-use.sock`, accepts only a peer with that PID, and exits on owner death or shutdown. The client uses JSON-RPC 2.0 with a four-byte little-endian length prefix, an 8 MiB frame limit, and a version 1 handshake. The separate Interaction grant service uses standard input and output; it does not handle computer-control requests. A separate display owner stays alive while a Location has staged windows.
 
@@ -119,6 +114,6 @@ Requests carry a deadline. After an uncertain mutation, inspect the target befor
 
 ## Packaging and installation
 
-The ordinary Bun and Node CLI builds emit only complete artifacts. A macOS host can build their supported macOS architectures and matching signed app bundles. A non-macOS host explicitly reports that it is skipping macOS targets rather than creating Darwin artifacts without the required helper; an explicit unavailable Node target fails instead of succeeding without output. Release CI builds each Darwin target on a matching macOS runner and stages the main executable and app bundle.
+The macOS release packages the native terminal executable, runtime, signed Interaction app and Chrome extension. The release build runs on macOS with the required signing identity and platform tools.
 
 For macOS releases from v0.7.1, the curl installer and `ycoding update` prepare the executable, the app bundle, and any version-specific `ycoding-computer-helper` in the install directory, preserve installed components, and restore them when a replacement fails. This is rollback-based recovery across renames, not a crash-atomic swap. If a restore rename also fails, the updater retains the only old backup, reports its exact path and destination, and exits unsuccessfully. Published macOS releases from v0.2.0 through v0.7.0 contain the executable and `ycoding-computer-helper`; explicit self-update rollback to a published pre-v0.2.0 release accepts its historical single-file archive and leaves any sibling helper unchanged. Linux archives through v0.7.1 contain only the main executable; later Linux archives add the `ycoding-chrome-extension` folder.

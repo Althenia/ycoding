@@ -14,10 +14,10 @@ Implement the eventual native boundaries once in Rust, with reusable contract fi
 
 The inspected beta snapshot is [25bba668](https://github.com/Althenia/ycoding/tree/25bba668544b122a159a83f4c6e1f24177fd5c6d). It does not already solve these gaps:
 
-- `rust/crates/core/src/platform/process/tree.rs` uses Windows `taskkill`; Windows identity/liveness operations are unsupported and there is no owned Job implementation there.
-- `rust/crates/core/src/platform/shell/ledger.rs` still depends on POSIX process identity and signalling assumptions.
-- `rust/crates/core/src/remote.rs` applies Unix mode checks only on Unix; its non-Unix private-file check returns true. This is not Windows ACL verification.
-- `rust/crates/core/src/process/guardrails/paths.rs` and `shell.rs` implement POSIX lexical paths and shell parsing. Existing Rust classification tests are useful POSIX contracts, not Windows shell coverage.
+- `apps/core/src/platform/process/tree.rs` uses Windows `taskkill`; Windows identity/liveness operations are unsupported and there is no owned Job implementation there.
+- `apps/core/src/platform/shell/ledger.rs` still depends on POSIX process identity and signalling assumptions.
+- `apps/core/src/remote.rs` applies Unix mode checks only on Unix; its non-Unix private-file check returns true. This is not Windows ACL verification.
+- `apps/core/src/process/guardrails/paths.rs` and `shell.rs` implement POSIX lexical paths and shell parsing. Existing Rust classification tests are useful POSIX contracts, not Windows shell coverage.
 
 Recheck the current Rust branch before implementation. Do not copy these limitations into a new abstraction or describe the language migration as a security fix.
 

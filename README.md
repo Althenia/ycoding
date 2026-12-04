@@ -15,10 +15,12 @@ Latency and client-timing telemetry stays in local SQLite and is disabled until 
   <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding in a terminal, a desktop browser, and a phone: the terminal shows a Session paused on a guardrail review, the browser shows the remote Session conversation, and the phone shows a guardrail review and a question waiting for an answer" width="900">
 </p>
 
+To let your ChatGPT Dot work on this computer, open **Dots access** in YCoding Desktop or type `/dots` in the terminal, then choose **Allow access**. This uses your [configured OpenAI profile](./docs/configuration.md#dots-profiles). You don’t need to run a command or set up a socket for the Dot. For a local thread-and-turn client, use the [app-server](./docs/executor-bridge.md#local-app-server).
+
 ## Why YCoding
 
 - **Durable Sessions.** History, pending prompts, todos, and subagents survive restarts and reconnects. Steer a running Session or queue work for when it goes idle.
-- **Autonomy you choose.** Open the approval chip to set Permissions, Guardrails, and Answers independently. Use `/always-ask`, `/auto`, or `/yolo` to set all three together. Manual waits for decisions; Auto applies deterministic rules; YOLO removes every blocker in its category after explicit risk acceptance. YOLO can allow destructive actions and synthesize all question answers. You assume full responsibility. Project coordinators still delegate mutations to members.
+- **Autonomy you choose.** In the TUI and Desktop, open the approval chip to set Permissions, Guardrails, and Answers independently. In the web app, click the approval chip to cycle all three through Always Ask, Auto, and YOLO. Use `/always-ask`, `/auto`, or `/yolo` to set all three together. Manual waits for decisions; Auto applies deterministic rules; YOLO removes every blocker in its category after explicit risk acceptance. YOLO can allow destructive actions and synthesize all question answers. You assume full responsibility. Project coordinators still delegate mutations to members.
 - **Guardrails across the whole Session family.** Manual and Auto preserve hard reviews, explicit denies and ceilings. Guardrails YOLO permits all actions, including catastrophic and destructive rules, without review. Permissions and Answers retain their separate modes. Pending requests settle when their effective category becomes YOLO.
 - **Defer decisions without stopping work.** `/defer` toggles the persistent root-family `defer: {}` presence marker without changing category modes or the goal. User prompts, steers, slash commands, shell input and skill input do not disable defer. Only an explicit toggle or `{ defer: false }` disables it. Enabling defer holds machine keep-awake and moves unresolved manual requests into the review box; disabling it releases the family hold. Startup restores persisted holds before serving Sessions without resuming provider work. Trusted System observations describe defer state, keep-awake status, battery drain and closed-lid heat. `/keep-awake` controls the separate manual machine preference. Run `ycoding keep-awake setup` for closed-lid system-sleep control on macOS; watch battery drain and heat.
 - **Background subagents.** Delegate work to durable child Sessions that inherit your permission limits, and watch their progress in the Session rail.
@@ -47,7 +49,7 @@ On a new installation, the installer downloads the highest stable Rust release, 
 ycoding
 ```
 
-Type `/connect` in the composer to add a provider profile, then describe your task.
+Type `/connect` in the composer to add a provider profile, then describe your task. From the shell, `ycoding service --help` lists the local runtime’s start, stop, restart, and status controls.
 
 YCoding v0.13.0 and v0.13.2 or later require Apple Silicon in the maintained installer. For Intel macOS or Linux x64, set `YCODING_VERSION` to a historical release that includes your platform's archive, such as v0.13.1. Historical Windows downloads are available on GitHub Releases.
 
@@ -80,7 +82,7 @@ See [remote workspace](https://ycoding.althenia.app/docs/usage/remote) for sign-
 
 ### macOS desktop app
 
-Download the separate signed Apple silicon Desktop ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases), or build it from source with `bun run build:desktop -- --outdir=<fresh-directory>`. At startup, choose **Start my own backend** (a private bundled backend that stops when the window closes) or **Connect to a shared backend** (an explicit local URL or the running managed service, left running on close). It uses the same native client and events as the terminal, not the relay. See [packages/desktop](./packages/desktop/README.md).
+Download the separate signed Apple silicon Desktop ZIP from [GitHub Releases](https://github.com/Althenia/ycoding/releases). At startup, choose **Start my own backend** (a private bundled backend that stops when the window closes) or **Connect to a shared backend** (an explicit local URL or the running managed service, left running on close). It uses the same native client and events as the terminal, not the relay.
 
 ### Native Dots access
 
@@ -89,6 +91,8 @@ Configure `"dots": { "enabled": true, "profile": "<OpenAI OAuth profile>" }` in 
 The connection view shows the selected profile, machine name when available, configuration readiness, global access, and actual transport state separately. Connected confirms the transport, not that an external client opened a conversation. Off revokes native authority without stopping admitted work or answering pending decisions. Native tasks and exact typed decisions use a private server-process Channel, not HTTP or the browser relay. Permissions, hard/custom guardrails, Forms, Questions, child questions, deferred reviews, and recovery retain their native validation, explicit denies, ceilings, and one-shot settlement. Prompt text grants no approval authority. Historical transcripts retain their source attribution. See [native Dots](specs/dots-native-connector.md).
 
 An authenticated native executor channel runs commands and opens files with the host user's access. Session decision rules apply to typed decisions, not to these executor requests.
+
+The Dots executor also publishes a private MCP interface through its authenticated connection. It exposes Session controls and explicit Session-scoped discovery and invocation of eligible built-ins, configured MCP tools, and extensions. Calls use the selected Session's agent, Location, permissions, guardrails, and ownership rules. Repository inventory and coordination Projects remain separate operations. Direct calls record external invocations rather than synthetic assistant messages; prompt admission does not mean the requested work has completed. Hosted ChatGPT's selection of this interface is not established by the local implementation. See [Dot integration](./docs/executor-bridge.md#dot-integration).
 
 ## Guardrails
 
@@ -107,34 +111,18 @@ See the [guardrail guide](./docs/guardrails-and-provider-usage.md#session-guardr
 - [Working in the terminal](https://ycoding.althenia.app/docs/usage/tui) and [command line](https://ycoding.althenia.app/docs/usage/cli)
 - [Providers and profiles](https://ycoding.althenia.app/docs/configuration/providers), [agents](https://ycoding.althenia.app/docs/configuration/agents), [MCP](https://ycoding.althenia.app/docs/configuration/mcp), [goal](https://ycoding.althenia.app/docs/configuration/goal), and [autonomous mode](https://ycoding.althenia.app/docs/configuration/autonomous)
 - [Troubleshooting](https://ycoding.althenia.app/docs/troubleshooting) and the [changelog](https://ycoding.althenia.app/changelog)
-- Engineering references: [runtime](./docs/runtime.md), [configuration](./docs/configuration.md), [architecture](./docs/architecture.md), and the [documentation index](./docs/README.md)
+- Engineering references: [runtime](./docs/runtime.md), [configuration](./docs/configuration.md), [architecture](./docs/architecture.md), [recursive harness adaptation](./docs/harness.md), and the [documentation index](./docs/README.md)
 
 <details>
 <summary>Build from source</summary>
 
-With **a current Bun release** installed:
+With the Rust toolchain required by the workspace manifest installed:
 
 ```sh
-bun install --frozen-lockfile
-bun run dev
+cargo build --locked -p ycoding-tui -p ycoding-runtime
 ```
 
-Build and smoke-test the terminal application, then install it locally on macOS or Linux:
-
-```sh
-bun run build:tui
-bun run smoke:tui
-bun run smoke:runtime
-bun run install:local
-```
-
-Build and test the web app:
-
-```sh
-bun run build:web
-bun run test:web
-bun run test:remote
-```
+Build the web app with `bun run build:web`. Select affected web test files for verification.
 
 See [contributing guidance](./AGENTS.md) for targeted tests, repository checks, and the release process.
 

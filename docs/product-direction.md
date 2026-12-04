@@ -12,6 +12,8 @@ Latency and client-timing telemetry is local-only and consent-gated, disabled un
 
 Sessions and subagents can select named profiles independently for the same provider and model. Explicit selections remain bound to their accounts, with isolated authentication, provider state, and cache affinity; account replacement requires explicit reselection rather than automatic rotation.
 
+A local [app-server](./executor-bridge.md#local-app-server) exposes Sessions to compatible thread-and-turn clients. For a ChatGPT Dot, grant access in YCoding instead: Desktop and `/dots` can attach this computer without starting a separate server. ChatGPT decides which attached computer receives a task.
+
 ## Priorities
 
 ### Concepts at a glance
@@ -31,7 +33,7 @@ Sessions and subagents can select named profiles independently for the same prov
 
 ### 1. Terminal-first delivery
 
-The terminal application is the primary product and release surface.
+The terminal application is the primary product and release surface. Its native CLI can start, stop, restart and inspect the managed local runtime independently of a terminal session.
 
 Next-message prediction runs on request with `/suggest [hint]` in the TUI and web composer and uses bounded recent conversation text, the optional hint, and only the project or global memory scopes chosen in its dialog. TUI and web acceptance fills the composer without sending.
 
@@ -40,6 +42,8 @@ Next-message prediction runs on request with `/suggest [hint]` in the TUI and we
 Native Dots requires trusted global enablement and an explicitly selected OpenAI OAuth profile pinned to its credential, account, and account generation. A separate backend-wide access preference defaults Off and covers every existing and future eligible Session when On. Session creation and historical family preferences grant no access. The TUI and web **Dots connection** command works from landing, root, and child views and separates configuration, profile, machine, access, and actual transport state. Access changes use an exact global revision. Native task admission and typed decisions use private server-process Channels, not the browser relay or an HTTP fallback. Exact candidates, sources, and revisions preserve explicit denies, ceilings, ownership, archive state, and one-shot settlement for permissions, hard/custom guardrails, Forms, Questions, managed-child questions, deferred reviews, and recovery. Off retires native authority without stopping admitted work or consuming pending decisions. Prompt text grants no decision authority. A native client can create a root Session in any existing local directory and rename, archive, unarchive, or delete eligible roots; pending decisions are delivered to it immediately. Historical events, tables, and external attribution remain readable. See [Native Dots access](./runtime.md#native-dots-access).
 
 The authenticated native Rust executor uses host-user authority for its admitted operations. The profile and access preference gate the channel. Per-operation Session decisions do not gate executor requests.
+
+Direct YCoding tools use a separate, private MCP interface carried by that authenticated executor connection. Sessionless controls expose the backend inventory and Session lifecycle; Session-scoped discovery exposes eligible built-ins, configured MCP tools, and extensions under the target's current agent and Location. Direct invocation preserves normal tool permissions, guardrails, and Project ownership. External invocations have durable identities independent of assistant messages and cloud thread labels. A caller supplies a stable application request ID for a mutation; an interrupted operation with an unknown outcome is not replayed. Prompt receipts report admission, not completed work. Local protocol support does not establish that hosted ChatGPT selected this interface.
 
 Changes that affect sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.
 

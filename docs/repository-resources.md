@@ -59,6 +59,8 @@ The scoped `project` tool exposes `list`, `inspect`, `send`, `answer`, `escalate
 
 There is no generic `.ycoding/tool` loader. Custom tools must be provided by a plugin or MCP server.
 
+The Dots executor provisions its native plugin manifest, enabled MCP server definition, and `session-operator` skill with a CLI diagnostics reference in the advertised `ycoding-dots-skills` root. Those resources serve Dot roots and child threads; they are not added to YCoding's own skill discovery. Private Dots MCP discovery reads eligible tools from the explicit target Session's current registry, including its agent, capabilities, permissions, and Location-owned extensions. It does not install a second global tool catalog or infer a Location from cloud thread metadata. Extension revision 6 carries a typed assistant or external invocation source; extensions must not assume that every call has an assistant-message ID. Runner-only tools are excluded from standalone external discovery. See [Dot integration](./executor-bridge.md#dot-integration).
+
 ## Built-in workspace memory
 
 The built-in `memory` tool stores explicit folder-scoped knowledge outside repository resource discovery. Configure it through the runtime `memory` object; it does not scan `.ycoding` for concepts or automatically load knowledge as instructions. Its actions are `status`, `list`, `search`, `read`, `write`, offline `graph` export, and explicit maintenance: `delete`, `trash`, `restore`, `purge`, and `vacuum`. See [Workspace knowledge memory](./memory.md) for storage, format, permissions, search, and maintenance semantics.
@@ -254,7 +256,23 @@ Commands may use the runtime command-template features supported by `packages/co
 
 MCP prompts also appear as commands. A configured or Markdown command with the same name takes priority over an MCP prompt.
 
+## Built-in role prompts
+
+The native built-in agent catalog reads role definitions from `agents/<id>.md` and shared templates from `prompts/*.md`. Each canonical file is resolved first in the global config root and then in `<global config>/repos/<repo_id>/` for bound Git Locations. A seeded definition has `builtin_role: true`, which keeps the built-in composition. An unmarked agent file still uses normal agent configuration precedence. For built-in definitions, the optional `id` matches the filename stem and `description` is nonempty. The definition can also set `mode`, `hidden`, `color` and request settings. The runtime injects the Markdown body.
+
+Primary agents assemble `project.md`, their role body, `notice.md` and `main.md`. Subagents assemble `project.md`, their role body and `child.md`. Standalone Sessions use `standalone.md` after the role’s opening sentence. BTW and the built-in helpers read their own role definitions by ID. An explicit agent system prompt takes precedence over `prompts/base.md` or the model-family prompt. The initial `AGENTS.md` snapshot follows the selected system prompt. The file lookup and instruction update paths are available with Harness² off.
+
+Startup seeds absent global resources from assets bundled in the native runtime. The layout upgrade imports definitions from the former `agents/builtin/` tier first, or from recognized misplaced `prompts/<id>.md` files on earlier installations. Shared workflow scaffolding such as `main.md` stays in `prompts/`. A file named `goal.md` used by the hidden Goal agent belongs to that agent. The archive at `.legacy-prompts-v1/` retains the original contents and file metadata for recognized legacy prompts whose bodies match valid canonical replacements. Differing or uncertain legacy files and existing canonical customizations remain in place.
+
+`prompts/base.md` is the shared fallback. When an agent lacks its own system prompt, the resolved model ID or catalog family selects the model-family template, subject to the built-in prompt plugin settings. GPT and the o-series use `gpt.md`, GPT Codex uses `codex.md`, Gemini uses `gemini.md`, Claude uses `anthropic.md`, and Kimi, Trinity and Muse Spark use `kimi.md`, `trinity.md` and `meta.md` respectively. A gateway can use the same template as a direct route. Template selection has no effect on provider enablement or transport. The separate official Antigravity CLI advisory path does not use these model-family templates.
+
+A missing family template is materialized on first use from a matching legacy `.txt` file or from the bundled asset. Existing canonical overrides are read first. The upgrade archives existing family Markdown files only when they exactly match the previously generated defaults and have no unresolved legacy counterpart. Startup works offline and needs no provider credentials to prepare shared resources.
+
+`guardrails/*.md` files are declarative native policy. Frontmatter supplies `id`, `enabled`, `decision`, `actions`, `resources`, `reason` and optional `priority`. The body is explanatory. The native evaluator applies the same rules with adaptation on or off. Generated harness guardrail guidance does not edit or authorize these policy files.
+
 ## Skills
+
+For Git Locations, the native runtime discovers skills in `<global config>/repos/<repo_id>/skills/` and agents in the matching `agents/` directory. These layers sit between the shipped defaults and existing configured sources, including `<global config>/skills/` and `<global config>/agents/`. The skill's location identifies its winning source, and the catalog applies configured skill capabilities.
 
 Skills are reusable instruction bundles discovered from local directories or configured HTTP(S) sources.
 
@@ -389,6 +407,27 @@ Project and global YCoding config directories auto-discover direct files only:
 
 Nested files are not auto-discovered.
 
+### Native TUI frontend manifests
+
+The native Unix TUI can display opted-in frontend packages from the local managed or standalone backend. Put npm package specs in `frontendManifests` in the user’s `cli.json`, for example:
+
+```json
+{ "frontendManifests": ["@example/status-panel@1.0.0"] }
+```
+
+The backend applies its existing frontend package authorization and verified installation. The TUI accepts a JSON `./tui` entrypoint (including `tui.json`) only from the local package cache and checks its SHA-256 against the verified receipt. Its version 1 format is:
+
+```json
+{
+  "version": 1,
+  "id": "example.status",
+  "routes": [{ "name": "status", "title": "Extension status", "lines": ["Ready"] }],
+  "slots": [{ "name": "home.bottom", "lines": ["Example extension status"] }]
+}
+```
+
+Choose a route in the Extensions category of the command palette and press Escape to return. The manifest can supply plain text to `app.bottom`, `home.bottom`, and `sidebar.content`. Native controls and pending reviews take precedence. The native manifest format has no callbacks, package code execution, or access to Session data. JavaScript and Solid/OpenTUI packages continue to use the Bun frontend.
+
 ### Effect plugin
 
 ```ts
@@ -494,7 +533,7 @@ YCoding does not auto-load `.ycoding/tool/*.ts` or `.ycoding/tools/*.ts`.
 
 `capabilities.tools` allows or denies tools by registered name, including MCP tools named `<server>_<tool>`, through the same catalog filter that permission rules use; see [capability toggles](./configuration.md#capability-toggles) for the built-in tool names.
 
-The `execute` catalog exposes visible built-in, plugin, and MCP tools. Search for an intent and copy the exact returned path and signature; a catalog entry does not grant permission. Calls use the same leaf permission and guardrail checks as direct calls. A plugin registration or MCP server with `codemode: false` also advertises direct definitions, which remain available if `execute` is disabled separately.
+The `execute` catalog exposes visible built-in, plugin, and MCP tools. Search for an intent and copy the exact returned path and signature; a catalog entry does not grant permission. Calls use the same leaf permission and guardrail checks as direct calls. A plugin registration or MCP server with `codemode: false` also advertises direct definitions, which remain available if `execute` is disabled separately. Downstream agent routes with a private `ycoding` MCP server, including Antigravity, also list eligible Code Mode tools individually while Code Mode is enabled, speak MCP `2026-07-28` (with legacy `initialize` fallback), and publish the `ycoding-tools` MCP skill (`io.modelcontextprotocol/skills`, `skill://ycoding-tools/SKILL.md` and `skill://ycoding-tools/references/TOOLS.md`) so the connected ACP provider can discover invocation names, workflows, and parameter schemas for the Session's exposed tools.
 
 For example, first discover the local read and search tools and an MCP issue lookup:
 

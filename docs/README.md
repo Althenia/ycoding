@@ -9,9 +9,9 @@ YCoding is a standalone terminal coding agent. Current code, tests, Schema, Prot
 Use this order when sources disagree:
 
 1. Executable behavior and targeted tests in the current checkout.
-2. Public contracts in `packages/schema` and `packages/protocol`.
-3. Runtime implementation in `packages/core`, `packages/server`, and `packages/ai`.
-4. Terminal implementation in `packages/cli` and `packages/tui`.
+2. Public contracts in `apps/schema` and `apps/protocol`.
+3. Runtime implementation in `apps/core`, `apps/runtime`, and `apps/ai`.
+4. Terminal implementation in `apps/tui`.
 5. Current documentation in `docs` and accepted contracts in `specs`.
 6. Package-level `AGENTS.md` guidance.
 
@@ -42,7 +42,7 @@ A plan, deleted package, or stale generated file does not override current code.
 | [`../specs/README.md`](../specs/README.md)                               | Detailed cross-module contracts and accepted decisions.                                                                                      |
 | [`../DESIGN.md`](../DESIGN.md)                                           | Brand identity, repository-wide design principles, binding UI rules, verification, and maintenance. |
 | [`../apps/web/DESIGN.md`](../apps/web/DESIGN.md)                         | Web design system: tokens checked against `tokens.css`, components, layout, motion, and web rules. |
-| [`../packages/tui/DESIGN.md`](../packages/tui/DESIGN.md)                 | Terminal design system: theme roles checked against the default theme, layout, components, and TUI rules. |
+| [`../apps/desktop/DESIGN.md`](../apps/desktop/DESIGN.md) | Desktop design rules. |
 | [`../AGENTS.md`](../AGENTS.md)                                           | Mandatory contributor and coding-agent invariants.                                                                                           |
 
 ## Documentation placement
