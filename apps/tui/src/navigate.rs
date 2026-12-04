@@ -333,7 +333,7 @@ async fn quick(client: &Client, slot: usize) -> Option<String> {
 pub(crate) fn slots(sessions: &[Value]) -> Vec<String> {
     let mut pinned = sessions
         .iter()
-        .filter(|item| item["parentID"].is_null() && item["origin"] != "dots-executor")
+        .filter(|item| item["parentID"].is_null() && item["origin"] != "dots-unattributed")
         .filter_map(|item| Some((item["time"]["pinned"].as_f64()?, field(item, "id")?)))
         .collect::<Vec<_>>();
     pinned.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
@@ -985,5 +985,16 @@ mod tests {
             run(&mut root, Command::QuickSwitch(3)),
             Next::Op(Op::QuickSwitch(3))
         );
+    }
+
+    #[test]
+    fn quick_slots_include_dots_executor_and_exclude_dots_unattributed() {
+        let sessions = [
+            json!({"id": "ses_unattributed", "title": "Ordinary title", "origin": "dots-unattributed", "time": {"pinned": 5}}),
+            json!({"id": "ses_dots_exec", "title": "Dots thread", "origin": "dots-executor", "time": {"pinned": 10}}),
+            json!({"id": "ses_plain_titled", "title": "Dots · unattributed", "time": {"pinned": 15}}),
+            json!({"id": "ses_child", "parentID": "ses_dots_exec", "time": {"pinned": 1}}),
+        ];
+        assert_eq!(slots(&sessions), ["ses_dots_exec", "ses_plain_titled"]);
     }
 }

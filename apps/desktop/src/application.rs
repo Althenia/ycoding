@@ -3514,7 +3514,7 @@ fn to_read<T, U>(
     }
 }
 
-fn session_row(item: SessionItem) -> ui::SessionRow {
+pub(crate) fn session_row(item: SessionItem) -> ui::SessionRow {
     let synthetic = item
         .id
         .strip_prefix("ses_compaction_")
@@ -3527,6 +3527,7 @@ fn session_row(item: SessionItem) -> ui::SessionRow {
     ui::SessionRow {
         ordinary: item.parent_id.is_none()
             && item.agent.as_deref() != Some("compaction")
+            && item.origin.as_deref() != Some("dots-unattributed")
             && !synthetic,
         status_known: false,
         activity: item.active.unwrap_or(item.updated) as u64,
@@ -3535,6 +3536,7 @@ fn session_row(item: SessionItem) -> ui::SessionRow {
         title: item.title,
         directory: (!item.directory.is_empty()).then_some(item.directory),
         parent_id: item.parent_id,
+        origin: item.origin,
         pinned: item.pinned.is_some(),
         running: false,
         waiting: false,
@@ -5502,6 +5504,7 @@ mod workspace_page_tests {
             title: "Selected Session".into(),
             directory: None,
             parent_id: None,
+            origin: None,
             activity: 0,
             archived: false,
             pinned: false,
@@ -7776,6 +7779,7 @@ mod workspace_page_tests {
                 title: "Companion".into(),
                 directory: None,
                 parent_id: None,
+                origin: None,
                 activity: 0,
                 archived: false,
                 pinned: false,

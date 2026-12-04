@@ -239,6 +239,7 @@ mod tests {
             title: "Child".into(),
             directory: None,
             parent_id: parent.map(str::to_owned),
+            origin: None,
             activity: 0,
             archived: false,
             pinned: false,

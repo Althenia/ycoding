@@ -153,7 +153,24 @@ async fn installed_operator_explains_target_selection_without_a_source_session()
     let directory = Directory::new();
     ensure(directory.data()).await.unwrap();
     let skill = std::fs::read_to_string(directory.skill()).unwrap();
-    assert!(skill.contains("ycoding api session.get --param sessionID=<target-session-id>"));
+    for required in [
+        "project_list",
+        "session_list",
+        "session_get",
+        "session_create",
+        "session_prompt",
+        "session_wait",
+        "session_message",
+        "session_family_activity",
+        "session_outstanding",
+        "decision_list",
+        "session_question_list",
+        "session_question_reply",
+        "session_fork",
+        "session_subagent_launch",
+    ] {
+        assert!(skill.contains(required), "missing {required}");
+    }
     assert!(!skill.contains("with a recorded Session"));
     assert!(!skill.contains("Use the task’s recorded Session"));
 }

@@ -491,6 +491,7 @@ impl ExecutorScopes {
         key: &LosslessString,
         directory: &str,
         title: LosslessString,
+        origin: session::Origin,
         configuration: &Configuration,
         project_id: Option<LosslessString>,
     ) -> Result<session::Info, ExecutorError> {
@@ -528,7 +529,7 @@ impl ExecutorScopes {
                                         .finish(),
                                 )
                                 .field("title", &title)
-                                .field("origin", &session::Origin::DotsExecutor)
+                                .field("origin", &origin)
                                 .field("created", &(now as f64))
                                 .finish(),
                         },
@@ -804,6 +805,7 @@ impl ExecutorScopes {
                         &key,
                         &self.0.home.clone(),
                         "Dots · unattributed".into(),
+                        session::Origin::DotsUnattributed,
                         &configuration,
                         None,
                     )
@@ -828,6 +830,7 @@ impl ExecutorScopes {
                         &key,
                         &directory,
                         title,
+                        session::Origin::DotsExecutor,
                         &configuration,
                         project.map(|project| project.id.clone()),
                     )

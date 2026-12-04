@@ -132,7 +132,7 @@ export type SessionInfoView = {
   readonly activeAt?: number
   readonly archived: boolean
   readonly pinnedAt?: number
-  readonly origin?: "dots-executor"
+  readonly origin?: "dots-executor" | "dots-unattributed"
   /** Absent when the connection cannot report active sessions. */
   readonly running?: boolean
   readonly attention?: boolean
@@ -2267,7 +2267,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (container.state.sessionQuery.trim() !== "") return rows
     const root = openRootInfo
     const workspace = container.state.sessionGroups.find((group) => group.id === container.state.selectedWorkspaceID)
-    if (!root || !isConversationRoot(root) || !workspace || root.archived || root.origin !== undefined || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
+    if (!root || !isConversationRoot(root) || !workspace || root.archived || root.origin === "dots-unattributed" || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
     return sortSessions([{ ...root, ...(status ? rowStatus(status, root.id) : {}) }, ...rows])
   }
 
@@ -4793,7 +4793,7 @@ export function readSessionInfo(value: unknown, options: { readonly running?: bo
     ...(typeof time.active === "number" && Number.isFinite(time.active) ? { activeAt: time.active } : {}),
     archived: typeof time.archived === "number",
     ...(typeof time.pinned === "number" ? { pinnedAt: time.pinned } : {}),
-    ...(record.origin === "dots-executor" ? { origin: record.origin } : {}),
+    ...(record.origin === "dots-executor" || record.origin === "dots-unattributed" ? { origin: record.origin } : {}),
     ...(options.running === undefined ? {} : { running: options.running }),
     ...(options.attention === undefined ? {} : { attention: options.attention }),
     ...(options.failed === undefined ? {} : { failed: options.failed }),

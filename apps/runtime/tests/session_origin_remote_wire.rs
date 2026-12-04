@@ -112,15 +112,21 @@ async fn remote_workspace(fixture: &Fixture) -> v5::LosslessString {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_list_filters_background_sessions_before_paging_and_rejects_unknown_values() {
     let fixture = Fixture::new().await;
-    let id = LosslessString::from(fixture.other.as_str());
+    let other_id = LosslessString::from(fixture.other.as_str());
+    let root_id = LosslessString::from(fixture.root.as_str());
     remote_derived_support::world()
         .store
         .submit(move |tx| {
             let mut row = tx
-                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&id)]))?
+                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&other_id)]))?
                 .unwrap();
-            row.origin = Some("dots-executor".into());
-            SessionTable::put(tx, &row)
+            row.origin = Some("dots-unattributed".into());
+            SessionTable::put(tx, &row)?;
+            let mut root = tx
+                .get::<SessionTable>(&tuple_key(&[KeyPart::String(&root_id)]))?
+                .unwrap();
+            root.origin = Some("dots-executor".into());
+            SessionTable::put(tx, &root)
         })
         .unwrap()
         .await

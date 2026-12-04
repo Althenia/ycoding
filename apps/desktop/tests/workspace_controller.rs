@@ -1388,3 +1388,73 @@ async fn picker_catalog_preserves_reported_context_and_selected_profile() {
     assert_eq!(catalog.items[0].profiles[1].name, "Home");
     assert!(catalog.items[0].profiles[1].active);
 }
+
+#[tokio::test]
+async fn sessions_exclude_background_and_parse_session_origin() {
+    const PLAIN: &str = "ses_12345678-1234-4abc-8def-123456789001";
+    const EXECUTOR: &str = "ses_12345678-1234-4abc-8def-123456789002";
+    const UNATTRIBUTED: &str = "ses_12345678-1234-4abc-8def-123456789003";
+    let record = |id: &str, title: &str, origin: Option<&str>| {
+        let mut value = json!({
+            "id": id,
+            "projectID": "prj_example",
+            "scope": "bound",
+            "cost": 0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": 1, "updated": 10},
+            "title": title,
+            "location": {"directory": "/synthetic"}
+        });
+        if let Some(origin) = origin {
+            value["origin"] = json!(origin);
+        }
+        value
+    };
+    let client = Script::new(move |request| {
+        let plain = record(PLAIN, "Dots · unattributed", None);
+        let executor = record(EXECUTOR, "Thread task", Some("dots-executor"));
+        let unattributed = record(UNATTRIBUTED, "Ordinary name", Some("dots-unattributed"));
+        Box::pin(async move {
+            let result = match operation(&request).diagnostic_name.as_str() {
+                "session.list" => json!({
+                    "data": {
+                        "data": [plain, executor, unattributed],
+                        "cursor": {}
+                    }
+                }),
+                "session.get" => json!({ "data": executor }),
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, result))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+
+    let page = workspace
+        .sessions(PageInput::default())
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|item| (item.id.as_str(), item.origin.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (PLAIN, None),
+            (EXECUTOR, Some("dots-executor")),
+            (UNATTRIBUTED, Some("dots-unattributed")),
+        ]
+    );
+    let single = workspace.session(EXECUTOR).await.unwrap().value;
+    assert_eq!(single.origin.as_deref(), Some("dots-executor"));
+
+    let calls = client.calls();
+    assert_eq!(calls.len(), 2);
+    let list_body = request_data(&calls[0]);
+    assert_eq!(
+        get(get(&list_body, "query"), "background"),
+        &json_domain(json!("exclude"))
+    );
+}

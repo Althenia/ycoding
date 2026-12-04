@@ -4,6 +4,7 @@ import type { SessionInfoView } from "../store"
 import { carouselSessionStatus, sessionActivityGroup } from "../view-model"
 import { Icon } from "../../ui/icon"
 import { LoadingPlaceholder } from "./loading"
+import { sessionOriginChip } from "./shell-model"
 import "./running-sessions.css"
 
 export function RunningSessions(props: {
@@ -97,7 +98,10 @@ export function RunningSessions(props: {
               aria-label={`Open ${session.title} in ${session.workspaceName}`}
               aria-description={carouselSessionStatus(session) ?? (lastActive === undefined ? "Last active not reported" : `Last active ${lastActive.toLocaleString()}`)}
               onClick={() => props.onSelectSession(session.id)}>
-              <span class="running-sessions__title">{session.title}</span>
+              <span class="running-sessions__head">
+                <span class="running-sessions__title">{session.title}</span>
+                <Show when={sessionOriginChip(session)}>{(chip) => <span class="chip" data-origin={chip().origin}>{chip().label}</span>}</Show>
+              </span>
               <span class="running-sessions__workspace">{session.workspaceName}</span>
               <span class={`running-sessions__status${session.lost === true || sessionActivityGroup(session) === "waiting" ? " running-sessions__status--waiting" : ""}`}>
                 <Show when={carouselSessionStatus(session)} fallback={lastActive === undefined ? "Last active not reported" : <time dateTime={lastActive.toISOString()}>Last active {lastActive.toLocaleString()}</time>}>

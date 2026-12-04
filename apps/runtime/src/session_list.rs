@@ -179,7 +179,10 @@ pub async fn list(
     let background = background(query)?;
     let mut matching = sessions
         .iter()
-        .filter(|info| background == Background::Include || info.origin.is_none())
+        .filter(|info| {
+            background == Background::Include
+                || info.origin != Some(session::Origin::DotsUnattributed)
+        })
         .filter(|info| match &workspace {
             None => true,
             Some(None) => false,

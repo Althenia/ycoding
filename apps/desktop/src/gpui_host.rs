@@ -3081,8 +3081,10 @@ impl Desktop {
                     .track_scroll(&self.settings_scroll)
                     .child(self.settings_panel(window, cx, palette))
                     .into_any_element(),
-                Page::Sessions => scroll_panel("sessions-overview", self.sessions_panel(&state))
-                    .into_any_element(),
+                Page::Sessions => {
+                    scroll_panel("sessions-overview", self.sessions_panel(&state, palette))
+                        .into_any_element()
+                }
                 _ => {
                     let workspace_width = (window.viewport_size().width
                         - px(gpui_view::ACTIVITY_RAIL_WIDTH + 32.)
@@ -3785,6 +3787,7 @@ mod tests {
             title: "Session".into(),
             directory: Some("/synthetic".into()),
             parent_id: Some("ses_parent".into()),
+            origin: None,
             activity: 0,
             archived: false,
             pinned: false,

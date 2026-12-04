@@ -1301,7 +1301,7 @@ function SessionRow(props: {
       </span>
       <span class="session-row__name">{props.session.title}</span>
       <Show when={signal().kind === "waiting"}><span class="session-row__state" aria-hidden="true">Waiting</span></Show>
-      <For each={sessionChips(props.session, remote.state().view).filter((chip) => chip.label.startsWith("review "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
+      <For each={sessionChips(props.session, remote.state().view).filter((chip) => chip.label.startsWith("review ") || chip.origin === "dots-executor")}>{(chip) => chip.origin === undefined ? <Chip label={chip.label} tone={chip.tone} /> : <span class="chip" data-origin={chip.origin}>{chip.label}</span>}</For>
     </button>
   )
 }
@@ -1318,6 +1318,8 @@ function SessionSummaryRow(props: {
   const remote = useRemote()
   const summary = () => summarizeSession(props.session, remote.state().view, props.project(props.session.id))
   const chips = () => sessionChips(props.session, remote.state().view, props.project(props.session.id))
+  const statusChips = () => chips().filter((chip) => chip.origin === undefined)
+  const originChips = () => chips().filter((chip) => chip.origin !== undefined)
   return (
     <div class="sessions-table__row" role="row" aria-rowindex={props.rowIndex} data-session-id={props.session.id} data-index={props.rowIndex - 2} style={{ "inset-block-start": `${props.top}px` }} ref={props.measure}>
       <span class="sessions-table__title" role="cell">
@@ -1335,8 +1337,9 @@ function SessionSummaryRow(props: {
         </button>
       </span>
       <span class="sessions-table__status" role="cell">
-        <For each={chips().filter((chip, index) => index === 0 || chip.label.startsWith("review ") || chip.label.startsWith("Master · ") || chip.label.startsWith("Member · "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
-        <Show when={chips().length === 0}><Chip label="Idle" tone="neutral" /></Show>
+        <For each={statusChips().filter((chip, index) => index === 0 || chip.label.startsWith("review ") || chip.label.startsWith("Master · ") || chip.label.startsWith("Member · "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
+        <Show when={statusChips().length === 0}><Chip label="Idle" tone="neutral" /></Show>
+        <For each={originChips()}>{(chip) => <span class="chip" data-origin={chip.origin}>{chip.label}</span>}</For>
       </span>
       <span class="sessions-table__updated" role="cell">
         {summary().updatedAt === undefined ? "Not reported" : new Date(props.session.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}

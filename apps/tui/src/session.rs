@@ -6493,11 +6493,15 @@ pub(crate) async fn sessions(
     let items = result["data"]["data"]
         .as_array()
         .ok_or_else(|| io::Error::other("invalid Session list"))?;
-    Ok(items
+    Ok(visible_sessions(items, location))
+}
+
+fn visible_sessions(items: &[Value], location: &Location) -> Vec<Value> {
+    items
         .iter()
-        .filter(|item| matches_location(item, location) && item["origin"] != "dots-executor")
+        .filter(|item| matches_location(item, location) && item["origin"] != "dots-unattributed")
         .cloned()
-        .collect())
+        .collect()
 }
 
 fn matches_location(session: &Value, location: &Location) -> bool {
@@ -16896,5 +16900,43 @@ mod tests {
             app.receipt.as_ref().unwrap().admitted.as_ref().unwrap()["data"]["text"],
             "ping"
         );
+    }
+
+    #[test]
+    fn visible_sessions_include_dots_executor_and_exclude_dots_unattributed() {
+        let location = Location {
+            directory: "/srv/repo".into(),
+            workspace_id: None,
+        };
+        let items = [
+            json!({
+                "id": "ses_dots_exec",
+                "title": "Dots thread",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/repo"},
+            }),
+            json!({
+                "id": "ses_unattributed",
+                "title": "Ordinary title",
+                "origin": "dots-unattributed",
+                "location": {"directory": "/srv/repo"},
+            }),
+            json!({
+                "id": "ses_plain_titled",
+                "title": "Dots · unattributed",
+                "location": {"directory": "/srv/repo"},
+            }),
+            json!({
+                "id": "ses_other_dir",
+                "title": "Other dir",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/other"},
+            }),
+        ];
+        let ids: Vec<_> = visible_sessions(&items, &location)
+            .iter()
+            .filter_map(|item| wire::field(item, "id").map(str::to_owned))
+            .collect();
+        assert_eq!(ids, ["ses_dots_exec", "ses_plain_titled"]);
     }
 }

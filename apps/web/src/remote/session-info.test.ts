@@ -39,9 +39,10 @@ describe("remote Session location metadata", () => {
     }
   })
 
-  test("preserves a recognized executor origin and ignores anything else", () => {
+  test("preserves recognized Dots origins and ignores anything else", () => {
     expect(readSessionInfo({ id: "ses_dots", title: "Dots", origin: "dots-executor", time: { updated: 1 } })).toMatchObject({ id: "ses_dots", origin: "dots-executor" })
-    for (const origin of [undefined, null, "", "other", 7, ["dots-executor"]])
+    expect(readSessionInfo({ id: "ses_bg", title: "Dots · unattributed", origin: "dots-unattributed", time: { updated: 1 } })).toMatchObject({ id: "ses_bg", origin: "dots-unattributed" })
+    for (const origin of [undefined, null, "", "other", 7, ["dots-executor"], ["dots-unattributed"]])
       expect(readSessionInfo({ id: "ses_dots", title: "Dots", origin, time: { updated: 1 } })).not.toHaveProperty("origin")
   })
 

@@ -41,15 +41,16 @@ fn listed(search: &str) -> v5::SessionsQuery {
     }
 }
 
-async fn mark_local(id: &str) {
+async fn mark_local(id: &str, origin: &str) {
     let id = LosslessString::from(id);
+    let origin = LosslessString::from(origin);
     support::world()
         .store
         .submit(move |tx| {
             let mut row = tx
                 .get::<SessionTable>(&tuple_key(&[KeyPart::String(&id)]))?
                 .unwrap();
-            row.origin = Some("dots-executor".into());
+            row.origin = Some(origin);
             SessionTable::put(tx, &row)
         })
         .unwrap()
@@ -61,7 +62,8 @@ async fn mark_local(id: &str) {
 async fn local_list_filters_background_sessions_before_paging_and_keeps_the_filter_in_cursors() {
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();
-    mark_local("ses_list_b").await;
+    mark_local("ses_list_b", "dots-unattributed").await;
+    mark_local("ses_list_a", "dots-executor").await;
 
     let default = local(&mut client, listed("ses_list_")).await;
     assert_eq!(names(&default), ["ses_list_c", "ses_list_b", "ses_list_a"]);

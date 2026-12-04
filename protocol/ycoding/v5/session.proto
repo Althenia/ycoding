@@ -475,6 +475,7 @@ enum Session_Info_scope {
 
 enum Session_Origin {
   SESSION_ORIGIN_DOTS_EXECUTOR = 1 [(ycoding.v5.domain_label) = "dots-executor"];
+  SESSION_ORIGIN_DOTS_UNATTRIBUTED = 2 [(ycoding.v5.domain_label) = "dots-unattributed"];
 }
 
 enum MessageNotFoundError__tag {

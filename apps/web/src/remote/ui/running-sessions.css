@@ -81,6 +81,22 @@
   user-select: none;
 }
 
+.running-sessions__head {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+}
+
+.running-sessions__head .running-sessions__title {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.running-sessions__head .chip {
+  flex: none;
+}
+
 .running-sessions__title,
 .running-sessions__workspace {
   overflow: hidden;

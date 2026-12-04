@@ -816,6 +816,7 @@ pub struct SessionRow {
     pub title: String,
     pub directory: Option<String>,
     pub parent_id: Option<String>,
+    pub origin: Option<String>,
     pub activity: u64,
     pub archived: bool,
     pub pinned: bool,

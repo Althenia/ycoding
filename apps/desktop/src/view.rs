@@ -1115,6 +1115,10 @@ pub fn filter_transcript(messages: &mut Vec<crate::ui::Message>, query: &str) {
     }
 }
 
+pub fn session_listed(row: &crate::ui::SessionRow) -> bool {
+    row.ordinary && row.origin.as_deref() != Some("dots-unattributed")
+}
+
 pub fn session_status(row: &crate::ui::SessionRow) -> &'static str {
     if row.waiting {
         "Waiting"
@@ -1193,7 +1197,7 @@ pub fn rail_groups<'a>(rows: &'a [crate::ui::SessionRow]) -> RailGroups<'a> {
         rows: Vec::new(),
     });
     let mut archived = 0;
-    for row in rows.iter().filter(|row| row.ordinary) {
+    for row in rows.iter().filter(|row| session_listed(row)) {
         let key = if needs.contains(&row.id.as_str()) {
             RailKey::Needs
         } else if running.contains(&row.id.as_str()) {

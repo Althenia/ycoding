@@ -774,4 +774,991 @@ mod tests {
             LosslessString::from("application-one")
         );
     }
+
+    mod contract_tests {
+        use super::*;
+        use crate::{
+            dots::carrier::{
+                executor_rpc::{
+                    control::Abort,
+                    core_adapter::{CoreHandler, DIRECT_MCP_URL},
+                    handler::{BodyDeltaSink, ExecutorHandler, HttpContext, HttpOutcome, Notifier},
+                    scope_services::RuntimeScopeServices,
+                    types::{HttpHeader, HttpRedirectPolicy, HttpRequestParams},
+                },
+                test_support::HostFixture,
+            },
+            production::tests::fixture as production_fixture,
+        };
+        use std::{
+            path::PathBuf,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use ycoding_core::{
+            cca::executor::{
+                Executor, ExecutorOptions, PrepareExecutorInput, ScopeProvider, prepare_executor,
+            },
+            dots::native::executor_scope::executor_scopes,
+            session::execution,
+            ycoding_schema::{DomainDecode, JsonValue, ObjectEncoder, parse_json, question},
+            ycoding_store::{
+                KeyPart,
+                session::{Sequence, SequenceTable},
+                tuple_key,
+            },
+        };
+
+        const MCP_PROTOCOL: &str = "2026-07-28";
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new() -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "ycoding-direct-mcp-contract-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir(&path).unwrap();
+                std::fs::create_dir(path.join("home")).unwrap();
+                std::fs::create_dir(path.join("data")).unwrap();
+                Self(std::fs::canonicalize(path).unwrap())
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct IdleLocations;
+        struct IdleRunner;
+
+        impl execution::Locations for IdleLocations {
+            fn get(
+                &self,
+                _: &session::Info,
+            ) -> Result<Arc<dyn execution::Runner>, ycoding_core::session::run_coordinator::Error>
+            {
+                Ok(Arc::new(IdleRunner))
+            }
+        }
+
+        impl execution::Runner for IdleRunner {
+            fn drain(
+                &self,
+                _: ycoding_core::session::run_coordinator::DrainRequest,
+            ) -> ycoding_core::session::run_coordinator::RunFuture {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct Harness {
+            host: HostFixture,
+            locations: Locations,
+            held: Arc<crate::LocationServices>,
+            client: ycoding_core::ycoding_store::Client,
+            _directory: TempDir,
+            project: PathBuf,
+            handler: CoreHandler,
+            ordinary_handler: CoreHandler,
+            _production: crate::production::tests::Fixture,
+        }
+
+        impl Harness {
+            async fn new() -> Self {
+                let directory = TempDir::new();
+                let production = production_fixture(
+                    r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}]}"#,
+                    "{}",
+                );
+                let sessions = production.sessions();
+                let client = production.client();
+                let execution = match execution::Execution::global() {
+                    Some(execution) => execution,
+                    None => execution::Execution::install(
+                        store::Service::new(client.clone()),
+                        Arc::new(IdleLocations),
+                        ycoding_core::job::Jobs::new(),
+                        None,
+                    )
+                    .unwrap(),
+                };
+                production.install_orchestration(execution);
+                let locations = production.locations();
+                let (root, held) = production.root_location(&locations);
+                let project =
+                    PathBuf::from(root.location.directory.as_lossless().as_str().unwrap());
+                let home = project.parent().unwrap().to_path_buf();
+                let data = directory.0.join("data");
+                let ca = directory.0.join("proxy-ca");
+                let startup = BTreeMap::from([("SHELL".into(), "/bin/sh".into())]);
+                let prepared = Arc::new(
+                    prepare_executor(PrepareExecutorInput {
+                        home_directory: &home,
+                        data_directory: &data,
+                        network_proxy_ca_directory: &ca,
+                        startup_environment: &startup,
+                    })
+                    .unwrap(),
+                );
+                let mut roots = ycoding_core::resources::config::Roots::development(
+                    &directory.0.join("direct-runtime"),
+                )
+                .unwrap();
+                roots.initialize().unwrap();
+                roots.home = home.clone();
+                roots.os_home = home.clone();
+                let configuration = crate::Configuration {
+                    agents: held.agents.snapshot(),
+                    publisher: Arc::new(|_| Ok(())),
+                    helpers: None,
+                    guardrails: ycoding_core::process::guardrails::Settings {
+                        paths: ycoding_core::process::guardrails::Paths {
+                            workdir: home.to_string_lossy().as_ref().into(),
+                            project: project.to_string_lossy().as_ref().into(),
+                            home: home.to_string_lossy().as_ref().into(),
+                            tmpdir: Some(directory.0.to_string_lossy().as_ref().into()),
+                            trusted_paths: Vec::new(),
+                        },
+                        global_roots: Vec::new(),
+                        custom: Arc::new(Vec::new),
+                        enabled: true,
+                        limits: Default::default(),
+                        decide_reviews: false,
+                        decide_hard_reviews: false,
+                    },
+                    snapshots: crate::SnapshotSettings {
+                        git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                        data: directory.0.join("snapshots"),
+                        enabled: false,
+                    },
+                };
+                let clock: Arc<dyn ycoding_core::session::runner::Clock> =
+                    Arc::new(ycoding_core::session::runner::WallClock);
+                std::fs::create_dir_all(directory.0.join("state")).unwrap();
+                let mut core = crate::Core::new(
+                    client.clone(),
+                    execution,
+                    configuration,
+                    ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
+                    directory.0.join("state"),
+                );
+                core.locations = locations.clone();
+                core.configuration = Some(production.configuration_reader(locations.clone()));
+                core.roots = Some(roots);
+                let dispatcher = Arc::new(crate::standard().unwrap());
+                let environment = Arc::new(crate::Environment {
+                    services: crate::Services {
+                        identity: crate::services::Identity {
+                            version: "direct-mcp-contract".into(),
+                            pid: std::process::id() as u64,
+                            source_epoch: "direct-mcp-contract".into(),
+                        },
+                        auth: crate::LocalAuth::disabled(),
+                        cors: Vec::new(),
+                        budgets: Default::default(),
+                        core: Some(core),
+                    },
+                    urls: Vec::new(),
+                    subscriptions: Default::default(),
+                    uploads: Default::default(),
+                });
+                let runtime = Arc::new(Runtime::new(
+                    sessions.clone(),
+                    locations.clone(),
+                    dispatcher,
+                    environment,
+                ));
+                let host = HostFixture::with_location(&locations, root.id, held.clone()).await;
+                let services = Arc::new(RuntimeScopeServices::new(
+                    locations.clone(),
+                    sessions.clone(),
+                    Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                    None,
+                    None,
+                ));
+                let provider: Arc<dyn ScopeProvider> = executor_scopes(
+                    host.host.clone(),
+                    host.host.configuration().unwrap(),
+                    services,
+                    None,
+                    "direct-mcp-env".into(),
+                    home.to_string_lossy().into_owned(),
+                    data.clone(),
+                )
+                .unwrap();
+                let make_options = || ExecutorOptions {
+                    scope_provider: provider.clone(),
+                    answer_process: None,
+                    base_env: Default::default(),
+                    session_id: None,
+                    process_timeout_ms: None,
+                    max_buffered_bytes_per_process: None,
+                    max_live_processes: None,
+                    network_proxy_ca_directory: Some(ca.clone()),
+                    network_proxy_upstream_trust: None,
+                    network_policy: None,
+                    environment: prepared.environment_overrides(),
+                    home_directory: home.clone(),
+                    data_directory: data.clone(),
+                    codex_home_env: None,
+                    system_config_path: None,
+                    system_requirements_path: None,
+                    managed_config_path: None,
+                };
+                let native_executor = Executor::new_prepared(make_options(), &prepared).unwrap();
+                let endpoint = runtime.endpoint(native_executor.clone());
+                let handler = CoreHandler::new(native_executor, Some(endpoint));
+                let ordinary_executor = Executor::new_prepared(make_options(), &prepared).unwrap();
+                let ordinary_handler = CoreHandler::new(ordinary_executor, None);
+                Self {
+                    host,
+                    locations,
+                    held,
+                    client,
+                    _directory: directory,
+                    project,
+                    handler,
+                    ordinary_handler,
+                    _production: production,
+                }
+            }
+
+            async fn post(
+                &self,
+                handler: &CoreHandler,
+                method: &str,
+                name: Option<&str>,
+                body: JsonValue,
+            ) -> Result<HttpOutcome, HandlerError> {
+                let connection = handler.open_rpc_connection().unwrap().unwrap();
+                let mut headers = vec![
+                    HttpHeader {
+                        name: "content-type".into(),
+                        value: "application/json".into(),
+                        value_env_var: None,
+                    },
+                    HttpHeader {
+                        name: "mcp-protocol-version".into(),
+                        value: MCP_PROTOCOL.into(),
+                        value_env_var: None,
+                    },
+                    HttpHeader {
+                        name: "mcp-method".into(),
+                        value: method.into(),
+                        value_env_var: None,
+                    },
+                ];
+                if let Some(name) = name {
+                    headers.push(HttpHeader {
+                        name: "mcp-name".into(),
+                        value: name.into(),
+                        value_env_var: None,
+                    });
+                }
+                let abort = Abort::new();
+                let emit =
+                    BodyDeltaSink::new(Notifier::new(Arc::new(|_, _| Box::pin(async { Ok(()) }))));
+                connection
+                    .http_request(
+                        HttpRequestParams {
+                            url: DIRECT_MCP_URL.into(),
+                            method: "POST".into(),
+                            headers,
+                            body: Some(stringify_json(&body).into_bytes()),
+                            timeout_ms: None,
+                            redirect_policy: HttpRedirectPolicy::Stop,
+                            request_id: "direct-mcp-http".into(),
+                            stream_response: false,
+                        },
+                        HttpContext {
+                            signal: abort.signal(),
+                            session_id: String::new(),
+                            emit,
+                        },
+                    )
+                    .await
+            }
+
+            async fn call_raw(
+                &self,
+                id: u32,
+                name: &str,
+                arguments: JsonValue,
+            ) -> (u16, JsonValue) {
+                let body = ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &f64::from(id))
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", name)
+                            .field("arguments", &arguments)
+                            .field("_meta", &mcp_meta())
+                            .finish(),
+                    )
+                    .finish();
+                let outcome = self
+                    .post(&self.handler, "tools/call", Some(name), body)
+                    .await
+                    .unwrap();
+                let parsed =
+                    parse_json(&String::from_utf8(outcome.response.body).unwrap()).unwrap();
+                (outcome.response.status, parsed)
+            }
+
+            async fn call_ok(&self, id: u32, name: &str, arguments: JsonValue) -> JsonValue {
+                let (status, parsed) = self.call_raw(id, name, arguments).await;
+                assert_eq!(status, 200, "{name}: {}", stringify_json(&parsed));
+                let result = field(&parsed, "result")
+                    .unwrap_or_else(|| panic!("{name} failed: {}", stringify_json(&parsed)));
+                assert_ne!(
+                    field(result, "isError"),
+                    Some(&JsonValue::Bool(true)),
+                    "{name} returned tool error: {}",
+                    stringify_json(result)
+                );
+                field(result, "structuredContent")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{name} missing structuredContent"))
+            }
+
+            async fn call_err(&self, id: u32, name: &str, arguments: JsonValue) -> JsonValue {
+                let (status, parsed) = self.call_raw(id, name, arguments).await;
+                if status == 503 {
+                    return parsed;
+                }
+                assert_eq!(status, 200, "{name}: {}", stringify_json(&parsed));
+                let result = field(&parsed, "result").unwrap_or_else(|| {
+                    panic!("{name} expected result: {}", stringify_json(&parsed))
+                });
+                assert_eq!(
+                    field(result, "isError"),
+                    Some(&JsonValue::Bool(true)),
+                    "{name} unexpectedly succeeded: {}",
+                    stringify_json(result)
+                );
+                result.clone()
+            }
+
+            async fn close(self) {
+                let _ = self.handler.close().await;
+                let _ = self.ordinary_handler.close().await;
+                self.locations.close().unwrap();
+            }
+        }
+
+        fn mcp_meta() -> JsonValue {
+            ObjectEncoder::new()
+                .field("io.modelcontextprotocol/protocolVersion", MCP_PROTOCOL)
+                .field(
+                    "io.modelcontextprotocol/clientCapabilities",
+                    &ObjectEncoder::new().finish(),
+                )
+                .field(
+                    "io.modelcontextprotocol/clientInfo",
+                    &ObjectEncoder::new()
+                        .field("name", "direct-mcp-contract")
+                        .field("version", "1")
+                        .finish(),
+                )
+                .finish()
+        }
+
+        fn at<'a>(value: &'a JsonValue, path: &[&str]) -> Option<&'a JsonValue> {
+            path.iter().try_fold(value, |value, key| field(value, key))
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn direct_mcp_supports_full_dot_session_lifecycle_and_enforces_security_gates() {
+            let harness = Harness::new().await;
+            let directory = harness.project.to_string_lossy().into_owned();
+
+            let discover = harness
+                .post(
+                    &harness.handler,
+                    "server/discover",
+                    None,
+                    ObjectEncoder::new()
+                        .field("jsonrpc", "2.0")
+                        .field("id", &1.0)
+                        .field("method", "server/discover")
+                        .field(
+                            "params",
+                            &ObjectEncoder::new().field("_meta", &mcp_meta()).finish(),
+                        )
+                        .finish(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(discover.response.status, 200);
+            let discover = parse_json(&String::from_utf8(discover.response.body).unwrap()).unwrap();
+            assert_eq!(
+                at(&discover, &["result", "supportedVersions"]),
+                Some(&JsonValue::Array(vec![JsonValue::String(
+                    MCP_PROTOCOL.into()
+                )]))
+            );
+
+            let listed = harness
+                .post(
+                    &harness.handler,
+                    "tools/list",
+                    None,
+                    ObjectEncoder::new()
+                        .field("jsonrpc", "2.0")
+                        .field("id", &2.0)
+                        .field("method", "tools/list")
+                        .field(
+                            "params",
+                            &ObjectEncoder::new().field("_meta", &mcp_meta()).finish(),
+                        )
+                        .finish(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(listed.response.status, 200);
+            let listed = parse_json(&String::from_utf8(listed.response.body).unwrap()).unwrap();
+            let Some(JsonValue::Array(tools)) = at(&listed, &["result", "tools"]) else {
+                panic!("missing tools list")
+            };
+            let tool_names = tools
+                .iter()
+                .filter_map(|tool| field(tool, "name").and_then(text))
+                .collect::<BTreeSet<_>>();
+            for expected in [
+                "session_create",
+                "session_prompt",
+                "session_wait",
+                "session_family_activity",
+                "session_outstanding",
+                "session_messages",
+                "session_snapshot",
+                "session_message",
+                "session_context",
+                "session_file_change_list",
+                "session_captured_inputs",
+                "project_list",
+                "project_inventory",
+                "decision_list",
+                "session_question_list",
+                "session_question_reply",
+                "session_question_reject",
+                "session_permission_reject",
+                "session_guardrail_request_cancel",
+                "session_guardrail_request_retry",
+                "session_fork",
+                "session_move",
+                "session_pending_remove",
+                "session_todo_update",
+                "session_revert_stage",
+                "session_revert_clear",
+                "session_revert_commit",
+                "session_subagent_launch",
+                "session_subagent_message",
+                "session_subagent_resume",
+                "session_subagent_switch_model",
+                "session_tools_list",
+                "session_tool_call",
+            ] {
+                assert!(tool_names.contains(expected), "missing tool {expected}");
+            }
+
+            let created_id = "ses_direct_lifecycle_1";
+            let created = harness
+                .call_ok(
+                    3,
+                    "session_create",
+                    ObjectEncoder::new()
+                        .field("requestID", "req-create-1")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field("id", created_id)
+                                .field("directory", directory.as_str())
+                                .field("agent", "god")
+                                .field("title", "Direct MCP Lifecycle")
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            assert_eq!(
+                at(&created, &["data", "id"]).and_then(text),
+                Some(created_id)
+            );
+
+            let prompt_id = "msg_direct_lifecycle_1";
+            let prompted = harness
+                .call_ok(
+                    4,
+                    "session_prompt",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-prompt-1")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "payload",
+                                    &ObjectEncoder::new()
+                                        .field("id", prompt_id)
+                                        .field("text", "Hello from Dot")
+                                        .finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            assert_eq!(
+                at(&prompted, &["data", "id"]).and_then(text),
+                Some(prompt_id)
+            );
+
+            harness
+                .call_ok(
+                    5,
+                    "session_wait",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+
+            let activity = harness
+                .call_ok(
+                    6,
+                    "session_family_activity",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "payload",
+                                    &ObjectEncoder::new()
+                                        .field("sessionIDs", &JsonValue::Array(Vec::new()))
+                                        .finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            assert!(at(&activity, &["data"]).is_some());
+
+            let outstanding = harness
+                .call_ok(7, "session_outstanding", ObjectEncoder::new().finish())
+                .await;
+            assert!(at(&outstanding, &["data"]).is_some());
+
+            let messages = harness
+                .call_ok(
+                    8,
+                    "session_messages",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            assert!(at(&messages, &["data", "data"]).is_some());
+
+            let snapshot = harness
+                .call_ok(
+                    9,
+                    "session_snapshot",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            assert_eq!(
+                at(&snapshot, &["data", "session", "id"]).and_then(text),
+                Some(created_id)
+            );
+
+            let context = harness
+                .call_ok(
+                    28,
+                    "session_context",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            assert!(at(&context, &["data"]).is_some());
+
+            let file_changes = harness
+                .call_ok(
+                    29,
+                    "session_file_change_list",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            assert!(at(&file_changes, &["data"]).is_some());
+
+            let captured = harness
+                .call_ok(
+                    30,
+                    "session_captured_inputs",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            assert!(at(&captured, &["data", "data"]).is_some());
+
+            let todos = harness
+                .call_ok(
+                    31,
+                    "session_todo_update",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-todo-update-1")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "payload",
+                                    &ObjectEncoder::new()
+                                        .field(
+                                            "todos",
+                                            &JsonValue::Array(vec![
+                                                ObjectEncoder::new()
+                                                    .field("content", "Verify Direct MCP")
+                                                    .field("status", "in_progress")
+                                                    .field("priority", "high")
+                                                    .finish(),
+                                            ]),
+                                        )
+                                        .finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            assert!(
+                matches!(at(&todos, &["data"]), Some(JsonValue::Array(items)) if items.len() == 1)
+            );
+
+            harness
+                .call_ok(
+                    32,
+                    "session_pending_remove",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-pending-remove-1")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "params",
+                                    &ObjectEncoder::new().field("messageID", prompt_id).finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+
+            let pending_message = harness
+                .call_err(
+                    10,
+                    "session_message",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "params",
+                                    &ObjectEncoder::new()
+                                        .field("messageID", "msg_missing_1")
+                                        .finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            assert_eq!(
+                at(&pending_message, &["structuredContent", "error", "code"]).and_then(text),
+                Some("ycoding.v5.MessageNotFoundError")
+            );
+
+            let projects = harness
+                .call_ok(11, "project_list", ObjectEncoder::new().finish())
+                .await;
+            assert!(matches!(projects, JsonValue::Array(_)));
+
+            let inventory = harness
+                .call_ok(12, "project_inventory", ObjectEncoder::new().finish())
+                .await;
+            assert!(at(&inventory, &["data", "data"]).is_some());
+
+            let question_id = "que_direct_test_1";
+            let _waiter = harness
+                .held
+                .questions
+                .ask(
+                    question::Request::decode(
+                        &parse_json(&format!(
+                            r#"{{"id":"{question_id}","sessionID":"{created_id}","questions":[{{"header":"Choice","question":"Proceed?","options":[{{"label":"Yes","description":"Continue"}}]}}]}}"#
+                        ))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            let decisions = harness
+                .call_ok(13, "decision_list", ObjectEncoder::new().finish())
+                .await;
+            let Some(JsonValue::Array(decision_items)) = at(&decisions, &["data"]) else {
+                panic!("missing decision_list data")
+            };
+            assert!(decision_items.iter().any(|item| {
+                field(item, "id").and_then(text) == Some(question_id)
+                    && field(item, "sessionID").and_then(text) == Some(created_id)
+            }));
+
+            let questions = harness
+                .call_ok(
+                    14,
+                    "session_question_list",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            let Some(JsonValue::Array(question_items)) = at(&questions, &["data"]) else {
+                panic!("missing session_question_list data")
+            };
+            assert!(
+                question_items
+                    .iter()
+                    .any(|item| field(item, "id").and_then(text) == Some(question_id))
+            );
+
+            harness
+                .call_ok(
+                    15,
+                    "session_question_reply",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-question-reply-1")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "params",
+                                    &ObjectEncoder::new()
+                                        .field("requestID", question_id)
+                                        .finish(),
+                                )
+                                .field(
+                                    "payload",
+                                    &ObjectEncoder::new()
+                                        .field(
+                                            "answers",
+                                            &JsonValue::Array(vec![JsonValue::Array(vec![
+                                                JsonValue::String("Yes".into()),
+                                            ])]),
+                                        )
+                                        .finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+
+            let forked = harness
+                .call_ok(
+                    16,
+                    "session_fork",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-fork-1")
+                        .finish(),
+                )
+                .await;
+            let forked_id = at(&forked, &["data", "id"])
+                .and_then(text)
+                .expect("forked session ID");
+            assert!(forked_id.starts_with("ses"));
+            assert_ne!(forked_id, created_id);
+
+            let session_tools = harness
+                .call_ok(
+                    17,
+                    "session_tools_list",
+                    ObjectEncoder::new().field("sessionID", created_id).finish(),
+                )
+                .await;
+            let JsonValue::Array(session_tools) = session_tools else {
+                panic!("session_tools_list was not an array")
+            };
+            assert!(
+                session_tools
+                    .iter()
+                    .any(|tool| field(tool, "name").and_then(text) == Some("subagent_control"))
+            );
+
+            let tool_call = harness
+                .call_ok(
+                    18,
+                    "session_tool_call",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-subagent-list-1")
+                        .field("name", "subagent_control")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new().field("action", "list").finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            assert_eq!(field(&tool_call, "action").and_then(text), Some("list"));
+
+            harness
+                .call_err(
+                    19,
+                    "session_tool_call",
+                    ObjectEncoder::new()
+                        .field("sessionID", created_id)
+                        .field("requestID", "req-denied-webfetch")
+                        .field("name", "webfetch")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field("url", "https://example.invalid")
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+
+            let ordinary_error = harness
+                .post(
+                    &harness.ordinary_handler,
+                    "tools/list",
+                    None,
+                    ObjectEncoder::new()
+                        .field("jsonrpc", "2.0")
+                        .field("id", &20.0)
+                        .field("method", "tools/list")
+                        .field(
+                            "params",
+                            &ObjectEncoder::new().field("_meta", &mcp_meta()).finish(),
+                        )
+                        .finish(),
+                )
+                .await
+                .err()
+                .expect("ordinary executor must be rejected");
+            assert!(matches!(
+                ordinary_error,
+                HandlerError::Rpc(RpcError { code: -32001, .. })
+            ));
+
+            harness
+                .call_ok(
+                    21,
+                    "session_archive",
+                    ObjectEncoder::new()
+                        .field("sessionID", forked_id)
+                        .field("requestID", "req-archive-fork")
+                        .finish(),
+                )
+                .await;
+            harness
+                .call_err(
+                    22,
+                    "session_prompt",
+                    ObjectEncoder::new()
+                        .field("sessionID", forked_id)
+                        .field("requestID", "req-archived-prompt")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field(
+                                    "payload",
+                                    &ObjectEncoder::new()
+                                        .field("id", "msg_archived_1")
+                                        .field("text", "Should fail")
+                                        .finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            harness
+                .call_err(
+                    23,
+                    "session_fork",
+                    ObjectEncoder::new()
+                        .field("sessionID", forked_id)
+                        .field("requestID", "req-archived-fork")
+                        .finish(),
+                )
+                .await;
+
+            let foreign_id = "ses_direct_foreign_1";
+            harness
+                .call_ok(
+                    24,
+                    "session_create",
+                    ObjectEncoder::new()
+                        .field("requestID", "req-create-foreign")
+                        .field(
+                            "input",
+                            &ObjectEncoder::new()
+                                .field("id", foreign_id)
+                                .field("directory", directory.as_str())
+                                .field("agent", "god")
+                                .field("title", "Foreign Owned")
+                                .finish(),
+                        )
+                        .finish(),
+                )
+                .await;
+            harness
+                .client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(foreign_id))]);
+                    let mut sequence = tx.get::<SequenceTable>(&key)?.unwrap_or(Sequence {
+                        aggregate_id: foreign_id.into(),
+                        seq: 0,
+                        owner_id: None,
+                    });
+                    sequence.owner_id = Some("foreign-owner".into());
+                    tx.put::<SequenceTable>(&sequence)
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            harness
+                .call_err(
+                    25,
+                    "session_wait",
+                    ObjectEncoder::new().field("sessionID", foreign_id).finish(),
+                )
+                .await;
+            harness
+                .call_err(
+                    26,
+                    "session_fork",
+                    ObjectEncoder::new()
+                        .field("sessionID", foreign_id)
+                        .field("requestID", "req-foreign-fork")
+                        .finish(),
+                )
+                .await;
+
+            harness.host.access.set(false, 1).await.unwrap();
+            let (revoked_status, _) = harness
+                .call_raw(27, "project_list", ObjectEncoder::new().finish())
+                .await;
+            assert_eq!(revoked_status, 503);
+
+            harness.close().await;
+        }
+    }
 }

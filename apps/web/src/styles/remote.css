@@ -1526,7 +1526,7 @@ form .request__actions .button--secondary {
   color: inherit;
   text-align: start;
 }
-.sessions-table__status { display:flex; flex-wrap:nowrap; align-items:center; min-inline-size:0; }
+.sessions-table__status { display:flex; flex-wrap:nowrap; align-items:center; gap:var(--yc-space-1); min-inline-size:0; }
 
 .sessions-table__row:focus-within {
   background: var(--yc-plane-hover);
@@ -1722,7 +1722,7 @@ form .request__actions .button--secondary {
   }
 
   .sessions-table__title { min-inline-size: 0; }
-  .sessions-table__status { display: inline-flex; align-items: center; flex-wrap: nowrap; }
+  .sessions-table__status { display: inline-flex; align-items: center; flex-wrap: nowrap; gap: var(--yc-space-1); }
 
   .device-table {
     gap: var(--yc-space-2);

@@ -22,25 +22,26 @@ Use the bundled `ycoding` MCP server. It is available only through the native Do
 
 ## Discover and select
 
-1. Call `workspace_list`, then `session_list` or `session_active`.
+1. Call `project_list`, `project_inventory`, or `workspace_list`, then `session_list`, `session_active`, or `session_outstanding`.
 2. Call `session_get` on the selected Session and verify its title and directory.
 3. Call `session_tools_list` with `sessionID` to discover the model tools available in that Session now. Do not guess tool names or schemas.
 4. Call `session_tool_call` with the exact returned tool name, input, Session ID, and a fresh requestID. This preserves the Session tool context and external invocation source. `subagent_control` is available only when the selected Session exposes it.
 
-## Session controls
+## Session lifecycle and controls
 
-- Create a root with `session_create` using a client-generated Session ID and an existing absolute directory admitted by native Dot authority.
-- Read state with `session_get`, `session_snapshot`, `session_messages`, `session_pending_list`, `session_todo_list`, `session_subagent_list`, and `session_log`.
-- Admit work through `session_prompt`; inspect its returned message ID. Steer a pending admitted input with `session_pending_steer`, supplying that message ID in `input.params.messageID`.
+- Create a root with `session_create` using a client-generated Session ID and an existing absolute directory admitted by native Dot authority. Fork an existing Session with `session_fork` or relocate a root with `session_move`.
+- Admit work through `session_prompt` and retain its returned message ID. Wait for an active Session to become idle with `session_wait`. Steer or remove a pending admitted input with `session_pending_steer` or `session_pending_remove`, supplying that message ID in `input.params.messageID`.
+- Inspect activity and replies with `session_family_activity`, `session_outstanding`, `session_snapshot`, `session_messages`, `session_message`, `session_context`, `session_file_change_list`, `session_captured_inputs`, `session_pending_list`, `session_todo_list`, `session_subagent_list`, and bounded `session_log`.
+- Update todos with `session_todo_update`, and manage idle reverts with `session_revert_stage`, `session_revert_clear`, and `session_revert_commit`.
 - Stop active execution with `session_interrupt` only when authorized. Use `session_rename`, `session_archive`, `session_unarchive`, and `session_remove` only for the selected root.
-- Use `session_permission_list` / `session_permission_reply`, `session_guardrail_request_list` / `session_guardrail_reply`, `session_review_list` / `session_review_decide`, and `session_form_list` / `session_form_reply` for outstanding decisions. Re-read the item before settling it.
+- Check machine-wide pending decisions with `decision_list`. Settle Session-scoped items only after re-reading them: `session_permission_list` / `session_permission_reply` / `session_permission_reject`, `session_guardrail_request_list` / `session_guardrail_reply` / `session_guardrail_request_cancel` / `session_guardrail_request_retry`, `session_question_list` / `session_question_reply` / `session_question_reject`, `session_review_list` / `session_review_decide`, and `session_form_list` / `session_form_reply` / `session_form_cancel`.
 - Read and update autonomy only through `session_autonomy_get` and `session_autonomy_set`; setting a goal uses `session_goal_set` and stopping one uses `session_goal_stop` with the observed revision.
 
 ## Subagents and results
 
-Use `session_subagent_list`, `session_subagent_answer`, and `session_subagent_cancel` for the owning parent Session. For additional permitted child actions, discover and invoke the parent’s `subagent_control` through `session_tools_list` and `session_tool_call`; never substitute a child ID for the parent Session ID.
+Use `session_subagent_list`, `session_subagent_launch`, `session_subagent_message`, `session_subagent_answer`, `session_subagent_resume`, `session_subagent_cancel`, and `session_subagent_switch_model` for the owning parent Session. For additional permitted child actions, discover and invoke the parent’s `subagent_control` through `session_tools_list` and `session_tool_call`; never substitute a child ID for the parent Session ID.
 
-Read durable outcomes with `session_snapshot`, `session_messages`, and bounded `session_log`. `session_log` completes at a synced end and does not follow live events.
+Read durable outcomes with `session_wait`, `session_family_activity`, `session_snapshot`, `session_messages`, `session_message`, and bounded `session_log`. `session_log` completes at a synced end and does not follow live events.
 
 ## Events and alerts
 

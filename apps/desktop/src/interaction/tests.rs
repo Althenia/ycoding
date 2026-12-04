@@ -402,6 +402,7 @@ fn interaction_owner_excludes_archived_standalone_and_team_views() {
         title: "Fixture".into(),
         directory: Some("/synthetic".into()),
         parent_id: None,
+        origin: None,
         activity: 0,
         archived: false,
         pinned: false,

@@ -318,4 +318,396 @@ mod tests {
             Ok("application-one".into())
         );
     }
+
+    #[test]
+    fn direct_catalog_exposes_mirrored_cli_tools_absent_from_browser_relay() {
+        let mirrored = [
+            "session_wait",
+            "session_message",
+            "session_outstanding",
+            "session_context",
+            "session_file_change_list",
+            "session_captured_inputs",
+            "project_list",
+            "project_inventory",
+            "session_fork",
+            "session_move",
+            "session_pending_remove",
+            "session_todo_update",
+            "session_revert_stage",
+            "session_revert_clear",
+            "session_revert_commit",
+            "decision_list",
+            "session_question_list",
+            "session_question_reply",
+            "session_question_reject",
+            "session_permission_reject",
+            "session_guardrail_request_cancel",
+            "session_guardrail_request_retry",
+            "session_subagent_launch",
+            "session_subagent_message",
+            "session_subagent_resume",
+            "session_subagent_switch_model",
+        ];
+        let direct_names = definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<BTreeSet<_>>();
+        let relay_names = catalog::tools()
+            .iter()
+            .map(|tool| tool.name)
+            .collect::<BTreeSet<_>>();
+
+        for name in mirrored {
+            assert!(
+                direct_names.contains(&LosslessString::from(name)),
+                "missing direct tool {name}"
+            );
+            assert!(direct_spec(name).is_some(), "missing direct spec {name}");
+            assert!(
+                !relay_names.contains(name),
+                "browser relay must not expose direct-only tool {name}"
+            );
+            assert!(
+                catalog::spec(name).is_none(),
+                "browser relay spec must not expose direct-only tool {name}"
+            );
+        }
+
+        for spec in catalog::direct_specs() {
+            let schema = control_schema(spec);
+            let required = match get(&schema, "required") {
+                Some(JsonValue::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            if spec.tool.mutation {
+                assert!(
+                    required.contains(&string("requestID")),
+                    "mutating direct tool {} must require requestID",
+                    spec.tool.name
+                );
+                assert_eq!(
+                    application_id(spec.tool.name, &object([]), "wire-1"),
+                    Err(()),
+                    "mutating direct tool {} must reject missing requestID",
+                    spec.tool.name
+                );
+            } else {
+                assert!(
+                    !required.contains(&string("requestID")),
+                    "read-only direct tool {} must not require requestID",
+                    spec.tool.name
+                );
+                assert_eq!(
+                    application_id(spec.tool.name, &object([]), "wire-1"),
+                    Ok("wire-1".into()),
+                    "read-only direct tool {} must use wire id",
+                    spec.tool.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_cli_direct_tools_validate_identifier_prefixes() {
+        let session = string("ses_direct_validation");
+        let valid_cases = [
+            (
+                "session_message",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("messageID", string("msg_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_question_reply",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([
+                            ("params", object([("requestID", string("que_one"))])),
+                            (
+                                "payload",
+                                object([(
+                                    "answers",
+                                    JsonValue::Array(vec![JsonValue::Array(vec![string("yes")])]),
+                                )]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "session_question_reject",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("que_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_permission_reject",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("per_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_guardrail_request_cancel",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("grq_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_guardrail_request_retry",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("grq_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_pending_remove",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("messageID", string("msg_one"))]))]),
+                    ),
+                ]),
+            ),
+            ("session_fork", object([("sessionID", session.clone())])),
+            (
+                "session_fork",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("payload", object([("messageID", string("msg_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_move",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([(
+                            "payload",
+                            object([
+                                ("directory", string("/tmp/project")),
+                                ("workspaceID", string("wrk_one")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+            (
+                "session_subagent_resume",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("childID", string("ses_child_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_subagent_launch",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([(
+                            "payload",
+                            object([
+                                ("parentAssistantMessageID", string("msg_parent_1")),
+                                ("toolCallID", string("call_1")),
+                                ("agent", string("general")),
+                                ("description", string("Check repo")),
+                                ("prompt", string("Inspect tests")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ];
+        for (name, input) in valid_cases {
+            let spec = direct_spec(name).unwrap_or_else(|| panic!("missing spec {name}"));
+            assert!(
+                call::validate_direct(spec, &input).is_ok(),
+                "{name} rejected valid input"
+            );
+        }
+
+        let invalid_cases = [
+            (
+                "session_message",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("messageID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_question_reply",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([
+                            ("params", object([("requestID", string("qst_one"))])),
+                            (
+                                "payload",
+                                object([(
+                                    "answers",
+                                    JsonValue::Array(vec![JsonValue::Array(vec![string("yes")])]),
+                                )]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "session_question_reject",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_permission_reject",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_guardrail_request_cancel",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_guardrail_request_retry",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("requestID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_pending_remove",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("messageID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_fork",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("payload", object([("messageID", string("bad_one"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_move",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("payload", object([("directory", string("   "))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_move",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([(
+                            "payload",
+                            object([
+                                ("directory", string("/tmp/project")),
+                                ("workspaceID", string("bad_one")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+            (
+                "session_subagent_resume",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([("params", object([("childID", string("bad_child"))]))]),
+                    ),
+                ]),
+            ),
+            (
+                "session_subagent_launch",
+                object([
+                    ("sessionID", session.clone()),
+                    (
+                        "input",
+                        object([(
+                            "payload",
+                            object([
+                                ("parentAssistantMessageID", string("bad_msg")),
+                                ("toolCallID", string("call_1")),
+                                ("agent", string("general")),
+                                ("description", string("Check repo")),
+                                ("prompt", string("Inspect tests")),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ];
+        for (name, input) in invalid_cases {
+            let spec = direct_spec(name).unwrap_or_else(|| panic!("missing spec {name}"));
+            assert!(
+                call::validate_direct(spec, &input).is_err(),
+                "{name} accepted invalid input"
+            );
+        }
+    }
 }

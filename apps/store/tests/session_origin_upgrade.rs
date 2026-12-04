@@ -278,23 +278,38 @@ fn legacy_layout(path: &Path) {
     write.commit().unwrap();
 }
 
-fn origin_suffix() -> Vec<u8> {
+fn origin_suffix(origin: &str) -> Vec<u8> {
     let plain = session::SessionTable::encode(&session_row("ses_suffix", "suffix")).unwrap();
     let mut tagged = session_row("ses_suffix", "suffix");
-    tagged.origin = Some(s("dots-executor"));
+    tagged.origin = Some(s(origin));
     let tagged = session::SessionTable::encode(&tagged).unwrap();
     tagged[plain.len() - 1 - BOUND.len()..tagged.len() - BOUND.len()].to_vec()
 }
 
+fn expected_origin(id: &str) -> &'static str {
+    if id == "ses_unattributed" {
+        "dots-unattributed"
+    } else {
+        "dots-executor"
+    }
+}
+
 fn with_origin(rows: &[(Vec<u8>, Vec<u8>)], mapped: &[&str]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let keys = mapped
+    let entries = mapped
         .iter()
-        .map(|id| session::SessionTable::primary_key(&session_row(id, id)))
+        .map(|id| {
+            (
+                session::SessionTable::primary_key(&session_row(id, id)),
+                origin_suffix(expected_origin(id)),
+            )
+        })
         .collect::<Vec<_>>();
-    let suffix = origin_suffix();
     rows.iter()
         .map(|(key, value)| {
-            let suffix: &[u8] = if keys.contains(key) { &suffix } else { &[0] };
+            let suffix: &[u8] = entries
+                .iter()
+                .find(|(mapped_key, _)| mapped_key == key)
+                .map_or(&[0], |(_, suffix)| suffix.as_slice());
             (key.clone(), [value.as_slice(), suffix, BOUND].concat())
         })
         .collect()
@@ -313,8 +328,8 @@ fn expected(rows: &[session::Session], mapped: &[&str]) -> Vec<session::Session>
         .iter()
         .cloned()
         .map(|mut row| {
-            if mapped.iter().any(|id| row.id.as_str() == Some(*id)) {
-                row.origin = Some(s("dots-executor"));
+            if let Some(id) = mapped.iter().find(|id| row.id.as_str() == Some(**id)) {
+                row.origin = Some(s(expected_origin(id)));
             }
             row
         })

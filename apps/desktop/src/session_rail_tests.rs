@@ -11,6 +11,7 @@ fn row(id: &str) -> SessionRow {
         title: id.into(),
         directory: None,
         parent_id: None,
+        origin: None,
         activity: 0,
         archived: false,
         pinned: false,
@@ -466,4 +467,91 @@ fn the_rail_footer_and_read_states_match_the_reference_text() {
     );
     assert_eq!(view::rail_toggle_label(false), "Hide session list");
     assert_eq!(view::rail_toggle_label(true), "Show session list");
+}
+
+#[test]
+fn session_row_and_rail_include_dots_executor_and_exclude_dots_unattributed() {
+    use crate::workspace::{CacheTokens, SessionItem, Tokens};
+
+    let item = |id: &str, title: &str, origin: Option<&str>, updated: f64| SessionItem {
+        id: id.into(),
+        parent_id: None,
+        title: title.into(),
+        directory: "/work/alpha".into(),
+        updated,
+        active: None,
+        archived: None,
+        pinned: None,
+        agent: None,
+        origin: origin.map(str::to_owned),
+        model: None,
+        tokens: Tokens {
+            input: 0.0,
+            output: 0.0,
+            reasoning: 0.0,
+            cache: CacheTokens {
+                read: 0.0,
+                write: 0.0,
+            },
+        },
+        cost: 0.0,
+        revert: None,
+    };
+
+    let executor = crate::application::session_row(item(
+        "ses_exec",
+        "Dots · unattributed",
+        Some("dots-executor"),
+        30.0,
+    ));
+    let unattributed = crate::application::session_row(item(
+        "ses_unattr",
+        "Ordinary title",
+        Some("dots-unattributed"),
+        20.0,
+    ));
+    let ordinary_titled =
+        crate::application::session_row(item("ses_plain", "Dots · unattributed", None, 10.0));
+
+    assert!(executor.ordinary);
+    assert_eq!(executor.origin.as_deref(), Some("dots-executor"));
+    assert!(!unattributed.ordinary);
+    assert_eq!(unattributed.origin.as_deref(), Some("dots-unattributed"));
+    assert!(ordinary_titled.ordinary);
+    assert_eq!(ordinary_titled.origin, None);
+
+    let rows = [executor, unattributed, ordinary_titled];
+    let grouped = rail_groups(&rows);
+    assert_eq!(
+        shape(&grouped.groups),
+        [(RailKey::Recent, ids(&["ses_exec", "ses_plain"]))]
+    );
+
+    let rendered = rail(&rows, false, RailFilter::All);
+    assert_eq!(rendered.sections.len(), 1);
+    assert_eq!(
+        rendered.sections[0]
+            .entries
+            .iter()
+            .map(|entry| (entry.row.id.as_str(), entry.row.origin.as_deref()))
+            .collect::<Vec<_>>(),
+        [("ses_exec", Some("dots-executor")), ("ses_plain", None)]
+    );
+    assert_eq!(rendered.counts[0], (RailFilter::All, 2));
+
+    let forced_unattributed = SessionRow {
+        origin: Some("dots-unattributed".into()),
+        ordinary: true,
+        ..row("ses_forced_unattr")
+    };
+    assert!(
+        rail_groups(std::slice::from_ref(&forced_unattributed))
+            .groups
+            .is_empty()
+    );
+    assert!(
+        rail(&[forced_unattributed], false, RailFilter::All)
+            .sections
+            .is_empty()
+    );
 }

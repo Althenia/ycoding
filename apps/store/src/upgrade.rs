@@ -20,7 +20,13 @@ use redb::{
     Database, DatabaseError, Durability, ReadOnlyDatabase, ReadTransaction, ReadableDatabase,
     ReadableTable, ReadableTableMetadata, WriteTransaction,
 };
-use std::{collections::BTreeSet, io::ErrorKind, ops::Bound, path::Path, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind,
+    ops::Bound,
+    path::Path,
+    sync::OnceLock,
+};
 use ycoding_schema::{
     JsonValue, LosslessString, domain, model, permission, provider_request, session_event,
     session_message, session_origin, session_revert, session_scope, token_usage, tool_invocation,
@@ -710,7 +716,7 @@ fn rewrite(write: &WriteTransaction, name: &'static str, convert: Convert) -> Re
 fn backfill_origins(write: &WriteTransaction) -> Result<(), Error> {
     let mapped = executors(&write.open_table(definition(KvTable::NAME))?)?;
     let mut sessions = write.open_table(definition(SessionTable::NAME))?;
-    for id in &mapped {
+    for id in mapped.keys() {
         let key = key(id);
         let Some(value) = sessions
             .get(key.as_slice())?
@@ -728,24 +734,24 @@ fn backfill_origins(write: &WriteTransaction) -> Result<(), Error> {
 
 fn executors(
     kv: &impl ReadableTable<&'static [u8], &'static [u8]>,
-) -> Result<BTreeSet<LosslessString>, Error> {
-    let mut mapped = BTreeSet::new();
+) -> Result<BTreeMap<LosslessString, session_origin::Origin>, Error> {
+    let mut mapped = BTreeMap::new();
     for entry in kv.iter()? {
         let (_, value) = entry?;
         let row = KvTable::decode(value.value())?;
-        if !mapped_key(&row.key) {
+        let Some(origin) = mapped_origin(&row.key) else {
             continue;
-        }
+        };
         if let JsonValue::Object(object) = row.value.value()
             && let Some(JsonValue::String(id)) = object.get(&"sessionID".into())
         {
-            mapped.insert(id.clone());
+            mapped.insert(id.clone(), origin);
         }
     }
     Ok(mapped)
 }
 
-fn mapped_key(key: &LosslessString) -> bool {
+fn mapped_origin(key: &LosslessString) -> Option<session_origin::Origin> {
     let units = key.code_units().collect::<Vec<_>>();
     let tail = |prefix: &str| {
         let prefix = prefix.encode_utf16().collect::<Vec<_>>();
@@ -753,15 +759,23 @@ fn mapped_key(key: &LosslessString) -> bool {
     };
     let dot = u16::from(b'.');
     if let Some(rest) = tail("dots.cca.thread.") {
-        return rest.first() != Some(&dot) && rest.contains(&dot) && units.last() != Some(&dot);
+        return (rest.first() != Some(&dot) && rest.contains(&dot) && units.last() != Some(&dot))
+            .then_some(session_origin::Origin::DotsExecutor);
     }
-    tail("dots.cca.unattributed.").is_some_and(|rest| !rest.is_empty())
+    tail("dots.cca.unattributed.")
+        .is_some_and(|rest| !rest.is_empty())
+        .then_some(session_origin::Origin::DotsUnattributed)
 }
 
-fn tagged(value: &[u8], mapped: &BTreeSet<LosslessString>) -> Result<Vec<u8>, Error> {
+fn tagged(
+    value: &[u8],
+    mapped: &BTreeMap<LosslessString, session_origin::Origin>,
+) -> Result<Vec<u8>, Error> {
     let mut row = SessionTable::decode(value)?;
-    if row.origin.is_none() && mapped.contains(&row.id) {
-        row.origin = Some(session_origin::Origin::DotsExecutor.as_str().into());
+    if row.origin.is_none()
+        && let Some(origin) = mapped.get(&row.id)
+    {
+        row.origin = Some(origin.as_str().into());
         return SessionTable::encode(&row);
     }
     Ok(value.to_vec())

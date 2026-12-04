@@ -648,11 +648,9 @@ impl Dispatcher {
         external: ExternalAdmission,
     ) -> Option<Settled> {
         let entry = self.entries.get(&request.operation_id)?;
-        if !entry
-            .descriptor
-            .roles
-            .contains(&(v5::PeerRole::Relay as i32))
-        {
+        if !entry.descriptor.roles.iter().any(|role| {
+            *role == v5::PeerRole::Relay as i32 || *role == v5::PeerRole::LocalClient as i32
+        }) {
             return None;
         }
         let request_id = request.request_id.clone();

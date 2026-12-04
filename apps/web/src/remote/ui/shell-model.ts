@@ -223,16 +223,22 @@ export function settlePresence<T>(entries: readonly PresenceEntry<T>[], key: str
   return entries.filter((entry) => entry.open || entry.key !== key)
 }
 
+export function sessionOriginChip(session: Pick<SessionInfoView, "origin">): SessionChip | undefined {
+  return session.origin === "dots-executor" ? { label: "Dots", tone: "neutral", origin: "dots-executor" } : undefined
+}
+
 /**
  * The chips one session row and the selected session's header row show: the status the
  * device reported, plus the fact that the loaded view is holding an unanswered approval.
  */
 export function sessionChips(session: SessionInfoView, view: SessionView | undefined, project?: { readonly role: "master" | "member"; readonly name: string }): readonly SessionChip[] {
   const review = view?.review?.items.filter((item) => item.rootSessionID === session.id || item.sessionID === session.id).length ?? 0
+  const origin = sessionOriginChip(session)
   const chips = [
     ...(review > 0 ? [{ label: `review ${review}`, tone: "attention" as const }] : []),
     ...(session.lost === true ? [{ label: lostResultLabel, tone: "attention" as const }] : []),
     ...sessionStateChips(summarizeSession(session, view, project)),
+    ...(origin === undefined ? [] : [origin]),
   ]
   if (awaitsApproval(view, session.id)) return [{ label: "Waiting for approval", tone: "attention" }, ...chips]
   if (sessionNeedsAttention(session, view)) return [{ label: "Waiting for you", tone: "attention" }, ...chips]

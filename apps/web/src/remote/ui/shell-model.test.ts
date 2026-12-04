@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionView } from "../projection"
 import type { SessionInfoView } from "../store"
-import { groupRailSessions, reconcilePresence, remoteActivityDestinations, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
+import { groupRailSessions, reconcilePresence, remoteActivityDestinations, sessionChips, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
 
 const session = (patch: Partial<SessionInfoView> = {}): SessionInfoView => ({
   id: "ses_a",
@@ -142,5 +142,37 @@ describe("remote activity bar destinations", () => {
     expect(items[0]).toMatchObject({ ariaLabel: "Chat, waiting for your decision", badge: { count: 2, hue: "amber", label: "2 requests waiting" } })
     expect(items[1]).toMatchObject({ ariaLabel: "Sessions, waiting for your decision", badge: { count: 1, label: "1 Session waiting" } })
     expect(remoteActivityDestinations({ view: "/remote", requests: 0, waiting: 3 })[1]?.badge).toEqual({ count: 3, hue: "amber", label: "3 Sessions waiting" })
+  })
+})
+
+describe("Dots origin badge in session chips and pickers", () => {
+  test("includes a neutral Dots origin chip only for dots-executor Sessions", () => {
+    expect(sessionChips(session({ origin: "dots-executor" }), undefined)).toEqual([
+      { label: "Dots", tone: "neutral", origin: "dots-executor" },
+    ])
+    expect(sessionChips(session({ origin: "dots-executor", running: true }), undefined)).toEqual([
+      { label: "Running", tone: "success" },
+      { label: "Dots", tone: "neutral", origin: "dots-executor" },
+    ])
+    expect(sessionChips(session({ origin: "dots-executor", attention: true }), undefined)).toEqual([
+      { label: "Waiting for you", tone: "attention" },
+      { label: "Dots", tone: "neutral", origin: "dots-executor" },
+    ])
+    expect(sessionChips(session({ origin: "dots-unattributed" }), undefined)).toEqual([])
+    expect(sessionChips(session(), undefined)).toEqual([])
+    expect(sessionChips(session({ running: true }), undefined)).toEqual([{ label: "Running", tone: "success" }])
+  })
+
+  test("rail, table, and carousel pickers render data-origin=\"dots-executor\" without adding Running or Failed chips to the rail", async () => {
+    const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
+    const row = shell.slice(shell.indexOf("function SessionRow("), shell.indexOf("function SessionSummaryRow("))
+    const summary = shell.slice(shell.indexOf("function SessionSummaryRow("), shell.indexOf("function DeviceEmptyState("))
+    const carousel = await Bun.file(new URL("./running-sessions.tsx", import.meta.url)).text()
+    expect(row).toContain('data-origin={')
+    expect(row).toContain("dots-executor")
+    expect(row).not.toContain('"Running"')
+    expect(row).not.toContain('"Failed"')
+    expect(summary).toContain('data-origin={')
+    expect(carousel).toContain('data-origin={')
   })
 })

@@ -441,107 +441,14 @@ impl Desktop {
         }
     }
 
-    pub(super) fn sessions_panel(&self, state: &State) -> Div {
-        let revision = state.connection.revision();
-        let mut panel = column();
-        let Some((revision, page)) = revision.zip(view::visible(&state.sessions, revision)) else {
-            return panel.child(view::unavailable(&state.sessions, "Sessions"));
-        };
-        let items = page
-            .items
-            .iter()
-            .filter(|row| row.ordinary)
-            .collect::<Vec<_>>();
-        let labels = ["All", "Waiting", "Running", "Unknown"];
-        let mut filters = div().flex().flex_wrap().gap_1();
-        for (index, label) in labels.into_iter().enumerate() {
-            let count = items
-                .iter()
-                .filter(|row| index == 0 || view::session_status(row) == label)
-                .count();
-            filters = filters.child(self.button(
-                format!("session-status-{label}"),
-                format!("{label} ({count})"),
-                Some(index == self.session_filter),
-                Action::SessionFilter(index),
-            ));
-        }
-        panel = panel
-            .child(filters)
-            .child(format!(
-                "{} loaded · {} pinned",
-                items.len(),
-                items.iter().filter(|row| row.pinned).count()
-            ))
-            .child(self.button(
-                "pin-mode",
-                if self.pin_mode {
-                    "Done pinning"
-                } else {
-                    "Manage pins"
-                },
-                Some(self.pin_mode),
-                Action::PinMode,
-            ))
-            .child(self.button(
-                "overview-new",
-                "New Chat",
-                None,
-                Action::Intent(Intent::NewChat),
-            ))
-            .child(self.button(
-                "overview-workspaces",
-                "Open Workspaces",
-                None,
-                Action::Intent(Intent::Show(Page::Workspaces)),
-            ));
-        let mut empty = true;
-        for row in items.into_iter().filter(|row| {
-            self.session_filter == 0 || view::session_status(row) == labels[self.session_filter]
-        }) {
-            empty = false;
-            let (label, intent) = if self.pin_mode {
-                (view::pin_label(row), view::pin_intent(revision, row))
-            } else {
-                (
-                    view::safe_text(&row.title),
-                    Intent::SelectSession {
-                        revision,
-                        session_id: row.id.clone(),
-                    },
-                )
-            };
-            panel = panel
-                .child(self.button(
-                    format!("overview-session-{}", row.id),
-                    label,
-                    self.pin_mode.then_some(row.pinned),
-                    Action::Intent(intent),
-                ))
-                .child(format!(
-                    "{}{} · {}",
-                    view::session_status(row),
-                    if row.pinned { " · Pinned" } else { "" },
-                    row.directory
-                        .as_deref()
-                        .map_or_else(String::new, view::safe_text)
-                ));
-        }
-        if empty {
-            panel = panel.child("No Sessions found.");
-        }
-        if let Some(cursor) = &page.next {
-            panel = panel.child(self.button(
-                "overview-more",
-                "Load more Sessions",
-                None,
-                Action::Intent(Intent::MoreSessions {
-                    revision,
-                    cursor: cursor.clone(),
-                }),
-            ));
-        }
-        panel
+    pub(super) fn sessions_panel(&self, state: &State, palette: presentation::ShellPalette) -> Div {
+        sessions_panel_view(
+            state,
+            self.session_filter,
+            self.pin_mode,
+            &self.sender,
+            palette,
+        )
     }
 
     pub(super) fn directories_panel(&self, state: &State) -> Div {
@@ -1255,6 +1162,135 @@ impl Desktop {
         panel = panel.child(scroll_panel("command-list", list));
         panel
     }
+}
+
+fn sessions_panel_view(
+    state: &State,
+    session_filter: usize,
+    pin_mode: bool,
+    sender: &mpsc::UnboundedSender<Action>,
+    palette: presentation::ShellPalette,
+) -> Div {
+    let button = |id: String, label: String, pressed: Option<bool>, action: Action| {
+        let sender = sender.clone();
+        gpui_view::action_button(
+            id,
+            label.clone(),
+            label,
+            pressed,
+            Rc::new(move || {
+                let _ = sender.send(action.clone());
+            }),
+        )
+    };
+    let revision = state.connection.revision();
+    let mut panel = column();
+    let Some((revision, page)) = revision.zip(view::visible(&state.sessions, revision)) else {
+        return panel.child(view::unavailable(&state.sessions, "Sessions"));
+    };
+    let items = page
+        .items
+        .iter()
+        .filter(|row| view::session_listed(row))
+        .collect::<Vec<_>>();
+    let labels = ["All", "Waiting", "Running", "Unknown"];
+    let mut filters = div().flex().flex_wrap().gap_1();
+    for (index, label) in labels.into_iter().enumerate() {
+        let count = items
+            .iter()
+            .filter(|row| index == 0 || view::session_status(row) == label)
+            .count();
+        filters = filters.child(button(
+            format!("session-status-{label}"),
+            format!("{label} ({count})"),
+            Some(index == session_filter),
+            Action::SessionFilter(index),
+        ));
+    }
+    panel = panel
+        .child(filters)
+        .child(format!(
+            "{} loaded · {} pinned",
+            items.len(),
+            items.iter().filter(|row| row.pinned).count()
+        ))
+        .child(button(
+            "pin-mode".into(),
+            if pin_mode {
+                "Done pinning"
+            } else {
+                "Manage pins"
+            }
+            .into(),
+            Some(pin_mode),
+            Action::PinMode,
+        ))
+        .child(button(
+            "overview-new".into(),
+            "New Chat".into(),
+            None,
+            Action::Intent(Intent::NewChat),
+        ))
+        .child(button(
+            "overview-workspaces".into(),
+            "Open Workspaces".into(),
+            None,
+            Action::Intent(Intent::Show(Page::Workspaces)),
+        ));
+    let mut empty = true;
+    for row in items
+        .into_iter()
+        .filter(|row| session_filter == 0 || view::session_status(row) == labels[session_filter])
+    {
+        empty = false;
+        let (label, intent) = if pin_mode {
+            (view::pin_label(row), view::pin_intent(revision, row))
+        } else {
+            (
+                view::safe_text(&row.title),
+                Intent::SelectSession {
+                    revision,
+                    session_id: row.id.clone(),
+                },
+            )
+        };
+        let row_header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(button(
+                format!("overview-session-{}", row.id),
+                label,
+                pin_mode.then_some(row.pinned),
+                Action::Intent(intent),
+            ))
+            .when(row.origin.as_deref() == Some("dots-executor"), |header| {
+                header.child(gpui_view::dots_origin_badge(&row.id, palette))
+            });
+        panel = panel.child(row_header).child(format!(
+            "{}{} · {}",
+            view::session_status(row),
+            if row.pinned { " · Pinned" } else { "" },
+            row.directory
+                .as_deref()
+                .map_or_else(String::new, view::safe_text)
+        ));
+    }
+    if empty {
+        panel = panel.child("No Sessions found.");
+    }
+    if let Some(cursor) = &page.next {
+        panel = panel.child(button(
+            "overview-more".into(),
+            "Load more Sessions".into(),
+            None,
+            Action::Intent(Intent::MoreSessions {
+                revision,
+                cursor: cursor.clone(),
+            }),
+        ));
+    }
+    panel
 }
 
 fn settings_primary_card(
@@ -2527,5 +2563,92 @@ mod appearance_tests {
         cx.simulate_click(gpui::point(px(12.), px(12.)), Default::default());
         assert!(matches!(sent.try_recv(), Ok(Action::CloseAppearance)));
         assert!(sent.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn sessions_panel_renders_dots_badge_for_executor_and_excludes_unattributed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture {
+            state: State,
+            sender: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                sessions_panel_view(
+                    &self.state,
+                    0,
+                    false,
+                    &self.sender,
+                    presentation::shell_palette("dark", true),
+                )
+            }
+        }
+
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 5,
+            value: ui::SessionPage {
+                items: vec![
+                    ui::SessionRow {
+                        id: "ses_exec".into(),
+                        title: "Thread".into(),
+                        directory: Some("/work/alpha".into()),
+                        parent_id: None,
+                        origin: Some("dots-executor".into()),
+                        activity: 30,
+                        archived: false,
+                        pinned: false,
+                        ordinary: true,
+                        status_known: true,
+                        running: false,
+                        waiting: false,
+                    },
+                    ui::SessionRow {
+                        id: "ses_plain".into(),
+                        title: "Dots · unattributed".into(),
+                        directory: Some("/work/alpha".into()),
+                        parent_id: None,
+                        origin: None,
+                        activity: 20,
+                        archived: false,
+                        pinned: false,
+                        ordinary: true,
+                        status_known: true,
+                        running: false,
+                        waiting: false,
+                    },
+                    ui::SessionRow {
+                        id: "ses_unattr".into(),
+                        title: "Hidden".into(),
+                        directory: Some("/work/alpha".into()),
+                        parent_id: None,
+                        origin: Some("dots-unattributed".into()),
+                        activity: 10,
+                        archived: false,
+                        pinned: false,
+                        ordinary: true,
+                        status_known: true,
+                        running: false,
+                        waiting: false,
+                    },
+                ],
+                next: None,
+            },
+        });
+        let (sender, _rx) = mpsc::unbounded_channel();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture { state, sender });
+        assert!(cx.debug_bounds("overview-session-ses_exec").is_some());
+        assert!(cx.debug_bounds("dots-origin-ses_exec").is_some());
+        assert!(cx.debug_bounds("overview-session-ses_plain").is_some());
+        assert!(cx.debug_bounds("dots-origin-ses_plain").is_none());
+        assert!(cx.debug_bounds("overview-session-ses_unattr").is_none());
+        assert!(cx.debug_bounds("dots-origin-ses_unattr").is_none());
     }
 }

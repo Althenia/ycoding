@@ -41,6 +41,7 @@ fn row(id: &str, title: &str) -> SessionRow {
         title: title.into(),
         directory: Some(format!("/work/{id}")),
         parent_id: None,
+        origin: None,
         activity: 1,
         archived: false,
         pinned: false,

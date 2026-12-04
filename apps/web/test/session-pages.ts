@@ -3,7 +3,7 @@ type Session = { id: string; title: string; parentID?: string; origin?: string; 
 type Cursor = { offset: number; direction: "next" | "previous"; epoch: string }
 
 export function sessionPage<T extends Session>(sessions: readonly T[], input: Readonly<Record<string, unknown>> = {}, running: ReadonlySet<string> = new Set(), waiting: ReadonlySet<string> = new Set()) {
-  const data = sessions.filter((session) => (input.background !== "exclude" || session.origin === undefined)
+  const data = sessions.filter((session) => (input.background !== "exclude" || session.origin !== "dots-unattributed")
     && (typeof input.search !== "string" || session.title.toLowerCase().includes(input.search.toLowerCase()))
     && (input.status === undefined || (input.status === "waiting" ? waiting.has(session.id) : input.status === "running" ? running.has(session.id) && !waiting.has(session.id) : !running.has(session.id) && !waiting.has(session.id))))
     .sort((left, right) => Number(waiting.has(right.id)) - Number(waiting.has(left.id)) || Number(running.has(right.id)) - Number(running.has(left.id)) || (right.time.active ?? right.time.updated) - (left.time.active ?? left.time.updated) || left.id.localeCompare(right.id))

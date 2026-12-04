@@ -158,6 +158,7 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
         title: "Master".into(),
         directory: None,
         parent_id: None,
+        origin: None,
         activity: 0,
         archived: false,
         pinned: false,

@@ -148,11 +148,7 @@ pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
                 } else {
                     title(session).to_owned()
                 },
-                description: Some(if session["time"]["archived"].is_number() {
-                    format!("Archived · {updated}")
-                } else {
-                    updated
-                }),
+                description: Some(session_description(session, &updated)),
                 category: category.into(),
                 keywords: String::new(),
                 footer: field(&session["location"], "directory")
@@ -197,7 +193,7 @@ fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'static str)> {
     {
         if field(session, "id").is_some()
             && session["parentID"].is_null()
-            && session["origin"] != "dots-executor"
+            && session["origin"] != "dots-unattributed"
             && !known.iter().any(|item| item["id"] == session["id"])
         {
             known.push(session);
@@ -250,7 +246,7 @@ fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'static str)> {
     .filter(|(session, _)| {
         field(session, "id").is_some_and(|id| shown.insert(id.to_owned()))
             && session["parentID"].is_null()
-            && session["origin"] != "dots-executor"
+            && session["origin"] != "dots-unattributed"
     })
     .collect()
 }
@@ -527,24 +523,38 @@ async fn activity(client: &Client) -> Activity {
 }
 
 async fn root(client: &Client, id: &str, known: &[Value]) -> Option<Value> {
-    let mut current = id.to_owned();
-    for _ in 0..16 {
-        if let Some(session) = known
-            .iter()
-            .find(|item| field(item, "id") == Some(current.as_str()))
-        {
-            return Some(session.clone());
-        }
-        let info = wire::read(
+    resolve_root(id, known, |current| async move {
+        wire::read(
             client,
             "session.get",
             Scope::Session(current.clone()),
             json!({"params":{"sessionID":current}}),
         )
         .await
-        .ok()?["data"]
-            .take();
-        if info["origin"] == "dots-executor" {
+        .ok()
+        .map(|mut response| response["data"].take())
+    })
+    .await
+}
+
+async fn resolve_root<F, Fut>(id: &str, known: &[Value], mut load: F) -> Option<Value>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let mut current = id.to_owned();
+    for _ in 0..16 {
+        if let Some(session) = known
+            .iter()
+            .find(|item| field(item, "id") == Some(current.as_str()))
+        {
+            if session["origin"] == "dots-unattributed" {
+                return None;
+            }
+            return Some(session.clone());
+        }
+        let info = load(current).await?;
+        if info["origin"] == "dots-unattributed" {
             return None;
         }
         let Some(parent) = field(&info, "parentID").map(str::to_owned) else {
@@ -871,6 +881,20 @@ fn title(session: &Value) -> &str {
     field(session, "title").unwrap_or("Untitled Session")
 }
 
+fn session_description(session: &Value, updated: &str) -> String {
+    let mut parts = Vec::new();
+    if session["origin"] == "dots-executor" {
+        parts.push("Dots");
+    }
+    if session["time"]["archived"].is_number() {
+        parts.push("Archived");
+    }
+    if !updated.is_empty() {
+        parts.push(updated);
+    }
+    parts.join(" · ")
+}
+
 fn relative(updated: u64, now: u64) -> String {
     let minutes = now.saturating_sub(updated) / 60_000;
     if minutes < 60 {
@@ -924,5 +948,260 @@ mod tests {
         assert!(!still[1].1.trim().is_empty());
         assert_eq!(still[0].0.foreground_color, Some(FOCUSED_TEXT));
         assert_eq!(still[1].0.foreground_color, Some(SUBDUED));
+    }
+
+    #[test]
+    fn dots_executor_sessions_appear_with_origin_badge_and_unattributed_stay_hidden() {
+        let now = 10 * 3_600_000;
+        let mut app = crate::browse::sample();
+        app.location.directory = "/srv/repo".into();
+        app.transcript.clock = Some(now);
+        app.list = vec![
+            json!({
+                "id": "ses_dots_recent",
+                "title": "Dots thread",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/other"},
+                "time": {"updated": now - 120_000},
+            }),
+            json!({
+                "id": "ses_dots_archived",
+                "title": "Old dots thread",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 3_600_000, "archived": now - 1_800_000},
+            }),
+            json!({
+                "id": "ses_unattributed_recent",
+                "title": "Normal looking title",
+                "origin": "dots-unattributed",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 60_000},
+            }),
+            json!({
+                "id": "ses_plain_titled",
+                "title": "Dots · unattributed",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 180_000},
+            }),
+        ];
+        app.switcher.pinned = vec![
+            json!({
+                "id": "ses_unattributed_pin",
+                "title": "Pinned unattributed",
+                "origin": "dots-unattributed",
+                "location": {"directory": "/srv/repo"},
+                "time": {"pinned": 5, "updated": now - 60_000},
+            }),
+            json!({
+                "id": "ses_dots_pin",
+                "title": "Pinned dots",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/repo"},
+                "time": {"pinned": 10, "updated": now - 60_000},
+            }),
+        ];
+        app.switcher.roots = vec![
+            json!({
+                "id": "ses_dots_waiting",
+                "title": "Waiting dots",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 60_000},
+            }),
+            json!({
+                "id": "ses_dots_running",
+                "title": "Running dots",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 60_000},
+            }),
+            json!({
+                "id": "ses_unattributed_waiting",
+                "title": "Waiting unattributed",
+                "origin": "dots-unattributed",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 60_000},
+            }),
+        ];
+        app.switcher.waiting = ["ses_dots_waiting", "ses_unattributed_waiting"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        app.switcher.running = ["ses_dots_running"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let listed = sessions(&app, "");
+        let ids: Vec<_> = listed
+            .iter()
+            .map(|(session, category)| (field(session, "id").unwrap(), *category))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("ses_dots_pin", "Pinned"),
+                ("ses_dots_waiting", "Waiting for action"),
+                ("ses_dots_running", "Running"),
+                ("ses_dots_recent", "Recent"),
+                ("ses_dots_archived", "Recent"),
+                ("ses_plain_titled", "Recent"),
+            ]
+        );
+
+        let opts = options(&app, "", now);
+        let option = |title: &str| opts.iter().find(|opt| opt.title == title).unwrap();
+        assert_eq!(
+            option("Pinned dots").description.as_deref(),
+            Some("Dots · 1 min ago")
+        );
+        assert_eq!(
+            option("Waiting dots").description.as_deref(),
+            Some("Dots · 1 min ago")
+        );
+        assert_eq!(
+            option("Running dots").description.as_deref(),
+            Some("Dots · 1 min ago")
+        );
+        assert_eq!(
+            option("Dots thread").description.as_deref(),
+            Some("Dots · 2 min ago")
+        );
+        assert_eq!(option("Dots thread").footer, "other");
+        assert_eq!(
+            option("Old dots thread").description.as_deref(),
+            Some("Dots · Archived · 1 hr ago")
+        );
+        assert_eq!(
+            option("Dots · unattributed").description.as_deref(),
+            Some("3 min ago")
+        );
+
+        let rendered = panel(&app, &Select::default(), (110, 60));
+        let row = |needle: &str| {
+            rendered
+                .lines
+                .iter()
+                .find(|line| line.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing row containing {needle:?}"))
+        };
+        assert_eq!(
+            terminal::cells(row("Pinned dots"), rendered.width)[3].1,
+            "1"
+        );
+        assert_eq!(
+            terminal::cells(row("Waiting dots"), rendered.width)[3].1,
+            "?"
+        );
+        let recent_row = row("Dots thread");
+        assert!(recent_row.text.contains("Dots · 2 min ago"));
+        assert!(recent_row.text.contains("other"));
+        let plain_row = row("Dots · unattributed");
+        assert!(plain_row.text.contains("3 min ago"));
+        assert!(!plain_row.text.contains("Dots · 3 min ago"));
+        let all_text: String = rendered
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        for hidden in [
+            "Normal looking title",
+            "Pinned unattributed",
+            "Waiting unattributed",
+        ] {
+            assert!(!all_text.contains(hidden), "unexpected hidden row {hidden}");
+        }
+
+        app.switcher.search = Some((
+            "dots".into(),
+            Ok(vec![
+                json!({
+                    "id": "ses_dots_search",
+                    "title": "Dots search match",
+                    "origin": "dots-executor",
+                    "location": {"directory": "/srv/repo"},
+                    "time": {"updated": now - 60_000},
+                }),
+                json!({
+                    "id": "ses_unattributed_search",
+                    "title": "Dots unattributed search",
+                    "origin": "dots-unattributed",
+                    "location": {"directory": "/srv/repo"},
+                    "time": {"updated": now - 60_000},
+                }),
+                json!({
+                    "id": "ses_plain_titled",
+                    "title": "Dots · unattributed",
+                    "location": {"directory": "/srv/repo"},
+                    "time": {"updated": now - 180_000},
+                }),
+            ]),
+        ));
+        let searched = options(&app, "dots", now);
+        assert!(searched.iter().any(|opt| opt.title == "Dots search match"
+            && opt.description.as_deref() == Some("Dots · 1 min ago")));
+        assert!(searched.iter().any(|opt| opt.title == "Dots · unattributed"
+            && opt.description.as_deref() == Some("3 min ago")));
+        assert!(
+            !searched
+                .iter()
+                .any(|opt| opt.title == "Dots unattributed search")
+        );
+    }
+
+    #[test]
+    fn root_resolution_keeps_dots_executor_and_excludes_dots_unattributed() {
+        let store = std::collections::BTreeMap::from([
+            (
+                "ses_dots_root".to_owned(),
+                json!({"id": "ses_dots_root", "title": "Dots thread", "origin": "dots-executor"}),
+            ),
+            (
+                "ses_dots_child".to_owned(),
+                json!({"id": "ses_dots_child", "parentID": "ses_dots_root"}),
+            ),
+            (
+                "ses_unattributed_root".to_owned(),
+                json!({"id": "ses_unattributed_root", "title": "Background", "origin": "dots-unattributed"}),
+            ),
+            (
+                "ses_unattributed_child".to_owned(),
+                json!({"id": "ses_unattributed_child", "parentID": "ses_unattributed_root"}),
+            ),
+            (
+                "ses_plain_titled".to_owned(),
+                json!({"id": "ses_plain_titled", "title": "Dots · unattributed"}),
+            ),
+        ]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let load = |id: String| {
+                let value = store.get(&id).cloned();
+                async move { value }
+            };
+            let dots_root = resolve_root("ses_dots_root", &[], load).await;
+            assert_eq!(
+                dots_root.as_ref().and_then(|v| field(v, "id")),
+                Some("ses_dots_root")
+            );
+            let dots_child = resolve_root("ses_dots_child", &[], load).await;
+            assert_eq!(
+                dots_child.as_ref().and_then(|v| field(v, "id")),
+                Some("ses_dots_root")
+            );
+            assert_eq!(resolve_root("ses_unattributed_root", &[], load).await, None);
+            assert_eq!(
+                resolve_root("ses_unattributed_child", &[], load).await,
+                None
+            );
+            let plain = resolve_root("ses_plain_titled", &[], load).await;
+            assert_eq!(
+                plain.as_ref().and_then(|v| field(v, "id")),
+                Some("ses_plain_titled")
+            );
+        });
     }
 }

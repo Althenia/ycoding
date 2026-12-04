@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "72c834315517f2984167f7b82a60a51867c7f2d2b92ce1ffe266dd727dbeecc2"
+export const CONTRACT_DIGEST = "8a90149a916b87695b24c4fb1f5af63ff4b04924c51f8e7afe30df2fcdf8cdd4"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -85242,7 +85242,7 @@ export const enums = {
   "ycoding.v5.Session_Message_Compaction_Failed_code": [1, 2, 3, 4, 5, 6, 7],
   "ycoding.v5.session_create_Request_payload_scope": [1, 2],
   "ycoding.v5.Session_Info_scope": [1, 2],
-  "ycoding.v5.Session_Origin": [1],
+  "ycoding.v5.Session_Origin": [1, 2],
   "ycoding.v5.MessageNotFoundError__tag": [1],
   "ycoding.v5.MessageDeleteRefusedError__tag": [1],
   "ycoding.v5.MessageDeleteRefusedError_reason": [1, 2],

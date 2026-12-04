@@ -1031,12 +1031,31 @@ pub(crate) async fn recent(client: &Client, directory: &str) -> Result<Vec<Strin
         json!({"query":query}),
     )
     .await?;
-    Ok(result["data"]["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|session| session["title"].as_str().unwrap_or_default().to_owned())
-        .collect())
+    Ok(recent_titles(
+        result["data"]["data"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    ))
+}
+
+fn recent_titles(sessions: &[Value]) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|session| session["origin"] != "dots-unattributed")
+        .map(|session| {
+            let title = session["title"].as_str().unwrap_or_default();
+            if session["origin"] == "dots-executor" {
+                if title.is_empty() {
+                    "Dots".into()
+                } else {
+                    format!("{title} · Dots")
+                }
+            } else {
+                title.to_owned()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1463,5 +1482,18 @@ mod tests {
         assert!(state.entries.is_empty() && state.loading);
         state.apply_page(page.generation, false, Ok((inventory(), None)), false);
         assert_eq!(state.entries.len(), 6);
+    }
+
+    #[test]
+    fn recent_sessions_badge_dots_executor_and_exclude_dots_unattributed() {
+        let sessions = [
+            json!({"id": "ses_dots", "title": "Fix CI", "origin": "dots-executor"}),
+            json!({"id": "ses_unattributed", "title": "Background noise", "origin": "dots-unattributed"}),
+            json!({"id": "ses_plain", "title": "Dots · unattributed"}),
+        ];
+        assert_eq!(
+            recent_titles(&sessions),
+            vec!["Fix CI · Dots", "Dots · unattributed"]
+        );
     }
 }

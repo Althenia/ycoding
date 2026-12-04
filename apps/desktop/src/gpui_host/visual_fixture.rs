@@ -104,6 +104,7 @@ impl Scene {
             title: SESSION_TITLE.into(),
             directory: Some(DIRECTORY.into()),
             parent_id: None,
+            origin: None,
             activity: 2,
             archived: false,
             pinned: false,

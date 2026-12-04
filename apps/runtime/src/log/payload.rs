@@ -430,7 +430,7 @@ pub(super) const VIA: &[(&str, i32)] = &[
     ("coordination", 4),
 ];
 pub(super) const ACTOR: &[(&str, i32)] = &[("coordinator", 1)];
-pub(super) const SESSION_ORIGIN: &[(&str, i32)] = &[("dots-executor", 1)];
+pub(super) const SESSION_ORIGIN: &[(&str, i32)] = &[("dots-executor", 1), ("dots-unattributed", 2)];
 pub(super) const SESSION_SCOPE: &[(&str, i32)] = &[("bound", 1), ("standalone", 2)];
 pub(super) const CONTEXT_SOURCE: &[(&str, i32)] = &[
     ("session-state", 1),

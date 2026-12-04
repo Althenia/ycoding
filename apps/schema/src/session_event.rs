@@ -1207,7 +1207,7 @@ fn validate_event_field(
         ("session.context.observed", "source") => {
             Some(&["session-state", "team-view", "step-limit", "dots"])
         }
-        ("session.created", "origin") => Some(&["dots-executor"]),
+        ("session.created", "origin") => Some(&["dots-executor", "dots-unattributed"]),
         ("session.created", "scope") => Some(&["bound", "standalone"]),
         ("session.dots.instruction.rejected", "reason") => Some(&["delegation_invalid"]),
         ("session.question.settled", "outcome") => Some(&["answered", "rejected"]),

@@ -371,6 +371,7 @@ export type ConnectionSummary = {
 export type SessionChip = {
   readonly label: string
   readonly tone: "neutral" | "attention" | "success" | "danger"
+  readonly origin?: "dots-executor"
 }
 
 export function capturedChangesVisible(status: SessionView["status"] | undefined, messages: readonly ({ readonly id: string; readonly kind: string } | RemoteMessageView)[], placementMessageID: string): boolean {

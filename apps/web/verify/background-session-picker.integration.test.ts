@@ -43,7 +43,7 @@ afterAll(async () => {
   if (server) await server.exited
 })
 
-const info = (id: string, title: string, updated: number, origin?: "dots-executor") => ({
+const info = (id: string, title: string, updated: number, origin?: "dots-executor" | "dots-unattributed") => ({
   id, title, projectID: "prj_picker", location: { directory }, cost: 0,
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
   time: { created: 1, updated, active: updated }, ...(origin === undefined ? {} : { origin }),
@@ -52,11 +52,16 @@ const info = (id: string, title: string, updated: number, origin?: "dots-executo
 const backgroundCount = 40
 const ordinaryCount = 60
 const background = Array.from({ length: backgroundCount }, (_, index) =>
-  info(`ses_bg_${String(index).padStart(2, "0")}`, index % 4 === 0 ? dotsTitle : index % 4 === 1 ? `Alpha executor ${index}` : `Executor job ${index}`, 10_000 - index, "dots-executor"))
+  info(`ses_bg_${String(index).padStart(2, "0")}`, index % 4 === 0 ? dotsTitle : index % 4 === 1 ? `Alpha unattributed ${index}` : `Unattributed job ${index}`, 10_000 - index, "dots-unattributed"))
+const executors = [
+  info("ses_exec_00", "Dots thread task", 5_002, "dots-executor"),
+  info("ses_exec_01", "Alpha executor thread", 5_001, "dots-executor"),
+]
 const ordinary = Array.from({ length: ordinaryCount }, (_, index) =>
   info(`ses_ord_${String(index).padStart(2, "0")}`, index === 1 ? dotsTitle : index === 40 || index === 41 ? `Alpha ordinary ${index}` : `Ordinary work ${index}`, 5_000 - index))
-const inventory = [...background, ...ordinary]
-const alphaOrdinary = ordinary.filter((session) => session.title.toLowerCase().includes("alpha")).map((session) => session.id)
+const visible = [...executors, ...ordinary]
+const inventory = [...background, ...visible]
+const alphaVisible = visible.filter((session) => session.title.toLowerCase().includes("alpha")).map((session) => session.id)
 
 async function relayFor() {
   return startRelayDouble({ handler: (request) => {
@@ -73,12 +78,13 @@ const report = `(() => {
     store: window.providerAuthState().sessions.map(item => item.id),
     dom: rows.map(row => row.dataset.sessionId),
     domTitles: rows.map(row => row.textContent ?? ''),
+    dotsBadges: rows.filter(row => row.querySelector('[data-origin="dots-executor"]')?.textContent?.trim() === 'Dots').map(row => row.dataset.sessionId),
     loading: window.providerAuthState().sessionPageLoading,
   }
 })()`
 
 describe("background Sessions in the Sessions picker", () => {
-  test("a real browser lists only ordinary roots across the first page, pagination and search", async () => {
+  test("a real browser excludes dots-unattributed Sessions while listing ordinary and dots-executor roots with origin badges", async () => {
     for (const width of [1440, 390]) {
       const relay = await relayFor()
       const page = await browser!.openPage()
@@ -87,33 +93,34 @@ describe("background Sessions in the Sessions picker", () => {
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(relay.wsURL("dev_studio"))}`)
         for (let attempt = 0; attempt < 120 && !await page.evaluate(`window.providerAuthState?.().sessions.length === 25 && window.providerAuthState().carouselStatus === 'ready'`); attempt++) await Bun.sleep(25)
 
-        const first = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, store: (decodeArray(decodeString))(record["store"]), dom: (decodeArray(decodeString))(record["dom"]), domTitles: (decodeArray(decodeString))(record["domTitles"]), loading: (decodeBoolean)(record["loading"]) } })
-        expect(first.store, `${width}px store`).toEqual(ordinary.slice(0, 25).map((session) => session.id))
+        const first = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, store: (decodeArray(decodeString))(record["store"]), dom: (decodeArray(decodeString))(record["dom"]), domTitles: (decodeArray(decodeString))(record["domTitles"]), dotsBadges: (decodeArray(decodeString))(record["dotsBadges"]), loading: (decodeBoolean)(record["loading"]) } })
+        expect(first.store, `${width}px store`).toEqual(visible.slice(0, 25).map((session) => session.id))
         expect(first.dom.length, `${width}px mounted rows`).toBeGreaterThan(0)
-        expect(first.dom.every((id) => id.startsWith("ses_ord_")), `${width}px DOM ids`).toBe(true)
+        expect(first.dom.every((id) => !id.startsWith("ses_bg_")), `${width}px DOM ids`).toBe(true)
         expect(first.dom, `${width}px DOM order`).toEqual(first.store.slice(0, first.dom.length))
+        expect(first.dotsBadges, `${width}px Dots origin badges`).toEqual(executors.map((session) => session.id))
         const dotsRows = first.dom.filter((_, index) => first.domTitles[index]!.includes(dotsTitle))
         expect(dotsRows, `${width}px ordinary Dots-titled row`).toEqual(["ses_ord_01"])
-        expect(first.domTitles.some((title) => /Executor job|Alpha executor/.test(title))).toBe(false)
+        expect(first.domTitles.some((title) => /Unattributed job|Alpha unattributed/.test(title))).toBe(false)
 
         await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.scrollTop = root.scrollHeight; root.dispatchEvent(new WheelEvent('wheel', { deltaY: 250, bubbles: true })); })()`)
         for (let attempt = 0; attempt < 120 && !await page.evaluate(`window.providerAuthState().sessions.length === 50 && !window.providerAuthState().sessionPageLoading`); attempt++) await Bun.sleep(25)
         await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
-        const second = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, store: (decodeArray(decodeString))(record["store"]), dom: (decodeArray(decodeString))(record["dom"]), domTitles: (decodeArray(decodeString))(record["domTitles"]), loading: (decodeBoolean)(record["loading"]) } })
-        expect(second.store, `${width}px paginated store`).toEqual(ordinary.slice(0, 50).map((session) => session.id))
+        const second = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, store: (decodeArray(decodeString))(record["store"]), dom: (decodeArray(decodeString))(record["dom"]), domTitles: (decodeArray(decodeString))(record["domTitles"]), dotsBadges: (decodeArray(decodeString))(record["dotsBadges"]), loading: (decodeBoolean)(record["loading"]) } })
+        expect(second.store, `${width}px paginated store`).toEqual(visible.slice(0, 50).map((session) => session.id))
         expect(second.dom.length).toBeGreaterThan(0)
-        expect(second.dom.every((id) => id.startsWith("ses_ord_"))).toBe(true)
-        expect(second.dom.some((id) => Number(id.slice("ses_ord_".length)) >= 25), `${width}px DOM shows the next ordinary page`).toBe(true)
+        expect(second.dom.every((id) => !id.startsWith("ses_bg_"))).toBe(true)
+        expect(second.dom.some((id) => id.startsWith("ses_ord_") && Number(id.slice("ses_ord_".length)) >= 25), `${width}px DOM shows the next ordinary page`).toBe(true)
 
         await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.scrollTop = 0; root.dispatchEvent(new Event('scroll')); })()`)
         await page.evaluate(`(() => { const input = document.querySelector('input[type=search][placeholder="Search sessions…"]'); input.value = 'alpha'; input.dispatchEvent(new Event('input', { bubbles: true })); })()`)
-        for (let attempt = 0; attempt < 160 && !await page.evaluate(`window.providerAuthState().sessionQuery === 'alpha' && window.providerAuthState().sessionListStatus === 'ready' && !window.providerAuthState().sessionPageLoading && window.providerAuthState().sessions.length === ${alphaOrdinary.length}`); attempt++) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 160 && !await page.evaluate(`window.providerAuthState().sessionQuery === 'alpha' && window.providerAuthState().sessionListStatus === 'ready' && !window.providerAuthState().sessionPageLoading && window.providerAuthState().sessions.length === ${alphaVisible.length}`); attempt++) await Bun.sleep(25)
         await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
-        const searched = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, store: (decodeArray(decodeString))(record["store"]), dom: (decodeArray(decodeString))(record["dom"]), domTitles: (decodeArray(decodeString))(record["domTitles"]), loading: (decodeBoolean)(record["loading"]) } })
-        expect(searched.store, `${width}px searched store`).toEqual(alphaOrdinary)
-        expect(searched.dom, `${width}px searched DOM`).toEqual(alphaOrdinary)
-        expect(searched.domTitles.every((title) => title.includes("Alpha ordinary"))).toBe(true)
-        expect(searched.domTitles.some((title) => title.includes("Alpha executor"))).toBe(false)
+        const searched = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, store: (decodeArray(decodeString))(record["store"]), dom: (decodeArray(decodeString))(record["dom"]), domTitles: (decodeArray(decodeString))(record["domTitles"]), dotsBadges: (decodeArray(decodeString))(record["dotsBadges"]), loading: (decodeBoolean)(record["loading"]) } })
+        expect(searched.store, `${width}px searched store`).toEqual(alphaVisible)
+        expect(searched.dom, `${width}px searched DOM`).toEqual(alphaVisible)
+        expect(searched.dotsBadges, `${width}px searched Dots badge`).toEqual(["ses_exec_01"])
+        expect(searched.domTitles.some((title) => title.includes("Alpha unattributed"))).toBe(false)
 
         const lists = relay.requests.filter((request) => request.operation === "session.list")
         expect(lists.length).toBeGreaterThanOrEqual(3)

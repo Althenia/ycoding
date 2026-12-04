@@ -502,12 +502,183 @@ const ROWS: &[Row] = &[
     ),
 ];
 
-const DIRECT_ROWS: &[Row] = &[(
-    "session_pending_steer",
-    Some("session.pending.steer"),
-    "Promote a pending Session input as the next steer.",
-    &[("params.messageID", Rule::Prefix("msg_", 128))],
-)];
+const DIRECT_ROWS: &[Row] = &[
+    (
+        "session_pending_steer",
+        Some("session.pending.steer"),
+        "Promote a pending Session input as the next steer.",
+        &[("params.messageID", MESSAGE)],
+    ),
+    (
+        "session_pending_remove",
+        Some("session.pending.remove"),
+        "Remove a pending admitted input from a Session before it is promoted.",
+        &[("params.messageID", MESSAGE)],
+    ),
+    (
+        "session_wait",
+        Some("session.wait"),
+        "Wait until a Session finishes its current work and becomes idle.",
+        &[],
+    ),
+    (
+        "session_message",
+        Some("session.message"),
+        "Read one projected message of a Session by message ID.",
+        &[("params.messageID", MESSAGE)],
+    ),
+    (
+        "session_outstanding",
+        Some("session.outstanding"),
+        "Read which Sessions have running, waiting, failed, or lost work.",
+        &[],
+    ),
+    (
+        "session_context",
+        Some("session.context"),
+        "Read the messages currently retained in a Session's model context.",
+        &[],
+    ),
+    (
+        "session_file_change_list",
+        Some("session.fileChange.list"),
+        "List file changes recorded for a Session.",
+        &[],
+    ),
+    (
+        "session_captured_inputs",
+        Some("session.capturedInputs"),
+        "Page through a Session's captured inputs and tool change records.",
+        &[],
+    ),
+    (
+        "project_list",
+        Some("project.list"),
+        "List the recorded projects on this machine.",
+        &[],
+    ),
+    (
+        "project_inventory",
+        Some("project.inventory"),
+        "Page through the machine's project and directory inventory.",
+        &[],
+    ),
+    (
+        "session_fork",
+        Some("session.fork"),
+        "Fork a Session from its current state or an optional message boundary.",
+        &[("payload.messageID", MESSAGE)],
+    ),
+    (
+        "session_move",
+        Some("session.move"),
+        "Move a root Session to an existing destination directory.",
+        &[
+            ("payload.directory", Rule::Nonblank),
+            ("payload.workspaceID", Rule::Prefix("wrk", 128)),
+        ],
+    ),
+    (
+        "session_todo_update",
+        Some("session.todo.update"),
+        "Replace a Session's todo list.",
+        &[],
+    ),
+    (
+        "session_revert_stage",
+        Some("session.revert.stage"),
+        "Stage a Session revert to a retained message boundary while idle.",
+        &[("payload.messageID", MESSAGE)],
+    ),
+    (
+        "session_revert_clear",
+        Some("session.revert.clear"),
+        "Clear a Session's staged revert while idle.",
+        &[],
+    ),
+    (
+        "session_revert_commit",
+        Some("session.revert.commit"),
+        "Commit a Session's staged revert while idle.",
+        &[],
+    ),
+    (
+        "decision_list",
+        Some("decision.list"),
+        "List pending permissions, guardrails, questions, forms, and open reviews across active Sessions.",
+        &[],
+    ),
+    (
+        "session_question_list",
+        Some("session.question.list"),
+        "List pending questions for a Session.",
+        &[],
+    ),
+    (
+        "session_question_reply",
+        Some("session.question.reply"),
+        "Answer a pending Session question. Send only an answer the user authorized.",
+        &[("params.requestID", Rule::Prefix("que_", 128))],
+    ),
+    (
+        "session_question_reject",
+        Some("session.question.reject"),
+        "Reject a pending Session question. Send only a rejection the user authorized.",
+        &[("params.requestID", Rule::Prefix("que_", 128))],
+    ),
+    (
+        "session_permission_reject",
+        Some("session.permission.reject"),
+        "Reject a pending permission request with an optional message. Send only a rejection the user authorized.",
+        &[("params.requestID", Rule::Prefix("per_", 128))],
+    ),
+    (
+        "session_guardrail_request_cancel",
+        Some("session.guardrail.request.cancel"),
+        "Cancel a pending guardrail review request.",
+        &[("params.requestID", Rule::Prefix("grq_", 128))],
+    ),
+    (
+        "session_guardrail_request_retry",
+        Some("session.guardrail.request.retry"),
+        "Retry a pending guardrail review request.",
+        &[("params.requestID", Rule::Prefix("grq_", 128))],
+    ),
+    (
+        "session_subagent_launch",
+        Some("session.subagent.launch"),
+        "Launch a managed subagent for a parent Session.",
+        &[
+            ("payload.parentAssistantMessageID", MESSAGE),
+            ("payload.toolCallID", Rule::Nonblank),
+            ("payload.agent", Rule::Nonblank),
+            ("payload.description", Rule::Nonblank),
+            ("payload.prompt", Rule::Nonblank),
+        ],
+    ),
+    (
+        "session_subagent_message",
+        Some("session.subagent.message"),
+        "Send a queued or steering message to a managed child subagent.",
+        &[
+            ("params.childID", Rule::Session),
+            ("payload.messageID", MESSAGE),
+            ("payload.text", Rule::Nonblank),
+        ],
+    ),
+    (
+        "session_subagent_resume",
+        Some("session.subagent.resume"),
+        "Resume a paused or stopped managed child subagent.",
+        &[("params.childID", Rule::Session)],
+    ),
+    (
+        "session_subagent_switch_model",
+        Some("session.subagent.switchModel"),
+        "Switch the model of a managed child subagent.",
+        &[("params.childID", Rule::Session)],
+    ),
+];
 
 static SPECS: LazyLock<Vec<Spec>> = LazyLock::new(|| ROWS.iter().map(build).collect());
 static DIRECT_SPECS: LazyLock<Vec<Spec>> =

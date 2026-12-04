@@ -44,6 +44,7 @@ fn rail_keyboard_selects_the_exact_session_and_filter(cx: &mut TestAppContext) {
                 title: "A Session".into(),
                 directory: None,
                 parent_id: None,
+                origin: None,
                 activity: 0,
                 archived: false,
                 pinned: false,
@@ -74,4 +75,77 @@ fn rail_keyboard_selects_the_exact_session_and_filter(cx: &mut TestAppContext) {
     assert!(
         matches!(&actions.borrow()[..], [Intent::SelectSession { revision: 9, session_id }] if session_id == "ses_12345678-1234-4abc-8def-123456789abc")
     );
+}
+
+#[gpui::test]
+fn rail_renders_dots_origin_badge_only_for_dots_executor_sessions(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 9,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.sessions = ui::Read::Ready(ui::AtRevision {
+        revision: 9,
+        value: ui::SessionPage {
+            items: vec![
+                ui::SessionRow {
+                    id: "ses_exec".into(),
+                    title: "Executor Thread".into(),
+                    directory: Some("/work/alpha".into()),
+                    parent_id: None,
+                    origin: Some("dots-executor".into()),
+                    activity: 30,
+                    archived: false,
+                    pinned: false,
+                    ordinary: true,
+                    status_known: true,
+                    running: false,
+                    waiting: false,
+                },
+                ui::SessionRow {
+                    id: "ses_plain".into(),
+                    title: "Dots · unattributed".into(),
+                    directory: Some("/work/alpha".into()),
+                    parent_id: None,
+                    origin: None,
+                    activity: 20,
+                    archived: false,
+                    pinned: false,
+                    ordinary: true,
+                    status_known: true,
+                    running: false,
+                    waiting: false,
+                },
+                ui::SessionRow {
+                    id: "ses_unattr".into(),
+                    title: "Background".into(),
+                    directory: Some("/work/alpha".into()),
+                    parent_id: None,
+                    origin: Some("dots-unattributed".into()),
+                    activity: 10,
+                    archived: false,
+                    pinned: false,
+                    ordinary: false,
+                    status_known: true,
+                    running: false,
+                    waiting: false,
+                },
+            ],
+            next: None,
+        },
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let filters = Rc::new(RefCell::new(Vec::new()));
+    let (_, cx) = cx.add_window_view(move |_, _| Rail {
+        state,
+        actions,
+        filters,
+    });
+    assert!(cx.debug_bounds("session-ses_exec").is_some());
+    assert!(cx.debug_bounds("dots-origin-ses_exec").is_some());
+    assert!(cx.debug_bounds("session-ses_plain").is_some());
+    assert!(cx.debug_bounds("dots-origin-ses_plain").is_none());
+    assert!(cx.debug_bounds("session-ses_unattr").is_none());
+    assert!(cx.debug_bounds("dots-origin-ses_unattr").is_none());
 }

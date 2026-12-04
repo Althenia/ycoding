@@ -123,6 +123,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
         title: "Session".into(),
         directory: None,
         parent_id: None,
+        origin: None,
         activity: 0,
         archived: false,
         pinned: false,

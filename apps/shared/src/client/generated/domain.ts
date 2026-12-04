@@ -544,6 +544,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   },
   "ycoding.v5.Session_Origin": {
     "1": "dots-executor",
+    "2": "dots-unattributed",
   },
   "ycoding.v5.MessageNotFoundError__tag": {
     "1": "MessageNotFoundError",

@@ -517,6 +517,28 @@ pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoEle
     panel
 }
 
+pub(crate) fn dots_origin_badge(
+    session_id: &str,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let id = format!("dots-origin-{session_id}");
+    div()
+        .scene_probe(&id)
+        .debug_selector(|| id.clone())
+        .id(id)
+        .flex_none()
+        .self_center()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(palette.field_edge))
+        .bg(rgb(palette.raised))
+        .text_size(px(12.))
+        .text_color(rgb(palette.secondary_ink))
+        .child("Dots")
+}
+
 pub fn session_rail(
     state: &ui::State,
     searched: bool,
@@ -584,6 +606,7 @@ pub fn session_rail(
             let row = div()
                 .scene_probe(&format!("session-list-row-{session_id}"))
                 .flex()
+                .items_center()
                 .relative()
                 .min_w_0()
                 .gap_2()
@@ -617,6 +640,10 @@ pub fn session_rail(
                     )
                     .flex_1()
                     .min_w_0(),
+                )
+                .when(
+                    entry.row.origin.as_deref() == Some("dots-executor"),
+                    |row| row.child(dots_origin_badge(&entry.row.id, palette)),
                 )
                 .child(action_button(
                     format!("pin-{}", entry.row.id),

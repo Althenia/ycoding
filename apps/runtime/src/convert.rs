@@ -505,6 +505,7 @@ pub fn session_info(info: &session::Info) -> Result<v5::SessionInfo, DecodeError
             .optional::<session::Origin>("origin")?
             .map(|origin| match origin {
                 session::Origin::DotsExecutor => v5::SessionOrigin::DotsExecutor as i32,
+                session::Origin::DotsUnattributed => v5::SessionOrigin::DotsUnattributed as i32,
             }),
         scope: match info.scope {
             session::Scope::Bound => v5::SessionInfoScope::Bound,

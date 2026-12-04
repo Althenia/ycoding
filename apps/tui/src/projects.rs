@@ -998,6 +998,7 @@ pub(crate) struct Choice {
     pub directory: String,
     pub updated: u64,
     pub project: Option<String>,
+    pub dots: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1155,7 +1156,11 @@ pub(crate) fn picker_rows(
             Some(project) => {
                 let mut row =
                     Row::item(choice.session.clone(), choice.title.clone()).disabled(true);
-                row.badge = Some(format!("in {project}"));
+                row.badge = Some(if choice.dots {
+                    format!("Dots · in {project}")
+                } else {
+                    format!("in {project}")
+                });
                 row.tone = Some(QUIET);
                 row
             }
@@ -1165,7 +1170,11 @@ pub(crate) fn picker_rows(
                 } else {
                     ""
                 };
-                Row::item(choice.session.clone(), format!("{mark}{}", choice.title))
+                let mut row = Row::item(choice.session.clone(), format!("{mark}{}", choice.title));
+                if choice.dots {
+                    row.badge = Some("Dots".into());
+                }
+                row
             }
         };
         rows.push(crate::project_form::Row {
@@ -1445,22 +1454,9 @@ pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
         )
         .await?;
         for session in page["data"]["data"].as_array().into_iter().flatten() {
-            if !session["time"]["archived"].is_null() {
-                continue;
+            if let Some(choice) = parse_choice(session) {
+                roots.push(choice);
             }
-            let Some(id) = wire::field(session, "id") else {
-                continue;
-            };
-            roots.push(Choice {
-                session: id.to_owned(),
-                title: session["title"].as_str().unwrap_or_default().to_owned(),
-                directory: session["location"]["directory"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                updated: session["time"]["updated"].as_u64().unwrap_or(0),
-                project: None,
-            });
         }
         cursor = page["data"]["cursor"]["next"].as_str().map(str::to_owned);
         if cursor.is_none() {
@@ -1481,6 +1477,24 @@ pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
         projects,
         global,
         roots,
+    })
+}
+
+fn parse_choice(session: &Value) -> Option<Choice> {
+    if !session["time"]["archived"].is_null() || session["origin"] == "dots-unattributed" {
+        return None;
+    }
+    let id = wire::field(session, "id")?;
+    Some(Choice {
+        session: id.to_owned(),
+        title: session["title"].as_str().unwrap_or_default().to_owned(),
+        directory: session["location"]["directory"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        updated: session["time"]["updated"].as_u64().unwrap_or(0),
+        project: None,
+        dots: session["origin"] == "dots-executor",
     })
 }
 
@@ -1826,6 +1840,7 @@ mod tests {
                             .any(|(_, member)| member.session == item.id)
                     })
                     .map(|project| project.name.clone()),
+                dots: false,
             })
             .collect();
         Snapshot {
@@ -2393,5 +2408,52 @@ mod tests {
         projects.apply(Ok(snapshot(reordered)), 0);
         assert_eq!(projects.cursor_index(), 1);
         assert_eq!(projects.project().unwrap().name, "Release train");
+    }
+
+    #[test]
+    fn project_session_choices_badge_dots_executor_and_exclude_dots_unattributed() {
+        assert!(
+            parse_choice(&json!({
+                "id": "ses_unattributed",
+                "title": "Ordinary title",
+                "origin": "dots-unattributed",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": 10},
+            }))
+            .is_none()
+        );
+        let free_dots = parse_choice(&json!({
+            "id": "ses_dots_free",
+            "title": "Dots thread",
+            "origin": "dots-executor",
+            "location": {"directory": "/srv/repo"},
+            "time": {"updated": 20},
+        }))
+        .unwrap();
+        let mut assigned_dots = parse_choice(&json!({
+            "id": "ses_dots_assigned",
+            "title": "Assigned dots",
+            "origin": "dots-executor",
+            "location": {"directory": "/srv/repo"},
+            "time": {"updated": 15},
+        }))
+        .unwrap();
+        assigned_dots.project = Some("Alpha".into());
+        let plain = parse_choice(&json!({
+            "id": "ses_plain_titled",
+            "title": "Dots · unattributed",
+            "location": {"directory": "/srv/repo"},
+            "time": {"updated": 12},
+        }))
+        .unwrap();
+
+        let rows = picker_rows(&[free_dots, assigned_dots, plain], "", false, None);
+        let row = |key: &str| rows.iter().find(|row| row.key == key).unwrap();
+        assert_eq!(row("ses_dots_free").badge.as_deref(), Some("Dots"));
+        assert_eq!(
+            row("ses_dots_assigned").badge.as_deref(),
+            Some("Dots · in Alpha")
+        );
+        assert_eq!(row("ses_plain_titled").badge, None);
     }
 }

@@ -281,6 +281,7 @@ mod tests {
             title: "Test".into(),
             directory: None,
             parent_id: None,
+            origin: None,
             activity: 0,
             archived: false,
             pinned: false,

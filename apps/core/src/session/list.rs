@@ -108,7 +108,9 @@ fn matches(query: &Query, pattern: Option<&[char]>, row: &Session) -> bool {
         Some(Parent::Root) => row.parent_id.is_none(),
         Some(Parent::Child(parent)) => row.parent_id.as_ref() == Some(parent.as_lossless()),
     };
-    let visible = query.background == Background::Include || row.origin.is_none();
+    let visible = query.background == Background::Include
+        || row.origin.as_ref().and_then(|origin| origin.as_str())
+            != Some(session::Origin::DotsUnattributed.as_str());
     scoped
         && workspace
         && parent

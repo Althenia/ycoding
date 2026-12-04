@@ -64,6 +64,7 @@ fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut T
         title: "Session".into(),
         directory: None,
         parent_id: None,
+        origin: None,
         activity: 0,
         archived: false,
         pinned: false,
