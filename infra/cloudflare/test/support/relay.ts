@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
-import { Connection } from "../../../../packages/protocol/src/v5/connection"
-import type { Decision, Options } from "../../../../packages/protocol/src/v5/connection"
+import { Connection } from "../../../../apps/shared/src/protocol/v5/connection"
+import type { Decision, Options } from "../../../../apps/shared/src/protocol/v5/connection"
 import {
   create,
   encodeStrict,
@@ -11,9 +11,9 @@ import {
   session_todo_list_ResultSchema,
   ResultSchema,
   EmptySchema,
-} from "../../../../packages/protocol/src/v5"
-import type { Frame } from "../../../../packages/protocol/src/v5"
-import { receiveBinary, handoffBinary, remoteEventTypes } from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/protocol/v5"
+import type { Frame } from "../../../../apps/shared/src/protocol/v5"
+import { receiveBinary, handoffBinary, remoteEventTypes } from "../../../../apps/shared/src/remote/index"
 import { createRelay } from "../../src/relay/binary-core"
 import type { RelayConnection, RelayAuthority, RelayDeps } from "../../src/relay/binary-core"
 import { createNoticeStore } from "../../src/relay/notice-store"

@@ -1,4 +1,4 @@
-import { parsePreviewOrigins } from "../../../../packages/remote/src/index"
+import { parsePreviewOrigins } from "../../../../apps/shared/src/remote/index"
 import type { PreviewDirectory } from "./directory"
 import { previewDirectoryName } from "./directory-store"
 import { createPreviewWorker } from "./worker"

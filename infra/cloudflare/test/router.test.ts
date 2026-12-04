@@ -5,7 +5,7 @@ import { boundedCleanupInterval, cleanupIntervalMs, maxCleanupIntervalMs, minCle
 import { sha256Hex } from "../src/auth/crypto"
 import { clearCookie, readCookie, setCookie } from "../src/http"
 import { createRouter, type RelayNamespace } from "../src/router"
-import { RemoteWebSocketPath, deviceSignaturePayload, type RemotePublicKey } from "../../../packages/remote/src/index"
+import { RemoteWebSocketPath, deviceSignaturePayload, type RemotePublicKey } from "../../../apps/shared/src/remote/index"
 import { createMemoryAuthStore } from "./support/memory-store"
 import {
   googleFetch,
@@ -20,6 +20,7 @@ import {
 import { base64UrlEncode } from "../src/auth/crypto"
 
 const origin = "https://relay.test"
+const moqProtocol = "qmux-01.moqt-16"
 const sameOrigin = { origin }
 const crossSite = { origin: "https://evil.example", "sec-fetch-site": "cross-site" }
 
@@ -111,6 +112,41 @@ function jsonRequest(url: string, body: unknown, headers: Record<string, string>
     body: JSON.stringify(body),
   })
 }
+
+test("attachment upgrade requires the exact draft-16 token and a live owner binding", async () => {
+  const h = await harness()
+  const owner = await signIn(h)
+  const other = await signIn(h, "subject-2")
+  const { deviceID } = await enrollDevice(h, owner.userID)
+  const endpoint = `${origin}/api/remote/devices/${deviceID}/sessions/ses_1/attachments/${"a".repeat(64)}`
+  const url = `${endpoint}?connectionEpoch=epoch&requestID=1&transferID=transfer`
+  const protocol = "qmux-01.moqt-16"
+  const headers = {
+    ...sameOrigin,
+    ...sessionCookie(owner.token),
+    upgrade: "websocket",
+    "sec-websocket-protocol": protocol,
+  }
+  expect((await h.router(new Request(url, { headers: { ...headers, "sec-websocket-protocol": "qmux-02.moqt-16" } }))).status).toBe(400)
+  expect((await h.router(new Request(endpoint, { headers }))).status).toBe(400)
+  expect((await h.router(new Request(url, { headers: { ...headers, ...crossSite } }))).status).toBe(403)
+  expect((await h.router(new Request(url, { headers: { ...headers, ...sessionCookie(other.token) } }))).status).toBe(403)
+  expect(h.relayCalls).toHaveLength(0)
+
+  const response = await h.router(new Request(url, { headers: { ...headers, "x-ycoding-owner": other.userID } }))
+  expect(response.status).toBe(200)
+  expect(h.relayCalls).toHaveLength(1)
+  const { name, request } = h.relayCalls[0]!
+  expect(name).toBe(`v5:${owner.userID}:${deviceID}`)
+  expect(new URL(request.url).pathname).toBe("/_ycoding/v5/moq-attachment")
+  expect(request.headers.get("sec-websocket-protocol")).toBe(protocol)
+  expect(request.headers.get("x-ycoding-owner")).toBe(owner.userID)
+  expect(request.headers.get("x-ycoding-target-session")).toBe("ses_1")
+  expect(request.headers.get("x-ycoding-target-digest")).toBe("a".repeat(64))
+  expect(request.headers.get("x-ycoding-connection-epoch")).toBe("epoch")
+  expect(request.headers.get("x-ycoding-request-id")).toBe("1")
+  expect(request.headers.get("x-ycoding-transfer-id")).toBe("transfer")
+})
 
 describe("router: health and unknown routes", () => {
   test("reports health, rejects unknown routes, and fails closed on a remote deep link without assets", async () => {
@@ -603,15 +639,16 @@ describe("router: device enrollment and credentials", () => {
 })
 
 describe.each([4, 5])("router: websocket upgrades v%i", (protocol) => {
-  const clientPath = `/ws/v${protocol}/client`
-  const agentPath = `/ws/v${protocol}/agent`
+  const clientPath = protocol === 5 ? "/moq/v5/client" : "/ws/v4/client"
+  const agentPath = protocol === 5 ? "/moq/v5/agent" : "/ws/v4/agent"
+  const offer = protocol === 5 ? { "sec-websocket-protocol": moqProtocol } : {}
 
   test("requires a same-origin Origin on the browser socket", async () => {
     const h = await harness()
     const session = await signIn(h)
     const device = await enrollDevice(h, session.userID)
     const url = `${origin}${clientPath}?device=${device.deviceID}`
-    const upgrade = { upgrade: "websocket" }
+    const upgrade = { upgrade: "websocket", ...offer }
 
     expect((await h.router(new Request(url))).status).toBe(426)
     expect(
@@ -643,6 +680,7 @@ describe.each([4, 5])("router: websocket upgrades v%i", (protocol) => {
       new Request(`${origin}${clientPath}?device=${device.deviceID}`, {
         headers: {
           upgrade: "websocket",
+          ...offer,
           origin,
           "x-ycoding-role": "agent",
           "x-ycoding-owner": "usr_attacker",
@@ -666,7 +704,7 @@ describe.each([4, 5])("router: websocket upgrades v%i", (protocol) => {
     const owner = await signIn(h, "owner")
     const intruder = await signIn(h, "intruder")
     const device = await enrollDevice(h, owner.userID)
-    const upgrade = { upgrade: "websocket", origin }
+    const upgrade = { upgrade: "websocket", ...offer, origin }
 
     expect(
       (
@@ -696,7 +734,7 @@ describe.each([4, 5])("router: websocket upgrades v%i", (protocol) => {
     const issued = await h.service.issueCredentials(device.deviceID)
     if (!issued.ok) throw new Error("issue failed")
     const url = `${origin}${agentPath}`
-    const upgrade = { upgrade: "websocket" }
+    const upgrade = { upgrade: "websocket", ...offer }
 
     expect((await h.router(new Request(url))).status).toBe(426)
     expect((await h.router(new Request(url, { headers: upgrade }))).status).toBe(401)
@@ -729,7 +767,7 @@ describe.each([4, 5])("router: websocket upgrades v%i", (protocol) => {
     await h.service.revokeDevice({ deviceID: device.deviceID, userID: owner.userID })
     const response = await h.router(
       new Request(`${origin}${agentPath}`, {
-        headers: { upgrade: "websocket", authorization: `Bearer ${issued.value.accessToken}` },
+        headers: { upgrade: "websocket", ...offer, authorization: `Bearer ${issued.value.accessToken}` },
       }),
     )
     expect(response.status).toBe(401)
@@ -757,8 +795,8 @@ describe("router: websocket upgrades", () => {
     accessToken = issued.value.accessToken
     const log = spyOn(console, "error").mockImplementation(() => {})
     try {
-      const response = await h.router(new Request(`${origin}/ws/v5/agent`, {
-        headers: { upgrade: "websocket", authorization: `Bearer ${accessToken}`, cookie },
+      const response = await h.router(new Request(`${origin}/moq/v5/agent`, {
+        headers: { upgrade: "websocket", "sec-websocket-protocol": moqProtocol, authorization: `Bearer ${accessToken}`, cookie },
       }))
       expect(response.status).toBe(500)
       expect(await response.json()).toEqual({ error: { code: "internal_error", message: "Relay request failed" } })
@@ -775,9 +813,35 @@ describe("router: websocket upgrades", () => {
 
   test("rejects missing and unknown WebSocket protocol routes before upgrade", async () => {
     const h = await harness()
-    for (const path of ["/ws/client", "/ws/agent", "/ws/v1/client", "/ws/v1/agent", "/ws/v2/client", "/ws/v2/agent", "/ws/v6/client", "/ws/v6/agent"])
-      expect((await h.router(new Request(`${origin}${path}`, { headers: { upgrade: "websocket" } }))).status).toBe(404)
+    for (const path of ["/ws/client", "/ws/agent", "/ws/v1/client", "/ws/v1/agent", "/ws/v2/client", "/ws/v2/agent", "/ws/v5/client", "/ws/v5/agent", "/ws/v6/client", "/ws/v6/agent", "/moq/v4/client", "/moq/v4/agent", "/moq/v5/local", "/moq/v6/client"])
+      for (const headers of [{ upgrade: "websocket" }, { upgrade: "websocket", "sec-websocket-protocol": moqProtocol }])
+        expect((await h.router(new Request(`${origin}${path}`, { headers }))).status).toBe(404)
     expect(h.relayCalls).toEqual([])
+  })
+
+  test("refuses a v5 upgrade that does not offer exactly the MoQ subprotocol before authentication or a relay socket", async () => {
+    const h = await harness()
+    const owner = await signIn(h, "subprotocol-owner")
+    const device = await enrollDevice(h, owner.userID)
+    const issued = await h.service.issueCredentials(device.deviceID)
+    if (!issued.ok) throw new Error("issue failed")
+    const routes = [
+      [`${origin}/moq/v5/client?device=${device.deviceID}`, { upgrade: "websocket", origin, ...sessionCookie(owner.token) }],
+      [`${origin}/moq/v5/agent`, { upgrade: "websocket", authorization: `Bearer ${issued.value.accessToken}` }],
+    ] as const
+    for (const [url, headers] of routes)
+      for (const offer of [undefined, "", "qmux-01.moqt-15", "moqt-16", "qmux-01", `${moqProtocol}, qmux-01.moqt-15`, `qmux-01.moqt-15, ${moqProtocol}`]) {
+        const response = await h.router(new Request(url, { headers: offer === undefined ? headers : { ...headers, "sec-websocket-protocol": offer } }))
+        expect(response.status).toBe(400)
+        expect(response.headers.get("sec-websocket-protocol")).toBeNull()
+      }
+    expect(h.relayCalls).toEqual([])
+    for (const [url, headers] of routes)
+      expect((await h.router(new Request(url, { headers: { ...headers, "sec-websocket-protocol": moqProtocol } }))).status).toBe(200)
+    expect(h.relayCalls.map(({ request }) => [new URL(request.url).pathname, request.headers.get("sec-websocket-protocol")])).toEqual([
+      ["/moq/v5/client", moqProtocol],
+      ["/moq/v5/agent", moqProtocol],
+    ])
   })
 
   test("routes authenticated v4 and v5 sockets to separate relay objects", async () => {
@@ -788,14 +852,15 @@ describe("router: websocket upgrades", () => {
     if (!issued.ok) throw new Error("issue failed")
     const clientHeaders = { upgrade: "websocket", origin, ...sessionCookie(owner.token) }
     const agentHeaders = { upgrade: "websocket", authorization: `Bearer ${issued.value.accessToken}` }
+    const moqOffer = { "sec-websocket-protocol": moqProtocol }
 
     const statuses = [
       (await h.router(new Request(`${origin}/ws/v3/client?device=${device.deviceID}`, { headers: clientHeaders }))).status,
       (await h.router(new Request(`${origin}/ws/v3/agent`, { headers: agentHeaders }))).status,
       (await h.router(new Request(`${origin}/ws/v4/client?device=${device.deviceID}`, { headers: clientHeaders }))).status,
       (await h.router(new Request(`${origin}/ws/v4/agent`, { headers: agentHeaders }))).status,
-      (await h.router(new Request(`${origin}/ws/v5/client?device=${device.deviceID}`, { headers: { ...clientHeaders, "x-ycoding-protocol": "4" } }))).status,
-      (await h.router(new Request(`${origin}/ws/v5/agent`, { headers: agentHeaders }))).status,
+      (await h.router(new Request(`${origin}/moq/v5/client?device=${device.deviceID}`, { headers: { ...clientHeaders, ...moqOffer, "x-ycoding-protocol": "4" } }))).status,
+      (await h.router(new Request(`${origin}/moq/v5/agent`, { headers: { ...agentHeaders, ...moqOffer } }))).status,
     ]
     expect(statuses).toEqual([404, 404, 200, 200, 200, 200])
     expect(h.relayCalls.map(({ name, request }) => [name, request.headers.get("x-ycoding-role"), request.headers.get("x-ycoding-protocol")])).toEqual([
@@ -1162,7 +1227,7 @@ describe("router: static asset delegation", () => {
     const device = await enrollDevice(h, session.userID)
     const forwarded = await router(
       new Request(`${origin}${RemoteWebSocketPath.client}?device=${device.deviceID}`, {
-        headers: { upgrade: "websocket", origin, ...sessionCookie(session.token) },
+        headers: { upgrade: "websocket", "sec-websocket-protocol": moqProtocol, origin, ...sessionCookie(session.token) },
       }),
     )
     expect(forwarded).toBe(upstream)

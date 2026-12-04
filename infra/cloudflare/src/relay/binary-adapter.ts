@@ -1,4 +1,6 @@
-import { RemoteWebSocketPath } from "../../../../packages/remote/src/index"
+import { FailureCategory, WireLimit } from "../../../../apps/shared/src/protocol/v5"
+import { RemoteWebSocketPath } from "../../../../apps/shared/src/remote/index"
+import { MOQ_SUBPROTOCOL, MoqCarrier, type MoqCarrierState, type MoqReceive } from "../../../../apps/shared/src/protocol/v5/moq"
 import { randomToken } from "../auth/crypto"
 import type { AuthService } from "../auth/service"
 import {
@@ -9,17 +11,31 @@ import {
   type RelayConnection,
   type RelayDeps,
 } from "./binary-core"
+import { createMoqAttachmentWire, moqAttachmentProtocol } from "./moq-attachment-wire"
 
 export const binaryRelaySocketTag = "v5"
+export const moqAttachmentSocketTag = "v5-moq-attachment"
 
 type RelayDelivery = Pick<RelayDeps, "notices" | "loadOfflineCheck" | "saveOfflineCheck" | "notifyPush" | "quota">
-type Attachment = { identity: RelayConnection; generation?: number; device?: DeviceSnapshot; peer?: PeerSnapshot }
+type RelayState = { identity: RelayConnection; generation?: number; device?: DeviceSnapshot; peer?: PeerSnapshot }
+type Attachment = RelayState & { carrier: MoqCarrierState }
 
 const persistRetryMs = 1_000
+/** Workerd rejects a `serializeAttachment` value whose V8 serialization exceeds 16 KiB. */
+export const attachmentLimitBytes = 16_384
+/**
+ * Delay between a carrier's QMux close and the WebSocket close. A peer that reads the WebSocket close in the
+ * same tick as the QMux close can lose the v5 code, so the WebSocket closes after the peer has read it.
+ */
+export const closeDelayMs = 250
 
 export class BinaryRelayAdapter {
   #relay: ReturnType<typeof createRelay>
   readonly #attached = new Map<string, RelayConnection>()
+  readonly #carriers = new Map<string, MoqCarrier>()
+  readonly #saved = new Map<string, RelayState>()
+  readonly #closing = new WeakSet<WebSocket>()
+  readonly #attachments = new Map<string, { wire: ReturnType<typeof createMoqAttachmentWire>; abort: AbortController }>()
   #protocolTimer?: ReturnType<typeof setTimeout>
   #protocolDeadline?: number
   #alarmAt?: number | null
@@ -35,8 +51,11 @@ export class BinaryRelayAdapter {
     this.#relay = this.#createRelay()
     this.ctx.setWebSocketAutoResponse()
     const restored = this.#resume()
+    const sockets = new Set(restored.values())
     for (const socket of this.ctx.getWebSockets())
-      if (!restored.has(socket)) closeSocket(socket, 1012, "EPOCH")
+      if (!sockets.has(socket)) closeSocket(socket, 1012, "EPOCH")
+    for (const [connectionID, socket] of restored)
+      if (!this.#carriers.has(connectionID)) this.#failSocket(socket, connectionID)
     this.#armProtocolTimer()
   }
 
@@ -50,12 +69,14 @@ export class BinaryRelayAdapter {
       newID: () => randomToken(24),
       send: (connectionID, bytes) => {
         const socket = this.#socketFor(connectionID)
-        if (socket?.readyState !== WebSocket.OPEN) throw new Error("Socket handoff unavailable")
-        socket.send(bytes)
+        const carrier = this.#carriers.get(connectionID)
+        if (socket?.readyState !== WebSocket.OPEN || !carrier) throw new Error("Socket handoff unavailable")
+        // The carrier queues Frames until its subscription is accepted; handing a Frame to it is not consumption.
+        this.#transmit(socket, connectionID, carrier.send(bytes))
       },
       close: (connectionID, code, reason) => {
         const socket = this.#socketFor(connectionID)
-        if (socket) closeSocket(socket, code, reason)
+        if (socket) this.#close(socket, connectionID, code, reason)
       },
       authorizeClientCommand: async (sessionID, deviceID) =>
         toAuthority(await service.authorizeClientCommand(sessionID, deviceID)),
@@ -63,16 +84,16 @@ export class BinaryRelayAdapter {
     })
   }
 
-  #resume(): Set<WebSocket> {
+  #resume(): Map<string, WebSocket> {
     const saved = this.ctx
       .getWebSockets(binaryRelaySocketTag)
       .map((socket) => ({ socket, attachment: readAttachment(socket) }))
     const latest = saved.find((entry) => entry.attachment?.device)?.attachment
     const device = latest?.device
-    if (!device) return new Set()
+    if (!device) return new Map()
     const restored = saved.flatMap(({ socket, attachment }) =>
       attachment?.peer && attachment.generation === latest.generation && device.peers.includes(attachment.identity.connectionID)
-        ? [{ socket, identity: attachment.identity, peer: attachment.peer }]
+        ? [{ socket, identity: attachment.identity, peer: attachment.peer, carrier: attachment.carrier }]
         : [],
     )
     try {
@@ -80,12 +101,18 @@ export class BinaryRelayAdapter {
     } catch (error) {
       console.error("v5 relay snapshot could not be restored", error)
       this.#relay = this.#createRelay()
-      return new Set()
+      return new Map()
     }
-    for (const entry of restored) this.#attached.set(entry.identity.connectionID, entry.identity)
+    for (const entry of restored) {
+      this.#attached.set(entry.identity.connectionID, entry.identity)
+      this.#saved.set(entry.identity.connectionID, { identity: entry.identity, generation: latest.generation, device, peer: entry.peer })
+      // A carrier that cannot continue (pending partial input or inconsistent state) closes its socket with 1012.
+      const carrier = restoreCarrier(entry.carrier, entry.identity.role)
+      if (carrier) this.#carriers.set(entry.identity.connectionID, carrier)
+    }
     this.#generation = latest.generation ?? 0
     this.#resumable = true
-    return new Set(restored.map((entry) => entry.socket))
+    return new Map(restored.map((entry) => [entry.identity.connectionID, entry.socket]))
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -102,13 +129,19 @@ export class BinaryRelayAdapter {
     ) return new Response("Invalid relay connection", { status: 400 })
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
       return new Response("WebSocket upgrade required", { status: 426 })
+    if (request.headers.get("sec-websocket-protocol") !== MOQ_SUBPROTOCOL)
+      return new Response("The MoQ subprotocol is required", { status: 400 })
 
     const pair = new WebSocketPair()
     const identity = { ...trusted, connectionID: crypto.randomUUID() }
-    pair[1].serializeAttachment({ identity } satisfies Attachment)
+    const carrier = MoqCarrier.create({ side: "responder", maxIncomingFrameBytes: incomingFrameBytes(identity.role) })
+    pair[1].serializeAttachment({ identity, carrier: carrier.snapshot() } satisfies Attachment)
     this.ctx.acceptWebSocket(pair[1], [binaryRelaySocketTag, identity.role, identity.connectionID])
     this.#attached.set(identity.connectionID, identity)
+    this.#carriers.set(identity.connectionID, carrier)
+    this.#saved.set(identity.connectionID, { identity })
     try {
+      this.#transmit(pair[1], identity.connectionID, carrier.start())
       await this.#relay.attach(identity)
       this.#settle()
       await this.#armAlarm()
@@ -116,20 +149,45 @@ export class BinaryRelayAdapter {
       this.#failSocket(pair[1], identity.connectionID)
       throw error
     }
-    return new Response(null, { status: 101, webSocket: pair[0] })
+    return new Response(null, { status: 101, webSocket: pair[0], headers: { "sec-websocket-protocol": MOQ_SUBPROTOCOL } })
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const attachment = this.#attachmentID(socket)
+    if (attachment !== undefined) {
+      const transfer = this.#attachments.get(attachment)
+      if (transfer) transfer.wire.receive(message)
+      else closeSocket(socket, 1012, "EPOCH")
+      return
+    }
+    if (this.#closing.has(socket)) return
     const identity = this.#identity(socket)
-    if (!identity) {
+    const carrier = identity && this.#carriers.get(identity.connectionID)
+    if (!identity || !carrier) {
       closeSocket(socket, 1012, "EPOCH")
       return
     }
+    const connectionID = identity.connectionID
     try {
-      if (identity.role === "agent") await this.#relay.handleAgentMessage(identity.connectionID, message)
-      else await this.#relay.handleClientMessage(identity.connectionID, message)
+      const received: MoqReceive = typeof message === "string"
+        ? { send: [], frames: [], ready: carrier.ready, failure: "protocol" }
+        : carrier.receive(new Uint8Array(message))
+      this.#transmit(socket, connectionID, received.send)
+      for (const frame of received.frames) {
+        if (!this.#attached.has(connectionID)) break
+        const data = frame.slice().buffer
+        if (identity.role === "agent") await this.#relay.handleAgentMessage(connectionID, data)
+        else await this.#relay.handleClientMessage(connectionID, data)
+      }
+      if (received.failure)
+        this.#relay.fail(connectionID, received.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED)
+      else if (received.close) {
+        if (received.close.code === undefined) closeSocket(socket, undefined, received.close.reason)
+        else this.#close(socket, connectionID, received.close.code, received.close.reason)
+        await this.#closed(identity)
+      }
     } catch {
-      this.#failSocket(socket, identity.connectionID)
+      this.#failSocket(socket, connectionID)
     }
     await this.#armAlarm()
     await this.#relay.settleDeliveries()
@@ -137,13 +195,31 @@ export class BinaryRelayAdapter {
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
+    const attachment = this.#attachmentID(socket)
+    if (attachment !== undefined) {
+      const transfer = this.#attachments.get(attachment)
+      if (transfer) {
+        this.#attachments.delete(attachment)
+        if (!transfer.wire.finished) transfer.abort.abort()
+        transfer.wire.close()
+        this.#settle()
+        await this.#armAlarm()
+      }
+      return
+    }
     const identity = this.#identity(socket)
     if (!identity) return
-    this.#attached.delete(identity.connectionID)
-    if (identity.role === "agent") await this.#relay.agentClosed(identity)
-    else this.#relay.detach(identity.connectionID)
+    await this.#closed(identity)
     this.#settle()
     await this.#armAlarm()
+  }
+
+  async #closed(identity: RelayConnection): Promise<void> {
+    if (!this.#attached.delete(identity.connectionID)) return
+    this.#carriers.delete(identity.connectionID)
+    this.#saved.delete(identity.connectionID)
+    if (identity.role === "agent") await this.#relay.agentClosed(identity)
+    else this.#relay.detach(identity.connectionID)
   }
 
   async alarm(): Promise<void> {
@@ -158,8 +234,14 @@ export class BinaryRelayAdapter {
   async #internal(pathname: string, request: Request): Promise<Response> {
     if (request.headers.get("x-ycoding-internal") !== "1") return new Response("Not found", { status: 404 })
     switch (pathname) {
-      case "/_ycoding/v5/presence":
-        return Response.json({ online: this.#relay.agentConnected() }, { headers: { "cache-control": "no-store" } })
+      case "/_ycoding/v5/presence": {
+        const online = await this.#relay.online()
+        this.#settle()
+        await this.#armAlarm()
+        return Response.json({ online }, { headers: { "cache-control": "no-store" } })
+      }
+      case "/_ycoding/v5/moq-attachment":
+        return this.#attachMoq(request)
       case "/_ycoding/v5/stream-message":
       case "/_ycoding/v5/stream-attachment": {
         const response = await this.#relay.readContent(request, pathname === "/_ycoding/v5/stream-message")
@@ -195,6 +277,44 @@ export class BinaryRelayAdapter {
     return new Response(null, { status: 204 })
   }
 
+  async #attachMoq(request: Request): Promise<Response> {
+    const owner = request.headers.get("x-ycoding-owner")
+    const device = request.headers.get("x-ycoding-device")
+    const track = request.headers.get("x-ycoding-transfer-id")
+    if (request.method !== "GET" || !owner || !device || !track || !this.namespace.idFromName(`v5:${owner}:${device}`).equals(this.ctx.id) ||
+      request.headers.get("upgrade")?.toLowerCase() !== "websocket" ||
+      request.headers.get("sec-websocket-protocol") !== moqAttachmentProtocol)
+      return new Response("Invalid attachment upgrade", { status: 400 })
+
+    const pair = new WebSocketPair()
+    const abort = new AbortController()
+    const response = await this.#relay.readContent(new Request(request, { signal: abort.signal }), false,
+      () => closeSocket(pair[1], 1012, "TRANSFER"))
+    if (response.status !== 200) return response
+    const body = response.body!
+    const id = crypto.randomUUID()
+    const wire = createMoqAttachmentWire({ socket: pair[1], namespace: "ycoding/attachment", track, open: () => Promise.resolve(body) })
+    try {
+      pair[1].serializeAttachment(id)
+      this.ctx.acceptWebSocket(pair[1], [moqAttachmentSocketTag])
+      this.#attachments.set(id, { wire, abort })
+      this.#settle()
+      wire.start()
+      return new Response(null, { status: 101, webSocket: pair[0], headers: { "sec-websocket-protocol": moqAttachmentProtocol } })
+    } catch (error) {
+      this.#attachments.delete(id)
+      abort.abort()
+      wire.close()
+      closeSocket(pair[1], 1012, "TRANSFER")
+      throw error
+    }
+  }
+
+  #attachmentID(socket: WebSocket): string | undefined {
+    const attachment: unknown = socket.deserializeAttachment()
+    return typeof attachment === "string" ? attachment : undefined
+  }
+
   #identity(socket: WebSocket): RelayConnection | undefined {
     const connectionID = readAttachment(socket)?.identity.connectionID
     return connectionID === undefined ? undefined : this.#attached.get(connectionID)
@@ -205,9 +325,56 @@ export class BinaryRelayAdapter {
   }
 
   #failSocket(socket: WebSocket, connectionID: string): void {
-    closeSocket(socket, 1012, "EPOCH")
+    this.#close(socket, connectionID, 1012, "EPOCH")
     this.#attached.delete(connectionID)
+    this.#carriers.delete(connectionID)
+    this.#saved.delete(connectionID)
     this.#relay.detach(connectionID)
+  }
+
+  /** Sends the carrier's QMux close for a v5 close code, then closes the WebSocket with that code. */
+  #close(socket: WebSocket, connectionID: string, code: number, reason: string): void {
+    if (this.#closing.has(socket)) return
+    const carrier = this.#carriers.get(connectionID)
+    if (!carrier || socket.readyState !== WebSocket.OPEN) {
+      closeSocket(socket, code, reason)
+      return
+    }
+    this.#closing.add(socket)
+    this.#transmit(socket, connectionID, carrier.close(code, reason))
+    this.#carriers.delete(connectionID)
+    setTimeout(() => closeSocket(socket, code, reason), closeDelayMs)
+  }
+
+  #transmit(socket: WebSocket, connectionID: string, messages: readonly Uint8Array[]): void {
+    for (const message of messages) socket.send(message)
+    if (messages.length) this.#store(socket, connectionID)
+  }
+
+  /**
+   * Rewrites one socket's attachment with its current carrier state and returns whether `state` fit beside it.
+   * Without room for the relay snapshot the socket keeps only its identity and carrier; without room for
+   * those it fails closed.
+   */
+  #store(socket: WebSocket, connectionID: string, state = this.#saved.get(connectionID)): boolean {
+    const carrier = this.#carriers.get(connectionID)
+    if (!carrier || !state) return false
+    const snapshot = carrier.snapshot()
+    for (const saved of state.peer ? [state, { identity: state.identity }] : [state]) {
+      const attachment = { ...saved, carrier: snapshot } satisfies Attachment
+      if (attachmentBytes(attachment) > attachmentLimitBytes) continue
+      try {
+        socket.serializeAttachment(attachment)
+      } catch {
+        continue
+      }
+      this.#saved.set(connectionID, saved)
+      return saved === state
+    }
+    console.error("v5 carrier state exceeds the WebSocket attachment limit")
+    this.#carriers.delete(connectionID)
+    closeSocket(socket, 1012, "LIMIT")
+    return false
   }
 
   async #armAlarm(): Promise<void> {
@@ -233,30 +400,29 @@ export class BinaryRelayAdapter {
     const sockets = this.ctx
       .getWebSockets(binaryRelaySocketTag)
       .filter((socket) => socket.readyState === WebSocket.OPEN)
-    const snapshot = this.#relay.snapshot()
+      .flatMap((socket) => {
+        const identity = this.#identity(socket)
+        return identity ? [{ socket, identity }] : []
+      })
+    // A carrier with partial input, blocked output or Frames queued before the peer subscribed cannot be
+    // restored, so it is in-progress work: the retry timer keeps the object awake until it drains.
+    const pending = sockets.some(({ identity }) => this.#carriers.get(identity.connectionID)?.snapshot().pending)
+    const snapshot = pending ? undefined : this.#relay.snapshot()
     if (snapshot) {
       const generation = ++this.#generation
-      try {
-        for (const socket of sockets) {
-          const identity = this.#identity(socket)
-          if (!identity) continue
-          const peer = snapshot.peers.find((entry) => entry.connectionID === identity.connectionID)
-          socket.serializeAttachment(
-            (peer ? { identity, generation, device: snapshot.device, peer } : { identity }) satisfies Attachment,
-          )
-        }
+      const stored = sockets.map(({ socket, identity }) => {
+        const peer = snapshot.peers.find((entry) => entry.connectionID === identity.connectionID)
+        const state = peer ? { identity, generation, device: snapshot.device, peer } : { identity }
+        return this.#store(socket, identity.connectionID, state) || !peer
+      })
+      if (stored.every(Boolean)) {
         this.#resumable = true
         return
-      } catch (error) {
-        console.error("v5 relay snapshot exceeds the WebSocket attachment limit", error)
       }
+      console.error("v5 relay snapshot exceeds the WebSocket attachment limit")
     }
-    if (this.#resumable === false) return
     this.#resumable = false
-    for (const socket of sockets) {
-      const identity = this.#identity(socket)
-      if (identity) socket.serializeAttachment({ identity } satisfies Attachment)
-    }
+    for (const { socket, identity } of sockets) this.#store(socket, identity.connectionID, { identity })
   }
 
   #armProtocolTimer(): void {
@@ -273,6 +439,7 @@ export class BinaryRelayAdapter {
       this.#protocolDeadline = undefined
       this.#protocolTimer = undefined
       this.#relay.sweep()
+      this.ctx.waitUntil(this.#armAlarm())
     }, Math.max(0, Math.ceil(deadline - performance.now())))
   }
 }
@@ -288,8 +455,60 @@ function readAttachment(socket: WebSocket): Attachment | undefined {
   return value as Attachment
 }
 
-function closeSocket(socket: WebSocket, code: number, reason: string): void {
-  if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CLOSING) socket.close(code, reason)
+function closeSocket(socket: WebSocket, code: number | undefined, reason: string): void {
+  if (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CLOSING) return
+  if (code === undefined) socket.close()
+  else socket.close(code, reason)
+}
+
+function incomingFrameBytes(role: RelayConnection["role"]): number {
+  return role === "agent" ? WireLimit.SERVER_FRAME_BYTES : WireLimit.CLIENT_FRAME_BYTES
+}
+
+function restoreCarrier(state: MoqCarrierState | undefined, role: RelayConnection["role"]): MoqCarrier | undefined {
+  if (state === undefined) return undefined
+  try {
+    return MoqCarrier.restore(state, { maxIncomingFrameBytes: incomingFrameBytes(role) })
+  } catch (error) {
+    console.error("v5 carrier state could not be restored", error)
+    return undefined
+  }
+}
+
+/**
+ * Upper bound of the V8 structured-clone bytes `serializeAttachment` stores for `value`: version header,
+ * one tag per value, varint lengths, raw string and buffer bytes, and dense arrays and plain objects.
+ */
+export function attachmentBytes(value: unknown): number {
+  return 2 + cloneBytes(value)
+}
+
+function cloneBytes(value: unknown): number {
+  if (value === undefined || value === null || typeof value === "boolean") return 1
+  if (typeof value === "number")
+    return Number.isInteger(value) && Math.abs(value) < 2 ** 30 ? 1 + varintBytes(Math.abs(value) * 2) : 9
+  if (typeof value === "bigint") {
+    const bytes = value === 0n ? 0 : Math.ceil((value < 0n ? -value : value).toString(16).length / 16) * 8
+    return 1 + varintBytes(bytes * 2) + bytes
+  }
+  if (typeof value === "string") {
+    const bytes = /^[\u0000-\u00ff]*$/.test(value) ? value.length : value.length * 2 + 1
+    return 1 + varintBytes(bytes) + bytes
+  }
+  if (ArrayBuffer.isView(value))
+    return 1 + varintBytes(value.buffer.byteLength) + value.buffer.byteLength + 2 + varintBytes(value.byteOffset) +
+      varintBytes(value.byteLength) + 1
+  if (Array.isArray(value))
+    return 1 + varintBytes(value.length) * 2 + 2 + value.reduce((sum: number, item: unknown) => sum + cloneBytes(item), 0)
+  if (typeof value === "object") {
+    const entries = Object.entries(value)
+    return 2 + varintBytes(entries.length) + entries.reduce((sum, [key, item]) => sum + cloneBytes(key) + cloneBytes(item), 0)
+  }
+  throw new Error("Attachment value cannot be cloned")
+}
+
+function varintBytes(value: number): number {
+  return value < 128 ? 1 : 1 + varintBytes(Math.floor(value / 128))
 }
 
 function trustedConnection(request: Request): Omit<RelayConnection, "connectionID"> | undefined {

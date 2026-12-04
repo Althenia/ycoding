@@ -1,4 +1,4 @@
-import { isPreviewOrigin, leaseTagPattern, maxPreviewLeases, maxRegistrationMs } from "../../../../packages/remote/src/index"
+import { isPreviewOrigin, leaseTagPattern, maxPreviewLeases, maxRegistrationMs } from "../../../../apps/shared/src/remote/index"
 
 type DirectorySql = {
   readonly exec: (query: string, ...bindings: unknown[]) => { readonly toArray: () => unknown[] }

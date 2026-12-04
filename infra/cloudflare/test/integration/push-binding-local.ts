@@ -1,7 +1,7 @@
 import { spawn } from "bun"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
-import { RemoteWebSocketPath, parseRelayToClientMessage, type RemoteRelayToClient } from "../../../../packages/remote/src/index"
+import { RemoteWebSocketPath, parseRelayToClientMessage, type RemoteRelayToClient } from "../../../../apps/shared/src/remote/index"
 import { generateVapidKeys } from "../../script/vapid-keys"
 import { base64UrlEncode, sha256Hex } from "../../src/auth/crypto"
 

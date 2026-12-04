@@ -10,6 +10,7 @@ import {
   enrollProbe,
   socketURL,
   startRollback,
+  upgradeOffer,
   v4SessionList,
   wireMatrix,
 } from "./versioned-relay-peers"
@@ -68,11 +69,11 @@ try {
         assert.equal(revoke.status, 200)
         for (const version of ["v4", "v5"] as const) {
           const client = await fetch(socketURL(worker.origin, version, probe.deviceID).replace(/^ws:/, "http:"), {
-            headers: { ...browserHeaders(worker.origin, owner), upgrade: "websocket" },
+            headers: { ...browserHeaders(worker.origin, owner), upgrade: "websocket", ...upgradeOffer(version) },
           })
           assert.equal(client.status, 401, `${version} revoked device client`)
           const agent = await fetch(socketURL(worker.origin, version).replace(/^ws:/, "http:"), {
-            headers: { authorization: `Bearer ${probe.accessToken}`, upgrade: "websocket" },
+            headers: { authorization: `Bearer ${probe.accessToken}`, upgrade: "websocket", ...upgradeOffer(version) },
           })
           assert.equal(agent.status, 401, `${version} revoked device agent`)
         }

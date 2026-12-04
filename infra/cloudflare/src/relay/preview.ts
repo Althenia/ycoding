@@ -17,7 +17,7 @@ import {
   type PreviewRevoke,
   type PreviewState,
   type RemoteResponse,
-} from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
 
 export type PreviewAgent = { readonly agentID: string; readonly ownerID: string; readonly deviceID: string }
 export type PreviewDevice = { readonly ownerID: string; readonly deviceID: string }

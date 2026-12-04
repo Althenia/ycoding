@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
-import { RemoteAppPreview, sha256Hex, type PreviewInput, type PreviewResult } from "../../../packages/remote/src/index"
+import { RemoteAppPreview, sha256Hex, type PreviewInput, type PreviewResult } from "../../../apps/shared/src/remote/index"
 import { createPreviewDirectoryStore } from "../src/preview/directory-store"
 import { createPreviewWorker } from "../src/preview/worker"
 

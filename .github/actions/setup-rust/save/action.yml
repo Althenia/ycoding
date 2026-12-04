@@ -1,5 +1,5 @@
 name: "Save Rust dependency cache"
-description: "Keep only third-party build artifacts and save the dependency cache restored by setup-rust after an exact-key miss, even when the build failed or timed out"
+description: "Keep only third-party build artifacts and save the dependency cache restored by setup-rust without poisoning the primary key on cancelled or incomplete builds"
 inputs:
   cache-key:
     description: "The cargo-cache-key output of setup-rust"
@@ -7,19 +7,25 @@ inputs:
   cache-hit:
     description: "The cargo-cache-hit output of setup-rust"
     required: true
+  build-succeeded:
+    description: "Whether the preceding build/test step succeeded; non-cancelled failures save to a partial fallback key"
+    required: false
+    default: "true"
 runs:
   using: "composite"
   steps:
     - name: Remove workspace build artifacts
-      if: always() && inputs.cache-key != '' && inputs.cache-hit != 'true'
+      if: ${{ !cancelled() && inputs.cache-key != '' && inputs.cache-hit != 'true' }}
       shell: bash
       run: |
         set -euo pipefail
+        rm -rf target/cargo-timings
         hash='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
-        names="$(cargo metadata --locked --manifest-path rust/Cargo.toml --no-deps --format-version 1 | jq -r '.packages[] | .name, (.targets[] | select(.kind | index("custom-build") | not) | .name)' | tr -d '\r' | sort -u)"
-        third_party="$(tr -d '\r' < rust/Cargo.lock | awk '/^name = /{gsub(/"/, "", $3); package=$3} /^source = /{print package}' | tr - _ | sort -u)"
-        for profile in rust/target/*/; do
+        names="$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -r '.packages[] | .name, (.targets[] | select(.kind | index("custom-build") | not) | .name)' | tr -d '\r' | sort -u)"
+        third_party="$(tr -d '\r' < Cargo.lock | awk '/^name = /{gsub(/"/, "", $3); package=$3} /^source = /{print package}' | tr - _ | sort -u)"
+        for profile in target/*/; do
           test -d "$profile/deps" || continue
+          rm -rf "$profile/incremental"
           while IFS= read -r name; do
             unit="${name//-/_}"
             if grep -qxF -- "$unit" <<< "$third_party"; then continue; fi
@@ -31,12 +37,12 @@ runs:
         done
 
     - name: Save Rust dependencies and build artifacts
-      if: always() && inputs.cache-key != '' && inputs.cache-hit != 'true'
+      if: ${{ !cancelled() && inputs.cache-key != '' && inputs.cache-hit != 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          rust/target
-        key: ${{ inputs.cache-key }}
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
+          target
+        key: ${{ inputs.build-succeeded == 'true' && inputs.cache-key || format('{0}-partial-{1}-{2}', inputs.cache-key, github.run_id, github.run_attempt) }}

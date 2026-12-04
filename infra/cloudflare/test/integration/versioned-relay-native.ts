@@ -4,7 +4,7 @@ import { mkdir } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { createRemoteTransport, type RemoteTransportRequest } from "../../../../apps/web/src/remote/transport"
 import { deltaChunk, finishChunk } from "../../../../packages/ai/test/lib/openai-chunks"
-import { WireLimit } from "../../../../packages/remote/src/index"
+import { WireLimit } from "../../../../apps/shared/src/remote/index"
 import { startRustRuntime } from "./rust-runtime"
 import {
   browserHeaders,
@@ -432,7 +432,8 @@ export async function checkStoredUsage(root: string, origin: string, cookie: str
           async () => {
             const outcome = await socket.request("usage.report", { input: breakdown })
             if (outcome.status === "ok") return field(outcome.value, "data")
-            if (outcome.status === "failed" && outcome.error.message === "Usage store unavailable") return undefined
+            if (outcome.status === "failed" && outcome.error.message === "This Usage report is queued for preparation")
+              return undefined
             throw new Error(`usage.report: ${JSON.stringify(outcome)}, ${socket.diagnostics()}`)
           },
           30_000,
@@ -477,8 +478,10 @@ export function openWeb(
   const resyncs: string[] = []
   const transport = createRemoteTransport({
     url: socketURL(origin, "v5", deviceID),
-    createSocket: (url) => {
-      const socket = connectSocket(url, browserHeaders(origin, cookie))
+    revision: () => deviceID,
+    admit: () => true,
+    createSocket: (url, protocol) => {
+      const socket = connectSocket(url, { ...browserHeaders(origin, cookie), "sec-websocket-protocol": protocol })
       observeSocket?.(socket)
       socket.addEventListener("open", () => opened++, { once: true })
       socket.addEventListener(

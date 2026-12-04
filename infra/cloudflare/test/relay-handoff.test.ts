@@ -15,8 +15,8 @@ import {
   event_subscribe_ResultSchema,
   session_create_RequestSchema,
   session_create_ResultSchema,
-} from "../../../packages/protocol/src/v5"
-import { frameReservation } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import { frameReservation } from "../../../apps/shared/src/remote/index"
 import type { RelayAuthority } from "../src/relay/binary-core"
 import { harness } from "./support/relay"
 

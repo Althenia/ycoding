@@ -21,6 +21,13 @@ case $target in
   full) tag_prefix=v tag_notes=docs/releases suites='["types","web","cli","tui-project","tui-runtime"]' ;;
   desktop) tag_prefix=desktop-v tag_notes=docs/releases/desktop suites='["types","cli","tui-project","tui-runtime"]' ;;
   web) tag_prefix=web-v tag_notes=docs/releases/web suites='["types","web"]' ;;
+  prepare)
+    if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || -z ${RELEASE_DEFAULT_BRANCH:-} || ${GITHUB_REF:-} != "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
+      echo 'Release cache preparation requires a manual run on the default branch' >&2
+      exit 1
+    fi
+    suites='[]'
+    ;;
   *) echo 'Invalid release target' >&2; exit 1 ;;
 esac
 if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
@@ -63,5 +70,9 @@ if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} != "refs/tags/$prefix$ve
   exit 1
 fi
 notes="$notes_dir/v$version.md"
+if [[ $target == prepare && -n ${REQUESTED_RELEASE_VERSION:-} ]]; then
+  desktop_notes="docs/releases/desktop/v$version.md"
+  if [[ -f $desktop_notes && -s $desktop_notes ]]; then notes=$desktop_notes; fi
+fi
 [[ -f $notes && -s $notes ]] || { printf 'Missing or empty release notes: %s\n' "$notes" >&2; exit 1; }
 printf 'RELEASE_VERSION=%s\nYCODING_VERSION=%s\n' "$version" "$version" >> "$GITHUB_ENV"

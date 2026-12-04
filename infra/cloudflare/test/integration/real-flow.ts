@@ -33,7 +33,7 @@ import { createSession, password, startServer } from "../../../../packages/cli/t
 import { createLocalServer } from "../../../../packages/cli/src/remote-local"
 import { RemoteAgent } from "../../../../packages/cli/src/remote-bridge"
 import { CloudflareRemoteTransport } from "../../../../packages/cli/src/remote-transport"
-import { RemoteLimits, RemoteWebSocketPath, parsePushTestResponse, parseRelayToAgentMessage, quotaKey } from "../../../../packages/remote/src/index"
+import { RemoteLimits, RemoteWebSocketPath, parsePushTestResponse, parseRelayToAgentMessage, quotaKey } from "../../../../apps/shared/src/remote/index"
 import {
   enroll,
   generateDeviceKey,
@@ -408,8 +408,8 @@ try {
             handlers.onEvents?.(eventSessionID, batch)
           },
         },
-        createSocket: (url) => {
-          const socket = new WebSocket(url, { headers: { cookie, origin: workerOrigin } })
+        createSocket: (url, protocol) => {
+          const socket = new WebSocket(url, { headers: { cookie, origin: workerOrigin, "sec-websocket-protocol": protocol } })
           clientSockets.push(socket)
           return socket
         },
@@ -570,7 +570,8 @@ try {
       onSessions: () => (probeInvalidated = true),
       onStatus: (status) => probeStatuses.push(status),
     },
-    createSocket: (url) => new WebSocket(url, { headers: { cookie, origin: workerOrigin } }),
+    createSocket: (url, protocol) =>
+      new WebSocket(url, { headers: { cookie, origin: workerOrigin, "sec-websocket-protocol": protocol } }),
   })
   disposals.push(async () => probe.close(1000, "flow complete"))
   probe.connect()

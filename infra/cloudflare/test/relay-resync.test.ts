@@ -14,12 +14,13 @@ import {
   operations,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
+  event_unsubscribe_RequestSchema,
   session_log_RequestSchema,
   session_log_ResultSchema,
-} from "../../../packages/protocol/src/v5"
-import type { Connection } from "../../../packages/protocol/src/v5/connection"
-import { defaultBudgets } from "../../../packages/protocol/src/v5/connection"
-import { frameReservation } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import type { Connection } from "../../../apps/shared/src/protocol/v5/connection"
+import { defaultBudgets } from "../../../apps/shared/src/protocol/v5/connection"
+import { frameReservation } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
 test.each([
@@ -126,6 +127,15 @@ test.each([
         type: "streamEnded",
         subscriptionID: "finite-log",
       })
+      const unsubscribe = operations.find((item) => item.diagnosticName === "event.unsubscribe")!
+      const id = first.request(unsubscribe.operationId, scope("ses_affected"),
+        encodeStrict(event_unsubscribe_RequestSchema, create(event_unsubscribe_RequestSchema, {
+          subscriptionId: "finite-log",
+        })), 512, h.now()).requestID!
+      await h.send("first")
+      expect(h.receive("first").flatMap((entry) => entry.decisions)).toContainEqual(
+        expect.objectContaining({ type: "settled", requestID: id, status: "success" }),
+      )
     }
     const epochs = [first.connectionEpoch, second.connectionEpoch]
     const body = {

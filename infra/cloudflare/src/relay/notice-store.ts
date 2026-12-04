@@ -1,4 +1,4 @@
-import { RemoteLimits, type RemoteAlertDetail, type RemoteNotice, type RemoteNoticeCategory, type RemoteWorkCompletion } from "../../../../packages/remote/src/index"
+import { RemoteLimits, type RemoteAlertDetail, type RemoteNotice, type RemoteNoticeCategory, type RemoteWorkCompletion } from "../../../../apps/shared/src/remote/index"
 
 type NoticeSql = {
   readonly exec: (query: string, ...bindings: unknown[]) => { readonly toArray: () => unknown[] }

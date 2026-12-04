@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, spyOn, test } from "bun:test"
-import { parseRelayToAgentMessage, parseRelayToClientMessage, type RemoteQuota } from "../../../packages/remote/src/index"
+import { parseRelayToAgentMessage, parseRelayToClientMessage, type RemoteQuota } from "../../../apps/shared/src/remote/index"
 import { base64UrlEncode } from "../src/auth/crypto"
 import { deriveWebPushKeys } from "../src/push/crypto"
 import { sendPush, sendPushToOwner } from "../src/push/send"

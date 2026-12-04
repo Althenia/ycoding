@@ -2,8 +2,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { BrowserExtension } from "../packages/core/src/browser/extension"
-import { interactionExtensionFiles } from "../packages/cli/src/update/interaction-layout"
+import { interactionExtensionFiles, legacyExtensionFiles } from "./release-layout"
 
 const temporary: string[] = []
 const installer = path.join(import.meta.dir, "install.sh")
@@ -11,7 +10,7 @@ const fixtureVersion = "0.7.0"
 const releaseListURL = "https://api.github.com/repos/Althenia/ycoding/releases?per_page=20"
 const macTest = process.platform === "darwin" ? test : test.skip
 const pinnedSigner = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85"
-const pinnedTest = process.platform === "darwin" && Bun.spawnSync(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"]).stdout.toString().toLowerCase().includes(pinnedSigner) ? test : test.skip
+const pinnedTest = process.env.YCODING_TEST_WITHOUT_SIGNING_IDENTITIES !== "1" && process.platform === "darwin" && Bun.spawnSync(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"]).stdout.toString().toLowerCase().includes(pinnedSigner) ? test : test.skip
 setDefaultTimeout(30_000)
 
 afterEach(async () => {
@@ -19,6 +18,69 @@ afterEach(async () => {
 })
 
 describe("native release installer", () => {
+  test("0.14 installer installs an adjacent runtime, binds both digests, and removes the managed runtime on downgrade", async () => {
+    const f = await splitInstallFixture()
+    const install = path.join(f.home, ".local/bin")
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(nativeExecutable)
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(runtimeExecutable)
+    expect((await Bun.file(path.join(install, "ycoding-runtime")).stat()).mode & 0o777).toBe(0o755)
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(splitReceipt)
+    expect(await Bun.file(path.join(install, "ycoding-native")).exists()).toBe(false)
+    expect(await readFile(path.join(f.fixture, "signatures"), "utf8")).toBe("app.ycoding.cli\napp.ycoding.runtime\napp.ycoding.interaction\n")
+
+    await writeExecutable(path.join(install, "ycoding-runtime"), "#!/bin/sh\nexit 99\n")
+    const mismatching = await f.run()
+    expect(mismatching.exitCode).not.toBe(0)
+    expect(mismatching.stderr).toContain("ycoding-runtime does not match a verified release receipt")
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(splitReceipt)
+    await writeExecutable(path.join(install, "ycoding-runtime"), runtimeExecutable)
+    const downgrade = await nativeInstallFixture()
+    const older = await runInstaller({ ...downgrade, home: f.home })
+    expect(older.exitCode, older.stderr).toBe(0)
+    expect(await Bun.file(path.join(install, "ycoding-runtime")).exists()).toBe(false)
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(nativeReceipt)
+  })
+
+  test.each([
+    ["missing", "missing required entries"], ["duplicate", "unsafe or duplicate"], ["linked", "invalid entry types"], ["unsafe", "unsafe or duplicate"],
+    ["empty", "regular ycoding-runtime executable"], ["nonexecutable", "invalid ycoding-runtime executable mode"], ["writable", "invalid ycoding-runtime executable mode"],
+    ["wrong signature", "ycoding-runtime signature verification failed"], ["wrong version", "ycoding-runtime version does not match"],
+  ])("0.14 installer rejects %s runtime before touching the install directory", async (kind, error) => {
+    const f = await splitInstallFixture(kind)
+    const result = await f.run()
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain(error)
+    expect(await readdir(f.home)).toEqual([".zshrc"])
+  })
+
+  test("0.14 installer restores the prior TUI, runtime, receipt and payload when receipt replacement fails", async () => {
+    const f = await splitInstallFixture()
+    const install = path.join(f.home, ".local/bin")
+    const first = await f.run()
+    expect(first.exitCode, first.stderr).toBe(0)
+    const previous = "#!/bin/sh\nexit 21\n"
+    const priorReceipt = `0.14.0 ${digest(previous)} ${digest(previous)}\n`
+    await writeExecutable(path.join(install, "ycoding"), previous)
+    await writeExecutable(path.join(install, "ycoding-runtime"), previous)
+    await writeFile(path.join(install, ".ycoding-native-release"), priorReceipt)
+    const extension = path.join(install, "ycoding-chrome-extension/manifest.json")
+    const seal = path.join(install, "YCoding Interaction.app/Contents/_CodeSignature/CodeResources")
+    await writeFile(extension, "prior extension")
+    await writeFile(seal, "prior seal")
+    await failFirstMove(f, ".ycoding-native-release")
+    const rejected = await f.run()
+    expect(rejected.exitCode).not.toBe(0)
+    expect(rejected.stderr).toContain("Failed to install the native release receipt")
+    expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(previous)
+    expect(await readFile(path.join(install, "ycoding-runtime"), "utf8")).toBe(previous)
+    expect(await readFile(path.join(install, ".ycoding-native-release"), "utf8")).toBe(priorReceipt)
+    expect(await readFile(extension, "utf8")).toBe("prior extension")
+    expect(await readFile(seal, "utf8")).toBe("prior seal")
+    expect((await readdir(install)).sort()).toEqual([".ycoding-native-release", "YCoding Interaction.app", "ycoding", "ycoding-chrome-extension", "ycoding-runtime"])
+  })
+
   test("Gate 4: rejects Rust 0.13.0 on Linux or Intel macOS before requesting release assets", async () => {
     for (const system of ["Linux", "Darwin"]) {
       const fixture = await setup({ system, machine: "x86_64", version: "0.13.0" })
@@ -510,7 +572,7 @@ exec /bin/mv "$@"
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
     expect((await readdir(install)).sort()).toEqual(["ycoding", "ycoding-chrome-extension"])
-    expect((await readdir(path.join(install, "ycoding-chrome-extension"))).sort()).toEqual(["icons", ...BrowserExtension.files.filter((file) => !file.includes("/"))].sort())
+    expect((await readdir(path.join(install, "ycoding-chrome-extension"))).sort()).toEqual(["icons", ...legacyExtensionFiles.filter((file) => !file.includes("/"))].sort())
   })
 
   test.each([
@@ -844,8 +906,9 @@ async function runInstaller(
   fixture: Awaited<ReturnType<typeof setup>>,
   environment: Record<string, string> = {},
   args: string[] = [],
+  script = installer,
 ) {
-  const child = Bun.spawn(["/bin/sh", installer, ...args], {
+  const child = Bun.spawn(["/bin/sh", script, ...args], {
     env: {
       HOME: fixture.home,
       SHELL: "/bin/zsh",
@@ -873,6 +936,51 @@ async function writeExecutable(file: string, content: string) {
 
 const nativeExecutable = "#!/bin/sh\nexit 13\n"
 const nativeReceipt = `0.13.1 ${new Bun.CryptoHasher("sha256").update(nativeExecutable).digest("hex")}\n`
+const runtimeExecutable = `#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 14
+printf 'ycoding-runtime %s\\n' "\${YCODING_VERSION:-0.14.0}"
+# synthetic runtime signature
+`
+const digest = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex")
+const splitReceipt = `0.14.0 ${digest(nativeExecutable)} ${digest(runtimeExecutable)}\n`
+
+async function splitInstallFixture(kind = "valid") {
+  const f = await setup({ version: "0.14.0" })
+  const app = "YCoding Interaction.app"
+  const contents = path.join(f.fixture, app, "Contents")
+  await Bun.write(path.join(contents, "Info.plist"), "<key>CFBundleIdentifier</key><string>app.ycoding.interaction</string><key>CFBundleDisplayName</key><string>YCoding Interaction</string><key>CFBundleIconFile</key><string>YCoding.icns</string>")
+  await Bun.write(path.join(contents, "MacOS/ycoding-interaction"), "synthetic helper")
+  await chmod(path.join(contents, "MacOS/ycoding-interaction"), 0o755)
+  await Bun.write(path.join(contents, "Resources/YCoding.icns"), "synthetic icon")
+  await Bun.write(path.join(contents, "_CodeSignature/CodeResources"), "synthetic seal")
+  for (const file of interactionExtensionFiles) await Bun.write(path.join(f.fixture, "ycoding-chrome-extension", file), "synthetic extension")
+  await writeExecutable(path.join(f.fixture, "ycoding-native"), nativeExecutable)
+  const runtime = path.join(f.fixture, "ycoding-runtime")
+  if (kind === "linked") await symlink("ycoding-native", runtime)
+  else await writeExecutable(runtime, kind === "empty" ? "" : kind === "wrong signature" ? nativeExecutable : kind === "wrong version" ? runtimeExecutable.replace("0.14.0", "0.1.0") : runtimeExecutable)
+  if (kind === "nonexecutable") await chmod(runtime, 0o644)
+  if (kind === "writable") await chmod(runtime, 0o777)
+  const entries = kind === "missing" ? [] : kind === "duplicate" ? ["ycoding-runtime", "ycoding-runtime"] : kind === "unsafe" ? ["./ycoding-runtime"] : ["ycoding-runtime"]
+  expect(Bun.spawnSync(["tar", "-czf", f.asset, "ycoding-native", ...entries, app, "ycoding-chrome-extension"], { cwd: f.fixture, env: { COPYFILE_DISABLE: "1", PATH: f.path } }).exitCode).toBe(0)
+  await writeChecksum(f.fixture, f.asset)
+  const script = path.join(f.fixture, "install.sh")
+  await writeFile(script, (await readFile(installer, "utf8")).replaceAll("/usr/bin/codesign", "fixture-codesign"))
+  await writeExecutable(path.join(f.path.split(":")[0]!, "fixture-codesign"), `#!/bin/sh
+set -eu
+case "$1 $2" in '--verify --strict'|'--verify --deep') ;; *) exit 21 ;; esac
+if [ "$2" = --deep ]; then shift; fi
+[ "$2" = --strict ] && [ "$3" = -R ]
+case "\${5##*/}" in
+  ycoding-native) id=app.ycoding.cli ;;
+  ycoding-runtime) id=app.ycoding.runtime; [ "$(tail -n 1 "$5")" = '# synthetic runtime signature' ] ;;
+  'YCoding Interaction.app') id=app.ycoding.interaction ;;
+  *) exit 22 ;;
+esac
+[ "$4" = "=identifier \\\"$id\\\" and certificate leaf = H\\\"${pinnedSigner}\\\"" ]
+printf '%s\\n' "$id" >> "$FIXTURE/signatures"
+`)
+  return { ...f, run: () => runInstaller(f, { YCODING_VERSION: "0.14.0" }, [], script) }
+}
 
 async function nativeInstallFixture(entries = ["ycoding-native"], version = "0.13.1") {
   const fixture = await setup({ system: "Linux", machine: "x86_64", version })
@@ -940,7 +1048,7 @@ async function appArchive(fixture: Awaited<ReturnType<typeof setup>>, linked = f
 async function writeExtension(directory: string) {
   const extension = path.join(directory, "ycoding-chrome-extension")
   await mkdir(path.join(extension, "icons"), { recursive: true })
-  for (const file of BrowserExtension.files) await writeFile(path.join(extension, file), `fixture ${file}\n`)
+  for (const file of legacyExtensionFiles) await writeFile(path.join(extension, file), `fixture ${file}\n`)
   return "ycoding-chrome-extension"
 }
 

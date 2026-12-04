@@ -26,7 +26,7 @@ import {
   type MeResponse,
   type PushKeyResponse,
   type PushTestResponse,
-} from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/remote/index"
 import { sendTestPush } from "./push/send"
 import type { PushStore } from "./push/store"
 import type { AuthRejection, AuthService } from "./auth/service"
@@ -37,6 +37,8 @@ import { base64UrlDecode } from "./auth/crypto"
 import { authorizationUrl, exchangeCode, verifyIdToken } from "./auth/google"
 import { createJwksCache, type JwksCache } from "./auth/jwks"
 import type { createInviteService } from "./invite/service"
+import { moqAttachmentProtocol } from "./relay/moq-attachment-wire"
+import { MOQ_SUBPROTOCOL } from "../../../apps/shared/src/protocol/v5/moq"
 import {
   apiError,
   clearCookie,
@@ -639,7 +641,8 @@ async function deleteRevokedDevices(deps: RouterDeps, request: Request, deviceID
 }
 
 async function connectClient(deps: RouterDeps, request: Request, url: URL, protocol: RelayProtocol): Promise<Response> {
-  if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
+  const refused = refuseUpgrade(request, protocol)
+  if (refused) return refused
   if (isCrossSiteRequest(request) || !isSameOrigin(request))
     return apiError(403, "forbidden", "WebSocket upgrade requires a same-origin browser request")
   const token = readCookie(request.headers.get("cookie"), sessionCookieName)
@@ -666,7 +669,8 @@ async function connectClient(deps: RouterDeps, request: Request, url: URL, proto
 }
 
 async function streamSessionContent(deps: RouterDeps, request: Request, deviceID: string, sessionID: string, item: string, message: boolean): Promise<Response> {
-  if (isCrossSiteRequest(request) || (request.headers.has("origin") ? !isSameOrigin(request) : request.headers.get("sec-fetch-site") !== "same-origin"))
+  const upgrade = isWebSocketUpgrade(request)
+  if (isCrossSiteRequest(request) || (upgrade || request.headers.has("origin") ? !isSameOrigin(request) : request.headers.get("sec-fetch-site") !== "same-origin"))
     return apiError(403, "forbidden", "Message reads require a same-origin request")
   const authenticated = await requireSession(deps, request)
   if (!authenticated.ok) return authenticated.response
@@ -684,6 +688,8 @@ async function streamSessionContent(deps: RouterDeps, request: Request, deviceID
   const requestID = selectors.getAll("requestID")
   const transferID = selectors.getAll("transferID")
   const binary = epoch.length + requestID.length + transferID.length > 0
+  if (upgrade && (message || !binary || request.headers.get("sec-websocket-protocol") !== moqAttachmentProtocol))
+    return apiError(400, "invalid_message", "Attachment upgrades require the draft-16 subprotocol and a live transfer")
   if (binary && (
     epoch.length !== 1 || !/^[A-Za-z0-9_-]{1,64}$/.test(epoch[0]!) ||
     transferID.length !== 1 || !/^[A-Za-z0-9_-]{1,64}$/.test(transferID[0]!) ||
@@ -691,9 +697,9 @@ async function streamSessionContent(deps: RouterDeps, request: Request, deviceID
   )) return apiError(400, "invalid_message", "HTTP reads require a live connection and transfer")
 
   const target = relayTarget(authorized.value.userID, deviceID, binary ? 5 : 4)
-  return withSecurityHeaders(await deps.relay.getByName(target.name).fetch(new Request(
-    `https://relay.internal${target.prefix}/stream-${message ? "message" : "attachment"}`,
-    { method: "POST", signal: request.signal, headers: {
+  const response = await deps.relay.getByName(target.name).fetch(new Request(
+    `https://relay.internal${target.prefix}/${upgrade ? "moq-attachment" : message ? "stream-message" : "stream-attachment"}`,
+    { method: upgrade ? "GET" : "POST", signal: request.signal, headers: {
       "x-ycoding-internal": "1",
       "x-ycoding-owner": authorized.value.userID,
       "x-ycoding-device": deviceID,
@@ -701,17 +707,20 @@ async function streamSessionContent(deps: RouterDeps, request: Request, deviceID
       "x-ycoding-credential-expires-at": String(authenticated.session.expiresAt),
       "x-ycoding-target-session": sessionID,
       [message ? "x-ycoding-target-message" : "x-ycoding-target-digest"]: item,
+      ...(upgrade ? { upgrade: "websocket", "sec-websocket-protocol": moqAttachmentProtocol } : {}),
       ...(binary ? {
         "x-ycoding-connection-epoch": epoch[0]!,
         "x-ycoding-request-id": requestID[0]!,
         "x-ycoding-transfer-id": transferID[0]!,
       } : {}),
     } },
-  )))
+  ))
+  return response.status === 101 ? response : withSecurityHeaders(response)
 }
 
 async function connectAgent(deps: RouterDeps, request: Request, protocol: RelayProtocol): Promise<Response> {
-  if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
+  const refused = refuseUpgrade(request, protocol)
+  if (refused) return refused
   const token = parseBearerToken(request.headers.get("authorization"))
   if (token === undefined) return apiError(401, "unauthorized", "Device credential is required")
   const credential = await deps.service.authorizeAgentToken(token)
@@ -723,6 +732,14 @@ async function connectAgent(deps: RouterDeps, request: Request, protocol: RelayP
     browserSessionID: credential.value.deviceID,
     credentialExpiresAt: credential.value.expiresAt,
   })
+}
+
+/** v5 sockets carry MoQ draft-16 over QMux and must offer exactly its subprotocol; v4 sockets offer none. */
+function refuseUpgrade(request: Request, protocol: RelayProtocol): Response | undefined {
+  if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
+  if (protocol === 5 && request.headers.get("sec-websocket-protocol") !== MOQ_SUBPROTOCOL)
+    return apiError(400, "invalid_message", `v5 relay upgrades require exactly the ${MOQ_SUBPROTOCOL} subprotocol`)
+  return undefined
 }
 
 type TrustedRelayHeaders = {
@@ -893,6 +910,8 @@ function isRelayPath(pathname: string): boolean {
     pathname.startsWith("/api/") ||
     pathname === "/ws" ||
     pathname.startsWith("/ws/") ||
+    pathname === "/moq" ||
+    pathname.startsWith("/moq/") ||
     pathname === "/health" ||
     pathname.startsWith("/health/")
   )
