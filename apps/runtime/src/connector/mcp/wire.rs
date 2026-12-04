@@ -12,6 +12,16 @@ const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const NAME: &str = "ycoding-remote";
+const STDIO_NAME: &str = "ycoding_app";
+const STDIO_INSTRUCTIONS: &str = "Native YCoding Session controls. Use these tools to discover projects and Sessions, create and operate YCoding Sessions, invoke Session tools, and settle authorized pending reviews under YCoding policy gates.";
+const STDIO_VERSIONS: [&str; 5] = [
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+const STDIO_DEFAULT_VERSION: &str = "2025-11-25";
 const SERVER_VERSION: &str = "1.0.0";
 
 struct Rejection {
@@ -59,6 +69,181 @@ pub(super) async fn handle(cx: &Context, request: Request) -> Response {
 
 pub(super) async fn handle_direct(tools: &dyn DirectTools, request: Request) -> Response {
     handle_application(Application::Direct(tools), request).await
+}
+
+pub(super) async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() > REQUEST_BYTES {
+        return Some(stdio_error(
+            JsonValue::Null,
+            -32000,
+            &format!("Payload Too Large: Request body must not exceed {REQUEST_BYTES} bytes"),
+        ));
+    }
+    let message = match parse(trimmed) {
+        Ok(message) => message,
+        Err(Unparsed::Nesting) => {
+            return Some(stdio_error(
+                JsonValue::Null,
+                -32600,
+                &format!(
+                    "Bad Request: the request body nests JSON deeper than {NESTING_DEPTH} levels"
+                ),
+            ));
+        }
+        Err(Unparsed::Invalid) => {
+            return Some(stdio_error(
+                JsonValue::Null,
+                -32700,
+                "Parse error: the request body is not valid JSON",
+            ));
+        }
+    };
+    if matches!(message, JsonValue::Array(_)) {
+        return Some(stdio_error(
+            JsonValue::Null,
+            -32600,
+            "Bad Request: JSON-RPC batches are not supported",
+        ));
+    }
+    if is_response(&message) {
+        return None;
+    }
+    if is_notification(&message) {
+        if get(&message, "method").and_then(text) == Some("notifications/cancelled")
+            && let Some(request_id) =
+                get(&message, "params").and_then(|params| get(params, "requestId"))
+        {
+            tools.cancel(request_id).await;
+        }
+        return None;
+    }
+    if !is_request(&message) {
+        return Some(stdio_error(
+            JsonValue::Null,
+            -32600,
+            "Bad Request: the request body is not a valid JSON-RPC message",
+        ));
+    }
+    let id = echoable(&message);
+    let method = get(&message, "method").and_then(text).unwrap_or("");
+    let params = get(&message, "params");
+    if !tools.authorize().await {
+        return Some(stdio_error(id, -32001, "MCP is unavailable"));
+    }
+    let reply = match method {
+        "initialize" => {
+            let requested = params
+                .and_then(|params| get(params, "protocolVersion"))
+                .and_then(text);
+            let negotiated = requested
+                .filter(|version| STDIO_VERSIONS.contains(version))
+                .unwrap_or(STDIO_DEFAULT_VERSION);
+            let capabilities =
+                object([("tools", object([("listChanged", JsonValue::Bool(false))]))]);
+            let capabilities = if tools.event_capability().await {
+                extend(
+                    capabilities,
+                    vec![("events", JsonValue::Object(Default::default()))],
+                )
+            } else {
+                capabilities
+            };
+            stdio_result(
+                id.clone(),
+                object([
+                    ("protocolVersion", string(negotiated)),
+                    ("capabilities", capabilities),
+                    (
+                        "serverInfo",
+                        object([
+                            ("name", string(STDIO_NAME)),
+                            ("version", string(SERVER_VERSION)),
+                        ]),
+                    ),
+                    ("instructions", string(STDIO_INSTRUCTIONS)),
+                ]),
+            )
+        }
+        "ping" => stdio_result(id.clone(), JsonValue::Object(Default::default())),
+        "server/discover" => {
+            let capabilities = object([("tools", JsonValue::Object(Default::default()))]);
+            let capabilities = if tools.event_capability().await {
+                extend(
+                    capabilities,
+                    vec![("events", JsonValue::Object(Default::default()))],
+                )
+            } else {
+                capabilities
+            };
+            stdio_result(
+                id.clone(),
+                object([
+                    ("supportedVersions", JsonValue::Array(vec![string(VERSION)])),
+                    ("capabilities", capabilities),
+                ]),
+            )
+        }
+        "tools/list" => match tools.list().await {
+            Ok(listed) => stdio_result(id.clone(), object([("tools", listed)])),
+            Err(()) => stdio_error(id.clone(), -32001, "MCP catalog is unavailable"),
+        },
+        "tools/call" => {
+            let name = params.and_then(|params| get(params, "name")).and_then(text);
+            let arguments = params.and_then(|params| get(params, "arguments"));
+            let (Some(name), true) = (
+                name,
+                arguments.is_none_or(|arguments| matches!(arguments, JsonValue::Object(_))),
+            ) else {
+                return Some(stdio_error(id, -32602, "Invalid params for tools/call"));
+            };
+            let (result, _) = tools.call(&id, name, &arguments_of(arguments)).await;
+            stdio_result(id.clone(), result)
+        }
+        "resources/list" => stdio_result(
+            id.clone(),
+            object([("resources", JsonValue::Array(vec![]))]),
+        ),
+        "resources/templates/list" => stdio_result(
+            id.clone(),
+            object([("resourceTemplates", JsonValue::Array(vec![]))]),
+        ),
+        "prompts/list" => stdio_result(id.clone(), object([("prompts", JsonValue::Array(vec![]))])),
+        "events/list" | "events/subscribe" | "events/unsubscribe" => {
+            let response = serve(Application::Direct(tools), &message, id.clone()).await;
+            response.body
+        }
+        _ => stdio_error(id.clone(), -32601, "Method not found"),
+    };
+    if !tools.authorize().await {
+        return Some(stdio_error(id, -32001, "MCP is unavailable"));
+    }
+    Some(reply)
+}
+
+fn stdio_result(id: JsonValue, result: JsonValue) -> String {
+    stringify_json(&object([
+        ("jsonrpc", string("2.0")),
+        ("id", id),
+        ("result", result),
+    ]))
+}
+
+fn stdio_error(id: JsonValue, code: i32, message: &str) -> String {
+    stringify_json(&object([
+        ("jsonrpc", string("2.0")),
+        ("id", id),
+        (
+            "error",
+            object([
+                ("code", JsonValue::Number(f64::from(code))),
+                ("message", string(message)),
+            ]),
+        ),
+    ]))
 }
 
 async fn handle_application(application: Application<'_>, request: Request) -> Response {

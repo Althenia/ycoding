@@ -116,44 +116,32 @@ async fn recorded_images_round_trip_through_actual_http() {
     let fixtures = [
         (
             Kind::OpenAI,
-            include_str!(
-                "fixtures/recordings/openai-images/generates-an-image.json"
-            ),
+            include_str!("fixtures/recordings/openai-images/generates-an-image.json"),
             "f0d8927489a53ef536f918aad96c502952fee35e988d26f544e5883315f46026",
         ),
         (
             Kind::Google,
-            include_str!(
-                "fixtures/recordings/google-images/generates-an-image.json"
-            ),
+            include_str!("fixtures/recordings/google-images/generates-an-image.json"),
             "787d3315ea30522c40ba69e4051eb6e29d466d3da6b959786cc028b73f80761f",
         ),
         (
             Kind::Google,
-            include_str!(
-                "fixtures/recordings/google-images/edits-an-image.json"
-            ),
+            include_str!("fixtures/recordings/google-images/edits-an-image.json"),
             "4dbcdf141deab916adee58029ef0a61e3a991e56c7000eb786f74d0e41d6d588",
         ),
         (
             Kind::Xai,
-            include_str!(
-                "fixtures/recordings/xai-images/generates-an-image.json"
-            ),
+            include_str!("fixtures/recordings/xai-images/generates-an-image.json"),
             "5ad58410d6487992bf1512d5bac647d2058771b81bd66b63588451676046ca06",
         ),
         (
             Kind::Xai,
-            include_str!(
-                "fixtures/recordings/xai-images/edits-an-image.json"
-            ),
+            include_str!("fixtures/recordings/xai-images/edits-an-image.json"),
             "0930e73e1d6fc0a3d1170f177e9b182c773e1711c9a1aac84a457b0694dbecb1",
         ),
         (
             Kind::Zai,
-            include_str!(
-                "fixtures/recordings/zai-images/generates-an-image.json"
-            ),
+            include_str!("fixtures/recordings/zai-images/generates-an-image.json"),
             "",
         ),
     ];
@@ -180,10 +168,7 @@ async fn recorded_images_round_trip_through_actual_http() {
             );
             if parts.len() > 1 {
                 request.images = vec![Input::Bytes {
-                    data: include_bytes!(
-                        "fixtures/images/edit-source.jpg"
-                    )
-                    .to_vec(),
+                    data: include_bytes!("fixtures/images/edit-source.jpg").to_vec(),
                     media_type: "image/jpeg".into(),
                 }];
             }
@@ -198,10 +183,7 @@ async fn recorded_images_round_trip_through_actual_http() {
                     .ends_with("/edits")
             {
                 request.images = vec![Input::Bytes {
-                    data: include_bytes!(
-                        "fixtures/images/edit-source.jpg"
-                    )
-                    .to_vec(),
+                    data: include_bytes!("fixtures/images/edit-source.jpg").to_vec(),
                     media_type: "image/jpeg".into(),
                 }];
             }

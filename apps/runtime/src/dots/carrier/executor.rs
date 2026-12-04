@@ -21,6 +21,7 @@ const REREGISTRATION_ATTEMPTS: u32 = 2;
 const REREGISTRATION_RETRY_MS: u64 = 1_000;
 const CODEX_HOME_SKILLS: &str = "codex-home-skills";
 const DOTS_SKILLS: &str = "ycoding-dots-skills";
+pub(crate) const YCODING_APP_PLUGIN_ID: &str = "ycoding-app-tools@ycoding";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Root {
@@ -189,6 +190,10 @@ pub fn capability_roots(home: &Path, data: &Path) -> Vec<Root> {
         Root {
             id: DOTS_SKILLS.into(),
             path: text(data.join("dots").join("skills")),
+        },
+        Root {
+            id: YCODING_APP_PLUGIN_ID.into(),
+            path: text(super::operator::plugin_root(data)),
         },
     ]
 }

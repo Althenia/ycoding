@@ -44,12 +44,24 @@ impl Directory {
     fn plugin(&self) -> PathBuf {
         self.data()
             .join("dots")
-            .join("skills")
+            .join("plugins")
+            .join("ycoding-app-tools")
             .join(".codex-plugin")
             .join("plugin.json")
     }
     fn mcp(&self) -> PathBuf {
-        self.data().join("dots").join("skills").join(".mcp.json")
+        self.data()
+            .join("dots")
+            .join("plugins")
+            .join("ycoding-app-tools")
+            .join(".mcp.json")
+    }
+    fn launcher(&self) -> PathBuf {
+        self.data()
+            .join("dots")
+            .join("plugins")
+            .join("ycoding-app-tools")
+            .join("ycoding-dots-mcp")
     }
 }
 impl Drop for Directory {
@@ -71,6 +83,8 @@ fn next_ok(calls: Arc<AtomicUsize>) -> Prepare {
 fn embedded_skill_is_a_compact_native_mcp_workflow() {
     assert!(SKILL.len() <= 10_000);
     assert!(SKILL.ends_with('\n'));
+    assert!(SKILL.contains("ycoding_app"));
+    assert!(SKILL.contains("mcp__ycoding_app__session_create"));
     assert!(SKILL.contains("https://ycoding.invalid/mcp"));
     assert!(SKILL.contains("session_tools_list"));
     assert!(SKILL.contains("session_tool_call"));
@@ -91,16 +105,35 @@ async fn ensure_writes_an_absent_skill_and_its_parents() {
 #[tokio::test]
 async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
     let directory = Directory::new();
+    let stale_manifest = directory
+        .data()
+        .join("dots")
+        .join("skills")
+        .join(".codex-plugin")
+        .join("plugin.json");
+    let stale_mcp = directory
+        .data()
+        .join("dots")
+        .join("skills")
+        .join(".mcp.json");
+    std::fs::create_dir_all(stale_manifest.parent().unwrap()).unwrap();
+    std::fs::write(&stale_manifest, "{}\n").unwrap();
+    std::fs::write(&stale_mcp, "{}\n").unwrap();
+
     ensure(directory.data()).await.unwrap();
+
+    assert!(!stale_manifest.exists());
+    assert!(!stale_mcp.exists());
+
     let root = super::super::executor::capability_roots(&directory.0, &directory.data())
         .into_iter()
-        .find(|root| root.id == "ycoding-dots-skills")
-        .unwrap();
+        .find(|root| root.id == "ycoding-app-tools@ycoding")
+        .expect("ycoding-app-tools@ycoding capability root must be advertised");
     let root = PathBuf::from(root.path);
     let manifest = std::fs::read_to_string(root.join(".codex-plugin/plugin.json"));
     assert!(
         manifest.is_ok(),
-        "advertised Dots root must contain a native MCP plugin manifest"
+        "advertised plugin root must contain a native MCP plugin manifest"
     );
     let ycoding_schema::JsonValue::Object(manifest) =
         ycoding_schema::parse_json(&manifest.unwrap()).unwrap()
@@ -109,7 +142,9 @@ async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
     };
     assert_eq!(
         manifest.get(&"name".into()),
-        Some(&ycoding_schema::JsonValue::String("ycoding".into()))
+        Some(&ycoding_schema::JsonValue::String(
+            "ycoding-app-tools".into()
+        ))
     );
     assert_eq!(
         manifest.get(&"mcpServers".into()),
@@ -118,13 +153,50 @@ async fn ensure_publishes_native_tools_in_the_advertised_capability_root() {
     let servers =
         ycoding_schema::parse_json(&std::fs::read_to_string(root.join(".mcp.json")).unwrap())
             .unwrap();
+    let ycoding_schema::JsonValue::Object(servers) = servers else {
+        panic!(".mcp.json must be an object");
+    };
+    let Some(ycoding_schema::JsonValue::Object(mcp_servers)) = servers.get(&"mcpServers".into())
+    else {
+        panic!(".mcp.json must contain mcpServers");
+    };
+    let Some(ycoding_schema::JsonValue::Object(ycoding_app)) =
+        mcp_servers.get(&"ycoding_app".into())
+    else {
+        panic!("mcpServers must define ycoding_app");
+    };
     assert_eq!(
-        servers,
-        ycoding_schema::parse_json(
-            r#"{"mcpServers":{"ycoding":{"url":"https://ycoding.invalid/mcp","enabled":true}}}"#
-        )
-        .unwrap()
+        ycoding_app.get(&"command".into()),
+        Some(&ycoding_schema::JsonValue::String(
+            directory.launcher().to_string_lossy().into_owned().into()
+        ))
     );
+    assert_eq!(
+        ycoding_app.get(&"args".into()),
+        Some(&ycoding_schema::JsonValue::Array(vec![
+            ycoding_schema::JsonValue::String("--stdio".into())
+        ]))
+    );
+    assert_eq!(
+        ycoding_app.get(&"cwd".into()),
+        Some(&ycoding_schema::JsonValue::String(
+            root.to_string_lossy().into_owned().into()
+        ))
+    );
+    assert_eq!(
+        ycoding_app.get(&"enabled".into()),
+        Some(&ycoding_schema::JsonValue::Bool(true))
+    );
+    assert!(directory.launcher().is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(directory.launcher())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "launcher marker must be executable");
+    }
 }
 
 #[tokio::test]
@@ -185,6 +257,7 @@ async fn ensure_leaves_equal_bytes_untouched() {
         directory.reference(),
         directory.plugin(),
         directory.mcp(),
+        directory.launcher(),
     ] {
         std::fs::File::options()
             .write(true)
@@ -194,13 +267,13 @@ async fn ensure_leaves_equal_bytes_untouched() {
             .unwrap();
     }
     ensure(directory.data()).await.unwrap();
-    for (file, contents) in [
-        (directory.skill(), SKILL.as_bytes()),
-        (directory.reference(), super::CLI_REFERENCE.as_bytes()),
-        (directory.plugin(), super::PLUGIN.as_bytes()),
-        (directory.mcp(), super::MCP.as_bytes()),
+    for file in [
+        directory.skill(),
+        directory.reference(),
+        directory.plugin(),
+        directory.mcp(),
+        directory.launcher(),
     ] {
-        assert_eq!(std::fs::read(&file).unwrap(), contents);
         assert_eq!(
             std::fs::metadata(file).unwrap().modified().unwrap(),
             modified

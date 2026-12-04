@@ -23,8 +23,9 @@ use std::{
 };
 use ycoding_schema::{JsonPath, LosslessString, ObjectDecoder, ObjectEncoder, session};
 use ycoding_store::{
-    resources,
-    session::{Document, NewEvent},
+    KeyPart, resources,
+    session::{Document, NewEvent, SessionTable},
+    tuple_key,
 };
 
 fn scope_unavailable() -> ExecutorError {
@@ -222,7 +223,7 @@ impl ExecutorScopes {
                 "invalid executor scope configuration",
             ));
         }
-        Ok(Self(Arc::new(Inner {
+        let scopes = Self(Arc::new(Inner {
             host,
             expected,
             services,
@@ -232,7 +233,9 @@ impl ExecutorScopes {
             data,
             entries: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
-        })))
+        }));
+        scopes.reclassify_legacy_unattributed_on_init();
+        Ok(scopes)
     }
 
     fn watch_entry(&self, entry: &Arc<Entry>) -> Result<(), ExecutorError> {
@@ -452,6 +455,58 @@ impl ExecutorScopes {
             object.field::<session::Id>("sessionID").ok()?,
             object.optional::<LosslessString>("projectID").ok()?,
         ))
+    }
+
+    async fn reclassify_legacy_unattributed(&self, id: &session::Id) -> Result<(), ExecutorError> {
+        let target = id.as_lossless().clone();
+        self.0
+            .host
+            .0
+            .options
+            .client
+            .submit(move |tx| {
+                let key = tuple_key(&[KeyPart::String(&target)]);
+                let Some(mut row) = tx.get::<SessionTable>(&key)? else {
+                    return Ok(());
+                };
+                if row.origin.as_ref().and_then(|origin| origin.as_str())
+                    == Some(session::Origin::DotsExecutor.as_str())
+                {
+                    row.origin = Some(session::Origin::DotsUnattributed.as_str().into());
+                    SessionTable::put(tx, &row)?;
+                }
+                Ok(())
+            })
+            .map_err(|_| scope_unavailable())?
+            .await
+            .map_err(|_| scope_unavailable())
+    }
+
+    fn reclassify_legacy_unattributed_on_init(&self) {
+        let key: LosslessString = format!("dots.cca.unattributed.{}", self.0.environment_id).into();
+        let Some((id, _)) = self.mapping(&key) else {
+            return;
+        };
+        let Some(session) = self.usable(Some(&id)) else {
+            return;
+        };
+        if session.origin != Some(session::Origin::DotsExecutor) {
+            return;
+        }
+        let target = id.as_lossless().clone();
+        let _ = self.0.host.0.options.client.submit(move |tx| {
+            let key = tuple_key(&[KeyPart::String(&target)]);
+            let Some(mut row) = tx.get::<SessionTable>(&key)? else {
+                return Ok(());
+            };
+            if row.origin.as_ref().and_then(|origin| origin.as_str())
+                == Some(session::Origin::DotsExecutor.as_str())
+            {
+                row.origin = Some(session::Origin::DotsUnattributed.as_str().into());
+                SessionTable::put(tx, &row)?;
+            }
+            Ok(())
+        });
     }
 
     fn usable(&self, id: Option<&session::Id>) -> Option<session::Info> {
@@ -798,7 +853,15 @@ impl ExecutorScopes {
         let stored = self.mapping(&key);
         let existing = self.usable(stored.as_ref().map(|(id, _)| id));
         let session = match existing {
-            Some(session) => session,
+            Some(mut session) => {
+                if kind == Kind::Unattributed
+                    && session.origin == Some(session::Origin::DotsExecutor)
+                {
+                    self.reclassify_legacy_unattributed(&session.id).await?;
+                    session.origin = Some(session::Origin::DotsUnattributed);
+                }
+                session
+            }
             None => match kind {
                 Kind::Unattributed => {
                     self.create_session(

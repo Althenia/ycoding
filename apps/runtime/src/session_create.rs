@@ -174,6 +174,13 @@ pub async fn create(
             .optional("parentID", &parent.as_ref().map(|parent| parent.id.clone()))
             .optional("agent", &agent)
             .optional("model", &model)
+            .optional(
+                "origin",
+                &invocation
+                    .external
+                    .as_ref()
+                    .map(|_| session::Origin::DotsExecutor),
+            )
             .field("title", &title)
             .optional("subpath", &subpath)
             .field("created", &(now as f64))

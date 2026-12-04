@@ -1,4 +1,4 @@
-use super::super::wire::encode_base64;
+use super::super::{operator::stdio_mcp_launcher_path, wire::encode_base64};
 use super::{
     control::{Abort, Signal, locked},
     error::{CallError, HandlerError, RpcError},
@@ -7,8 +7,13 @@ use super::{
     service::{CloseFn, SessionBackend},
     types::*,
 };
-use std::sync::{Arc, Mutex};
-use tokio::task::JoinHandle;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{sync::Notify, task::JoinHandle};
 use ycoding_core::cca::{
     connection::Connection,
     discovery::CapabilityRootRequest as CoreRootRequest,
@@ -24,7 +29,13 @@ use ycoding_core::cca::{
 pub const CREDENTIAL_MASKING_BACKED: bool = true;
 pub const ENVIRONMENT_CONFIG_READ_BACKED: bool = true;
 pub const DIRECT_MCP_URL: &str = "https://ycoding.invalid/mcp";
-const DIRECT_MCP_CONFIG: &str = "[mcp_servers.ycoding]\nurl = \"https://ycoding.invalid/mcp\"\n";
+const DIRECT_MCP_CONFIG: &str =
+    "[mcp_servers.ycoding_app]\nurl = \"https://ycoding.invalid/mcp\"\n";
+const STDIO_MCP_ARG: &str = "--stdio";
+const STDIO_CHUNK_BYTES: usize = 64 * 1024;
+const STDIO_MAX_ACCEPTED_WRITES: usize = 4096;
+const STDIO_MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const STDIO_MAX_LINE_BYTES: usize = 256 * 1024;
 
 pub trait DirectMcpEndpoint: Send + Sync {
     fn request<'a>(
@@ -32,6 +43,8 @@ pub trait DirectMcpEndpoint: Send + Sync {
         params: HttpRequestParams,
         ctx: HttpContext,
     ) -> Boxed<'a, Result<HttpOutcome, HandlerError>>;
+
+    fn stdio_message<'a>(&'a self, line: String) -> Boxed<'a, Option<String>>;
 }
 pub type DirectMcpFactory =
     Arc<dyn Fn(Executor) -> Result<Arc<dyn DirectMcpEndpoint>, HandlerError> + Send + Sync>;
@@ -471,9 +484,290 @@ pub fn core_http_request(params: HttpRequestParams) -> core_http::HttpRequestPar
     }
 }
 
+struct StdioChunk {
+    seq: u64,
+    bytes: Vec<u8>,
+}
+
+struct StdioState {
+    accepted: VecDeque<Text>,
+    pending_stdin: Vec<u8>,
+    chunks: VecDeque<StdioChunk>,
+    retained_bytes: usize,
+    next_seq: u64,
+    exited: bool,
+    closed: bool,
+    exit_code: Option<i64>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+struct StdioMcpProcess {
+    process_id: Text,
+    session_id: String,
+    endpoint: Arc<dyn DirectMcpEndpoint>,
+    notifier: Option<Notifier>,
+    changed: Notify,
+    state: Mutex<StdioState>,
+}
+
+impl StdioMcpProcess {
+    fn new(
+        process_id: Text,
+        session_id: String,
+        endpoint: Arc<dyn DirectMcpEndpoint>,
+        notifier: Option<Notifier>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            process_id,
+            session_id,
+            endpoint,
+            notifier,
+            changed: Notify::new(),
+            state: Mutex::new(StdioState {
+                accepted: VecDeque::new(),
+                pending_stdin: Vec::new(),
+                chunks: VecDeque::new(),
+                retained_bytes: 0,
+                next_seq: 1,
+                exited: false,
+                closed: false,
+                exit_code: None,
+                tasks: Vec::new(),
+            }),
+        })
+    }
+
+    fn emit_event(&self, method: &str, fields: Vec<(&str, Value)>) {
+        let Some(notifier) = self.notifier.clone() else {
+            return;
+        };
+        let mut params = JsonObject::new();
+        params.insert(
+            "sessionId".into(),
+            Value::String(self.session_id.as_str().into()),
+        );
+        params.insert("processId".into(), Value::String(self.process_id.clone()));
+        for (key, value) in fields {
+            params.insert(key.into(), value);
+        }
+        let method = method.to_owned();
+        tokio::spawn(async move {
+            let _ = notifier.notify(method, Value::Object(params)).await;
+        });
+    }
+
+    fn push_stdout(&self, data: &[u8]) {
+        let mut emitted = Vec::new();
+        {
+            let mut state = locked(&self.state);
+            if state.closed {
+                return;
+            }
+            for slice in data.chunks(STDIO_CHUNK_BYTES) {
+                let seq = state.next_seq;
+                state.next_seq += 1;
+                state.chunks.push_back(StdioChunk {
+                    seq,
+                    bytes: slice.to_vec(),
+                });
+                state.retained_bytes += slice.len();
+                while state.retained_bytes > STDIO_MAX_BUFFER_BYTES && !state.chunks.is_empty() {
+                    if let Some(dropped) = state.chunks.pop_front() {
+                        state.retained_bytes =
+                            state.retained_bytes.saturating_sub(dropped.bytes.len());
+                    }
+                }
+                emitted.push((seq, slice.to_vec()));
+            }
+        }
+        for (seq, bytes) in emitted {
+            self.emit_event(
+                "process/output",
+                vec![
+                    ("seq", Value::Number(seq as f64)),
+                    ("stream", Value::String("stdout".into())),
+                    ("chunk", Value::String(encode_base64(&bytes).into())),
+                ],
+            );
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn write(self: &Arc<Self>, chunk: Vec<u8>, write_id: Text) -> WriteStatus {
+        let lines = {
+            let mut state = locked(&self.state);
+            if state.exited || state.closed {
+                return WriteStatus::StdinClosed;
+            }
+            if state.accepted.iter().any(|existing| existing == &write_id) {
+                return WriteStatus::Accepted;
+            }
+            if state.accepted.len() >= STDIO_MAX_ACCEPTED_WRITES {
+                state.accepted.pop_front();
+            }
+            state.accepted.push_back(write_id);
+            state.pending_stdin.extend_from_slice(&chunk);
+            let mut lines = Vec::new();
+            while let Some(newline) = state.pending_stdin.iter().position(|byte| *byte == b'\n') {
+                let raw = state.pending_stdin.drain(..=newline).collect::<Vec<_>>();
+                let slice = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
+                if !slice.is_empty() {
+                    lines.push(String::from_utf8_lossy(slice).into_owned());
+                }
+            }
+            if state.pending_stdin.len() > STDIO_MAX_LINE_BYTES {
+                state.pending_stdin.clear();
+            }
+            lines
+        };
+        for line in lines {
+            let process = self.clone();
+            let handle = tokio::spawn(async move {
+                if let Some(reply) = process.endpoint.stdio_message(line).await {
+                    let mut framed = reply.into_bytes();
+                    framed.push(b'\n');
+                    process.push_stdout(&framed);
+                }
+            });
+            let mut state = locked(&self.state);
+            state.tasks.retain(|task| !task.is_finished());
+            state.tasks.push(handle);
+        }
+        WriteStatus::Accepted
+    }
+
+    async fn read(&self, params: ReadParams, signal: &Signal) -> ReadResult {
+        let after = params.after_seq.unwrap_or(0);
+        let max_bytes = params
+            .max_bytes
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(STDIO_MAX_BUFFER_BYTES);
+        let wait = Duration::from_millis(params.wait_ms.unwrap_or(0));
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.changed.notified();
+            let snapshot = {
+                let state = locked(&self.state);
+                let mut chunks = Vec::new();
+                let mut total = 0usize;
+                let mut next_seq = after;
+                for chunk in &state.chunks {
+                    if chunk.seq <= after {
+                        continue;
+                    }
+                    if !chunks.is_empty() && total + chunk.bytes.len() > max_bytes {
+                        break;
+                    }
+                    total += chunk.bytes.len();
+                    next_seq = chunk.seq;
+                    chunks.push(ProcessOutputChunk {
+                        seq: chunk.seq,
+                        stream: ProcessStream::Stdout,
+                        chunk: encode_base64(&chunk.bytes),
+                    });
+                }
+                if !chunks.is_empty() || state.exited || state.closed || wait.is_zero() {
+                    Some(ReadResult {
+                        chunks,
+                        next_seq,
+                        exited: state.exited,
+                        exit_code: state.exit_code.map_or(Presence::Null, Presence::Value),
+                        closed: state.closed,
+                        failure: Presence::Null,
+                        sandbox_denied: Some(false),
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(result) = snapshot {
+                return result;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline || signal.is_aborted() {
+                let state = locked(&self.state);
+                return ReadResult {
+                    chunks: Vec::new(),
+                    next_seq: after,
+                    exited: state.exited,
+                    exit_code: state.exit_code.map_or(Presence::Null, Presence::Value),
+                    closed: state.closed,
+                    failure: Presence::Null,
+                    sandbox_denied: Some(false),
+                };
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = signal.aborted() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    fn terminate(&self) -> TerminateResult {
+        let exited_seq = {
+            let mut state = locked(&self.state);
+            if state.exited {
+                return TerminateResult { running: false };
+            }
+            state.exited = true;
+            state.closed = true;
+            state.exit_code = Some(0);
+            for task in state.tasks.drain(..) {
+                task.abort();
+            }
+            let seq = state.next_seq;
+            state.next_seq += 2;
+            seq
+        };
+        self.changed.notify_waiters();
+        self.emit_event(
+            "process/exited",
+            vec![
+                ("seq", Value::Number(exited_seq as f64)),
+                ("exitCode", Value::Number(0.0)),
+                ("sandboxDenied", Value::Bool(false)),
+            ],
+        );
+        self.emit_event(
+            "process/closed",
+            vec![("seq", Value::Number((exited_seq + 1) as f64))],
+        );
+        TerminateResult { running: false }
+    }
+}
+
+fn matches_stdio_launcher(argv: &[Text], data_dir: &Path) -> bool {
+    if argv.len() != 2 || argv[1].as_str() != Some(STDIO_MCP_ARG) {
+        return false;
+    }
+    let Some(raw) = argv[0].as_str() else {
+        return false;
+    };
+    let candidate = raw
+        .strip_prefix("file://")
+        .and_then(|_| url::Url::parse(raw).ok()?.to_file_path().ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.to_owned());
+    let expected = stdio_mcp_launcher_path(data_dir);
+    if Path::new(&candidate) == expected {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(&candidate),
+        std::fs::canonicalize(&expected),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 pub struct CoreHandler {
     executor: Executor,
     sessions: Mutex<Vec<Bridge>>,
+    notifiers: Mutex<HashMap<String, Notifier>>,
+    stdio_processes: Mutex<HashMap<Text, Arc<StdioMcpProcess>>>,
     direct_mcp: Option<Arc<dyn DirectMcpEndpoint>>,
 }
 
@@ -482,6 +776,8 @@ impl CoreHandler {
         Self {
             executor,
             sessions: Mutex::new(Vec::new()),
+            notifiers: Mutex::new(HashMap::new()),
+            stdio_processes: Mutex::new(HashMap::new()),
             direct_mcp,
         }
     }
@@ -492,7 +788,19 @@ impl CoreHandler {
 
     pub async fn close(&self) -> Result<(), HandlerError> {
         locked(&self.sessions).clear();
+        locked(&self.notifiers).clear();
+        let processes = locked(&self.stdio_processes)
+            .drain()
+            .map(|(_, process)| process)
+            .collect::<Vec<_>>();
+        for process in processes {
+            let _ = process.terminate();
+        }
         self.executor.close().await.map_err(failure)
+    }
+
+    fn stdio_process(&self, process_id: &Text) -> Option<Arc<StdioMcpProcess>> {
+        locked(&self.stdio_processes).get(process_id).cloned()
     }
 }
 
@@ -581,6 +889,7 @@ impl ExecutorHandler for CoreHandler {
         Box::pin(async move {
             let (signal, bridge) = to_core_signal(&ctx.signal);
             locked(&self.sessions).push(bridge);
+            let session_notifier = ctx.notifier.clone();
             let result = self
                 .executor
                 .initialize(
@@ -593,6 +902,7 @@ impl ExecutorHandler for CoreHandler {
                 )
                 .await
                 .map_err(failure)?;
+            locked(&self.notifiers).insert(result.session_id.clone(), session_notifier);
             Ok(InitializeResult {
                 session_id: result.session_id,
             })
@@ -605,6 +915,42 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<ExecResult, HandlerError>> {
         Box::pin(async move {
+            if matches_stdio_launcher(&params.argv, self.executor.data_directory()) {
+                let Some(endpoint) = self.direct_mcp.clone() else {
+                    return Err(HandlerError::Rpc(RpcError::new(
+                        -32001,
+                        "Direct MCP is unavailable",
+                    )));
+                };
+                if params.tty || !params.pipe_stdin {
+                    return Err(HandlerError::Rpc(RpcError::invalid_params(
+                        "Direct stdio MCP requires pipeStdin without tty",
+                    )));
+                }
+                if params.process_id.is_empty() {
+                    return Err(HandlerError::Rpc(RpcError::invalid_params(
+                        "processId must not be empty",
+                    )));
+                }
+                let session_notifier = locked(&self.notifiers).get(&ctx.session_id).cloned();
+                let process = StdioMcpProcess::new(
+                    params.process_id.clone(),
+                    ctx.session_id.clone(),
+                    endpoint,
+                    session_notifier,
+                );
+                let mut processes = locked(&self.stdio_processes);
+                if processes.contains_key(&params.process_id) {
+                    return Err(HandlerError::Rpc(RpcError::invalid_params(
+                        "processId is already active",
+                    )));
+                }
+                processes.insert(params.process_id.clone(), process);
+                return Ok(ExecResult {
+                    process_id: params.process_id,
+                    sandbox_type: Presence::Value(SandboxType::None),
+                });
+            }
             let (context, _bridge) = core_context(&ctx);
             let params = core_exec(params);
             let result = self
@@ -627,6 +973,9 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<ReadResult, HandlerError>> {
         Box::pin(async move {
+            if let Some(process) = self.stdio_process(&params.process_id) {
+                return Ok(process.read(params, &ctx.signal).await);
+            }
             let (context, _bridge) = core_context(&ctx);
             let result = self
                 .executor
@@ -651,6 +1000,10 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<WriteResult, HandlerError>> {
         Box::pin(async move {
+            if let Some(process) = self.stdio_process(&params.process_id) {
+                let status = process.write(lenient_base64(&params.chunk), params.write_id);
+                return Ok(WriteResult { status });
+            }
             let (context, _bridge) = core_context(&ctx);
             let status = self
                 .executor
@@ -681,6 +1034,10 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<(), HandlerError>> {
         Box::pin(async move {
+            if let Some(process) = self.stdio_process(&params.process_id) {
+                let _ = process.terminate();
+                return Ok(());
+            }
             let (context, _bridge) = core_context(&ctx);
             self.executor
                 .signal_process(
@@ -700,6 +1057,9 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<TerminateResult, HandlerError>> {
         Box::pin(async move {
+            if let Some(process) = self.stdio_process(&params.process_id) {
+                return Ok(process.terminate());
+            }
             let (context, _bridge) = core_context(&ctx);
             let result = self
                 .executor

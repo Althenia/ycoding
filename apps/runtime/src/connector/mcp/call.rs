@@ -199,6 +199,16 @@ async fn execute_direct(
                 .unwrap_or_default()
                 .to_owned(),
         ),
+        (Scope::Location, _) => {
+            let home = home.ok_or_else(|| {
+                Problem::Engine("agent_unavailable", "Machine home is unavailable".into())
+            })?;
+            let directory = get(arguments, "directory")
+                .and_then(text)
+                .ok_or_else(|| Problem::Invalid("missing argument directory".into()))?;
+            let directory = admitted_direct_directory(true, home, Path::new(directory))?;
+            v5::scope::Target::Location(convert::text(&directory))
+        }
         (Scope::Global, _) => v5::scope::Target::Global(v5::Empty {}),
         _ => v5::scope::Target::Machine(v5::Empty {}),
     };
@@ -277,6 +287,11 @@ async fn execute(cx: &Context, spec: &Spec, arguments: &JsonValue) -> Result<Jso
                 .unwrap_or_default()
                 .to_owned(),
         ),
+        (Scope::Location, _) => {
+            return Err(Problem::Invalid(
+                "Relay MCP tools cannot select a Location".into(),
+            ));
+        }
         (Scope::Global, _) => v5::scope::Target::Global(v5::Empty {}),
         _ => v5::scope::Target::Machine(v5::Empty {}),
     };
@@ -330,6 +345,15 @@ fn top_level<'a>(spec: &Spec, arguments: &'a JsonValue) -> Result<&'a JsonValue,
         if !valid {
             return Err(Problem::Invalid(
                 "workspace must be an advertised workspace ID".into(),
+            ));
+        }
+    }
+    if let Some(directory) = get(arguments, "directory") {
+        let valid = text(directory)
+            .is_some_and(|value| !value.is_empty() && Path::new(value).is_absolute());
+        if !valid {
+            return Err(Problem::Invalid(
+                "directory must be an absolute path".into(),
             ));
         }
     }

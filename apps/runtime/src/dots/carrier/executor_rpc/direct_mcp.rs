@@ -626,6 +626,10 @@ impl DirectMcpEndpoint for Endpoint {
             })
         })
     }
+
+    fn stdio_message<'a>(&'a self, line: String) -> Boxed<'a, Option<String>> {
+        Box::pin(async move { mcp::handle_direct_stdio(self, &line).await })
+    }
 }
 
 fn wrapper_definitions() -> Vec<ToolDefinition> {
@@ -781,12 +785,19 @@ mod tests {
             dots::carrier::{
                 executor_rpc::{
                     control::Abort,
-                    core_adapter::{CoreHandler, DIRECT_MCP_URL},
-                    handler::{BodyDeltaSink, ExecutorHandler, HttpContext, HttpOutcome, Notifier},
+                    core_adapter::{CoreHandler, DIRECT_MCP_URL, lenient_base64},
+                    handler::{
+                        BodyDeltaSink, Caller, ExecutorHandler, HandlerContext, HttpContext,
+                        HttpOutcome, InitializeContext, Notifier,
+                    },
                     scope_services::RuntimeScopeServices,
-                    types::{HttpHeader, HttpRedirectPolicy, HttpRequestParams},
+                    types::{
+                        ExecParams, HttpHeader, HttpRedirectPolicy, HttpRequestParams,
+                        InitializeParams, ReadParams, TerminateParams, WriteParams, WriteStatus,
+                    },
                 },
                 test_support::HostFixture,
+                wire::encode_base64,
             },
             production::tests::fixture as production_fixture,
         };
@@ -861,6 +872,7 @@ mod tests {
             held: Arc<crate::LocationServices>,
             client: ycoding_core::ycoding_store::Client,
             _directory: TempDir,
+            data: PathBuf,
             project: PathBuf,
             handler: CoreHandler,
             ordinary_handler: CoreHandler,
@@ -878,13 +890,15 @@ mod tests {
                 let client = production.client();
                 let execution = match execution::Execution::global() {
                     Some(execution) => execution,
-                    None => execution::Execution::install(
+                    None => match execution::Execution::install(
                         store::Service::new(client.clone()),
                         Arc::new(IdleLocations),
                         ycoding_core::job::Jobs::new(),
                         None,
-                    )
-                    .unwrap(),
+                    ) {
+                        Ok(execution) => execution,
+                        Err(_) => execution::Execution::global().unwrap(),
+                    },
                 };
                 production.install_orchestration(execution);
                 let locations = production.locations();
@@ -1020,6 +1034,7 @@ mod tests {
                     held,
                     client,
                     _directory: directory,
+                    data,
                     project,
                     handler,
                     ordinary_handler,
@@ -1752,13 +1767,515 @@ mod tests {
                 )
                 .await;
 
-            harness.host.access.set(false, 1).await.unwrap();
+            verify_stdio_ycoding_app_mcp(&harness).await;
+
             let (revoked_status, _) = harness
                 .call_raw(27, "project_list", ObjectEncoder::new().finish())
                 .await;
             assert_eq!(revoked_status, 503);
 
             harness.close().await;
+        }
+
+        async fn verify_stdio_ycoding_app_mcp(harness: &Harness) {
+            let launcher = harness
+                .data
+                .join("dots")
+                .join("plugins")
+                .join("ycoding-app-tools")
+                .join("ycoding-dots-mcp");
+            let abort = Abort::new();
+            let notifications = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let sink = notifications.clone();
+            let init = harness
+                .handler
+                .initialize(
+                    InitializeParams {
+                        client_name: "dot-host".into(),
+                    },
+                    InitializeContext {
+                        signal: abort.signal(),
+                        notifier: Notifier::new(Arc::new(move |method, params| {
+                            sink.lock().unwrap().push((method, params));
+                            Box::pin(async { Ok(()) })
+                        })),
+                        caller: Caller::new(Arc::new(|_, _, _| {
+                            Box::pin(async {
+                                Err(crate::dots::carrier::executor_rpc::error::CallError::Closed)
+                            })
+                        })),
+                    },
+                )
+                .await
+                .unwrap();
+            let ctx = || HandlerContext {
+                signal: abort.signal(),
+                session_id: init.session_id.clone(),
+            };
+
+            let ordinary_ctx = HandlerContext {
+                signal: abort.signal(),
+                session_id: String::new(),
+            };
+            let ordinary = harness
+                .ordinary_handler
+                .start_process(
+                    ExecParams {
+                        process_id: "proc-ordinary".into(),
+                        argv: vec![
+                            launcher.to_string_lossy().into_owned().into(),
+                            "--stdio".into(),
+                        ],
+                        cwd: harness.data.to_string_lossy().into_owned().into(),
+                        env: vec![],
+                        tty: false,
+                        pipe_stdin: true,
+                        arg0: None,
+                        metadata: None,
+                        env_policy: None,
+                        shell_snapshot: None,
+                        sandbox: None,
+                        enforce_managed_network: None,
+                        managed_network: None,
+                        network_proxy: None,
+                    },
+                    ordinary_ctx,
+                )
+                .await;
+            assert!(
+                ordinary.is_err(),
+                "ordinary executor without Direct MCP must not start synthetic stdio MCP"
+            );
+
+            let started = harness
+                .handler
+                .start_process(
+                    ExecParams {
+                        process_id: "proc-mcp-1".into(),
+                        argv: vec![
+                            launcher.to_string_lossy().into_owned().into(),
+                            "--stdio".into(),
+                        ],
+                        cwd: harness.data.to_string_lossy().into_owned().into(),
+                        env: vec![],
+                        tty: false,
+                        pipe_stdin: true,
+                        arg0: None,
+                        metadata: None,
+                        env_policy: None,
+                        shell_snapshot: None,
+                        sandbox: None,
+                        enforce_managed_network: None,
+                        managed_network: None,
+                        network_proxy: None,
+                    },
+                    ctx(),
+                )
+                .await
+                .expect("native executor must intercept synthetic stdio MCP");
+            assert_eq!(started.process_id, LosslessString::from("proc-mcp-1"));
+
+            let mut after_seq = 0u64;
+            let mut write_seq = 0u64;
+            let mut send_line = |message: JsonValue| {
+                write_seq += 1;
+                let line = format!("{}\n", stringify_json(&message));
+                let write_id = format!("w-{write_seq}");
+                let handler = &harness.handler;
+                let context = ctx();
+                async move {
+                    let result = handler
+                        .write_process(
+                            WriteParams {
+                                process_id: "proc-mcp-1".into(),
+                                chunk: encode_base64(line.as_bytes()),
+                                write_id: write_id.into(),
+                            },
+                            context,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(result.status, WriteStatus::Accepted);
+                }
+            };
+
+            let read_response = |after_seq: &mut u64| {
+                let handler = &harness.handler;
+                let context = ctx();
+                let current_seq = *after_seq;
+                async move {
+                    let read = handler
+                        .read_process(
+                            ReadParams {
+                                process_id: "proc-mcp-1".into(),
+                                after_seq: Some(current_seq),
+                                max_bytes: Some(2 * 1024 * 1024),
+                                wait_ms: Some(5_000),
+                            },
+                            context,
+                        )
+                        .await
+                        .unwrap();
+                    let mut text = String::new();
+                    for chunk in &read.chunks {
+                        text.push_str(&String::from_utf8(lenient_base64(&chunk.chunk)).unwrap());
+                    }
+                    let line = text
+                        .lines()
+                        .next()
+                        .expect("stdio MCP response line")
+                        .to_owned();
+                    (read.next_seq, parse_json(&line).unwrap())
+                }
+            };
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &1.0)
+                    .field("method", "initialize")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("protocolVersion", "2025-11-25")
+                            .field("capabilities", &ObjectEncoder::new().finish())
+                            .field(
+                                "clientInfo",
+                                &ObjectEncoder::new()
+                                    .field("name", "codex")
+                                    .field("version", "0.1.0")
+                                    .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, initialized) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_eq!(
+                at(&initialized, &["result", "protocolVersion"]).and_then(text),
+                Some("2025-11-25")
+            );
+            assert_eq!(
+                at(&initialized, &["result", "serverInfo", "name"]).and_then(text),
+                Some("ycoding_app")
+            );
+            assert!(
+                notifications
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(method, _)| method == "process/output"),
+                "stdio MCP must emit process/output notifications"
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("method", "notifications/initialized")
+                    .finish(),
+            )
+            .await;
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &2.0)
+                    .field("method", "tools/list")
+                    .field("params", &ObjectEncoder::new().finish())
+                    .finish(),
+            )
+            .await;
+            let (next_seq, listed) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            let Some(JsonValue::Array(tools)) = at(&listed, &["result", "tools"]) else {
+                panic!("missing tools array in stdio tools/list")
+            };
+            let tool_names = tools
+                .iter()
+                .filter_map(|tool| field(tool, "name").and_then(text))
+                .collect::<BTreeSet<_>>();
+            for expected in [
+                "health_get",
+                "server_get",
+                "location_get",
+                "agent_list",
+                "model_list",
+                "skill_list",
+                "command_list",
+                "mcp_list",
+                "fs_list",
+                "fs_read",
+                "vcs_status",
+                "shell_list",
+                "pty_list",
+                "browser_status",
+                "isolated_browser_status",
+                "coordination_list",
+                "autonomy_defaults_get",
+                "project_list",
+                "project_inventory",
+                "workspace_list",
+                "session_create",
+                "session_prompt",
+                "session_wait",
+                "session_get",
+                "session_list",
+                "session_messages",
+                "session_snapshot",
+                "session_family_activity",
+                "session_diagnostics",
+                "session_usage",
+                "session_rename",
+                "session_archive",
+                "session_unarchive",
+                "session_fork",
+                "session_remove",
+                "session_tools_list",
+                "session_tool_call",
+                "decision_list",
+            ] {
+                assert!(
+                    tool_names.contains(expected),
+                    "missing stdio tool {expected}"
+                );
+            }
+            for excluded in [
+                "health_stop",
+                "dots_get",
+                "dots_set",
+                "remote_get",
+                "remote_set",
+                "credential_update",
+                "pty_connect_token",
+            ] {
+                assert!(
+                    !tool_names.contains(excluded),
+                    "restricted tool {excluded} must stay excluded"
+                );
+            }
+
+            let created_id = "ses_stdio_ycoding_1";
+            let directory = harness.project.to_string_lossy().into_owned();
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &3.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "session_create")
+                            .field(
+                                "arguments",
+                                &ObjectEncoder::new()
+                                    .field("requestID", "req-stdio-create-1")
+                                    .field(
+                                        "input",
+                                        &ObjectEncoder::new()
+                                            .field("id", created_id)
+                                            .field("directory", directory.as_str())
+                                            .field("title", "YCoding Dot Thread")
+                                            .finish(),
+                                    )
+                                    .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, created) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_ne!(
+                at(&created, &["result", "isError"]),
+                Some(&JsonValue::Bool(true)),
+                "session_create failed: {}",
+                stringify_json(&created)
+            );
+            assert_eq!(
+                at(&created, &["result", "structuredContent", "data", "id"]).and_then(text),
+                Some(created_id)
+            );
+
+            let stored = store::Service::new(harness.client.clone())
+                .get(&session::Id::new(created_id).unwrap())
+                .unwrap()
+                .expect("session_create must persist a YCoding Session");
+            assert_eq!(stored.origin, Some(session::Origin::DotsExecutor));
+            let visible = store::Service::new(harness.client.clone())
+                .list(&ycoding_core::session::list::Query {
+                    background: ycoding_core::session::list::Background::Exclude,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                visible
+                    .iter()
+                    .any(|item| item.id.as_lossless().as_str() == Some(created_id)),
+                "Dot-created YCoding Session must be visible in normal session pickers"
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &4.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "session_prompt")
+                            .field(
+                                "arguments",
+                                &ObjectEncoder::new()
+                                    .field("sessionID", created_id)
+                                    .field("requestID", "req-stdio-prompt-1")
+                                    .field(
+                                        "input",
+                                        &ObjectEncoder::new()
+                                            .field(
+                                                "payload",
+                                                &ObjectEncoder::new()
+                                                    .field("id", "msg_stdio_1")
+                                                    .field("text", "Hello from Dot")
+                                                    .finish(),
+                                            )
+                                            .finish(),
+                                    )
+                                    .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, prompted) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_ne!(
+                at(&prompted, &["result", "isError"]),
+                Some(&JsonValue::Bool(true)),
+                "session_prompt failed: {}",
+                stringify_json(&prompted)
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &5.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "session_get")
+                            .field(
+                                "arguments",
+                                &ObjectEncoder::new().field("sessionID", created_id).finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, read_back) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_eq!(
+                at(
+                    &read_back,
+                    &["result", "structuredContent", "data", "title"]
+                )
+                .and_then(text),
+                Some("YCoding Dot Thread")
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &51.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "location_get")
+                            .field(
+                                "arguments",
+                                &ObjectEncoder::new()
+                                    .field("directory", directory.as_str())
+                                    .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, location) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_ne!(
+                at(&location, &["result", "isError"]),
+                Some(&JsonValue::Bool(true)),
+                "Location-scoped CLI tool location_get failed: {}",
+                stringify_json(&location)
+            );
+
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &52.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "health_get")
+                            .field("arguments", &ObjectEncoder::new().finish())
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, health) = read_response(&mut after_seq).await;
+            after_seq = next_seq;
+            assert_ne!(
+                at(&health, &["result", "isError"]),
+                Some(&JsonValue::Bool(true)),
+                "Machine-scoped CLI tool health_get failed: {}",
+                stringify_json(&health)
+            );
+
+            harness.host.access.set(false, 1).await.unwrap();
+            send_line(
+                ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("id", &6.0)
+                    .field("method", "tools/call")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("name", "project_list")
+                            .field("arguments", &ObjectEncoder::new().finish())
+                            .finish(),
+                    )
+                    .finish(),
+            )
+            .await;
+            let (next_seq, revoked) = read_response(&mut after_seq).await;
+            let _ = next_seq;
+            assert!(
+                at(&revoked, &["error"]).is_some()
+                    || at(&revoked, &["result", "isError"]) == Some(&JsonValue::Bool(true)),
+                "revoked Dots access must fail closed over stdio MCP"
+            );
+
+            let terminated = harness
+                .handler
+                .terminate_process(
+                    TerminateParams {
+                        process_id: "proc-mcp-1".into(),
+                    },
+                    ctx(),
+                )
+                .await
+                .unwrap();
+            assert!(!terminated.running);
         }
     }
 }

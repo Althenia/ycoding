@@ -166,16 +166,21 @@ fn context<'a>(
 }
 
 #[test]
-fn capability_roots_are_the_codex_home_and_ycoding_dots_skill_directories_in_order() {
+fn capability_roots_are_the_codex_home_ycoding_skills_and_ycoding_app_plugin_in_order() {
     let roots = roots();
-    assert_eq!(roots.len(), 2);
+    assert_eq!(roots.len(), 3);
     assert_eq!(roots[0].id, "codex-home-skills");
     assert_eq!(roots[0].path, "/synthetic-home/.agents/skills");
     assert_eq!(roots[1].id, "ycoding-dots-skills");
     assert_eq!(roots[1].path, "/synthetic-data/dots/skills");
+    assert_eq!(roots[2].id, "ycoding-app-tools@ycoding");
+    assert_eq!(
+        roots[2].path,
+        "/synthetic-data/dots/plugins/ycoding-app-tools"
+    );
     assert!(same_roots(Some(roots.as_slice()), &roots));
     assert!(!same_roots(None, &roots));
-    assert!(!same_roots(Some(&roots[..1]), &roots));
+    assert!(!same_roots(Some(&roots[..2]), &roots));
     let mut reversed = roots.clone();
     reversed.reverse();
     assert!(!same_roots(Some(reversed.as_slice()), &roots));
@@ -228,7 +233,7 @@ async fn registration_reserves_privately_posts_the_canonical_body_and_completes(
     let JsonValue::Array(sent_roots) = object(&body, "selected_capability_roots") else {
         panic!("roots are not an array")
     };
-    assert_eq!(sent_roots.len(), 2);
+    assert_eq!(sent_roots.len(), 3);
     assert_eq!(
         text(&sent_roots[0], "id").as_deref(),
         Some("codex-home-skills")
@@ -236,6 +241,14 @@ async fn registration_reserves_privately_posts_the_canonical_body_and_completes(
     assert_eq!(
         text(&sent_roots[1], "path").as_deref(),
         Some("/synthetic-data/dots/skills")
+    );
+    assert_eq!(
+        text(&sent_roots[2], "id").as_deref(),
+        Some("ycoding-app-tools@ycoding")
+    );
+    assert_eq!(
+        text(&sent_roots[2], "path").as_deref(),
+        Some("/synthetic-data/dots/plugins/ycoding-app-tools")
     );
     let JsonValue::Object(fields) = &body else {
         panic!()
@@ -1501,7 +1514,7 @@ async fn resolve_reconciles_once_per_run_and_adopts_the_confirmed_replacement_wi
     );
     assert!(matches!(
         object(&script.body(0), "selected_capability_roots"),
-        JsonValue::Array(items) if items.len() == 2
+        JsonValue::Array(items) if items.len() == 3
     ));
     assert_eq!(
         object(&script.body(0), "custom_display_name"),

@@ -11,6 +11,7 @@ fn ordinary_executor_requests_do_not_gain_session_control() {
             let mut served = Served::ordinary(&fixture).await;
             let discovery = served.read_environment_config(&fixture.home).await;
             let servers = projected_mcp_servers(&discovery);
+            assert!(!servers.contains_key("ycoding_app"));
             assert!(!servers.contains_key("ycoding"));
             let target =
                 url::Url::parse(crate::dots::carrier::executor_rpc::core_adapter::DIRECT_MCP_URL)

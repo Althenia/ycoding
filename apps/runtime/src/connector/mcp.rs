@@ -133,6 +133,10 @@ pub async fn handle_direct(tools: &dyn DirectTools, request: Request) -> Respons
     response
 }
 
+pub async fn handle_direct_stdio(tools: &dyn DirectTools, line: &str) -> Option<String> {
+    wire::handle_direct_stdio(tools, line).await
+}
+
 impl Context {
     fn authorized(&self) -> bool {
         self.peer.authorized() && self.access.authorized(&self.connection_id, &self.peer)

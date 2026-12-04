@@ -14,15 +14,9 @@ use ycoding_ai::{
 };
 use ycoding_schema::parse_json;
 
-const TEXT: &str = include_str!(
-    "fixtures/recordings/bedrock-converse/streams-text.json"
-);
-const TOOL: &str = include_str!(
-    "fixtures/recordings/bedrock-converse/streams-a-tool-call.json"
-);
-const LOOP: &str = include_str!(
-    "fixtures/recordings/bedrock-converse/drives-a-tool-loop.json"
-);
+const TEXT: &str = include_str!("fixtures/recordings/bedrock-converse/streams-text.json");
+const TOOL: &str = include_str!("fixtures/recordings/bedrock-converse/streams-a-tool-call.json");
+const LOOP: &str = include_str!("fixtures/recordings/bedrock-converse/drives-a-tool-loop.json");
 
 fn weather_tool() -> ToolDefinition {
     ToolDefinition { name: "get_weather".into(), description: "Get current weather for a city.".into(), input_schema: parse_json(r#"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}"#).unwrap(), output_schema: None, cache: None, metadata: None, native: None }

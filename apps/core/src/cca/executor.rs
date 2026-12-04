@@ -1354,6 +1354,10 @@ impl Executor {
     pub fn environment_info(&self) -> EnvironmentInfo {
         self.0.environment.clone()
     }
+
+    pub fn data_directory(&self) -> &Path {
+        &self.0.options.data_directory
+    }
     pub fn upstream_trust(&self) -> Option<&super::network_proxy::NetworkProxyUpstreamTrust> {
         self.0.options.network_proxy_upstream_trust.as_ref()
     }

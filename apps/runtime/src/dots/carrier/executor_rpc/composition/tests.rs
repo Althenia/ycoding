@@ -734,7 +734,7 @@ fn dot_executor_discovers_a_direct_ycoding_mcp_server() {
             let mut served = Served::new(&fixture).await;
             let response = served.read_environment_config(&fixture.home).await;
             let servers = projected_mcp_servers(&response);
-            let Some(url) = projected_mcp_url(&servers, "ycoding") else {
+            let Some(url) = projected_mcp_url(&servers, "ycoding_app") else {
                 served.close().await;
                 panic!(
                     "attached production environmentConfig/read did not advertise the YCoding virtual MCP server; modern discovery, catalog, and direct calls were not reached"
@@ -742,7 +742,7 @@ fn dot_executor_discovers_a_direct_ycoding_mcp_server() {
             };
             assert_eq!(url.as_str(), "https://ycoding.invalid/mcp");
             assert!(
-                !servers["ycoding"]
+                !servers["ycoding_app"]
                     .lines()
                     .any(|line| line.trim_start().starts_with("command ="))
             );
