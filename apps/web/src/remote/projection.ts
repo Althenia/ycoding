@@ -6,12 +6,12 @@
  * guessed. Nothing here invents content the agent did not send.
  */
 
-import { ToolInvocation } from "../../../../packages/schema/src/tool-invocation"
-import type { Form } from "../../../../packages/schema/src/form"
-import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "../../../../packages/client/src/tool-display"
-import { emptyRecall, foldRecallEvent, recallVisible, type RecallEntry, type RecallState } from "../../../../packages/client/src/cue-recall"
-import { emptyLifecycle, foldLifecycleEvent, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../../packages/client/src/lifecycle"
-import { isInternalTranscriptEnvelope } from "../../../../packages/client/src/transcript-visibility"
+import { ToolInvocation } from "./presentation/tool-invocation"
+import type { FormAnswer, FormAssessment, FormField, FormFieldAssessment, FormInfo, FormOptionGrade, FormReplySource, FormWhen } from "./presentation/contracts"
+import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "./presentation/tool-display"
+import { emptyRecall, foldRecallEvent, recallVisible, type RecallEntry, type RecallState } from "./presentation/cue-recall"
+import { emptyLifecycle, foldLifecycleEvent, lifecycleVisible, type LifecycleEntry, type LifecycleState } from "../../../shared/src/client/lifecycle"
+import { isInternalTranscriptEnvelope } from "./presentation/transcript-visibility"
 import { RemoteLimits, isSessionID, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
 import { autonomyCategories, autonomyLabels, readAutonomyMode, type AutonomyCategory, type AutonomyModes, type EffectiveAutonomyView } from "./autonomy"
 import { parseUnifiedPatch } from "./file-change-diff"
@@ -82,8 +82,8 @@ export const contextBreakdownCategories = [
   ["other", "Other"],
 ] as const
 
-export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead: number; readonly cacheWrite: number; readonly hitRatio?: number }
-type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
+export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead?: number; readonly cacheWrite?: number; readonly hitRatio?: number }
+type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly estimated?: true; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
 
 const positiveInteger = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 
@@ -132,29 +132,39 @@ export function readContextBreakdown(value: unknown): ContextBreakdownView | und
 
 function readContextWindow(model: unknown, used: unknown, limit: unknown, breakdown?: unknown): ContextWindowView | undefined {
   const selected = readModelRef(model)
-  const total = positiveInteger(used)
   const cap = positiveInteger(limit)
-  if (!selected || total === undefined || cap === undefined) return undefined
+  if (!selected || !nonNegativeInteger(used) || cap === undefined) return undefined
   const parsed = readContextBreakdown(breakdown)
-  return { model: selected, used: total, limit: cap, ...(parsed === undefined ? {} : { breakdown: parsed }) }
+  return { model: selected, used, limit: cap, ...(parsed === undefined ? {} : { breakdown: parsed }) }
+}
+
+function readStepUsage(uncachedInput: unknown, output: unknown, reasoning: unknown, cacheRead: unknown, cacheWrite: unknown, flags: unknown) {
+  const isCount = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+  if (!isCount(uncachedInput) || !isCount(output) || !isCount(reasoning) || !isCount(cacheRead) || !isCount(cacheWrite)) return undefined
+  const read = isRecord(flags) && typeof flags.readReported === "boolean" ? flags.readReported : cacheRead > 0
+  const write = isRecord(flags) && typeof flags.writeReported === "boolean" ? flags.writeReported : cacheWrite > 0
+  const eligible = uncachedInput + cacheRead + cacheWrite
+  const stepDiagnostics: StepDiagnosticsView = { uncachedInput, output, reasoning, ...(read ? { cacheRead } : {}), ...(write ? { cacheWrite } : {}),
+    ...(read && eligible > 0 ? { hitRatio: cacheRead / eligible } : {}) }
+  return { total: eligible + output + reasoning, stepDiagnostics }
 }
 
 function readAssistantContext(value: unknown): ContextWindowView | undefined {
   if (!isRecord(value) || !isRecord(value.tokens) || !isRecord(value.tokens.cache)) return undefined
-  const isCount = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0
-  const uncachedInput = value.tokens.input
-  const output = value.tokens.output
-  const reasoning = value.tokens.reasoning
-  const cacheRead = value.tokens.cache.read
-  const cacheWrite = value.tokens.cache.write
-  if (!isCount(uncachedInput) || !isCount(output) || !isCount(reasoning) || !isCount(cacheRead) || !isCount(cacheWrite)) return undefined
-  const window = readContextWindow(value.model, uncachedInput + output + reasoning + cacheRead + cacheWrite,
-    isRecord(value.diagnostics) ? value.diagnostics.contextLimit : undefined,
-    isRecord(value.diagnostics) ? value.diagnostics.contextBreakdown : undefined)
-  if (!window) return undefined
-  const promptTokens = uncachedInput + cacheRead + cacheWrite
-  return { ...window, stepDiagnostics: { uncachedInput, output, reasoning, cacheRead, cacheWrite, ...(promptTokens > 0 ? { hitRatio: cacheRead / promptTokens } : {}) } }
+  const diagnostics = isRecord(value.diagnostics) ? value.diagnostics : undefined
+  const usage = readStepUsage(value.tokens.input, value.tokens.output, value.tokens.reasoning,
+    value.tokens.cache.read, value.tokens.cache.write, diagnostics?.providerCache)
+  if (!usage) return undefined
+  const model = readModelRef(value.model)
+  const estimated = claudeContextEstimate(model, diagnostics?.providerCache)
+  const total = recordField(value.metadata)?.["ycoding.contextUsed"] ??
+    (model?.providerID === "antigravity" || estimated ? undefined : positiveInteger(usage.total))
+  const window = readContextWindow(value.model, total, diagnostics?.contextLimit, diagnostics?.contextBreakdown)
+  return window && { ...window, ...(estimated ? { estimated: true } : {}), stepDiagnostics: usage.stepDiagnostics }
 }
+
+const claudeContextEstimate = (model: ModelRefView | undefined, cache: unknown) =>
+  model?.providerID === "anthropic" && recordField(cache)?.mechanism === "provider-reported"
 
 const sameModel = (left: ModelRefView | undefined, right: ModelRefView | undefined) =>
   left !== undefined && right !== undefined && left.providerID === right.providerID && left.id === right.id &&
@@ -181,16 +191,17 @@ const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maxi
 
 export function contextWindowDisplay(view: SessionView | undefined, selected: ModelRefView | undefined) {
   const context = view?.contextWindow
-  if (!context || !sameModel(context.model, selected) || context.used <= 0 || context.limit <= 0) return undefined
+  if (!context || !sameModel(context.model, selected) || context.used < 0 || context.limit <= 0) return undefined
   const usedPercent = Math.round(context.used / context.limit * 100)
-  if (usedPercent <= 0) return undefined
+  const usedTokens = `${context.estimated ? "~" : ""}${compactTokens.format(context.used)}`
   return {
     usedPercent,
     leftPercent: Math.max(0, 100 - usedPercent),
     fraction: context.used / context.limit,
-    usedTokens: compactTokens.format(context.used),
+    usedTokens,
     capacityTokens: compactTokens.format(context.limit),
-    tokens: `${compactTokens.format(context.used)} / ${compactTokens.format(context.limit)} tokens`,
+    tokens: `${usedTokens} / ${compactTokens.format(context.limit)} tokens`,
+    ...(context.model.providerID === "antigravity" ? { provenance: "Last reported by Antigravity" } : {}),
   }
 }
 
@@ -344,10 +355,10 @@ export type RemoteMessageView =
       readonly created: number
     }
 
-export type FormFieldView = Form.Field
-type FormWhenView = Form.When
-export type FormAnswerView = Form.Answer
-export type FormView = Omit<Form.Info, "id" | "fields"> & { readonly id: string; readonly fields: readonly FormFieldView[] }
+export type FormFieldView = FormField
+type FormWhenView = FormWhen
+export type FormAnswerView = FormAnswer
+export type FormView = Omit<FormInfo, "id" | "fields" | "metadata"> & { readonly metadata?: Readonly<Record<string, unknown>>; readonly id: string; readonly fields: readonly FormFieldView[] }
 
 export type PendingRequestView =
   | {
@@ -415,6 +426,14 @@ export type ReviewReason = (typeof reviewReasons)[number]
 export type { EffectiveAutonomyView } from "./autonomy"
 
 export type SessionAutonomyView = AutonomyModes & {
+  readonly revision?: number
+  readonly goalRequest?: {
+    readonly generation: number
+    readonly text: string
+    readonly status: "accepted" | "generating" | "active" | "failed"
+    readonly failure?: string
+    readonly maxNoProgress: number
+  }
   readonly mode: "normal"
   readonly goal?: {
     readonly text: string
@@ -433,11 +452,12 @@ export type SessionAutonomyView = AutonomyModes & {
   readonly effective?: EffectiveAutonomyView
 }
 
-export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissions" | "guardrails" | "answers" | "goal" | "defer" | "effective">): readonly string[] {
+export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissions" | "guardrails" | "answers" | "goal" | "goalRequest" | "defer" | "effective">): readonly string[] {
   const deferred = autonomy.effective?.deferred ?? autonomy.defer !== undefined
   return [
     ...autonomyLabels(autonomy.effective ?? autonomy),
     ...(autonomy.goal?.status === "active" ? ["goal"] : []),
+    ...(autonomy.goalRequest && autonomy.goalRequest.status !== "active" ? [`goal ${autonomy.goalRequest.status}${autonomy.goalRequest.failure ? ` · ${autonomy.goalRequest.failure}` : ""}`] : []),
     ...(deferred ? ["deferred"] : []),
   ]
 }
@@ -1028,10 +1048,19 @@ export function readAutonomyState(payload: unknown): SessionAutonomyView | undef
   if (!isRecord(data) || (data.mode !== undefined && data.mode !== "normal")) return undefined
   const modes = readModes(data)
   if (modes === undefined) return undefined
+  const request = data.goalRequest
+  const goalRequest = isRecord(request) && typeof request.generation === "number" && Number.isSafeInteger(request.generation)
+    && typeof request.text === "string" && typeof request.maxNoProgress === "number"
+    && (request.status === "accepted" || request.status === "generating" || request.status === "active" || request.status === "failed")
+    ? { generation: request.generation, text: request.text, maxNoProgress: request.maxNoProgress,
+        status: request.status as NonNullable<SessionAutonomyView["goalRequest"]>["status"],
+        failure: stringField(request.failure) } : undefined
   const goal = isRecord(data.goal) ? readGoal(data.goal) : undefined
   return {
     mode: "normal",
     ...modes,
+    ...(typeof data.revision === "number" && Number.isSafeInteger(data.revision) ? { revision: data.revision } : {}),
+    ...(goalRequest ? { goalRequest } : {}),
     ...(goal === undefined ? {} : { goal }),
     ...(isRecord(data.defer) ? { defer: {} } : {}),
   }
@@ -1076,6 +1105,12 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
   const data = event.data
   const activeAt = event.created === undefined ? view.activeAt : Math.max(view.activeAt ?? event.created, event.created)
   switch (event.type) {
+    case "session.autonomy.updated": {
+      if (data.sessionID !== view.id || !isRecord(data.state) || typeof data.revision !== "number") return view
+      const state = readAutonomyState({ data: { ...data.state, revision: data.revision } })
+      if (!state || data.revision <= (view.autonomy?.revision ?? -1)) return view
+      return { ...view, autonomy: { ...state, effective: view.autonomy?.effective } }
+    }
     case "session.prediction.updated": {
       const sessionID = stringField(data.sessionID)
       const sourceMessageID = stringField(data.sourceMessageID)
@@ -1111,8 +1146,13 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.diagnostics.updated": {
       if (stringField(data.sessionID) !== view.id || !isRecord(data.diagnostics)) return view
       const context = isRecord(data.diagnostics.context) ? data.diagnostics.context : undefined
+      const window = readContextWindow(data.diagnostics.model, context?.total, context?.limit, data.diagnostics.contextBreakdown)
+      const tokens = isRecord(data.diagnostics.tokens) ? data.diagnostics.tokens : undefined
+      const stepDiagnostics = tokens && readStepUsage(tokens.uncachedInput, tokens.output, tokens.reasoning,
+        tokens.cacheRead, tokens.cacheWrite, data.diagnostics.cache)?.stepDiagnostics
+      const estimated = window && claudeContextEstimate(window.model, data.diagnostics.cache)
       return { ...view, generationSpeed: readGenerationSpeed(data.diagnostics.generationSpeed),
-        contextWindow: readContextWindow(data.diagnostics.model, context?.total, context?.limit, data.diagnostics.contextBreakdown), updatedAt: now }
+        contextWindow: window && { ...window, ...(estimated ? { estimated: true } : {}), ...(stepDiagnostics ? { stepDiagnostics } : {}) }, updatedAt: now }
     }
     case "session.execution.started":
       return { ...clearAssistantRetry(view), status: "running", executionStarted: now, updatedAt: now }
@@ -1178,8 +1218,10 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       const id = stringField(data.assistantMessageID)
       const assistant = next.messages.find((item) => item.id === id && item.kind === "assistant")
       const model = (assistant?.kind === "assistant" ? assistant.model : undefined) ?? next.model
-      const contextWindow = readAssistantContext({ model, tokens: data.tokens, diagnostics: { contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown } })
-      return { ...next, ...(contextWindow === undefined ? {} : { contextWindow }), activeAt }
+      const contextWindow = readAssistantContext({ model, tokens: data.tokens, metadata: event.metadata, diagnostics: {
+        contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown, providerCache: data.providerCache } })
+      const subscription = model?.providerID === "antigravity" || claudeContextEstimate(model, data.providerCache)
+      return { ...next, ...(contextWindow === undefined && !subscription ? {} : { contextWindow }), activeAt }
     }
     case "session.text.started":
       return withTextPart(view, data, now, (part) => part)
@@ -1533,7 +1575,7 @@ export function reviewItemsInScope(view: Pick<SessionView, "id" | "review">): re
   return view.review?.items.filter((item) => item.rootSessionID === view.id || item.sessionID === view.id) ?? []
 }
 
-/** Reads the browser-safe structural projection of `Form.Info` without importing runtime code. */
+/** Reads the browser-safe structural projection of `FormInfo` without importing runtime code. */
 export function readForms(value: unknown): readonly FormView[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((item): readonly FormView[] => {
@@ -1548,16 +1590,16 @@ export function readForms(value: unknown): readonly FormView[] {
   })
 }
 
-export function readFormAssessment(value: unknown): Form.Assessment | undefined {
+export function readFormAssessment(value: unknown): FormAssessment | undefined {
   const record = recordField(value)
   if (!record || (record.mode !== "manual" && record.mode !== "auto" && record.mode !== "yolo") ||
     typeof record.sourceSessionID !== "string" || !Array.isArray(record.fields)) return undefined
-  const fields = record.fields.flatMap((value: unknown): Form.FieldAssessment[] => {
+  const fields = record.fields.flatMap((value: unknown): FormFieldAssessment[] => {
     const field = recordField(value)
     if (!field || typeof field.key !== "string" ||
       (field.status !== "pending" && field.status !== "assessed" && field.status !== "unavailable" && field.status !== "not_assessed") ||
       typeof field.reason !== "string" || !field.reason.trim() || field.reason.length > 500) return []
-    const grades = Array.isArray(field.grades) ? field.grades.flatMap((value: unknown): Form.OptionGrade[] => {
+    const grades = Array.isArray(field.grades) ? field.grades.flatMap((value: unknown): FormOptionGrade[] => {
       const grade = recordField(value)
       if (!grade || typeof grade.choice !== "string" || typeof grade.confidence !== "number" || !Number.isFinite(grade.confidence) ||
         grade.confidence < 0 || grade.confidence > 1 || typeof grade.evidence !== "string" || !grade.evidence.trim() || grade.evidence.length > 500) return []
@@ -1576,7 +1618,6 @@ export function readFormAssessment(value: unknown): Form.Assessment | undefined 
   return fields.length === record.fields.length ? { mode: record.mode, sourceSessionID: record.sourceSessionID, fields } : undefined
 }
 
-type FormReplySource = (typeof Form.ReplySource)["Encoded"]
 type DotsClientReplySource = Extract<FormReplySource, { kind: "dots-client" }>
 type DotsNativeReplySource = Extract<FormReplySource, { kind: "dots-native" }>
 export type FormReplySourceView = Exclude<FormReplySource, DotsClientReplySource | DotsNativeReplySource>
@@ -2487,8 +2528,8 @@ export function readGuardrailRequests(payload: unknown, now: number): readonly P
 }
 
 export function readFormRequests(payload: unknown, now: number): readonly Extract<PendingRequestView, { kind: "form" }>[] {
-  const raw = Array.isArray(payload) ? payload : []
-  return readForms(payload).map((form) => {
+  const raw = Array.isArray(payload) ? payload : readDataList(payload)
+  return readForms(raw).map((form) => {
     const source = raw.find((item) => isRecord(item) && item.id === form.id)
     return { kind: "form", id: form.id, form, ...(isRecord(source) ? projectEscalationOf(source) : {}), askedAt: now }
   })

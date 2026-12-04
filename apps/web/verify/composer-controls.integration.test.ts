@@ -465,7 +465,7 @@ test("status stays out of a fixed-height composer and pending picks survive unre
     await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
     expect(await page.evaluate(`document.querySelector('.session-status__goal-sheet')?.textContent`)).toContain("Finish task")
     await page.evaluate(`document.querySelector('.session-status__goal-sheet button')?.click()`)
-    expect(await page.evaluate(`window.composerRequests().at(-1)?.operation`)).toBe("session.goal.stop")
+    expect(await page.evaluate(`window.composerRequests().at(-1)?.operation`)).toBe("session.autonomy.set")
   } finally { await page.close() }
 }, 30_000)
 
@@ -511,82 +511,47 @@ test("approval shortcuts update the three local modes once and cancel YOLO witho
   } finally { await page.close() }
 }, 30_000)
 
-test("YOLO requires explicit risk acceptance and cancellation saves nothing", async () => {
+test("the approval chip cycles Always Ask, Auto and YOLO, and YOLO requires explicit risk acceptance", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
-    await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger') !== null`)
-    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__autonomous-trigger').click()`)
-    await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
-    await page.evaluate(`document.querySelector('[aria-label="Next Permissions mode"]').click()`)
-    await wait(page, `document.querySelector('dialog.overlay--autonomous [role="alert"]') !== null`)
-    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
-    expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous [role="alert"]').textContent`)).toContain("catastrophic and destructive guardrails")
-    await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Cancel').click()`)
-    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
-    await page.evaluate(`document.querySelector('[aria-label="Set all to YOLO"]').click()`)
+    const trigger = `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')`
+    const label = `${trigger}.querySelector('.session-status__autonomous-label').textContent`
+    const risk = `document.querySelector('dialog[open][aria-label="Enable YOLO"]')`
+    const all = (mode: string) => ({ operation: "session.autonomy.set", input: { permissions: mode, guardrails: mode, answers: mode } })
+    await wait(page, `${trigger} !== null`)
+    expect(await page.evaluate(`${trigger}.getAttribute('aria-description')`)).toBe("Switch to Auto")
+    await page.evaluate(`${trigger}.click()`)
+    await wait(page, `${label} === 'Auto'`)
+    expect(await page.evaluate(`window.composerRequests()`)).toEqual([all("auto")])
+    expect(await page.evaluate(`${trigger}.getAttribute('aria-description')`)).toBe("Switch to YOLO")
+    await page.evaluate(`${trigger}.focus(); ${trigger}.click()`)
+    await wait(page, risk)
+    expect(await page.evaluate(`${risk}.textContent`)).toContain("catastrophic and destructive guardrails")
+    await page.evaluate(`[...${risk}.querySelectorAll('button')].find(button => button.textContent === 'Cancel').click()`)
+    await wait(page, `document.querySelector('dialog[aria-label="Enable YOLO"]') === null`)
+    expect(await page.evaluate(`window.composerRequests().length`)).toBe(1)
+    expect(await page.evaluate(`document.activeElement === ${trigger}`)).toBe(true)
+    await page.evaluate(`${trigger}.click()`)
+    await wait(page, risk)
     await page.pressEscape()
-    await wait(page, `document.querySelector('dialog.overlay--autonomous') === null`)
-    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
-    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__autonomous-trigger').click()`)
-    await wait(page, `document.querySelector('[aria-label="Set all to YOLO"]') !== null`)
-    await page.evaluate(`document.querySelector('[aria-label="Set all to YOLO"]').click()`)
-    await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
-    await wait(page, `window.composerRequests().length === 1`)
-    expect(await page.evaluate(`window.composerRequests()[0]`)).toEqual({ operation: "session.autonomy.set", input: { permissions: "yolo", guardrails: "yolo", answers: "yolo" } })
-    await wait(page, `document.querySelector('[aria-label="Set all to YOLO"]') !== null`)
-    await page.evaluate(`document.querySelector('[aria-label="Set all to YOLO"]').click()`)
-    await wait(page, `window.composerRequests().length === 2`)
-    expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous [role="alert"]')`)).toBeNull()
-    await page.evaluate(`document.querySelector('[aria-label="Next Permissions mode"]').click()`)
-    await wait(page, `window.composerRequests().length === 3`)
-    expect(await page.evaluate(`window.composerRequests().at(-1)`)).toEqual({ operation: "session.autonomy.set", input: { permissions: "auto" } })
-    expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous [role="alert"]')`)).toBeNull()
+    await wait(page, `document.querySelector('dialog[aria-label="Enable YOLO"]') === null`)
+    expect(await page.evaluate(`window.composerRequests().length`)).toBe(1)
+    expect(await page.evaluate(label)).toBe("Auto")
+    await page.evaluate(`${trigger}.click()`)
+    await wait(page, risk)
+    await page.evaluate(`[...${risk}.querySelectorAll('button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
+    await wait(page, `${label} === 'YOLO'`)
+    await page.evaluate(`${trigger}.click()`)
+    await wait(page, `${label} === 'Always Ask'`)
+    expect(await page.evaluate(risk)).toBeNull()
+    await page.evaluate(`window.composerSetModes({ permissions: 'auto', guardrails: 'yolo', answers: 'manual' })`)
+    await wait(page, `${label} === 'Mixed'`)
+    await page.evaluate(`${trigger}.click()`)
+    await wait(page, `${label} === 'Always Ask'`)
+    expect(await page.evaluate(`window.composerRequests()`)).toEqual([all("auto"), all("yolo"), all("manual"), all("manual")])
   } finally { await page.close() }
 }, 30_000)
-
-test("the Autonomous dialog saves a row's own mode as the new-Session default, confirms YOLO first, and resets to Manual", async () => {
-  const page = await browser!.openPage()
-  const click = (label: string) => page.evaluate(`document.querySelector('dialog.overlay--autonomous [aria-label="${label}"]').click()`)
-  const defaultRequests = () => page.evaluate(`window.composerDefaultRequests()`)
-  try {
-    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
-    await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger') !== null`)
-    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__autonomous-trigger').click()`)
-    await wait(page, `document.querySelectorAll('dialog.overlay--autonomous .autonomous__source').length === 3`)
-    await page.evaluate(`document.querySelector('#autonomous-row-guardrails').click()`)
-    await click("Previous Guardrails mode")
-    await wait(page, `window.composerRequests().length === 1`)
-    await wait(page, `document.querySelector('[aria-label="Save as default for Guardrails"]:not([disabled])') !== null`)
-    await click("Save as default for Guardrails")
-    await wait(page, `document.querySelector('#autonomous-row-guardrails').textContent.includes('Default for new Sessions: Auto')`)
-    expect(await defaultRequests()).toEqual([{ guardrails: "auto" }])
-    expect(await page.evaluate(`document.querySelector('#autonomous-row-guardrails .autonomous__value').textContent`)).toBe("Auto")
-    await page.evaluate(`document.querySelector('#autonomous-row-answers').click()`)
-    await click("Next Answers mode")
-    await wait(page, `document.querySelector('dialog.overlay--autonomous [role="alert"]') !== null`)
-    await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
-    await wait(page, `document.querySelector('[aria-label="Save as default for Answers"]:not([disabled])') !== null`)
-    await click("Save as default for Answers")
-    await wait(page, `document.querySelector('dialog.overlay--autonomous [role="alert"]') !== null`)
-    expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous [role="alert"]').textContent`)).toContain("catastrophic and destructive guardrails")
-    expect(await defaultRequests()).toHaveLength(1)
-    await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Cancel').click()`)
-    expect(await defaultRequests()).toHaveLength(1)
-    await wait(page, `document.querySelector('[aria-label="Save as default for Answers"]:not([disabled])') !== null`)
-    await click("Save as default for Answers")
-    await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & save YOLO default').click()`)
-    await wait(page, `window.composerDefaultRequests().length === 2`)
-    expect(await defaultRequests()).toEqual([{ guardrails: "auto" }, { answers: "yolo", acceptYolo: true }])
-    await wait(page, `document.querySelector('#autonomous-row-answers').textContent.includes('Default for new Sessions: YOLO')`)
-    await page.evaluate(`document.querySelector('#autonomous-row-guardrails').click()`)
-    await click("Reset default for Guardrails")
-    await wait(page, `window.composerDefaultRequests().length === 3`)
-    expect((await defaultRequests() as unknown[]).at(-1)).toEqual({ guardrails: "manual" })
-    await wait(page, `document.querySelector('#autonomous-row-guardrails').textContent.includes('Default for new Sessions: Manual')`)
-    expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous [role="alert"]')`)).toBeNull()
-  } finally { await page.close() }
-}, 45_000)
 
 test("the defer command toggles reported Session state through the connector", async () => {
   const page = await browser!.openPage()
@@ -604,7 +569,7 @@ test("the defer command toggles reported Session state through the connector", a
   } finally { await page.close() }
 }, 30_000)
 
-test("the Autonomous dialog cycles one category, sets all three, contains focus, and returns it at desktop and phone widths", async () => {
+test("the approval chip keeps readable targets, contains YOLO risk focus, and returns it at desktop and phone widths", async () => {
   for (const [width, height] of [[1440, 900], [390, 844]]) {
     const page = await browser!.openPage()
     try {
@@ -618,76 +583,33 @@ test("the Autonomous dialog cycles one category, sets all three, contains focus,
       await wait(page, `!${trigger}.closest('[inert]') && getComputedStyle(${trigger}).visibility === 'visible'`)
       if (width === 390) expect(await page.evaluate(`[${trigger}, document.querySelector('.mini-composer__mount .session-status__goal-trigger')].every(button => { const rect=button.getBoundingClientRect(); return rect.width>=44 && rect.height>=44 })`)).toBe(true)
       expect(await page.evaluate(`${trigger}.getAttribute('aria-label')`)).toBe("Approval: Always Ask")
+      expect(await page.evaluate(`${trigger}.hasAttribute('aria-haspopup')`)).toBe(false)
       const label = `${trigger}.querySelector('.session-status__autonomous-label')`
       await wait(page, `${label}?.getBoundingClientRect().width > 0`)
       expect(await page.evaluate(`${label}.textContent`)).toBe("Always Ask")
       expect(await page.evaluate(`document.querySelectorAll('.mini-composer__mount .session-status__mode').length`)).toBe(0)
       const lastRequest = () => page.evaluate(`window.composerRequests().at(-1)`)
-      const value = (category: string) => `document.querySelector('#autonomous-row-${category} .autonomous__value')?.textContent`
 
       await page.evaluate(`${trigger}.focus(); ${trigger}.click()`)
+      await wait(page, `${label}.textContent === 'Auto'`)
+      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "auto", guardrails: "auto", answers: "auto" } })
+      expect(await page.evaluate(`document.activeElement === ${trigger}`)).toBe(true)
+      await page.evaluate(`${trigger}.click()`)
       await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
       await page.evaluate(`Promise.all(document.querySelector('dialog.overlay--autonomous').getAnimations({ subtree: true }).map(animation => animation.finished))`)
-      await Bun.write(join(captures, `composer-autonomous-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
-      expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label')`)).toBe("Autonomous")
-      expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label')`)).toBe("Autonomous settings")
-      expect(await page.evaluate(`[...document.querySelectorAll('.autonomous__row .autonomous__title')].map(item => item.textContent)`)).toEqual(["Permissions", "Guardrails", "Answers"])
-      expect(await page.evaluate(`['permissions','guardrails','answers'].map(category => document.querySelector('#autonomous-row-' + category + ' .autonomous__value')?.textContent)`)).toEqual(["Manual", "Manual", "Manual"])
-      expect(await page.evaluate(`document.querySelector('.autonomous__note').textContent`)).toContain("YOLO bypasses blockers")
+      await Bun.write(join(captures, `composer-approval-risk-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
+      expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label')`)).toBe("Enable YOLO")
+      expect(await page.evaluate(`document.activeElement?.textContent`)).toBe("Cancel")
       expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth && (() => { const rect=document.querySelector('dialog.overlay--autonomous .overlay__surface').getBoundingClientRect(); return rect.left>=0 && rect.right<=innerWidth && rect.top>=0 && rect.bottom<=innerHeight })()`)).toBe(true)
-
-      await press(page, keys.right)
-      await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "yolo" } })
-      await wait(page, `${value("permissions")} === 'YOLO'`)
-      await press(page, keys.down)
-      await wait(page, `document.querySelector('#autonomous-row-guardrails').getAttribute('aria-selected') === 'true'`)
-      await press(page, keys.left)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { guardrails: "auto" } })
-      await wait(page, `${value("guardrails")} === 'Auto'`)
-      await press(page, keys.down)
-      await press(page, keys.down)
-      await press(page, keys.right)
-      await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { answers: "yolo" } })
-      await wait(page, `${value("answers")} === 'YOLO'`)
-      await press(page, keys.up)
-      await press(page, keys.up)
-      await press(page, keys.left)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "manual" } })
-      expect(await page.evaluate(`window.composerRequests().length`)).toBe(4)
-      expect(await page.evaluate(`${trigger}.getAttribute('aria-label')`)).toBe("Approval: Mixed · Permissions Manual, Guardrails Auto, Answers YOLO")
-      expect(await page.evaluate(`document.querySelectorAll('.mini-composer__mount .session-status__mode').length`)).toBe(0)
-
-      await press(page, keys.three)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "auto", guardrails: "auto", answers: "auto" } })
-      await wait(page, `['permissions','guardrails','answers'].every(category => document.querySelector('#autonomous-row-' + category + ' .autonomous__value')?.textContent === 'Auto')`)
-      expect(await page.evaluate(`document.querySelectorAll('.mini-composer__mount .session-status__mode').length`)).toBe(0)
-      expect(await page.evaluate(`${trigger}.getAttribute('aria-label')`)).toBe("Approval: Auto")
-      await press(page, keys.two)
-      await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "yolo", guardrails: "yolo", answers: "yolo" } })
-      await press(page, keys.one)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "manual", guardrails: "manual", answers: "manual" } })
-      await wait(page, `document.querySelector('.autonomous [role="status"]')?.textContent === "This Session's categories set to Manual"`)
-      expect(await page.evaluate(`window.composerRequests().length`)).toBe(7)
-
-      await page.evaluate(`document.querySelector('#autonomous-row-answers').click()`)
-      await page.evaluate(`document.querySelector('[aria-label="Next Answers mode"]').click()`)
-      await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO').click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { answers: "yolo" } })
-      await page.evaluate(`document.querySelector('[aria-label="Set all to Auto"]').click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "auto", guardrails: "auto", answers: "auto" } })
-
       const inside = `document.querySelector('dialog.overlay--autonomous').contains(document.activeElement)`
-      for (let step = 0; step < 8; step += 1) {
+      for (let step = 0; step < 4; step += 1) {
         await press(page, keys.tab)
         expect(await page.evaluate(inside)).toBe(true)
       }
       await page.pressEscape()
       await wait(page, `document.querySelector('dialog.overlay--autonomous') === null`)
       expect(await page.evaluate(`document.activeElement === ${trigger}`)).toBe(true)
-      expect(await page.evaluate(`window.composerRequests().every(item => item.operation === 'session.autonomy.set') && window.composerRequests().length === 9`)).toBe(true)
+      expect(await page.evaluate(`window.composerRequests().length`)).toBe(1)
 
       const goalSurface = width === 390 ? "dialog.overlay--confirm .overlay__surface" : ".session-status__goal-popover"
       await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
@@ -696,77 +618,62 @@ test("the Autonomous dialog cycles one category, sets all three, contains focus,
       expect(await page.evaluate(`(() => { const rect=document.querySelector('${goalSurface}').getBoundingClientRect(); return rect.left>=0 && rect.right<=innerWidth && rect.top>=0 && rect.bottom<=innerHeight })()`)).toBe(true)
       await type(page, `${goalPanel(width!)} input[aria-label='Goal']`, "Ship the next release")
       await page.evaluate(`document.querySelector('${goalPanel(width!)} button')?.click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.goal.set", input: { goal: "Ship the next release" } })
+      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { goal: "Ship the next release" } })
       if (width === 390) await wait(page, `document.querySelector('dialog.overlay--confirm') === null`)
       await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
       expect(await page.evaluate(`document.querySelector('${goalPanel(width!)}')?.textContent`)).toContain("Ship the next release")
       await page.evaluate(`document.querySelector('${goalPanel(width!)} button')?.click()`)
-      expect(await lastRequest()).toEqual({ operation: "session.goal.stop", input: { goal: null } })
+      expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { goal: null } })
       expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
     } finally { await page.close() }
   }
 }, 60_000)
 
-test("the Autonomous dialog shows inherited authority with its source and never reads Manual for it", async () => {
+test("the approval chip shows inherited authority and cycles only the Session's own modes", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     const trigger = `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')`
     await wait(page, `${trigger} !== null`)
-    await page.evaluate(`window.composerSetModes({ permissions: 'manual', guardrails: 'manual', answers: 'manual' }, { permissions: 'ses_parent', answers: 'ses_root' }, { permissions: 'auto', guardrails: 'manual', answers: 'yolo' })`)
+    await page.evaluate(`window.composerSetModes({ permissions: 'auto', guardrails: 'manual', answers: 'manual' }, { permissions: 'ses_parent', answers: 'ses_root' }, { permissions: 'auto', guardrails: 'manual', answers: 'yolo' })`)
     await wait(page, `${trigger}.getAttribute('aria-label') === 'Approval: Mixed · Permissions Auto, Guardrails Manual, Answers YOLO'`)
+    expect(await page.evaluate(`${trigger}.getAttribute('aria-description')`)).toBe("Switch to Always Ask")
     await page.evaluate(`${trigger}.click()`)
-    await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
-    const rows = await page.evaluate(`[...document.querySelectorAll('.autonomous__row')].map(row => row.getAttribute('aria-label') + '|' + row.querySelector('.autonomous__value').textContent + '|' + [...row.querySelectorAll('.autonomous__source')].map(item => item.textContent).join(';'))`)
-    expect(rows).toEqual([
-      "Permissions: Auto, inherited from ses_parent, default Manual|Auto|Inherited from ses_parent;This Session: Manual;Default for new Sessions: Manual",
-      "Guardrails: Manual, default Manual|Manual|Default for new Sessions: Manual",
-      "Answers: YOLO, inherited from ses_root, default Manual|YOLO|Inherited from ses_root;This Session: Manual;Default for new Sessions: Manual",
-    ])
-    await press(page, keys.one)
-    await wait(page, `document.querySelector('.autonomous [role="status"]')?.textContent === "This Session's categories set to Manual; in effect Permissions Auto (inherited from ses_parent), Answers YOLO (inherited from ses_root)"`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.autonomous__value')].map(item => item.textContent)`)).toEqual(["Auto", "Manual", "YOLO"])
+    await wait(page, `window.composerRequests().length === 1`)
+    expect(await page.evaluate(`window.composerRequests()`)).toEqual([{ operation: "session.autonomy.set", input: { permissions: "manual", guardrails: "manual", answers: "manual" } }])
+    await wait(page, `${trigger}.getAttribute('aria-label') === 'Approval: Mixed · Permissions Auto, Guardrails Manual, Answers YOLO'`)
   } finally { await page.close() }
 }, 30_000)
 
-test("the Autonomous dialog locks while a change is sending, keeps a failed or unknown change visible, and locks offline", async () => {
+test("the approval chip locks while disconnected and sends nothing", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     const trigger = `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')`
     await wait(page, `${trigger} !== null`)
-    await page.evaluate(`${trigger}.click()`)
-    await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
-    const locked = `[...document.querySelectorAll('dialog.overlay--autonomous .autonomous button')].filter(button => !button.closest('.autonomous__defaults')).every(button => button.disabled)`
-    const unlocked = `[...document.querySelectorAll('dialog.overlay--autonomous .autonomous button')].filter(button => !button.closest('.autonomous__defaults')).every(button => !button.disabled)`
-    expect(await page.evaluate(unlocked)).toBe(true)
-    await page.evaluate(`window.composerSetAutonomyMutation('sending')`)
-    await wait(page, `document.querySelector('.autonomous').getAttribute('aria-busy') === 'true'`)
-    expect(await page.evaluate(locked)).toBe(true)
-    await press(page, keys.three)
-    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
-    await page.evaluate(`window.composerSetAutonomyMutation('unknown')`)
-    await wait(page, `document.querySelector('.autonomous [role="alert"]')?.textContent === 'Outcome unknown: Request timed out. Retry only if you want to send it again.'`)
-    expect(await page.evaluate(unlocked)).toBe(true)
-    await page.evaluate(`window.composerSetAutonomyMutation('failed')`)
-    await wait(page, `document.querySelector('.autonomous [role="alert"]')?.textContent === 'Denied by policy'`)
-    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
+    expect(await page.evaluate(`${trigger}.disabled`)).toBe(false)
     await page.evaluate(`window.composerPredictionTransport(false)`)
-    await wait(page, `document.querySelector('.autonomous__offline') !== null`)
-    expect(await page.evaluate(locked)).toBe(true)
-    expect(await page.evaluate(`document.querySelector('.autonomous__offline').textContent`)).toBe("Reconnect to change autonomy.")
+    await wait(page, `${trigger}.disabled === true`)
+    await page.evaluate(`${trigger}.click()`)
+    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
+    await page.evaluate(`window.composerPredictionTransport(true)`)
+    await wait(page, `${trigger}.disabled === false`)
   } finally { await page.close() }
 }, 30_000)
 
-test("the Autonomous dialog closes when the Session changes", async () => {
+test("the YOLO risk prompt closes when the Session changes without saving", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
-    await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger') !== null`)
-    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__autonomous-trigger').click()`)
+    const trigger = `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')`
+    await wait(page, `${trigger} !== null`)
+    await page.evaluate(`window.composerSetModes({ permissions: 'auto', guardrails: 'auto', answers: 'auto' })`)
+    await wait(page, `${trigger}.querySelector('.session-status__autonomous-label').textContent === 'Auto'`)
+    await page.evaluate(`${trigger}.click()`)
     await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
     await page.evaluate(`window.composerSwitchSession()`)
     await wait(page, `document.querySelector('dialog.overlay--autonomous') === null`)
+    expect(await page.evaluate(`window.composerRequests().length`)).toBe(0)
   } finally { await page.close() }
 }, 30_000)
 
@@ -827,7 +734,7 @@ test("a Session switch closes its autonomy picker without carrying a goal draft 
     await type(page, ".session-status__goal-popover input[aria-label='Goal']", "Only for first Session")
     await page.evaluate(`window.composerSwitchSession()`)
     expect(await page.evaluate(`document.querySelector('.session-status__goal-popover') === null`)).toBe(true)
-    expect(await page.evaluate(`window.composerRequests().every(item => item.operation !== 'session.goal.set')`)).toBe(true)
+    expect(await page.evaluate(`window.composerRequests().every(item => item.operation !== 'session.autonomy.set')`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 
@@ -836,8 +743,9 @@ test("unreported Session autonomy shows Unknown without offering a write", async
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger') !== null`)
-    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')?.click(); window.composerClearAutonomy()`)
-    await wait(page, `document.querySelector('dialog.overlay--autonomous') === null`)
+    await page.evaluate(`window.composerClearAutonomy()`)
+    await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')?.textContent === 'Unknown'`)
+    await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__autonomous-trigger')?.click()`)
     expect(await page.evaluate(`(() => { const chip = document.querySelector('.mini-composer__mount .session-status__autonomous-trigger'); return { text: chip?.textContent, disabled: chip?.disabled, dialog: chip?.hasAttribute('aria-haspopup') }; })()`)).toEqual({ text: "Unknown", disabled: true, dialog: false })
     expect(await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger,.session-status__popover,dialog.overlay--autonomous') === null`)).toBe(true)
     expect(await page.evaluate(`window.composerRequests()`)).toEqual([])
@@ -921,22 +829,22 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
       await page.setViewport(width, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
       await wait(page, `document.querySelector('.workspace__main .session-status__autonomous-trigger') !== null`)
-      await page.evaluate(`document.querySelector('.workspace__main .session-status__autonomous-trigger')?.click()`)
-      await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
-      await press(page, keys.right)
-      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set')`)
-      expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.autonomy.set')`)).toEqual({ operation: "session.autonomy.set", input: { permissions: "manual" } })
-      await wait(page, `document.querySelector('#autonomous-row-permissions .autonomous__value')?.textContent === 'Manual'`)
-      await press(page, keys.three)
-      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set' && Object.keys(item.input).length === 3)`)
-      await wait(page, `['permissions','guardrails','answers'].every(category => document.querySelector('#autonomous-row-' + category + ' .autonomous__value')?.textContent === 'Auto')`)
-      await page.pressEscape()
-      await wait(page, `document.querySelector('dialog.overlay--autonomous') === null`)
+      const chip = `document.querySelector('.workspace__main .session-status__autonomous-trigger')`
+      const settings = `window.remoteMutationReport().filter(item => item.operation === 'session.autonomy.set')`
+      await wait(page, `${chip}.getAttribute('aria-label') === 'Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual'`)
+      await page.evaluate(`${chip}.click()`)
+      await wait(page, `${settings}.length === 1`)
+      expect(await page.evaluate(`${settings}[0]`)).toEqual({ operation: "session.autonomy.set", input: { permissions: "manual", guardrails: "manual", answers: "manual" } })
+      await wait(page, `${chip}.textContent.trim() === 'Always Ask'`)
+      await page.evaluate(`${chip}.click()`)
+      await wait(page, `${settings}.length === 2`)
+      expect(await page.evaluate(`${settings}[1]`)).toEqual({ operation: "session.autonomy.set", input: { permissions: "auto", guardrails: "auto", answers: "auto" } })
+      await wait(page, `${chip}.textContent.trim() === 'Auto'`)
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await wait(page, `document.querySelector('${goalPanel(width)} input[aria-label="Goal"]') !== null`)
       await type(page, `${goalPanel(width)} input[aria-label='Goal']`, "Ship a reliable Session")
       await page.evaluate(`document.querySelector('${goalPanel(width)} button')?.click()`)
-      await wait(page, `(window.remoteOperationReport().operations['session.goal.set'] ?? 0) === 1`)
+      await wait(page, `(window.remoteOperationReport().operations['session.autonomy.set'] ?? 0) === 1`)
     } finally { await page.close() }
 
     const active = await browser!.openPage()
@@ -949,7 +857,7 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
       await active.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await wait(active, `document.querySelector('${goalPanel(width)} button')?.textContent === 'Stop goal'`)
       await active.evaluate(`document.querySelector('${goalPanel(width)} button')?.click()`)
-      await wait(active, `(window.remoteOperationReport().operations['session.goal.stop'] ?? 0) === 1`)
+      await wait(active, `(window.remoteOperationReport().operations['session.autonomy.set'] ?? 0) === 1`)
     } finally { await active.close() }
   }
 }, 45_000)
@@ -1510,8 +1418,8 @@ test("selected slash, dollar, at and hash suggestions dispatch their TUI-equival
     await select("/go", "/goal")
     await type(page, input, "/goal keep progress. Ship safely")
     await send()
-    await wait(page, `window.composerRequests().some(item => item.operation === 'session.goal.set')`)
-    expect((await operations()).map((item) => item.operation)).toEqual(["session.goal.set"])
+    await wait(page, `window.composerRequests().some(item => item.operation === 'session.autonomy.set')`)
+    expect((await operations()).map((item) => item.operation)).toEqual(["session.autonomy.set"])
     expect((await operations())[0]?.input).toEqual({ goal: "keep progress. Ship safely" })
 
     await select("$gpt-", "$gpt-subgent-routing")
@@ -1609,7 +1517,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       const send = `document.querySelector('${mount} button[aria-label="Send prompt"]')?.click()`
       await type(page, `${mount} textarea`, "/goal ship it safely")
       await page.evaluate(send)
-      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.goal.set')`)
+      await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set')`)
       await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') !== null`)
 
       expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
@@ -1635,7 +1543,7 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [
       await type(page, `${mount} textarea`, "/goal another objective")
       await page.evaluate(send)
       await wait(page, `document.querySelector('.notice-strip')?.textContent?.includes('A goal is already being set for this Session.') === true`)
-      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.autonomy.set').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelector('${mount} textarea').value`)).toBe("/goal another objective")
       await type(page, `${mount} textarea`, "")
 
@@ -1670,7 +1578,7 @@ test("a failed or uncertain composer goal returns to the empty draft with its ou
       expect(await page.evaluate(`document.querySelector('.mutation-toast')?.textContent ?? ''`)).toContain("Set goal")
       expect(await page.evaluate(`document.querySelector('${mount} textarea').value`)).toBe("/goal ship it safely")
       expect(await page.evaluate(`document.querySelector('${mount} .session-status__goal-progress') === null && document.querySelector('${mount} .session-status__goal-trigger').getAttribute('aria-busy') === null`)).toBe(true)
-      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
+      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.autonomy.set').length`)).toBe(1)
     } finally { await page.close() }
   }
 }, 60_000)

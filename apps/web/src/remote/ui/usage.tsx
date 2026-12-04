@@ -30,6 +30,13 @@ const tileLabels = { today: "Today", yesterday: "Yesterday", last30: "Last 30 da
 export function UsagePage(props: { readonly active?: boolean }) {
   const remote = useRemote()
   const usagePhone = createUsagePhone()
+  const [coarsePointer, setCoarsePointer] = createSignal(matchMedia("(pointer: coarse)").matches)
+  onMount(() => {
+    const query = matchMedia("(pointer: coarse)")
+    const sync = () => setCoarsePointer(query.matches)
+    query.addEventListener("change", sync)
+    onCleanup(() => query.removeEventListener("change", sync))
+  })
   const openedAt = Date.now()
   const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone
   const [now, setNow] = createSignal(Date.now())
@@ -307,13 +314,20 @@ export function UsagePage(props: { readonly active?: boolean }) {
           <UsageSectionFeedback state={daily()} connected={connected()} kind="chart" label="daily spend" retry={() => retry("daily")} />
           <Show when={dailyData()}>
             <p class="usage-chart__today">Today: {joinParts([spendCostText(tileValue("today")), `${count(days().at(-1)?.requests ?? 0)} requests`])}</p>
-            <svg viewBox="0 0 900 180" role="img" aria-label="Daily cost over the last 30 days, with exact values in the table" preserveAspectRatio="none">
+            <svg viewBox="0 0 900 180" role="img" aria-label="Daily cost over the last 30 days, with exact values in the table" preserveAspectRatio="none" onClick={(event) => {
+              const box = event.currentTarget.getBoundingClientRect()
+              const key = dayKeys()[Math.min(dayKeys().length - 1, Math.max(0, Math.floor((event.clientX - box.left) / box.width * dayKeys().length)))]
+              const entry = days().find((item) => item.key === key)
+              if (!entry) return
+              setActiveDay(entry)
+              queueMicrotask(() => placeDay(event.clientX, event.clientY))
+            }}>
               <line x1="0" y1="156" x2="900" y2="156" class="usage-chart__axis" />
               <For each={dayKeys()}>{(key, index) => {
                 const entry = () => days().find((item) => item.key === key)!
                 const height = () => entry().cost === 0 ? 2 : Math.max(4, entry().cost / Math.max(1, ...days().map((item) => item.cost)) * 138)
                 return <rect x={index() * 30 + 7} y={156 - height()} width="16" height={height()} rx="2" class={index() === 29 ? "usage-chart__bar usage-chart__bar--today" : "usage-chart__bar"}
-                  tabindex="0" role="img" data-cursor="action" aria-label={joinParts([`${key}:`, joinParts([spendCostText(entry()) === "" ? undefined : `estimated cost ${spendCostText(entry())}`, `${count(entry().requests)} requests`, `${count(entry().tokens)} tokens`], ", ")], " ")}
+                  tabindex={coarsePointer() ? undefined : "0"} role="img" data-cursor="action" aria-label={joinParts([`${key}:`, joinParts([spendCostText(entry()) === "" ? undefined : `estimated cost ${spendCostText(entry())}`, `${count(entry().requests)} requests`, `${count(entry().tokens)} tokens`], ", ")], " ")}
                   onPointerEnter={(event) => { if (event.pointerType !== "touch") { setActiveDay(entry()); queueMicrotask(() => placeDay(event.clientX, event.clientY)) } }}
                   onPointerMove={(event) => { if (event.pointerType !== "touch") placeDay(event.clientX, event.clientY) }} onPointerLeave={(event) => { if (event.pointerType !== "touch") setActiveDay(undefined) }}
                   onFocus={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setActiveDay(entry()); queueMicrotask(() => placeDay(rect.left + rect.width / 2, rect.top + rect.height / 2)) }}
@@ -352,7 +366,7 @@ export function UsagePage(props: { readonly active?: boolean }) {
                 }}</For>
               </svg>
               <div class="usage-donut__center">
-                <strong class="usage-donut__total" role="img" tabindex="0" aria-label={totalLabel()} data-tooltip={totalLabel()}>{shownTotal()}</strong>
+                <strong class="usage-donut__total" role="img" tabindex={coarsePointer() ? undefined : "0"} aria-label={totalLabel()} data-tooltip={totalLabel()}>{shownTotal()}</strong>
                 <span class="usage-donut__caption" ref={distributionCaption}>{distributionMetric() === "spend" ? "known USD" : "tokens"}</span>
               </div>
               <span class="usage-donut__probe" ref={distributionProbe} aria-hidden="true">{distributionMetric() === "spend" ? money(distribution().total) : count(distribution().total)}</span>

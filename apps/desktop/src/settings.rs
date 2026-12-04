@@ -1,0 +1,674 @@
+use std::path::Path;
+
+use crate::keyboard::{self, Change, Modifier, Overrides};
+use crate::presentation::{Presentation, PresentationChange};
+
+const UNSAVED: &str = "Shortcuts apply to this window but could not be saved.";
+
+fn stored(file: &Path, key: &str) -> Result<Option<String>, ()> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    match ycoding_jsonc::parse(text.trim_start_matches('\u{feff}')).map_err(|_| ())? {
+        ycoding_schema::JsonValue::Object(object) => {
+            Ok(object.get(&key.into()).map(ycoding_schema::stringify_json))
+        }
+        _ => Err(()),
+    }
+}
+
+pub fn load_shortcuts(file: &Path) -> Overrides {
+    keyboard::parse_overrides(stored(file, "keybindings").ok().flatten().as_deref())
+}
+
+pub fn load_presentation(file: &Path) -> (Presentation, Option<&'static str>) {
+    let value = stored(file, "presentation").and_then(|value| {
+        value
+            .map(|raw| {
+                if raw.len() > 4096 {
+                    return Err(());
+                }
+                serde_json::from_str::<serde_json::Value>(&raw)
+                    .map_err(|_| ())
+                    .and_then(|value| {
+                        if value.is_object() {
+                            Ok(value)
+                        } else {
+                            Err(())
+                        }
+                    })
+            })
+            .transpose()
+    });
+    match value {
+        Ok(value) => (Presentation::parse(value.as_ref()), None),
+        Err(()) => (
+            Presentation::default(),
+            Some("The saved display preferences could not be read."),
+        ),
+    }
+}
+
+pub fn save_presentation(
+    file: &Path,
+    current: Presentation,
+    change: PresentationChange,
+) -> (Presentation, Option<&'static str>) {
+    let next = change.apply(current);
+    let saved = ycoding_schema::parse_json(&next.to_json().to_string())
+        .map_err(|error| error.to_string())
+        .and_then(|value| ycoding_jsonc::edit_file(file, &[(vec!["presentation".into()], value)]));
+    (next, saved.err().map(|_| change.unsaved()))
+}
+
+pub fn load_stashes(file: &Path) -> Vec<crate::stash::Stash> {
+    let value = stored(file, "stashes")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    crate::stash::parse(value.as_ref())
+}
+
+pub fn save_stashes(file: &Path, entries: &[crate::stash::Stash]) -> Result<(), String> {
+    let value = ycoding_schema::parse_json(&crate::stash::to_json(entries).to_string())
+        .map_err(|error| error.to_string())?;
+    ycoding_jsonc::edit_file(file, &[(vec!["stashes".into()], value)]).map(drop)
+}
+
+pub fn save_shortcut(
+    file: &Path,
+    current: &Overrides,
+    action: &str,
+    change: Change,
+) -> Result<(Overrides, Option<&'static str>), String> {
+    let next = keyboard::apply_binding(current, action, change)?;
+    let stored = serde_json::Value::Object(
+        next.iter()
+            .map(|(action, binding)| {
+                let value = binding.as_ref().map_or(serde_json::Value::Null, |binding| {
+                    serde_json::json!({"key": binding.key, "modifier": modifier(binding.modifier)})
+                });
+                ((*action).to_owned(), value)
+            })
+            .collect(),
+    );
+    let saved = ycoding_schema::parse_json(&stored.to_string())
+        .map_err(|error| error.to_string())
+        .and_then(|value| ycoding_jsonc::edit_file(file, &[(vec!["keybindings".into()], value)]));
+    Ok((next, saved.err().map(|_| UNSAVED)))
+}
+
+fn modifier(value: Modifier) -> &'static str {
+    match value {
+        Modifier::Primary => "primary",
+        Modifier::PrimaryShift => "primary-shift",
+        Modifier::Control => "control",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_presentation, load_shortcuts, save_presentation, save_shortcut};
+    use crate::keyboard::{Binding, Change, Modifier};
+    use crate::presentation::{Grouping, Presentation, PresentationChange};
+    use std::{fs, path::PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str, text: Option<&str>) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "ycoding-desktop-settings-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir_all(&directory).unwrap();
+            if let Some(text) = text {
+                fs::write(directory.join("settings.json"), text).unwrap();
+            }
+            Self(directory)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("settings.json")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn bind(key: &str, modifier: Modifier) -> Change {
+        Change::Bind(Binding {
+            key: key.into(),
+            modifier,
+        })
+    }
+
+    #[test]
+    fn saved_jsonc_overrides_load_and_invalid_entries_are_dropped() {
+        let fixture = Fixture::new(
+            "load",
+            Some(
+                "{\n  // mine\n  \"keybindings\": {\n    \"new\": { \"key\": \"Y\", \"modifier\": \"primary-shift\" },\n    \"palette\": null,\n    \"unknown\": null,\n  },\n}\n",
+            ),
+        );
+        let overrides = load_shortcuts(&fixture.file());
+        assert_eq!(
+            overrides.get("new"),
+            Some(&Some(Binding {
+                key: "Y".into(),
+                modifier: Modifier::PrimaryShift
+            }))
+        );
+        assert_eq!(overrides.get("palette"), Some(&None));
+        assert_eq!(overrides.len(), 2);
+        for text in [None, Some("not json"), Some("{\"keybindings\": []}")] {
+            assert!(load_shortcuts(&Fixture::new("empty", text).file()).is_empty());
+        }
+    }
+
+    #[test]
+    fn saving_a_shortcut_keeps_comments_and_reset_removes_it() {
+        let fixture = Fixture::new(
+            "save",
+            Some("{\n  // Desktop settings\n  \"keybindings\": {},\n}\n"),
+        );
+        let file = fixture.file();
+        let (overrides, notice) = save_shortcut(
+            &file,
+            &load_shortcuts(&file),
+            "new",
+            bind("Y", Modifier::PrimaryShift),
+        )
+        .unwrap();
+        assert_eq!(notice, None);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "{\n  // Desktop settings\n  \"keybindings\": {\"new\":{\"key\":\"Y\",\"modifier\":\"primary-shift\"}},\n}\n"
+        );
+        assert_eq!(load_shortcuts(&file), overrides);
+        let (overrides, _) = save_shortcut(&file, &overrides, "palette", Change::Unbind).unwrap();
+        let (overrides, _) = save_shortcut(&file, &overrides, "new", Change::Reset).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "{\n  // Desktop settings\n  \"keybindings\": {\"palette\":null},\n}\n"
+        );
+        assert_eq!(load_shortcuts(&file), overrides);
+    }
+
+    #[test]
+    fn a_rejected_change_writes_nothing_and_a_failed_save_still_applies() {
+        let fixture = Fixture::new("reject", None);
+        let file = fixture.file();
+        assert_eq!(
+            save_shortcut(&file, &Default::default(), "missing", Change::Unbind).unwrap_err(),
+            "\"missing\" is not a Desktop command."
+        );
+        assert!(!file.exists());
+        fs::write(&file, "{ broken").unwrap();
+        let (overrides, notice) =
+            save_shortcut(&file, &Default::default(), "palette", Change::Unbind).unwrap();
+        assert_eq!(overrides.get("palette"), Some(&None));
+        assert_eq!(
+            notice,
+            Some("Shortcuts apply to this window but could not be saved.")
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn presentation_saves_in_place_and_reloads() {
+        let fixture = Fixture::new(
+            "presentation",
+            Some("{\n  // Desktop settings\n  \"keybindings\": {},\n}\n"),
+        );
+        let file = fixture.file();
+        assert_eq!(load_presentation(&file), (Presentation::default(), None));
+        let (next, notice) = save_presentation(
+            &file,
+            load_presentation(&file).0,
+            PresentationChange::Theme("onedark-pro"),
+        );
+        assert_eq!(notice, None);
+        let (next, _) = save_presentation(
+            &file,
+            next,
+            PresentationChange::Grouping(Grouping::Separate),
+        );
+        let (next, notice) = save_presentation(&file, next, PresentationChange::Animations(false));
+        assert_eq!(notice, None);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("{\n  // Desktop settings\n  \"keybindings\": {},"));
+        assert!(text.contains("\"presentation\""));
+        assert_eq!(load_presentation(&file), (next, None));
+        assert!(!next.animations);
+        assert_eq!(next.theme, "onedark-pro");
+        assert_eq!(next.grouping, Grouping::Separate);
+    }
+
+    #[test]
+    fn saved_session_display_controls_feed_projection_and_companion_launch() {
+        use crate::{
+            presentation::CompanionLaunch,
+            ui::{Message, MessagePart},
+            view::{TranscriptBlock, transcript_blocks},
+        };
+
+        let fixture = Fixture::new("session-display", None);
+        let file = fixture.file();
+        let message = Message {
+            id: "msg_synthetic".into(),
+            created: 1,
+            streaming: false,
+            author: "Build".into(),
+            text: String::new(),
+            from_user: false,
+            parts: vec![
+                MessagePart::Reasoning("Synthetic thought".into()),
+                MessagePart::Tool {
+                    id: "call_first".into(),
+                    name: "first".into(),
+                    status: "completed".into(),
+                    input: "{}".into(),
+                    content: vec![],
+                },
+                MessagePart::Tool {
+                    id: "call_second".into(),
+                    name: "second".into(),
+                    status: "completed".into(),
+                    input: "{}".into(),
+                    content: vec![],
+                },
+            ],
+        };
+        let (mut state, notice) = load_presentation(&file);
+        assert!(notice.is_none());
+        assert!(!state.thinking);
+        assert!(matches!(
+            &transcript_blocks(&message, state)[..],
+            [
+                TranscriptBlock::Reasoning { .. },
+                TranscriptBlock::Tools { .. }
+            ]
+        ));
+
+        for choice in [
+            PresentationChange::Thinking(true),
+            PresentationChange::Grouping(Grouping::Separate),
+            PresentationChange::CompanionLaunch(CompanionLaunch::Hide),
+        ] {
+            let (next, notice) = save_presentation(&file, state, choice);
+            assert!(notice.is_none());
+            state = next;
+        }
+
+        let (loaded, notice) = load_presentation(&file);
+        assert!(notice.is_none());
+        assert_eq!(loaded, state);
+        assert!(loaded.thinking);
+        assert!(!loaded.startup_companion_open(1440.));
+        assert!(matches!(
+            &transcript_blocks(&message, loaded)[..],
+            [
+                TranscriptBlock::Reasoning { text, .. },
+                TranscriptBlock::Tools { .. },
+                TranscriptBlock::Tools { .. },
+            ] if text == "Synthetic thought"
+        ));
+        let (opened, notice) =
+            save_presentation(&file, loaded, PresentationChange::Companion(true));
+        assert!(notice.is_none());
+        assert_eq!(load_presentation(&file), (opened, None));
+        assert!(opened.startup_companion_open(1181.));
+        assert!(!opened.startup_companion_open(1180.));
+        let (closed, notice) =
+            save_presentation(&file, opened, PresentationChange::Companion(false));
+        assert!(notice.is_none());
+        assert_eq!(load_presentation(&file), (closed, None));
+        assert_eq!(closed, loaded);
+
+        fs::write(&file, "{ broken").unwrap();
+        let (window_state, notice) =
+            save_presentation(&file, closed, PresentationChange::Thinking(false));
+        assert!(!window_state.thinking);
+        assert_eq!(notice, Some(PresentationChange::Thinking(false).unsaved()));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ broken");
+    }
+
+    #[test]
+    fn unreadable_presentation_defaults_and_a_failed_save_still_applies() {
+        let fixture = Fixture::new("presentation-broken", Some("{ broken"));
+        let file = fixture.file();
+        assert_eq!(
+            load_presentation(&file),
+            (
+                Presentation::default(),
+                Some("The saved display preferences could not be read.")
+            )
+        );
+        let (next, notice) = save_presentation(
+            &file,
+            Presentation::default(),
+            PresentationChange::Animations(false),
+        );
+        assert!(!next.animations);
+        assert_eq!(
+            notice,
+            Some("Motion changed for this window; the preference could not be saved.")
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ broken");
+        fs::write(
+            &file,
+            "{\"presentation\": {\"theme\": \"dark\", \"thinking\": \"show\"}}",
+        )
+        .unwrap();
+        let (loaded, notice) = load_presentation(&file);
+        assert_eq!(notice, None);
+        assert_eq!(loaded.theme, "dark");
+        assert!(loaded.thinking);
+    }
+
+    #[test]
+    fn stashes_save_beside_other_settings() {
+        use crate::stash::{Stash, push};
+        let fixture = Fixture::new(
+            "stashes",
+            Some("{\n  // mine\n  \"presentation\": {\"theme\": \"dark\"},\n}\n"),
+        );
+        let file = fixture.file();
+        assert!(super::load_stashes(&file).is_empty());
+        let entries = push(
+            &[],
+            Stash {
+                id: "a".into(),
+                text: "draft".into(),
+                directory: Some("/srv".into()),
+                created_at: 3,
+                pastes: Vec::new(),
+                picks: Vec::new(),
+            },
+        );
+        super::save_stashes(&file, &entries).unwrap();
+        assert_eq!(super::load_stashes(&file), entries);
+        assert_eq!(load_presentation(&file).0.theme, "dark");
+        assert!(fs::read_to_string(&file).unwrap().contains("// mine"));
+        fs::write(&file, "{ broken").unwrap();
+        assert!(super::save_stashes(&file, &entries).is_err());
+    }
+}
+
+use crate::{
+    ui::{
+        AtRevision, BackendSettings, BackendSettingsChange, KeepAwake, LatencySample, ModelSource,
+        Read, SavedPermission,
+    },
+    workspace::{
+        INVALID_DATA, Lease, Source, Workspace, WorkspaceError, array, field, location_request,
+        machine, not_confirmed, not_sent, optional_text, text,
+    },
+};
+use serde_json::{Value, json};
+
+const NOTICE_VERSION: u8 = 1;
+const TELEMETRY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const SETTINGS_CHANGED: &str =
+    "The settings change could not be confirmed. Refresh settings before retrying.";
+
+fn awake(value: &Value) -> Result<KeepAwake, WorkspaceError> {
+    let state = text(value, "state")?;
+    if !matches!(state, "on" | "off" | "unsupported" | "error") {
+        return Err(INVALID_DATA);
+    }
+    let manual = value["manual"].as_bool().or(match state {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    });
+    Ok(KeepAwake {
+        state: state.into(),
+        manual,
+        defer_hold: value["deferHold"].as_bool(),
+        message: value["message"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+fn consent(value: &Value) -> Result<Option<bool>, WorkspaceError> {
+    if value["noticeVersion"].as_f64() != Some(f64::from(NOTICE_VERSION)) {
+        return Err(INVALID_DATA);
+    }
+    if value.get("consent").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let consent = &value["consent"];
+    if consent["noticeVersion"].as_f64() != Some(f64::from(NOTICE_VERSION)) {
+        return Err(INVALID_DATA);
+    }
+    consent["enabled"].as_bool().map(Some).ok_or(INVALID_DATA)
+}
+
+fn latency(value: &Value) -> Result<Vec<LatencySample>, WorkspaceError> {
+    array(field(value, "data")?)?
+        .iter()
+        .take(10)
+        .map(|entry| {
+            let sample = field(entry, "sample")?;
+            Ok(LatencySample {
+                kind: text(sample, "kind")?.into(),
+                duration_ms: sample["durationMs"].as_f64().filter(|value| *value >= 0.0),
+            })
+        })
+        .collect()
+}
+
+fn saved(value: &Value) -> Result<Vec<SavedPermission>, WorkspaceError> {
+    array(value)?
+        .iter()
+        .map(|row| {
+            Ok(SavedPermission {
+                id: text(row, "id")?.into(),
+                action: text(row, "action")?.into(),
+                resource: text(row, "resource")?.into(),
+            })
+        })
+        .collect()
+}
+
+fn local_source(source: &ModelSource) -> Source {
+    match source {
+        ModelSource::Directory(directory) => Source::Directory(directory.clone()),
+        ModelSource::Session(id) => Source::Session(id.clone()),
+    }
+}
+
+async fn read_saved_permissions(
+    workspace: &Workspace,
+    lease: &Lease,
+    source: &ModelSource,
+) -> Result<(ycoding_protocol::v5::scope::Target, Vec<SavedPermission>), WorkspaceError> {
+    let (directory, placement) = workspace.source_at(lease, &local_source(source)).await?;
+    let (scope, location) = location_request(&directory, placement.as_deref());
+    let mut project = None;
+    if let Some(placement) = placement {
+        let response = workspace
+            .read(
+                lease,
+                "location.get",
+                scope.clone(),
+                json!({"query":location}),
+            )
+            .await?;
+        let info = field(&response, "data")?;
+        if text(info, "directory")? != directory
+            || optional_text(info, "workspaceID")?.as_deref() != Some(placement.as_str())
+        {
+            return Err(INVALID_DATA);
+        }
+        let id = text(field(info, "project")?, "id")?;
+        if id.is_empty() {
+            return Err(INVALID_DATA);
+        }
+        project = Some(id.to_owned());
+    }
+    let query = project
+        .as_ref()
+        .map_or_else(|| json!({}), |id| json!({"projectID":id}));
+    let response = workspace
+        .read(
+            lease,
+            "permission.saved.list",
+            scope.clone(),
+            json!({"query":query}),
+        )
+        .await?;
+    let rows = field(&response, "data")?;
+    if let Some(project) = &project {
+        for row in array(rows)? {
+            if text(row, "projectID")? != project {
+                return Err(INVALID_DATA);
+            }
+        }
+    }
+    Ok((scope, saved(rows)?))
+}
+
+fn read<T>(result: Result<T, WorkspaceError>) -> Read<T> {
+    match result {
+        Ok(value) => Read::Ready(value),
+        Err(error) => Read::Failed(error.to_string()),
+    }
+}
+
+pub(crate) async fn backend(
+    workspace: &Workspace,
+    revision: u64,
+    source: ModelSource,
+) -> Result<AtRevision<BackendSettings>, WorkspaceError> {
+    let lease = workspace.lease(Some(revision), false)?;
+    let permissions = async {
+        read_saved_permissions(workspace, &lease, &source)
+            .await
+            .map(|(_, rules)| rules)
+    };
+    let (keep_awake, telemetry, saved_permissions) = tokio::join!(
+        workspace.read(&lease, "keepAwake.get", machine(), json!({})),
+        workspace.read(&lease, "telemetry.consent.get", machine(), json!({})),
+        permissions
+    );
+    let keep_awake = keep_awake.and_then(|reply| awake(field(&reply, "data")?));
+    let telemetry = telemetry.and_then(|reply| consent(field(&reply, "data")?));
+    let samples = if matches!(telemetry, Ok(Some(true))) {
+        read(
+            tokio::time::timeout(
+                TELEMETRY_READ_TIMEOUT,
+                workspace.read(
+                    &lease,
+                    "telemetry.list",
+                    machine(),
+                    json!({"query":{"limit":10}}),
+                ),
+            )
+            .await
+            .map_err(|_| WorkspaceError::Read("Telemetry samples could not be read."))
+            .flatten()
+            .and_then(|reply| latency(field(&reply, "data")?)),
+        )
+    } else {
+        Read::Unavailable
+    };
+    workspace.lease(Some(revision), false)?;
+    Ok(AtRevision {
+        revision,
+        value: BackendSettings {
+            source,
+            keep_awake: read(keep_awake),
+            telemetry: read(telemetry),
+            samples,
+            saved_permissions: read(saved_permissions),
+        },
+    })
+}
+
+pub fn allows_backend_change(settings: &BackendSettings, change: &BackendSettingsChange) -> bool {
+    match change {
+        BackendSettingsChange::KeepAwake(enabled) => matches!(&settings.keep_awake,
+            Read::Ready(awake) if matches!(awake.state.as_str(), "off" | "on") && awake.manual == Some(!enabled)),
+        BackendSettingsChange::Telemetry(enabled) => matches!(settings.telemetry,
+            Read::Ready(current) if current != Some(*enabled)),
+        BackendSettingsChange::RemovePermission(id) => matches!(&settings.saved_permissions,
+            Read::Ready(rules) if rules.iter().any(|rule| &rule.id == id)),
+    }
+}
+
+pub(crate) async fn apply_backend_change(
+    workspace: &Workspace,
+    revision: u64,
+    source: &ModelSource,
+    change: BackendSettingsChange,
+) -> Result<(), WorkspaceError> {
+    let lease = workspace.lease(Some(revision), true)?;
+    match change {
+        BackendSettingsChange::KeepAwake(enabled) => {
+            let result = workspace
+                .mutate(
+                    &lease,
+                    "keepAwake.set",
+                    machine(),
+                    json!({"payload":{"enabled":enabled}}),
+                )
+                .await?;
+            let result =
+                awake(field(&result, "data").map_err(not_confirmed)?).map_err(not_confirmed)?;
+            if result.state != "unsupported"
+                && (!matches!(result.state.as_str(), "on" | "off")
+                    || result.manual != Some(enabled))
+            {
+                return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
+            }
+        }
+        BackendSettingsChange::Telemetry(enabled) => {
+            let result = workspace
+                .mutate(
+                    &lease,
+                    "telemetry.consent.set",
+                    machine(),
+                    json!({"payload":{"enabled":enabled,"noticeVersion":NOTICE_VERSION}}),
+                )
+                .await?;
+            let data = field(&result, "data").map_err(not_confirmed)?;
+            if data["enabled"].as_bool() != Some(enabled)
+                || data["noticeVersion"].as_f64() != Some(f64::from(NOTICE_VERSION))
+            {
+                return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
+            }
+        }
+        BackendSettingsChange::RemovePermission(id) => {
+            // The operation deletes a globally unique rule ID by design. Fence it
+            // against the freshly resolved Location's project before sending.
+            let (scope, rules) = read_saved_permissions(workspace, &lease, source)
+                .await
+                .map_err(not_sent)?;
+            if !rules.iter().any(|rule| rule.id == id) {
+                return Err(WorkspaceError::NotSent(
+                    "The saved permission is no longer listed for this Location.",
+                ));
+            }
+            workspace
+                .mutate(
+                    &lease,
+                    "permission.saved.remove",
+                    scope,
+                    json!({"params":{"id":id}}),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}

@@ -42,6 +42,7 @@ import { FileChangeCard } from "./file-change-card"
 import { MessageDelete } from "./message-delete"
 import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
+import { AttachmentDownload } from "./attachment-download"
 import { LoadingPlaceholder } from "./loading"
 import { McpAppResult } from "./mcp-app-result"
 import "./transcript.css"
@@ -371,7 +372,6 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const showFileChanges = () => remote.state().activeSessionID === selectedView()?.id && fileChanges().length > 0 &&
     capturedChangesVisible(selectedView()?.status, selectedView()?.messages ?? [], props.message().id)
   const catalog = () => remote.state().catalogs[catalogKey({ sessionID: remote.state().activeSessionID ?? "" })]
-  const models = () => catalog()?.models ?? []
   const agent = () => {
     const id = assistantOf(props.message())?.agent
     if (!id) return "YCoding"
@@ -408,7 +408,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const turnDetail = () => {
     const message = assistantOf(props.message())
     if (!message) return ""
-    return [message.model ? modelDisplayLabel(message.model, models()) : undefined, message.model?.variant, message.completed === undefined ? undefined : formatPartDuration(message.completed - (message.created ?? message.completed))].filter(Boolean).join(" · ")
+    return [message.model ? modelDisplayLabel(message.model, catalog()) : undefined, message.model?.variant, message.completed === undefined ? undefined : formatPartDuration(message.completed - (message.created ?? message.completed))].filter(Boolean).join(" · ")
   }
   const imageKeys = () => display().images.map(attachmentKey)
   const fileKeys = () => display().files.map(attachmentKey)
@@ -436,8 +436,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
             </span></Show>
             <For each={fileKeys()}>{(key) => {
               const file = () => display().files[Number(key.slice(0, key.indexOf(":")))]!
-              const size = () => file().bytes < 1_024 ? `${file().bytes} B` : `${(file().bytes / 1_024).toFixed(1)} KB`
-              return <span class="transcript-file"><Icon name="paperclip" size={16} />{file().name} · {size()}</span>
+              return <AttachmentDownload file={file()} />
             }}</For>
           </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} sendError={<Show when={promptMutation()}>{(mutation) => <div class="transcript-message__send-error" role={mutation().state === "failed" ? "alert" : "status"}>
             <span>{mutation().state === "unknown" ? "Outcome unknown" : "Send failed"}: {mutation().detail}</span><button type="button" class="button button--secondary button--small" onClick={() => void remote.store.retryMutation(mutation().id)}>Retry send</button></div>}</Show>} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">{agent()}</span><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>

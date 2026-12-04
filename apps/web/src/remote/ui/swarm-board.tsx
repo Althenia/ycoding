@@ -1,5 +1,5 @@
 import { For, Show, createMemo, type JSX } from "solid-js"
-import type { CoordinationBoard, CoordinationPendingRequest } from "../../../../../packages/client/src/promise/generated/types"
+import type { CoordinationBoard, CoordinationPendingRequest } from "../presentation/contracts"
 import { blockedReasonText, swarmCounts, swarmIndex, swarmStateLabel, swarmSummary, type BlockedSubagent, type SwarmMember } from "./team-model"
 import "./swarm-board.css"
 

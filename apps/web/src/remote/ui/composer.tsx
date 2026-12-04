@@ -6,7 +6,7 @@ import { Collapsible } from "../../ui/collapsible"
 import { Modal } from "../../ui/modal"
 import { watchVisualViewport } from "../../ui/visual-viewport"
 import { catalogKey, type CatalogTarget, type CatalogView, type FileOption } from "../catalog"
-import { autonomyCategories, requiresYoloConfirmation, type AutonomyMode } from "../autonomy"
+import { autonomyCategories, nextApprovalMode, requiresYoloConfirmation, type AutonomyMode } from "../autonomy"
 import { useRemote } from "../context"
 import { defaultComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
 import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
@@ -16,7 +16,7 @@ import { applyMention, autocompleteBound, effortLabel, effortLevel, modelSelecti
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl, ReasoningEffort } from "./model-control"
-import { AutonomyRisk } from "./autonomous-dialog"
+import { AutonomyRisk } from "./autonomy-risk"
 import { ComposerStatus } from "./status-bar"
 import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
 import { SharedComposerSurface } from "./shared-workspace"
@@ -43,8 +43,9 @@ export function MiniComposer(props: {
   readonly running?: boolean
   readonly allowEmpty?: boolean
   readonly onSubmit: (value: ComposerSubmission) => void | boolean | Promise<void | boolean>
+  readonly interruptPending?: boolean
   readonly onInterrupt?: () => void
-  readonly showStatus?: boolean
+  readonly onCycleApproval?: (trigger: HTMLElement) => void
   readonly phoneSummary?: boolean
   readonly metadataMount?: HTMLElement
   readonly companionContextOpen?: boolean
@@ -255,7 +256,7 @@ export function MiniComposer(props: {
   }
   const contextAccessible = () => {
     const value = contextWindow()
-    return value ? `Context window: ${contextLabel()}, ${value.tokens}` : ""
+    return value ? `Context window: ${[contextLabel(), value.tokens, value.provenance].filter(Boolean).join(", ")}` : ""
   }
   const ring = () => <svg class="composer__context-ring" viewBox="0 0 24 24" aria-hidden="true"><circle class="composer__context-ring-track" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke-width="3" /><circle class="composer__context-ring-progress" cx="12" cy="12" r="9" pathLength="100" fill="none" stroke-width="3" stroke-dasharray={`${Math.min(100, (contextWindow()?.fraction ?? 0) * 100)} 100`} /></svg>
   const closeContext = () => {
@@ -617,7 +618,7 @@ export function MiniComposer(props: {
       <Collapsible open={effortOpen() && !collapsed()} id={`${modelKey() ?? "landing"}-effort`.replace(/[^A-Za-z0-9_-]/g, "-")} class="composer__effort-panel"><ReasoningEffort models={catalog()?.models ?? []} selected={selectedModel()} disabled={props.disabled || catalog()?.status !== "ready"} onChange={chooseModel} /></Collapsible>
       </>} controls={<ComposerToolbar compact={props.phoneSummary && phone()} leading={<button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()}><Icon name="paperclip" size={16} /></button>} trailing={<>
           <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}><Icon name={delivery()} /></button></Show>
-          <Show when={props.running && props.onInterrupt}><button type="button" class="mini-composer__interrupt" aria-label="Interrupt the running step" onClick={props.onInterrupt}><Icon name="stop" /></button></Show>
+          <Show when={props.running && props.onInterrupt}><button type="button" class="mini-composer__interrupt" aria-label="Interrupt the running step" aria-busy={props.interruptPending} disabled={props.disabled || props.interruptPending} onClick={props.onInterrupt}><Icon name="stop" /></button></Show>
           <button type="button" class="mini-composer__send" aria-label={props.allowEmpty ? "New chat" : "Send prompt"} aria-description={props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || props.sendDisabled || reading() > 0 || (!props.allowEmpty && !props.text.trim() && !attachments().length)} onClick={() => void send()}><Icon name="arrow-up" /></button>
         </>}>
         <div class="composer__control-set">
@@ -627,10 +628,10 @@ export function MiniComposer(props: {
         <Show when={contextWindow()}><div class="composer__context"><button ref={contextTrigger} type="button" class="composer__context-trigger" aria-label={contextAccessible()} aria-controls="session-companion-panel" aria-expanded={props.companionContextOpen === true} onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) showContext() }} onMouseLeave={queueContextClose} onFocus={showContext} onBlur={() => { if (!contextPinned()) queueContextClose() }} onClick={() => { closeContext(); props.onOpenContext?.() }} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeContext() } }}>{ring()}</button><Show when={contextOpen()}><div class="composer__context-popover" classList={{ "composer__context-popover--leaving": contextLeaving() }} role="tooltip" aria-hidden={contextLeaving()} inert={contextLeaving()} onMouseEnter={contextClose.cancel} onMouseLeave={queueContextClose} onAnimationEnd={finishContext} onAnimationCancel={finishContext}><strong>Context window</strong><span>{contextLabel()}</span><span>{contextWindow()?.tokens}</span></div></Show></div></Show>
         <Show when={speed()}>{(value) => <span class="composer__speed" aria-label={`Generation speed ${value().label}: ${value().description}`}>{value().label}<Show when={value().trend}><span class="composer__speed-trend" aria-hidden="true"> {value().trend}</span></Show></span>}</Show>
         </div>
-        <Show when={!collapsed() && ((props.phoneSummary && phone()) || props.showStatus)}><div class="composer__summary"><Show when={props.phoneSummary && phone()}><button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}; ${speed()!.description}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><Show when={contextWindow()}><span class="composer__mobile-context-ring" aria-hidden="true">{ring()}</span></Show><span class="composer__mobile-label">{mobileLabel()}</span><Show when={speed()}>{(value) => <span class="composer__mobile-speed">{value().label}</span>}</Show><Icon name="chevron-down" /></button></Show><Show when={props.showStatus}><ComposerStatus /></Show></div></Show>
+        <Show when={!collapsed() && ((props.phoneSummary && phone()) || props.onCycleApproval)}><div class="composer__summary"><Show when={props.phoneSummary && phone()}><button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}; ${speed()!.description}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><Show when={contextWindow()}><span class="composer__mobile-context-ring" aria-hidden="true">{ring()}</span></Show><span class="composer__mobile-label">{mobileLabel()}</span><Show when={speed()}>{(value) => <span class="composer__mobile-speed">{value().label}</span>}</Show><Icon name="chevron-down" /></button></Show><Show when={props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show></div></Show>
       </ComposerToolbar>} status={<Show when={sessionTarget()}><div class="composer__dock" aria-label="Composer dock">
       <span class="composer__prediction-slot"><Show when={prediction() && !collapsed()}><button type="button" class="button button--ghost composer__use-prediction" onClick={usePrediction}>Use suggestion</button></Show></span>
-      <Show when={collapsed() && props.showStatus}><ComposerStatus /></Show>
+      <Show when={collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>
       <button ref={dockToggle} type="button" class="button button--ghost composer__dock-toggle" aria-label={collapsed() ? "Show composer" : "Hide composer"} aria-expanded={!collapsed()} onClick={() => {
       const next = !collapsed()
       setDock("toggle")
@@ -705,10 +706,12 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
   }
   const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
   createEffect(() => { if (!approvalRiskCurrent() || !reachable()) setApprovalRisk(undefined) })
+  const [dismissedApprovalRisk, setDismissedApprovalRisk] = createSignal<ReturnType<typeof approvalRisk>>()
+  const approvalRiskOpen = () => approvalRisk() !== undefined && approvalRisk() !== dismissedApprovalRisk()
   let closeApprovalRisk: (() => void) | undefined
   const approve = async (mode: AutonomyMode, sessionID: string, draft?: string, opener?: HTMLElement) => {
     const current = remote.state().view
-    if (!reachable() || props.sessionID !== sessionID || current?.id !== sessionID || !current.autonomy || approvalRisk()) return false
+    if (!reachable() || props.sessionID !== sessionID || current?.id !== sessionID || !current.autonomy || approvalRiskOpen()) return false
     if (autonomyCategories.every((category) => current.autonomy?.[category] === mode)) return true
     const change = { permissions: mode, guardrails: mode, answers: mode }
     if (!requiresYoloConfirmation(current.autonomy, change)) return remote.store.setAutonomous(change)
@@ -733,7 +736,7 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
     if (release) onCleanup(release)
   })
   return <div class="mini-composer__mount" ref={composerMount}>
-    <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} showStatus onInterrupt={() => void remote.store.interrupt()} onSubmit={async (value) => {
+    <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={(trigger) => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID, undefined, trigger) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} onSubmit={async (value) => {
       const sessionID = props.sessionID
       const draft = text()
       if (!sessionID) return false
@@ -757,7 +760,7 @@ export function Composer(props: { readonly sessionID?: string; readonly running:
       if (result && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
       return result
     }} />
-    <Show when={approvalRiskCurrent()} keyed>{(request) => <Modal class="overlay--autonomous" label="Enable YOLO" returnFocus={request.returnFocus} onClose={() => setApprovalRisk(undefined)} requestClose={(close) => { closeApprovalRisk = close }}>
+    <Show when={approvalRiskCurrent()} keyed>{(request) => <Modal class="overlay--autonomous" label="Enable YOLO" returnFocus={request.returnFocus} onDismiss={() => setDismissedApprovalRisk(request)} onClose={() => setApprovalRisk(undefined)} requestClose={(close) => { closeApprovalRisk = close }}>
       <AutonomyRisk reachable={reachable()} onCancel={() => closeApprovalRisk?.()} onAccept={() => {
         if (!reachable() || approvalRiskCurrent() !== request) return
         closeApprovalRisk?.()

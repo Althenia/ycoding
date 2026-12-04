@@ -81,6 +81,14 @@ test("provider profile refresh is offered only after failure without an active a
 test("provider profiles show kind and connection state", () => {
   const profile = (kind: "oauth" | "key", status: "connected" | "expired" | "refresh_failed", message?: string) => ({ name: "work", active: true, kind, status, ...(message ? { message } : {}) })
   expect(providerProfileView(profile("oauth", "connected"))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "connected", "   "))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "connected", "Claude Agent SDK is unavailable"))).toEqual({
+    kind: "OAuth",
+    state: "Connected: Claude Agent SDK is unavailable",
+    tone: "warning",
+    canRefresh: true,
+    message: "Claude Agent SDK is unavailable",
+  })
   expect(providerProfileView(profile("oauth", "expired"))).toEqual({ kind: "OAuth", state: "Expired", tone: "warning", canRefresh: true })
   expect(providerProfileView(profile("oauth", "refresh_failed", "invalid_grant"))).toEqual({ kind: "OAuth", state: "Refresh failed: invalid_grant", tone: "danger", canRefresh: true })
   expect(providerProfileView(profile("oauth", "refresh_failed"))).toMatchObject({ state: "Refresh failed" })
@@ -105,6 +113,9 @@ describe("Dots connection display", () => {
       })
     }
     expect(dotsConnectionView({ ...input, status: { ...status, access: { enabled: false, revision: 3 }, connection: { state: "connected" } } })).toMatchObject({ access: "Off", transport: "Connected", action: "Connect" })
+  })
+  test("states the native host access scope without changing direct Session tool policy", () => {
+    expect(dotsConnectionView(input).accessScope).toBe("Dot threads can read and write local files and run commands with host-user access, without per-operation YCoding approvals. Direct YCoding Session tools keep their own target policy. Access covers every existing and future eligible Session on this backend. You are responsible for these actions. Turn access Off to revoke it without interrupting admitted work.")
   })
   test("keeps configuration and connection errors separate and permits disconnect when configuration breaks", () => {
     expect(dotsConnectionView({ ...input, status: { ...status, configuration: { ready: false, message: "Select an OAuth profile" }, connection: { state: "error", message: "Native transport stopped" } } })).toMatchObject({

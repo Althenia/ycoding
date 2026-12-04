@@ -1,0 +1,166 @@
+use crate::platform::process::{
+    KillOptions, KillSignal, NativeGroupSystem,
+    tree::{Group, Owned},
+};
+use std::{io, process::Stdio, sync::Arc, time::Duration};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+
+pub(crate) struct Process {
+    child: Owned,
+    group: Group,
+}
+
+impl Process {
+    pub(crate) async fn spawn(
+        command: &mut Command,
+    ) -> io::Result<(Self, ChildStdin, ChildStdout)> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = Owned::new(command.spawn()?, cfg!(unix));
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("ACP child has no process ID"))?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("ACP stdin unavailable"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("ACP stdout unavailable"))?;
+        let group = Group::new(Arc::new(NativeGroupSystem), pid, cfg!(unix)).await;
+        Ok((Self { child, group }, input, output))
+    }
+
+    pub(crate) async fn shutdown(mut self) -> io::Result<()> {
+        let cleanup = async {
+            let options = KillOptions {
+                signal: KillSignal::Term,
+                force_kill_after: Some(Duration::from_millis(500)),
+            };
+            let (stopped, reaped) = tokio::join!(self.group.stop(options), self.child.wait());
+            stopped?;
+            reaped?;
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP process cleanup timed out"))?
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        use std::os::windows::process::CommandExt;
+        if let Some(pid) = self.child.id() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/pid", &pid.to_string(), "/T", "/F"])
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn acp_process_shutdown_reaps_a_cooperative_child() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "trap 'exit 0' TERM; echo ready; while read line; do :; done",
+        ]);
+        let (process, input, output) = Process::spawn(&mut command).await.unwrap();
+        let pid = process.child.id().unwrap();
+        let mut output = BufReader::new(output);
+        let mut line = String::new();
+        output.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "ready\n");
+        drop(input);
+        process.shutdown().await.unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_process_shutdown_forces_an_uncooperative_child() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "trap '' TERM; sleep 30 & echo $!; wait"]);
+        let (process, _input, output) = Process::spawn(&mut command).await.unwrap();
+        let pid = process.child.id().unwrap();
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line).await.unwrap();
+        let descendant: u32 = line.trim().parse().unwrap();
+        process.shutdown().await.unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(!crate::platform::process::is_alive(descendant).unwrap());
+    }
+
+    #[tokio::test]
+    async fn acp_process_drop_kills_child_group() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & echo $!; wait"]);
+        let (process, _input, output) = Process::spawn(&mut command).await.unwrap();
+        let pid = process.child.id().unwrap();
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line).await.unwrap();
+        let descendant: i32 = line.trim().parse().unwrap();
+        drop(process);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if !crate::platform::process::is_alive(pid).unwrap()
+                    && !crate::platform::process::is_alive(descendant as u32).unwrap()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_process_cancelled_shutdown_kills_child() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "trap '' TERM; echo ready; while read line; do :; done",
+        ]);
+        let (process, _input, output) = Process::spawn(&mut command).await.unwrap();
+        let pid = process.child.id().unwrap();
+        let mut line = String::new();
+        BufReader::new(output).read_line(&mut line).await.unwrap();
+        assert_eq!(line, "ready\n");
+        let shutdown = tokio::spawn(process.shutdown());
+        tokio::task::yield_now().await;
+        shutdown.abort();
+        let _ = shutdown.await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while crate::platform::process::is_alive(pid).unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

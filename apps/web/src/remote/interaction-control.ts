@@ -1,16 +1,16 @@
-import type { Interaction } from "../../../../packages/schema/src/interaction"
+import type { NativeInteractionStatus, InteractionFrame, SessionInteractionRequestInput } from "./presentation/contracts"
 
 export type InteractionPauseReason = "foreground_required" | "file_chooser" | "dialog" | "captcha" | "sensitive" | "user_takeover"
-export type InteractionStatus = typeof Interaction.Status.Encoded | {
+export type InteractionStatus = NativeInteractionStatus | {
   readonly state: "paused"
   readonly platform: InteractionPlatform
   readonly generation: string
   readonly label: string
   readonly reason: InteractionPauseReason
 }
-export type InteractionPlatform = typeof Interaction.Platform.Encoded
-type Frame = Omit<typeof Interaction.Frame.Encoded, "base64"> & { readonly bytes: Uint8Array<ArrayBuffer> }
-type Request = typeof Interaction.Request.Encoded
+export type InteractionPlatform = "chrome" | "macos"
+type Frame = Omit<InteractionFrame, "base64"> & { readonly bytes: Uint8Array<ArrayBuffer> }
+type Request = SessionInteractionRequestInput["payload"]
 type ReadStatus = InteractionStatus | "unsupported" | "error"
 type Source = {
   status: (signal: AbortSignal) => Promise<ReadStatus>

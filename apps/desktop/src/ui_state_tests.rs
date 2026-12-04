@@ -1,0 +1,981 @@
+use crate::ui::{
+    Allow, Answer, AnswerValue, AtRevision, ConnectionPhase, Decision, DisplayValue, DraftIds,
+    FieldKind, FormField, Intent, Mode, PendingRequest, Read, RequestKind, Selection, SendOutcome,
+    SendResult, State,
+};
+use crate::view::{
+    ComposerAction, ConnectionEditor, DraftEditor, RequestKey, decide, display, visible,
+};
+use crate::{slash, stash, ui, view};
+use std::collections::BTreeMap;
+
+#[test]
+fn pairing_copy_requires_current_revision_and_session() {
+    let mut state = connected(4);
+    state.chat.selected_session = Some("ses_one".into());
+    state.system = Read::Ready(AtRevision {
+        revision: 4,
+        value: ui::SystemView {
+            source: ui::ModelSource::Session("ses_one".into()),
+            sections: Default::default(),
+            notices: vec![],
+            dots_attachment: None,
+            dots_consent_binding: None,
+            pairing: Some(ui::Pairing {
+                secret: "synthetic".into(),
+                expires_at: 42,
+            }),
+        },
+    });
+    assert_eq!(
+        view::pairing(&state, 4, &ui::ModelSource::Session("ses_one".into()))
+            .map(|pairing| pairing.secret.as_str()),
+        Some("synthetic")
+    );
+    assert_eq!(
+        view::pairing(&state, 3, &ui::ModelSource::Session("ses_one".into())),
+        None
+    );
+    assert_eq!(
+        view::pairing(&state, 4, &ui::ModelSource::Session("ses_two".into())),
+        None
+    );
+    let source = ui::ModelSource::Session("ses_one".into());
+    let issued = view::pairing(&state, 4, &source).unwrap().clone();
+    assert!(view::current_pairing(&state, 4, &source, &issued, 41).is_some());
+    assert!(view::current_pairing(&state, 4, &source, &issued, 42).is_none());
+    let replacement = ui::Pairing {
+        secret: "replacement".into(),
+        expires_at: 43,
+    };
+    assert!(view::current_pairing(&state, 4, &source, &replacement, 41).is_none());
+    state.chat.selected_session = Some("ses_two".into());
+    assert!(view::current_pairing(&state, 4, &source, &issued, 41).is_none());
+    state.connection.phase = ConnectionPhase::Idle;
+    assert_eq!(
+        view::pairing(&state, 4, &ui::ModelSource::Session("ses_one".into())),
+        None
+    );
+}
+
+#[test]
+fn backend_mode_selection_rejects_unknown_choice_and_keeps_shared_origin() {
+    let mut editor = ConnectionEditor {
+        mode: Mode::Shared,
+        endpoint: "https://example.test".into(),
+        changed: false,
+    };
+    assert!(!editor.select_mode(None));
+    assert!(!editor.select_mode(Some(2)));
+    assert_eq!(editor.mode, Mode::Shared);
+    assert!(!editor.changed);
+    assert!(editor.select_mode(Some(1)));
+    assert_eq!(editor.mode, Mode::Own);
+    assert!(editor.select_mode(Some(0)));
+    assert_eq!(editor.endpoint, "https://example.test");
+}
+
+fn connected(revision: u64) -> State {
+    let mut state = State::default();
+    state.connection.phase = ConnectionPhase::Ready {
+        revision,
+        version: "test".into(),
+        pid: 1,
+    };
+    state
+}
+
+#[test]
+fn switching_mode_keeps_the_endpoint_local_and_retry_is_deliberate() {
+    let mut editor = ConnectionEditor {
+        endpoint: " https://example.test:8443/ ".into(),
+        ..ConnectionEditor::default()
+    };
+    assert_eq!(
+        editor.connect(false),
+        Ok(Intent::Connect(Selection::Shared {
+            endpoint: Some("https://example.test:8443/".into())
+        }))
+    );
+    editor.mode = Mode::Own;
+    assert_eq!(editor.connect(false), Ok(Intent::Connect(Selection::Own)));
+    editor.mode = Mode::Shared;
+    assert_eq!(editor.connect(true), Ok(Intent::RetryConnection));
+    editor.endpoint = "https://user:placeholder@example.test/".into();
+    assert!(editor.connect(false).is_err());
+    editor.endpoint.clear();
+    assert_eq!(
+        editor.connect(false),
+        Ok(Intent::Connect(Selection::Shared { endpoint: None }))
+    );
+}
+
+#[test]
+fn connection_editor_uses_backend_origin_validation_and_announces_errors() {
+    let mut editor = ConnectionEditor::default();
+    editor.select_mode(Some(0));
+    editor.endpoint = format!("https://{}/", "a".repeat(2100));
+    assert!(matches!(
+        editor.connect(false),
+        Ok(Intent::Connect(Selection::Shared { endpoint: Some(_) }))
+    ));
+    editor.endpoint = "https://example.test:invalid".into();
+    assert_eq!(
+        editor.connect(false),
+        Err("Enter an HTTP(S) origin without credentials, a path, query or fragment.")
+    );
+    let mut connection = ui::Connection::default();
+    assert!(view::focus_connection_mode(
+        Some(ui::Page::Chat),
+        ui::Page::Settings
+    ));
+    assert!(!view::focus_connection_mode(
+        Some(ui::Page::Settings),
+        ui::Page::Settings
+    ));
+    assert!(view::shared_endpoint_visible(
+        ui::Page::Settings,
+        Mode::Shared
+    ));
+    assert!(!view::shared_endpoint_visible(
+        ui::Page::Settings,
+        Mode::Own
+    ));
+    assert!(!view::shared_endpoint_visible(ui::Page::Chat, Mode::Shared));
+    connection.phase = ConnectionPhase::Connecting;
+    assert!(!view::connection_announcement(&connection, None, "").1);
+    assert!(view::connection_announcement(&connection, Some("Settings unavailable"), "").1);
+    connection.phase = ConnectionPhase::Failed("Synthetic failure".into());
+    let (announcement, urgent) = view::connection_announcement(&connection, None, "Draft retained");
+    assert!(urgent);
+    assert!(announcement.contains("Synthetic failure"));
+    assert!(announcement.contains("Draft retained"));
+}
+
+#[test]
+fn unconfirmed_draft_reuses_its_ids_and_only_a_matching_confirmation_clears_it() {
+    let mut state = connected(1);
+    let mut editor = DraftEditor::default();
+    editor.edit("  exact draft\nwith Unicode ✨  ".into());
+    let ids = || DraftIds {
+        session_id: "ses_example".into(),
+        message_id: "msg_example".into(),
+    };
+    let Intent::Send(first) = editor.send(&state, None, ids).unwrap() else {
+        panic!("expected send")
+    };
+    assert_eq!(first.text, "  exact draft\nwith Unicode ✨  ");
+    assert_eq!(editor.action(&state), ComposerAction::Sending);
+    editor.edit("replacement".into());
+    state.send = Some(SendResult {
+        revision: 1,
+        attempt: 1,
+        ids: first.ids.clone(),
+        outcome: SendOutcome::Unconfirmed("Try again".into()),
+    });
+    editor.sync(&state);
+    assert_eq!(editor.action(&state), ComposerAction::Retry);
+    let retry = editor
+        .send(&state, None, || panic!("retry must not issue IDs"))
+        .unwrap();
+    assert_eq!(
+        retry,
+        Intent::Send(ui::Draft {
+            attempt: 2,
+            ..first.clone()
+        })
+    );
+
+    state.send = Some(SendResult {
+        revision: 1,
+        attempt: 2,
+        ids: DraftIds {
+            session_id: "ses_example".into(),
+            message_id: "msg_other".into(),
+        },
+        outcome: SendOutcome::Confirmed,
+    });
+    editor.sync(&state);
+    assert_eq!(editor.text(), first.text);
+    state.send = Some(SendResult {
+        revision: 1,
+        attempt: 2,
+        ids: first.ids,
+        outcome: SendOutcome::Confirmed,
+    });
+    editor.sync(&state);
+    assert_eq!(editor.text(), "");
+    assert!(!editor.locked());
+}
+
+#[test]
+fn connection_replacement_does_not_replay_or_clear_the_previous_draft() {
+    let old = connected(1);
+    let mut editor = DraftEditor::default();
+    editor.edit("keep me".into());
+    let Intent::Send(first) = editor
+        .send(&old, None, || DraftIds {
+            session_id: "ses_a".into(),
+            message_id: "msg_a".into(),
+        })
+        .unwrap()
+    else {
+        panic!("expected send")
+    };
+    let mut replacement = connected(2);
+    replacement.send = Some(SendResult {
+        revision: 1,
+        attempt: 1,
+        ids: first.ids,
+        outcome: SendOutcome::Confirmed,
+    });
+    editor.sync(&replacement);
+    assert!(editor.locked());
+    assert_eq!(editor.text(), "keep me");
+    assert!(
+        editor
+            .send(&replacement, None, || panic!(
+                "stale draft cannot issue IDs"
+            ))
+            .is_none()
+    );
+}
+
+#[test]
+fn an_answer_uses_the_exact_pending_revision_owner_and_form_keys() {
+    let mut state = connected(7);
+    state.chat.selected_session = Some("ses_parent".into());
+    let key = RequestKey {
+        revision: 7,
+        owner_session_id: "ses_child".into(),
+        id: "frm_test".into(),
+    };
+    let mut request = PendingRequest {
+        id: key.id.clone(),
+        owner_session_id: key.owner_session_id.clone(),
+        title: "Required input".into(),
+        details: DisplayValue::Empty,
+        kind: RequestKind::Form(vec![FormField {
+            key: "__proto__".into(),
+            title: "Field".into(),
+            description: None,
+            required: true,
+            when: vec![],
+            kind: FieldKind::Text,
+        }]),
+    };
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![request.clone()],
+    });
+    let decision = Decision::Form(BTreeMap::from([(
+        "__proto__".into(),
+        AnswerValue::Text("value".into()),
+    )]));
+    assert_eq!(
+        decide(&state, &key, decision.clone()),
+        Some(Intent::Answer(Answer {
+            revision: 7,
+            selected_session_id: "ses_parent".into(),
+            owner_session_id: "ses_child".into(),
+            request_id: "frm_test".into(),
+            decision
+        }))
+    );
+    let mut no_selection = state.clone();
+    no_selection.chat.selected_session = None;
+    assert!(decide(&no_selection, &key, Decision::CancelForm).is_none());
+    assert!(decide(&state, &key, Decision::Guardrail(Allow::Once)).is_none());
+    assert!(
+        decide(
+            &state,
+            &RequestKey {
+                owner_session_id: "ses_parent".into(),
+                ..key.clone()
+            },
+            Decision::CancelForm
+        )
+        .is_none()
+    );
+    request.kind = RequestKind::Guardrail {
+        allow_always: false,
+    };
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![request],
+    });
+    assert!(decide(&state, &key, Decision::Guardrail(Allow::Always)).is_none());
+    state.connection = connected(8).connection;
+    assert!(visible(&state.chat.requests, state.connection.revision()).is_none());
+    assert!(decide(&state, &key, Decision::Guardrail(Allow::Once)).is_none());
+}
+
+#[test]
+fn display_redacts_nested_sensitive_fields_but_keeps_real_siblings() {
+    let details = DisplayValue::Fields(BTreeMap::from([
+        ("CONFIG".into(), DisplayValue::Text("drop config".into())),
+        (
+            "details".into(),
+            DisplayValue::List(vec![DisplayValue::Fields(BTreeMap::from([
+                (
+                    "Authorization".into(),
+                    DisplayValue::Text("drop auth".into()),
+                ),
+                ("status".into(), DisplayValue::Text("Still pending".into())),
+            ]))]),
+        ),
+    ]));
+    let rendered = display(&details);
+    assert!(rendered.contains("status: Still pending"));
+    assert!(!rendered.contains("CONFIG"));
+    assert!(!rendered.contains("Authorization"));
+    assert!(!rendered.contains("drop"));
+    assert_eq!(
+        view::safe_text("Authorization: Bearer test-value\nTry again."),
+        "Authorization: [REDACTED]\nTry again."
+    );
+}
+
+#[test]
+fn guardrail_recovery_is_distinct_from_a_decision_and_fenced_to_the_live_request() {
+    let mut state = connected(5);
+    let mut request = PendingRequest {
+        id: "grd_example".into(),
+        owner_session_id: "ses_example".into(),
+        title: "Review access".into(),
+        details: DisplayValue::Empty,
+        kind: RequestKind::Guardrail {
+            allow_always: false,
+        },
+    };
+    let key = RequestKey::new(5, &request);
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 5,
+        value: vec![request.clone()],
+    });
+    for action in [ui::GuardrailRecovery::Cancel, ui::GuardrailRecovery::Retry] {
+        assert_eq!(
+            view::recover_guardrail(&state, &key, action),
+            Some(Intent::RecoverGuardrail {
+                revision: 5,
+                owner_session_id: "ses_example".into(),
+                request_id: "grd_example".into(),
+                action,
+            })
+        );
+    }
+    assert!(
+        view::recover_guardrail(
+            &state,
+            &RequestKey {
+                revision: 4,
+                ..key.clone()
+            },
+            ui::GuardrailRecovery::Retry
+        )
+        .is_none()
+    );
+    request.kind = RequestKind::Review(ui::ReviewKind::Guardrail {
+        allow_always: false,
+    });
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 5,
+        value: vec![request],
+    });
+    assert!(view::recover_guardrail(&state, &key, ui::GuardrailRecovery::Cancel).is_none());
+}
+
+#[test]
+fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_turn() {
+    let mut state = connected(6);
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_example".into(),
+        title: "Example".into(),
+        directory: None,
+        parent_id: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    let identity = ui::ModelIdentity {
+        id: "model-x".into(),
+        provider_id: "provider-x".into(),
+    };
+    let mut catalog = ui::ModelCatalog {
+        source: ui::ModelSource::Session("ses_example".into()),
+        items: vec![ui::ModelItem {
+            identity: identity.clone(),
+            name: "Model X".into(),
+            enabled: false,
+            context_limit: 128_000,
+            variants: vec!["low".into()],
+            profiles: vec![ui::ModelProfile {
+                name: "Work".into(),
+                active: false,
+                variants: vec!["high".into()],
+            }],
+        }],
+        current: None,
+        default: None,
+        running: false,
+    };
+    state.models = Read::Ready(AtRevision {
+        revision: 6,
+        value: catalog.clone(),
+    });
+    let choice = ui::ModelChoice {
+        identity,
+        profile: Some("Work".into()),
+        variant: Some("high".into()),
+    };
+    assert_eq!(
+        view::switch_model(&state, 6, "ses_example", choice.clone()),
+        Some(Intent::SwitchModel {
+            revision: 6,
+            session_id: "ses_example".into(),
+            choice: choice.clone()
+        })
+    );
+    assert!(
+        view::switch_model(
+            &state,
+            6,
+            "ses_example",
+            ui::ModelChoice {
+                profile: None,
+                ..choice.clone()
+            }
+        )
+        .is_none()
+    );
+    assert!(
+        view::switch_model(
+            &state,
+            6,
+            "ses_example",
+            ui::ModelChoice {
+                variant: Some("unlisted".into()),
+                ..choice.clone()
+            }
+        )
+        .is_none()
+    );
+    assert!(view::switch_model(&state, 6, "ses_other", choice.clone()).is_none());
+    assert!(view::switch_model(&state, 5, "ses_example", choice.clone()).is_none());
+    catalog.running = true;
+    state.models = Read::Ready(AtRevision {
+        revision: 6,
+        value: catalog,
+    });
+    assert!(view::switch_model(&state, 6, "ses_example", choice).is_none());
+}
+
+#[test]
+fn transcript_find_filters_resident_turns_case_insensitively() {
+    let row = |id: &str, text: &str| ui::Message {
+        id: id.into(),
+        created: 1,
+        streaming: false,
+        text: text.into(),
+        author: "Assistant".into(),
+        from_user: false,
+        parts: Vec::new(),
+    };
+    let resident = vec![
+        row("a", "Review Résumé"),
+        row("b", "Next step"),
+        row("c", "RÉSUMÉ complete"),
+    ];
+    let mut filtered = resident.clone();
+    view::filter_transcript(&mut filtered, "  RÉSUMÉ  ");
+    assert_eq!(filtered, [resident[0].clone(), resident[2].clone()]);
+    let mut cleared = resident.clone();
+    view::filter_transcript(&mut cleared, " ");
+    assert_eq!(cleared, resident);
+}
+
+#[test]
+fn new_chat_captures_staged_controls_at_their_directory_and_revision() {
+    let mut editor = DraftEditor::default();
+    editor.edit("First message".into());
+    let choice = ui::ModelChoice {
+        identity: ui::ModelIdentity {
+            id: "code".into(),
+            provider_id: "fixture".into(),
+        },
+        profile: Some("work".into()),
+        variant: Some("high".into()),
+    };
+    editor.model = Some((6, None, choice.clone()));
+    editor.autonomy = Some(ui::Autonomy::Manual);
+    let ids = || DraftIds {
+        session_id: "ses_example".into(),
+        message_id: "msg_example".into(),
+    };
+    assert!(editor.send(&connected(7), None, ids).is_none());
+    editor.directory = Some("/another".into());
+    assert!(editor.send(&connected(6), None, ids).is_none());
+    editor.directory = None;
+    let Some(Intent::Send(draft)) = editor.send(&connected(6), None, ids) else {
+        panic!("expected new chat");
+    };
+    assert_eq!(
+        draft.target,
+        ui::DraftTarget::New {
+            directory: None,
+            model: Some(choice),
+            autonomy: Some(ui::Autonomy::Manual)
+        }
+    );
+}
+
+#[test]
+fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
+    let mut connection = ui::Connection::default();
+    assert_eq!(view::connection_banner(&connection, None), None);
+    connection.phase = ConnectionPhase::Reconnecting;
+    assert_eq!(view::connection_banner(&connection, None), None);
+    connection.mode = Some(Mode::Shared);
+    connection.phase = ConnectionPhase::Failed("Connection refused".into());
+    let shared = view::connection_banner(&connection, None).unwrap();
+    assert_eq!(shared.message, "Connection refused");
+    assert_eq!(shared.own_backend, None);
+    assert_eq!(
+        shared
+            .actions
+            .map(|action| (action.label(), action.intent())),
+        [
+            ("Retry", Intent::RetryConnection),
+            ("Open Settings", Intent::Show(ui::Page::Settings)),
+        ]
+    );
+    connection.mode = Some(Mode::Own);
+    connection.phase = ConnectionPhase::Failed(String::new());
+    let own = view::connection_banner(&connection, None).unwrap();
+    assert_eq!(own.message, "The backend could not connect.");
+    assert_eq!(
+        own.own_backend,
+        Some(
+            "The private backend is not running. Start it again to continue; unsent drafts are kept."
+        )
+    );
+    connection.phase = ConnectionPhase::Failed("bad\u{202e}text".into());
+    assert_eq!(
+        view::connection_banner(&connection, Some("ignored"))
+            .unwrap()
+            .message,
+        "badtext"
+    );
+    connection.phase = ConnectionPhase::Idle;
+    let saved =
+        view::connection_banner(&connection, Some("Could not read backend preferences.")).unwrap();
+    assert_eq!(saved.message, "Could not read backend preferences.");
+    assert_eq!(saved.own_backend, None);
+}
+
+fn open_session(revision: u64, id: &str) -> State {
+    let mut state = connected(revision);
+    state.chat.session = Some(ui::SessionRow {
+        id: id.into(),
+        title: "Example".into(),
+        directory: Some("/work".into()),
+        parent_id: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state
+}
+
+#[test]
+fn redo_requires_a_current_staged_revert_and_idle_session() {
+    let mut state = open_session(4, "ses_example");
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+    state.chat.revert = Read::Ready(AtRevision {
+        revision: 4,
+        value: None,
+    });
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+    state.chat.revert = Read::Ready(AtRevision {
+        revision: 3,
+        value: Some("msg_test".into()),
+    });
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+    state.chat.revert = Read::Ready(AtRevision {
+        revision: 4,
+        value: Some("msg_test".into()),
+    });
+    assert_eq!(
+        view::manage_session(&state, ui::SessionManage::Redo),
+        Ok(Intent::ManageSession {
+            revision: 4,
+            session_id: "ses_example".into(),
+            change: ui::SessionManage::RedoAt("msg_test".into()),
+        })
+    );
+    state.chat.session.as_mut().unwrap().running = true;
+    assert!(view::manage_session(&state, ui::SessionManage::Redo).is_err());
+}
+
+#[test]
+fn session_changes_use_bun_confirmations_and_stay_blocked_while_busy_or_uncertain() {
+    use ui::SessionManage;
+    assert_eq!(SessionManage::Archive.prompt(), "archive?");
+    assert_eq!(SessionManage::Unarchive.prompt(), "unarchive?");
+    assert_eq!(
+        SessionManage::Delete.prompt(),
+        "Permanently delete this Session and its descendants?"
+    );
+    for change in [
+        SessionManage::Archive,
+        SessionManage::Unarchive,
+        SessionManage::Delete,
+    ] {
+        assert_eq!(SessionManage::parse(change.name()), Some(change));
+    }
+    assert_eq!(SessionManage::parse("rename"), None);
+    assert_eq!(
+        view::manage_session(&connected(3), SessionManage::Archive),
+        Err(Some("Open a Session to use this command."))
+    );
+    let mut state = open_session(3, "ses_a");
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Delete),
+        Ok(Intent::ManageSession {
+            revision: 3,
+            session_id: "ses_a".into(),
+            change: SessionManage::Delete
+        })
+    );
+    state.session_action.busy = true;
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Delete),
+        Err(None)
+    );
+    state.session_action.busy = false;
+    state.session_action.uncertain = Some("ses_a".into());
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Archive),
+        Err(None)
+    );
+    state.session_action.uncertain = Some("ses_b".into());
+    assert!(view::manage_session(&state, SessionManage::Archive).is_ok());
+    state.connection.phase = ConnectionPhase::Reconnecting;
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Archive),
+        Err(None)
+    );
+}
+
+#[test]
+fn a_composer_session_command_clears_only_after_its_own_completion() {
+    use ui::SessionManage;
+    let mut state = open_session(2, "ses_a");
+    let mut editor = DraftEditor::default();
+    editor.edit("/archive".into());
+    assert_eq!(editor.command(), Some(SessionManage::Archive));
+    editor.edit("/DELETE now".into());
+    assert_eq!(editor.command(), Some(SessionManage::Delete));
+    editor.edit("archive".into());
+    assert_eq!(editor.command(), None);
+    editor.edit("/unarchive".into());
+    state.session_action.started = 4;
+    state.session_action.completed = 4;
+    editor.await_command(&state);
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/unarchive");
+    state.session_action.started = 5;
+    state.session_action.busy = true;
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/unarchive");
+    state.session_action.busy = false;
+    state.session_action.completed = 5;
+    editor.sync(&state);
+    assert_eq!(editor.text(), "");
+    editor.edit("/archive".into());
+    editor.await_command(&state);
+    editor.edit("/archive again".into());
+    state.session_action.started = 6;
+    state.session_action.completed = 6;
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/archive again");
+}
+
+#[test]
+fn composer_session_built_ins_await_their_operations_and_never_send_as_prompts() {
+    use ui::SessionManage;
+    let state = open_session(2, "ses_a");
+    let mut editor = DraftEditor::default();
+    editor.edit("/compact".into());
+    assert_eq!(editor.command(), Some(SessionManage::Compact));
+    editor.edit("/redo".into());
+    assert_eq!(editor.command(), Some(SessionManage::Redo));
+    editor.edit("/summarize".into());
+    assert_eq!(editor.command(), Some(SessionManage::Compact));
+    editor.edit("/rename  New title ".into());
+    assert_eq!(
+        editor.command(),
+        Some(SessionManage::Rename("New title".into()))
+    );
+    assert_eq!(
+        SessionManage::Rename("New title".into()).prompt(),
+        "Rename this Session to New title?"
+    );
+    assert_eq!(
+        view::manage_session(&state, SessionManage::Compact),
+        Ok(Intent::ManageSession {
+            revision: 2,
+            session_id: "ses_a".into(),
+            change: SessionManage::Compact
+        })
+    );
+    editor.edit("/rename".into());
+    assert_eq!(editor.command(), None);
+    let ids = || DraftIds {
+        session_id: "ses_new".into(),
+        message_id: "msg_new".into(),
+    };
+    for command in slash::BUILT_IN_SLASH_COMMANDS {
+        for name in std::iter::once(command.name).chain(command.aliases.iter().copied()) {
+            for text in [format!("/{name}"), format!("/{name} argument")] {
+                editor.edit(text.clone());
+                assert_eq!(editor.send(&state, None, ids), None, "{text}");
+                assert_eq!(editor.action(&state), ComposerAction::Send, "{text}");
+            }
+        }
+    }
+    editor.edit("/review this".into());
+    assert!(editor.send(&state, None, ids).is_some());
+}
+
+#[test]
+fn mention_picks_follow_the_draft_text_into_the_send_intent() {
+    use slash::MentionPick;
+    let state = open_session(2, "ses_a");
+    let file = MentionPick::File {
+        display: "@src/main.rs".into(),
+        uri: "file:///work/src/main.rs".into(),
+    };
+    let agent = MentionPick::Agent {
+        display: "@review".into(),
+        name: "review".into(),
+    };
+    let mut editor = DraftEditor::default();
+    editor.edit("Ask @review about @src/main.rs ".into());
+    editor.pick(agent.clone());
+    editor.pick(file.clone());
+    editor.pick(MentionPick::Agent {
+        display: "@absent".into(),
+        name: "absent".into(),
+    });
+    editor.edit("Ask @revie about @src/main.rs ".into());
+    let ids = || DraftIds {
+        session_id: "ses_a".into(),
+        message_id: "msg_a".into(),
+    };
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
+        panic!("expected send")
+    };
+    assert_eq!(draft.text, "Ask @revie about @src/main.rs ");
+    assert_eq!(draft.picks, [file]);
+    let mut editor = DraftEditor::default();
+    editor.edit("@review".into());
+    editor.pick(agent);
+    editor.clear();
+    editor.edit("@review".into());
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
+        panic!("expected send")
+    };
+    assert!(draft.picks.is_empty());
+}
+
+#[test]
+fn restoring_a_stashed_draft_keeps_its_mention_picks() {
+    use slash::MentionPick;
+    let state = open_session(2, "ses_a");
+    let file = MentionPick::File {
+        display: "@src/main.rs".into(),
+        uri: "file:///work/src/main.rs".into(),
+    };
+    let agent = MentionPick::Agent {
+        display: "@review".into(),
+        name: "review".into(),
+    };
+    let mut editor = DraftEditor::default();
+    editor.edit("Ask @review about @src/main.rs".into());
+    editor.pick(agent.clone());
+    editor.pick(file.clone());
+    let (saved, _) = stash::toggle(
+        &[],
+        editor.text(),
+        editor.picks(),
+        editor.pastes(),
+        None,
+        "a".into(),
+        1,
+    );
+    let (_, restored) = stash::toggle(
+        &stash::parse(Some(&stash::to_json(&saved))),
+        "",
+        &[],
+        &[],
+        None,
+        "b".into(),
+        2,
+    );
+    let restored = restored.unwrap();
+    editor.edit("Something else @other".into());
+    editor.pick(MentionPick::Agent {
+        display: "@other".into(),
+        name: "other".into(),
+    });
+    editor.restore(restored.text, restored.picks);
+    let ids = || DraftIds {
+        session_id: "ses_a".into(),
+        message_id: "msg_a".into(),
+    };
+    let Some(Intent::Send(draft)) = editor.send(&state, None, ids) else {
+        panic!("expected send")
+    };
+    assert_eq!(draft.text, "Ask @review about @src/main.rs");
+    assert_eq!(draft.picks, [agent, file]);
+}
+
+#[test]
+fn file_search_is_requested_once_per_query_and_mentions_use_the_matching_result() {
+    use slash::{CatalogRead, FileEntry, SuggestionKind, completion_status, composer_trigger};
+    let mut state = open_session(5, "ses_a");
+    let source = ui::ModelSource::Session("ses_a".into());
+    let mut request = view::FileSearchRequest::default();
+    assert_eq!(request.next(&state, &source, "", "src"), None);
+    assert_eq!(
+        request.next(&state, &source, "/work", "src"),
+        Some(Intent::FindFiles {
+            revision: 5,
+            source: source.clone(),
+            query: "src".into()
+        })
+    );
+    assert_eq!(request.next(&state, &source, "/work", "src"), None);
+    assert!(request.next(&state, &source, "/work", "sr").is_some());
+    assert_eq!(request.next(&state, &source, "/work", "a\0b"), None);
+    assert_eq!(request.next(&State::default(), &source, "/work", "x"), None);
+
+    state.composer = Read::Ready(AtRevision {
+        revision: 5,
+        value: slash::project_catalog(Err(()), Err(()), "/work", None).with_agents(
+            Ok(serde_json::json!({"location":{"directory":"/work"},"data":[{"id":"build","name":"build","mode":"all","hidden":false}]})),
+            "/work",
+            None,
+        ),
+    });
+    state.composer_files = Some(ui::FileSearch {
+        revision: 5,
+        source: source.clone(),
+        query: "src".into(),
+        read: Read::Ready(vec![FileEntry {
+            path: "src/lib.rs".into(),
+            directory: false,
+        }]),
+    });
+    let (items, failed) = view::mention_items(&state, &source, "/work", "src");
+    assert!(!failed);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| (item.kind, item.label.as_str()))
+            .collect::<Vec<_>>(),
+        [(SuggestionKind::File, "@src/lib.rs")]
+    );
+    let (stale, _) = view::mention_items(&state, &source, "/work", "bu");
+    assert_eq!(
+        stale
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["@build"]
+    );
+    state.composer_files = Some(ui::FileSearch {
+        revision: 5,
+        source: source.clone(),
+        query: "zz".into(),
+        read: Read::Failed("Files could not be read. Plain text still sends.".into()),
+    });
+    let (none, failed) = view::mention_items(&state, &source, "/work", "zz");
+    assert!(none.is_empty() && failed);
+    let trigger = composer_trigger("@zz", 3).unwrap();
+    let catalog = view::visible(&state.composer, Some(5)).unwrap();
+    assert_eq!(
+        completion_status(&trigger, none.len(), CatalogRead::Ready(catalog), failed),
+        Some("No matches")
+    );
+}
+
+#[test]
+fn child_answer_action_preserves_literal_text_and_yields_to_live_review() {
+    let mut state = connected(7);
+    state.chat.selected_session = Some("ses_parent".into());
+    let request = PendingRequest {
+        id: "qst_exact".into(),
+        owner_session_id: "ses_child".into(),
+        title: "general awaiting input".into(),
+        details: DisplayValue::Text("Continue?".into()),
+        kind: RequestKind::ChildQuestion {
+            parent_id: "ses_parent".into(),
+        },
+    };
+    let key = RequestKey::new(7, &request);
+    let decision = Decision::ChildQuestion {
+        parent_id: "ses_parent".into(),
+        text: "/goal literal\ncontinue".into(),
+    };
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![request.clone()],
+    });
+    assert_eq!(
+        decide(&state, &key, decision.clone()),
+        Some(Intent::Answer(Answer {
+            revision: 7,
+            selected_session_id: "ses_parent".into(),
+            owner_session_id: request.owner_session_id.clone(),
+            request_id: request.id.clone(),
+            decision: decision.clone(),
+        }))
+    );
+    assert!(
+        decide(
+            &state,
+            &key,
+            Decision::ChildQuestion {
+                parent_id: "ses_other".into(),
+                text: "wrong parent".into()
+            },
+        )
+        .is_none()
+    );
+    state.chat.requests = Read::Ready(AtRevision {
+        revision: 7,
+        value: vec![
+            request,
+            PendingRequest {
+                id: "grq_first".into(),
+                owner_session_id: "ses_parent".into(),
+                title: "Approve?".into(),
+                details: DisplayValue::Empty,
+                kind: RequestKind::Guardrail {
+                    allow_always: false,
+                },
+            },
+        ],
+    });
+    assert!(decide(&state, &key, decision).is_none());
+}

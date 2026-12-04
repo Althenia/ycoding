@@ -55,8 +55,17 @@ test("the review box shows the chain on permission, guardrail and form items and
     try {
       await page.setViewport(width, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&review=1&projectEscalation=1`)
-      await wait(page, `document.querySelectorAll('.workspace__main .review-box [data-review-item]').length === 5`)
-      for (const id of ["rvw_hard", "rvw_outside", "rvw_permission", "rvw_question"]) expect(await chainOf(page, `.review-box [data-review-item="${id}"]`)).toEqual(expected)
+      await wait(page, `document.querySelector('[aria-label="Open Review"]') !== null`)
+      await page.evaluate(`document.querySelector('[aria-label="Open Review"]').click()`)
+      await wait(page, `document.querySelector('#team-panel-review:not([hidden]) .review-box [data-review-item]') !== null`)
+      expect(await page.evaluate(`document.querySelectorAll('#team-panel-review .review-box [data-review-item]').length`)).toBe(5)
+      for (const id of ["rvw_hard", "rvw_outside", "rvw_permission", "rvw_question"]) {
+        await page.evaluate(`document.querySelector('[data-review-row="${id}"]').click()`)
+        expect(await page.evaluate(`document.querySelector('[data-review-item="${id}"]').getClientRects().length > 0`)).toBe(true)
+        expect(await chainOf(page, `.review-box [data-review-item="${id}"]`)).toEqual(expected)
+        if (width < 768) await page.evaluate(`document.querySelector('.review-box__back').click()`)
+      }
+      await page.evaluate(`document.querySelector('[data-review-row="rvw_child"]').click()`)
       expect(await chainOf(page, `.review-box [data-review-item="rvw_child"]`)).toEqual([])
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     } finally { await page.close() }

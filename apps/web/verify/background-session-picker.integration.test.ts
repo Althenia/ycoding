@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeRecord, decodeString } from "./cdp"
-import { listPage, parseListQuery } from "../../../packages/cli/src/remote-operations"
+import { sessionPage } from "../test/session-pages"
 import { startRelayDouble } from "../test/relay-double"
 
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -63,7 +63,7 @@ async function relayFor() {
     if (request.operation === "workspace.list") return { ok: true, value: { data: [{ id: "wsp_picker", name: "Picker", projectID: "prj_picker", directory }] } }
     if (request.operation === "session.status") return { ok: true, value: { running: [], attention: [] } }
     if (request.operation !== "session.list") return "default"
-    return { ok: true, value: listPage(inventory, parseListQuery({ ...request.input, workspace: undefined }), new Set(), new Set()) }
+    return { ok: true, value: sessionPage(inventory, request.input, new Set(), new Set()) }
   } })
 }
 

@@ -1,0 +1,1246 @@
+use std::future::Future;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Mutex, watch};
+use url::{Host, Url};
+use ycoding_client::{
+    Client as SharedClient, Endpoint as SharedEndpoint, Error as SharedError, Location, Scope,
+    Subscription,
+};
+use ycoding_protocol::{
+    OPERATIONS, decode_lossless,
+    domain_json::{self, Domain},
+    limits, v5,
+};
+
+use crate::resources::VerifiedRuntime;
+
+const PATHS_BYTES: u64 = 65_536;
+const MANAGED_POLL: Duration = Duration::from_millis(100);
+const MANAGED_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub type ClientFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Clone, Debug)]
+pub struct Cancellation(watch::Sender<bool>);
+
+impl PartialEq for Cancellation {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self(watch::Sender::new(false))
+    }
+}
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+pub enum Endpoint {
+    Explicit {
+        origin: Url,
+        password: Option<String>,
+    },
+    Private {
+        origin: Url,
+        password: String,
+        pid: u32,
+        version: String,
+    },
+    Managed {
+        registration: PathBuf,
+        version: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub version: String,
+    pub pid: u32,
+    pub source_epoch: String,
+}
+
+pub struct Acquisition {
+    pub health: Health,
+    pub client: Arc<dyn Client>,
+}
+
+pub struct ManagedRegistration {
+    pub path: PathBuf,
+    pub present: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    #[error("Backend authentication failed. Check the server credentials.")]
+    Authentication,
+    #[error("Could not reach the backend. Check that it is running.")]
+    Unavailable,
+    #[error(
+        "The local managed backend did not become ready. Check the local configuration and data store before retrying in Settings."
+    )]
+    ManagedStartup,
+    #[error("The backend did not return a valid native v5 response.")]
+    Protocol,
+    #[error("The backend connection was cancelled.")]
+    Cancelled,
+    #[error("Could not confirm that the native backend connection closed.")]
+    Close,
+    #[error("The registered managed service is incompatible. It was left running.")]
+    Incompatible,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientEvent {
+    Connected {
+        connection_epoch: String,
+        source_epoch: String,
+    },
+    Event(String),
+    Resync,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AttachmentAsset {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+pub trait Client: Send + Sync {
+    fn origin(&self) -> Option<&Url> {
+        None
+    }
+
+    fn read_attachment<'a>(
+        &'a self,
+        session: &'a str,
+        digest: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>>;
+    fn request(
+        &self,
+        request: v5::Request,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'_, Result<v5::Result, ClientError>>;
+
+    fn transcript_events<'a>(
+        &'a self,
+        _: &'a str,
+        _: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async { Err(ClientError::Unavailable) })
+    }
+
+    fn next_event(
+        &self,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>>;
+
+    fn close(&self) -> ClientFuture<'_, Result<(), ClientError>>;
+}
+
+pub trait ClientFactory: Send + Sync {
+    fn acquire<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Acquisition, ClientError>>;
+
+    fn discover_managed<'a>(
+        &'a self,
+        runtime: &'a VerifiedRuntime,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>>;
+
+    fn ensure_managed<'a>(
+        &'a self,
+        runtime: &'a VerifiedRuntime,
+        registration: &'a Path,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<(), ClientError>>;
+}
+
+#[derive(Default)]
+pub struct NativeClientFactory;
+
+impl NativeClientFactory {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl ClientFactory for NativeClientFactory {
+    fn acquire<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+        Box::pin(async move {
+            let target = match endpoint {
+                Endpoint::Explicit { origin, password } => {
+                    SharedEndpoint::explicit(origin.as_str(), password.clone())
+                        .map_err(|_| ClientError::Protocol)?
+                }
+                Endpoint::Private {
+                    origin,
+                    password,
+                    pid,
+                    version,
+                } => SharedEndpoint::private(origin.as_str(), password.clone(), *pid, version)
+                    .map_err(|_| ClientError::Protocol)?,
+                Endpoint::Managed {
+                    registration,
+                    version,
+                } => {
+                    let registration = registration.clone();
+                    let version = version.clone();
+                    tokio::task::spawn_blocking(move || {
+                        SharedEndpoint::managed(&registration, &version)
+                    })
+                    .await
+                    .map_err(|_| ClientError::Unavailable)?
+                    .map_err(managed_registration_error)?
+                }
+            };
+            let client = loop {
+                if cancellation.is_cancelled() {
+                    return Err(ClientError::Cancelled);
+                }
+                let result = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                    result = SharedClient::connect(target.clone()) => result,
+                };
+                match result {
+                    Ok(client) => break client,
+                    Err(SharedError::EndpointStatus(503))
+                        if matches!(endpoint, Endpoint::Managed { .. }) =>
+                    {
+                        wait_for_managed_start(&cancellation).await?;
+                    }
+                    Err(SharedError::EndpointStatus(500))
+                        if matches!(endpoint, Endpoint::Managed { .. }) =>
+                    {
+                        return Err(ClientError::ManagedStartup);
+                    }
+                    Err(error) => return Err(connect_error(error)),
+                }
+            };
+            let health = Health {
+                version: client.version().to_owned(),
+                pid: client.pid(),
+                source_epoch: client.source_epoch().to_owned(),
+            };
+            Ok(Acquisition {
+                health,
+                client: Arc::new(NativeClient {
+                    client,
+                    lifetime: cancellation,
+                    events: Mutex::new(Events::New),
+                }),
+            })
+        })
+    }
+
+    fn discover_managed<'a>(
+        &'a self,
+        runtime: &'a VerifiedRuntime,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ClientError::Cancelled);
+            }
+            let mut probe = runtime.command();
+            let mut child = probe
+                .arg("--paths")
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|_| ClientError::Unavailable)?;
+            let stdout = child.stdout.take().ok_or(ClientError::Unavailable)?;
+            let mut bytes = Vec::new();
+            stdout
+                .take(PATHS_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| ClientError::Unavailable)?;
+            if bytes.len() as u64 > PATHS_BYTES
+                || !child.wait().await.is_ok_and(|status| status.success())
+            {
+                return Err(ClientError::Unavailable);
+            }
+            let path = registration_path(&bytes)?;
+            let present = registration_present(&path).await?;
+            Ok(ManagedRegistration { path, present })
+        })
+    }
+
+    fn ensure_managed<'a>(
+        &'a self,
+        runtime: &'a VerifiedRuntime,
+        registration: &'a Path,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<(), ClientError>> {
+        Box::pin(async move {
+            if cancellation.is_cancelled() {
+                return Err(ClientError::Cancelled);
+            }
+            let stale = registration_snapshot(registration).await?;
+            if let Some(bytes) = &stale {
+                let path = registration.to_owned();
+                tokio::task::spawn_blocking(move || SharedEndpoint::registered(&path))
+                    .await
+                    .map_err(|_| ClientError::Unavailable)?
+                    .map_err(managed_registration_error)?;
+                let probe = tokio::time::timeout(
+                    MANAGED_PROBE_TIMEOUT,
+                    tokio::net::TcpStream::connect(registration_address(bytes)?),
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                    result = probe => match result {
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {}
+                        Ok(Err(_)) | Err(_) => return Err(ClientError::Unavailable),
+                    }
+                }
+            }
+            let current = registration_snapshot(registration).await?;
+            if current != stale {
+                if current.is_some() {
+                    return Ok(());
+                }
+                return Err(ClientError::Unavailable);
+            }
+            if cancellation.is_cancelled() {
+                return Err(ClientError::Cancelled);
+            }
+            let mut command = runtime.command();
+            let mut child = command
+                .args(["serve", "--service"])
+                .stdout(Stdio::null())
+                .kill_on_drop(false)
+                .spawn()
+                .map_err(|_| ClientError::Unavailable)?;
+            loop {
+                let status = child.try_wait().map_err(|_| ClientError::Unavailable)?;
+                let current = registration_snapshot(registration).await?;
+                if let Some(bytes) = &current
+                    && Some(bytes) != stale.as_ref()
+                {
+                    return Ok(());
+                }
+                if let Some(status) = status {
+                    if status.success() && current.is_some() {
+                        return Ok(());
+                    }
+                    return Err(if status.success() {
+                        ClientError::Unavailable
+                    } else {
+                        ClientError::ManagedStartup
+                    });
+                }
+                wait_for_managed_start(&cancellation).await?;
+            }
+        })
+    }
+}
+
+fn managed_registration_error(error: SharedError) -> ClientError {
+    match error {
+        SharedError::RegistrationIo(ErrorKind::NotFound) => ClientError::Unavailable,
+        _ => ClientError::Incompatible,
+    }
+}
+
+fn registration_address(bytes: &[u8]) -> Result<SocketAddr, ClientError> {
+    #[derive(Deserialize)]
+    struct RegisteredOrigin {
+        url: String,
+    }
+    let record: RegisteredOrigin =
+        serde_json::from_slice(bytes).map_err(|_| ClientError::Incompatible)?;
+    let origin = Url::parse(&record.url).map_err(|_| ClientError::Incompatible)?;
+    let ip = match origin.host() {
+        Some(Host::Ipv4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Some(Host::Ipv6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        Some(Host::Ipv4(ip)) if ip.is_loopback() => IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) if ip.is_loopback() => IpAddr::V6(ip),
+        _ => return Err(ClientError::Incompatible),
+    };
+    let port = origin
+        .port_or_known_default()
+        .filter(|port| *port != 0 && origin.scheme() == "http")
+        .ok_or(ClientError::Incompatible)?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+async fn registration_snapshot(path: &Path) -> Result<Option<Vec<u8>>, ClientError> {
+    if !registration_present(path).await? {
+        return Ok(None);
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ClientError::Incompatible),
+    };
+    if !file
+        .metadata()
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(ClientError::Incompatible);
+    }
+    let mut bytes = Vec::new();
+    file.take(PATHS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| ClientError::Incompatible)?;
+    if bytes.len() as u64 > PATHS_BYTES {
+        return Err(ClientError::Incompatible);
+    }
+    Ok(Some(bytes))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimePaths {
+    state: PathBuf,
+    service_filename: PathBuf,
+}
+
+fn registration_path(bytes: &[u8]) -> Result<PathBuf, ClientError> {
+    let paths: RuntimePaths = serde_json::from_slice(bytes).map_err(|_| ClientError::Protocol)?;
+    let mut filename = paths.service_filename.components();
+    let Some(Component::Normal(name)) = filename.next() else {
+        return Err(ClientError::Protocol);
+    };
+    if !paths.state.is_absolute()
+        || filename.next().is_some()
+        || paths.service_filename.as_os_str() != name
+    {
+        return Err(ClientError::Protocol);
+    }
+    Ok(paths.state.join(name))
+}
+
+async fn registration_present(path: &Path) -> Result<bool, ClientError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err(ClientError::Incompatible),
+    }
+}
+
+async fn wait_for_managed_start(cancellation: &Cancellation) -> Result<(), ClientError> {
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(ClientError::Cancelled),
+        _ = tokio::time::sleep(MANAGED_POLL) => Ok(()),
+    }
+}
+
+fn connect_error(error: SharedError) -> ClientError {
+    match error {
+        SharedError::Authentication => ClientError::Authentication,
+        SharedError::EndpointStatus(_)
+        | SharedError::Transport(_)
+        | SharedError::RegistrationIo(ErrorKind::NotFound)
+        | SharedError::Unsent
+        | SharedError::Unknown
+        | SharedError::StreamInterrupted => ClientError::Unavailable,
+        SharedError::InvalidEndpoint
+        | SharedError::InvalidHealth
+        | SharedError::Redirect
+        | SharedError::Protocol(_)
+        | SharedError::UnknownOperation(_)
+        | SharedError::WrongMethod { .. }
+        | SharedError::Domain(_)
+        | SharedError::RequestRejected(_)
+        | SharedError::Server { .. }
+        | SharedError::ResyncRequired(_) => ClientError::Protocol,
+        SharedError::IdentityMismatch
+        | SharedError::InvalidRegistration
+        | SharedError::RegistrationIo(_) => ClientError::Incompatible,
+    }
+}
+
+enum Events {
+    New,
+    Active(Subscription),
+    Ended,
+}
+
+struct NativeClient {
+    client: SharedClient,
+    lifetime: Cancellation,
+    events: Mutex<Events>,
+}
+
+impl NativeClient {
+    async fn read_event(&self) -> Result<Option<ClientEvent>, ClientError> {
+        let mut events = self.events.lock().await;
+        match &mut *events {
+            Events::New => {
+                *events = Events::Ended;
+                let payload = Domain::Object(vec![(
+                    "scope".encode_utf16().collect(),
+                    Domain::Object(vec![(
+                        "global".encode_utf16().collect(),
+                        Domain::Object(vec![]),
+                    )]),
+                )]);
+                let mut subscription = self
+                    .client
+                    .subscribe("event.subscribe", Scope::Global, payload)
+                    .await
+                    .map_err(|_| ClientError::Protocol)?;
+                let Some(first) = subscription
+                    .next()
+                    .await
+                    .map_err(|_| ClientError::Protocol)?
+                else {
+                    return Ok(None);
+                };
+                let event = connected(&first)?;
+                *events = Events::Active(subscription);
+                Ok(Some(event))
+            }
+            Events::Active(subscription) => match subscription.next().await {
+                Ok(Some(event)) => ycoding_client::to_json(event)
+                    .map(|event| Some(ClientEvent::Event(ycoding_schema::stringify_json(&event))))
+                    .map_err(|_| ClientError::Protocol),
+                Ok(None) => Ok(None),
+                Err(SharedError::ResyncRequired(_)) => {
+                    *events = Events::Ended;
+                    Ok(Some(ClientEvent::Resync))
+                }
+                Err(_) => Err(ClientError::Unavailable),
+            },
+            Events::Ended => Ok(None),
+        }
+    }
+}
+
+impl Client for NativeClient {
+    fn origin(&self) -> Option<&Url> {
+        Some(self.client.origin())
+    }
+
+    fn transcript_events<'a>(
+        &'a self,
+        session: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
+        Box::pin(async move {
+            let payload = ycoding_client::from_json(
+                ycoding_schema::parse_json(
+                    &serde_json::json!({"params":{"sessionID":session},"query":{"follow":false}})
+                        .to_string(),
+                )
+                .map_err(|_| ClientError::Protocol)?,
+            );
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(ClientError::Cancelled),
+                _ = self.lifetime.cancelled() => Err(ClientError::Cancelled),
+                output = async {
+                    let mut stream = self.client.subscribe("session.log",Scope::Session(session.into()),payload).await.map_err(|_| ClientError::Protocol)?;
+                    let mut records = Vec::new();
+                    while let Some(event) = stream.next().await.map_err(|_| ClientError::Protocol)? {
+                        let event = ycoding_client::to_json(event).map_err(|_|ClientError::Protocol)?;
+                        let event = serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(&event)).map_err(|_|ClientError::Protocol)?;
+                        let kind = event["type"].as_str().ok_or(ClientError::Protocol)?;
+                        if !transcript_event_kind(kind) { continue; }
+                        if records.len() == 20_000 { return Err(ClientError::Protocol); }
+                        records.push(event);
+                    }
+                    Ok(records)
+                } => output,
+            }
+        })
+    }
+
+    fn read_attachment<'a>(
+        &'a self,
+        session: &'a str,
+        digest: &'a str,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+        Box::pin(async move {
+            let payload = Domain::Object(vec![(
+                "params".encode_utf16().collect(),
+                Domain::Object(vec![
+                    (
+                        "sessionID".encode_utf16().collect(),
+                        Domain::Text(session.encode_utf16().collect()),
+                    ),
+                    (
+                        "digest".encode_utf16().collect(),
+                        Domain::Text(digest.encode_utf16().collect()),
+                    ),
+                ]),
+            )]);
+            let output = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
+                output = self.client.call("session.attachment.read", Scope::Session(session.into()), payload) => output.map_err(|_| ClientError::Protocol)?,
+            };
+            attachment_response(output, digest)
+        })
+    }
+
+    fn request(
+        &self,
+        request: v5::Request,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+        Box::pin(async move {
+            let operation = OPERATIONS
+                .iter()
+                .find(|entry| entry.operation_id == request.operation_id)
+                .ok_or(ClientError::Protocol)?;
+            let body = domain_json::decode(&operation.request_type, &request.payload)
+                .map_err(|_| ClientError::Protocol)?;
+            let scope = request_scope(request.scope.target.ok_or(ClientError::Protocol)?, &body)?;
+            let output = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
+                output = self.client.call(&operation.diagnostic_name, scope, body) => output,
+            };
+            let outcome = workspace_outcome(operation, output)?;
+            Ok(v5::Result {
+                request_id: request.request_id,
+                operation_id: operation.operation_id,
+                settlement: operation.settlement,
+                outcome: Some(outcome),
+            })
+        })
+    }
+
+    fn next_event(
+        &self,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(ClientError::Cancelled),
+                _ = self.lifetime.cancelled() => Err(ClientError::Cancelled),
+                event = self.read_event() => event,
+            }
+        })
+    }
+
+    fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+        Box::pin(async {
+            let result = self.client.shutdown().await.map_err(|_| ClientError::Close);
+            *self.events.lock().await = Events::Ended;
+            result
+        })
+    }
+}
+
+pub(crate) fn transcript_event_kind(kind: &str) -> bool {
+    let kind = kind.strip_suffix(".1").unwrap_or(kind);
+    matches!(kind, "session.cue.detected" | "session.recall.recorded")
+        || ycoding_client::lifecycle::is_event(kind)
+}
+
+pub(crate) const DOTS_ALLOW_ERROR: &str = "ycoding.v5.InvalidRequestError";
+pub(crate) const DOTS_ALLOW_ERROR_BYTES: usize = 1024;
+
+fn workspace_outcome(
+    operation: &v5::OperationDescriptor,
+    output: Result<Domain, SharedError>,
+) -> Result<v5::result::Outcome, ClientError> {
+    match output {
+        Ok(output) => {
+            let payload = domain_json::encode(
+                &operation.result_type,
+                &output,
+                limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .map_err(|_| ClientError::Protocol)?;
+            Ok(v5::result::Outcome::Success(v5::TypedPayload {
+                type_name: operation.result_type.clone(),
+                payload,
+            }))
+        }
+        Err(SharedError::Server { type_name, payload })
+            if operation.diagnostic_name == "dots.allow" && type_name == DOTS_ALLOW_ERROR =>
+        {
+            let payload = domain_json::encode(&type_name, &payload, DOTS_ALLOW_ERROR_BYTES)
+                .map_err(|_| ClientError::Protocol)?;
+            Ok(v5::result::Outcome::Error(v5::TypedPayload {
+                type_name,
+                payload,
+            }))
+        }
+        Err(_) => Err(ClientError::Protocol),
+    }
+}
+
+fn attachment_response(
+    value: Domain,
+    expected_digest: &str,
+) -> Result<AttachmentAsset, ClientError> {
+    let metadata = field(
+        field(&value, "metadata").ok_or(ClientError::Protocol)?,
+        "data",
+    )
+    .ok_or(ClientError::Protocol)?;
+    let mime = text(field(metadata, "mime").ok_or(ClientError::Protocol)?)?;
+    let Domain::Number(length) = field(metadata, "bytes").ok_or(ClientError::Protocol)? else {
+        return Err(ClientError::Protocol);
+    };
+    let Domain::Bytes(bytes) = field(&value, "bytes").ok_or(ClientError::Protocol)? else {
+        return Err(ClientError::Protocol);
+    };
+    if !length.is_finite() || *length != bytes.len() as f64 {
+        return Err(ClientError::Protocol);
+    }
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if digest != expected_digest {
+        return Err(ClientError::Protocol);
+    }
+    Ok(AttachmentAsset {
+        mime,
+        bytes: bytes.clone(),
+    })
+}
+
+fn field<'a>(value: &'a Domain, name: &str) -> Option<&'a Domain> {
+    let Domain::Object(fields) = value else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(key, _)| key.iter().copied().eq(name.encode_utf16()))
+        .map(|(_, value)| value)
+}
+
+fn text(value: &Domain) -> Result<String, ClientError> {
+    let Domain::Text(units) = value else {
+        return Err(ClientError::Protocol);
+    };
+    String::from_utf16(units).map_err(|_| ClientError::Protocol)
+}
+
+fn connected(event: &Domain) -> Result<ClientEvent, ClientError> {
+    if !field(event, "type")
+        .and_then(|value| text(value).ok())
+        .is_some_and(|kind| kind == "server.connected")
+        || !matches!(field(event, "data"), Some(Domain::Object(fields)) if fields.is_empty())
+    {
+        return Err(ClientError::Protocol);
+    }
+    Ok(ClientEvent::Connected {
+        connection_epoch: text(field(event, "id").ok_or(ClientError::Protocol)?)?,
+        source_epoch: text(field(event, "sourceEpoch").ok_or(ClientError::Protocol)?)?,
+    })
+}
+
+fn request_scope(scope: v5::scope::Target, request: &Domain) -> Result<Scope, ClientError> {
+    let lossless = |value: &v5::LosslessString| {
+        let units = decode_lossless(value, limits::BULK_MESSAGE_BYTES as usize)
+            .map_err(|_| ClientError::Protocol)?;
+        String::from_utf16(&units).map_err(|_| ClientError::Protocol)
+    };
+    Ok(match scope {
+        v5::scope::Target::Global(_) => Scope::Global,
+        v5::scope::Target::Machine(_) => Scope::Machine,
+        v5::scope::Target::Location(directory) => {
+            let workspace_id = [("query", "workspace"), ("payload", "workspaceID")]
+                .into_iter()
+                .find_map(|(container, selector)| {
+                    field(request, container)
+                        .and_then(|value| field(value, "location"))
+                        .and_then(|value| field(value, selector))
+                })
+                .map(text)
+                .transpose()?;
+            Scope::Location(Location {
+                directory: lossless(&directory)?,
+                workspace_id,
+            })
+        }
+        v5::scope::Target::Session(session) => Scope::Session(session),
+        v5::scope::Target::Form(session) => Scope::Form(session),
+        v5::scope::Target::Workspace(workspace) => Scope::Workspace(workspace),
+        v5::scope::Target::GlobalForm(location) => Scope::GlobalForm(Location {
+            directory: lossless(&location.directory)?,
+            workspace_id: location.workspace_id.as_ref().map(lossless).transpose()?,
+        }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn attachment_response_preserves_bytes_and_checks_metadata() {
+        use super::*;
+        let response = |size, bytes| {
+            Domain::Object(vec![
+                (
+                    "metadata".encode_utf16().collect(),
+                    Domain::Object(vec![(
+                        "data".encode_utf16().collect(),
+                        Domain::Object(vec![
+                            (
+                                "mime".encode_utf16().collect(),
+                                Domain::Text("application/octet-stream".encode_utf16().collect()),
+                            ),
+                            ("bytes".encode_utf16().collect(), Domain::Number(size)),
+                        ]),
+                    )]),
+                ),
+                ("bytes".encode_utf16().collect(), Domain::Bytes(bytes)),
+            ])
+        };
+        let digest = "f742b965f156c10374bc23aea96e3a8aff8facd6fc079defeaa30219ad86f211";
+        let asset = attachment_response(response(3.0, vec![0, 255, 128]), digest).unwrap();
+        assert_eq!(asset.mime, "application/octet-stream");
+        assert_eq!(asset.bytes, vec![0, 255, 128]);
+        assert_eq!(
+            attachment_response(response(4.0, vec![0, 255, 128]), digest),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            attachment_response(response(3.0, vec![0, 255, 129]), digest),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            attachment_response(Domain::Null, digest),
+            Err(ClientError::Protocol)
+        );
+    }
+    use super::*;
+
+    #[test]
+    fn dots_allow_adapter_preserves_only_a_bounded_typed_server_failure() {
+        let descriptor = |name| {
+            OPERATIONS
+                .iter()
+                .find(|op| op.diagnostic_name == name)
+                .unwrap()
+        };
+        let domain = |message: &str| {
+            Domain::Object(
+                [
+                    ("_tag", "InvalidRequestError"),
+                    ("message", message),
+                    ("kind", "unavailable"),
+                ]
+                .map(|(key, value)| {
+                    (
+                        key.encode_utf16().collect(),
+                        Domain::Text(value.encode_utf16().collect()),
+                    )
+                })
+                .into(),
+            )
+        };
+        let error = |message| {
+            Err(SharedError::Server {
+                type_name: DOTS_ALLOW_ERROR.into(),
+                payload: domain(message),
+            })
+        };
+        let allow = descriptor("dots.allow");
+        let Ok(v5::result::Outcome::Error(error_payload)) =
+            workspace_outcome(allow, error("fixture readiness"))
+        else {
+            panic!("typed Dots error was dropped by the native adapter");
+        };
+        assert_eq!(error_payload.type_name, DOTS_ALLOW_ERROR);
+        assert_eq!(
+            domain_json::decode(&error_payload.type_name, &error_payload.payload).unwrap(),
+            domain("fixture readiness")
+        );
+        let oversized_message = "x".repeat(DOTS_ALLOW_ERROR_BYTES);
+        assert!(matches!(
+            workspace_outcome(allow, error(&oversized_message)),
+            Err(ClientError::Protocol)
+        ));
+        assert!(matches!(
+            workspace_outcome(allow, Err(SharedError::Unknown)),
+            Err(ClientError::Protocol)
+        ));
+        assert!(matches!(
+            workspace_outcome(descriptor("dots.set"), error("fixture readiness")),
+            Err(ClientError::Protocol)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_launcher_starts_on_cold_absence_and_stale_refusal_only() {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::{
+            fs,
+            net::{Ipv4Addr, TcpListener},
+            os::unix::fs::PermissionsExt,
+        };
+
+        let mut nonce = [0; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-desktop-launch-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let registration = root.join("service.json");
+        let script = root.join("ycoding-runtime");
+        let marker = root.join("started");
+        fs::write(&script, "#!/bin/sh\n[ \"$1:$2\" = 'serve:--service' ] || exit 2\n: > \"${0%/*}/started\"\nprintf '{}' > \"${0%/*}/replacement\"\nmv \"${0%/*}/replacement\" \"${0%/*}/service.json\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = VerifiedRuntime::fixture_at(script, "1.0.0", "synthetic");
+        let factory = NativeClientFactory::new();
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        drop(socket);
+        for stale_version in [None, Some("1.0.0"), Some("0.9.0")] {
+            if let Some(version) = stale_version {
+                fs::write(&registration, serde_json::json!({"id":"stale-fixture", "version":version, "pid":101, "url":origin, "password":"synthetic"}).to_string()).unwrap();
+            }
+            assert_eq!(
+                factory
+                    .ensure_managed(&runtime, &registration, Cancellation::default())
+                    .await,
+                Ok(())
+            );
+            assert!(
+                marker.is_file(),
+                "service did not start for {stale_version:?}"
+            );
+            fs::remove_file(&marker).unwrap();
+            fs::remove_file(&registration).unwrap();
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let live = serde_json::json!({"id":"live-fixture", "version":"0.9.0", "pid":101, "url":url, "password":"synthetic"}).to_string();
+        fs::write(&registration, &live).unwrap();
+        let endpoint = Endpoint::Managed {
+            registration: registration.clone(),
+            version: "1.0.0".into(),
+        };
+        assert!(matches!(
+            factory.acquire(&endpoint, Cancellation::default()).await,
+            Err(ClientError::Incompatible)
+        ));
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Ok(())
+        );
+        assert_eq!(fs::read_to_string(&registration).unwrap(), live);
+        assert!(!marker.exists());
+
+        use tokio::io::AsyncWriteExt;
+        let failed = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = failed.local_addr().unwrap();
+        let reply = tokio::spawn(async move {
+            let (mut stream, _) = failed.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        fs::write(&registration, serde_json::json!({"id":"failed-fixture", "version":"1.0.0", "pid":101, "url":format!("http://{address}"), "password":"synthetic"}).to_string()).unwrap();
+        let result = factory.acquire(&endpoint, Cancellation::default()).await;
+        assert!(matches!(result, Err(ClientError::ManagedStartup)));
+        reply.await.unwrap();
+
+        let malformed = serde_json::json!({"url":origin,"password":"synthetic"}).to_string();
+        fs::write(&registration, &malformed).unwrap();
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Err(ClientError::Incompatible)
+        );
+        assert_eq!(fs::read_to_string(registration).unwrap(), malformed);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn lifecycle_adapter_preserves_location_workspace_and_requires_the_negotiated_ack() {
+        let domain = |input| ycoding_client::from_json(ycoding_schema::parse_json(input).unwrap());
+        for (name, location) in [
+            (
+                "model.list",
+                r#"{"query":{"location":{"directory":"/repo","workspace":"work"}}}"#,
+            ),
+            (
+                "session.create",
+                r#"{"payload":{"location":{"directory":"/repo","workspaceID":"work"}}}"#,
+            ),
+        ] {
+            let operation = OPERATIONS
+                .iter()
+                .find(|operation| operation.diagnostic_name == name)
+                .unwrap();
+            let payload =
+                domain_json::encode(&operation.request_type, &domain(location), 4096).unwrap();
+            let body = domain_json::decode(&operation.request_type, &payload).unwrap();
+            let target = v5::scope::Target::Location(ycoding_protocol::encode_lossless(
+                &"/repo".encode_utf16().collect::<Vec<_>>(),
+            ));
+            assert_eq!(
+                request_scope(target, &body),
+                Ok(Scope::Location(Location {
+                    directory: "/repo".into(),
+                    workspace_id: Some("work".into()),
+                }))
+            );
+        }
+        assert_eq!(
+            connected(&domain(
+                r#"{"type":"server.connected","id":"connection","sourceEpoch":"source","data":{}}"#
+            )),
+            Ok(ClientEvent::Connected {
+                connection_epoch: "connection".into(),
+                source_epoch: "source".into(),
+            })
+        );
+        for wrong in [
+            r#"{"type":"session.created","id":"connection","sourceEpoch":"source","data":{}}"#,
+            r#"{"type":"server.connected","sourceEpoch":"source","data":{}}"#,
+        ] {
+            assert_eq!(connected(&domain(wrong)), Err(ClientError::Protocol));
+        }
+    }
+
+    #[test]
+    fn lifecycle_managed_paths_and_connect_error_classification() {
+        assert_eq!(
+            registration_path(
+                br#"{"state":"/state","serviceFilename":"service.json","namespace":"local"}"#
+            ),
+            Ok(PathBuf::from("/state/service.json"))
+        );
+        for invalid in [
+            br#"{"state":"state","serviceFilename":"service.json"}"#.as_slice(),
+            br#"{"state":"/state","serviceFilename":"../service.json"}"#,
+            br#"{"state":"/state","serviceFilename":"/service.json"}"#,
+        ] {
+            assert_eq!(registration_path(invalid), Err(ClientError::Protocol));
+        }
+        assert_eq!(
+            connect_error(SharedError::Authentication),
+            ClientError::Authentication
+        );
+        for unavailable in [
+            SharedError::EndpointStatus(503),
+            SharedError::Transport("health request"),
+            SharedError::Transport("service response"),
+            SharedError::Transport("MoQ session closed"),
+            SharedError::Transport("MoQ send"),
+            SharedError::Transport("protocol owner closed during handshake"),
+            SharedError::Transport("MoQ session closed before Ready"),
+            SharedError::RegistrationIo(ErrorKind::NotFound),
+        ] {
+            assert_eq!(connect_error(unavailable), ClientError::Unavailable);
+        }
+        for protocol in [
+            SharedError::InvalidEndpoint,
+            SharedError::InvalidHealth,
+            SharedError::Redirect,
+            SharedError::Protocol(ycoding_protocol::connection::ProtocolError::Malformed),
+        ] {
+            assert_eq!(connect_error(protocol), ClientError::Protocol);
+        }
+        for incompatible in [
+            SharedError::IdentityMismatch,
+            SharedError::InvalidRegistration,
+            SharedError::RegistrationIo(ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(connect_error(incompatible), ClientError::Incompatible);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_managed_accepts_zero_exit_when_live_registration_exists() {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::{
+            fs,
+            net::{Ipv4Addr, TcpListener},
+            os::unix::fs::PermissionsExt,
+        };
+
+        let mut nonce = [0; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-desktop-contender-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let registration = root.join("service.json");
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        drop(socket);
+        let record = serde_json::json!({
+            "id": "incumbent-fixture",
+            "version": "1.0.0",
+            "pid": 101,
+            "url": origin,
+            "password": "synthetic"
+        })
+        .to_string();
+        let factory = NativeClientFactory::new();
+
+        let keep_script = root.join("ycoding-runtime-keep");
+        fs::write(&keep_script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&keep_script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&registration, &record).unwrap();
+        let runtime = VerifiedRuntime::fixture_at(keep_script, "1.0.0", "synthetic");
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Ok(())
+        );
+
+        let clear_script = root.join("ycoding-runtime-clear");
+        fs::write(
+            &clear_script,
+            "#!/bin/sh\nrm -f \"${0%/*}/service.json\"\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&clear_script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&registration, &record).unwrap();
+        let runtime = VerifiedRuntime::fixture_at(clear_script, "1.0.0", "synthetic");
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Err(ClientError::Unavailable)
+        );
+
+        let fail_script = root.join("ycoding-runtime-fail");
+        fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&registration, &record).unwrap();
+        let runtime = VerifiedRuntime::fixture_at(fail_script, "1.0.0", "synthetic");
+        assert_eq!(
+            factory
+                .ensure_managed(&runtime, &registration, Cancellation::default())
+                .await,
+            Err(ClientError::ManagedStartup)
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_cancels_promptly_while_peer_stalls() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf).await;
+            let _ = release_rx.await;
+        });
+        let factory = NativeClientFactory::new();
+        let cancellation = Cancellation::default();
+        let endpoint = Endpoint::Explicit {
+            origin: Url::parse(&format!("http://{address}/")).unwrap(),
+            password: None,
+        };
+        let cancel_trigger = cancellation.clone();
+        let trigger = tokio::spawn(async move {
+            accepted_rx.await.unwrap();
+            cancel_trigger.cancel();
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            factory.acquire(&endpoint, cancellation),
+        )
+        .await;
+        let _ = release_tx.send(());
+        trigger.await.unwrap();
+        server.await.unwrap();
+        assert!(matches!(result, Ok(Err(ClientError::Cancelled))));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_client_cancellation_wakes_current_subscribers_and_is_sticky() {
+        let original = Cancellation::default();
+        let other_observer = original.clone();
+        let current = original.cancelled();
+        tokio::pin!(current);
+        tokio::select! {
+            biased;
+            _ = &mut current => panic!("cancelled before cancellation was issued"),
+            _ = std::future::ready(()) => {},
+        }
+        other_observer.cancel();
+        tokio::select! {
+            biased;
+            _ = &mut current => {},
+            _ = std::future::ready(()) => panic!("existing waiter missed cancellation"),
+        }
+        assert!(original.is_cancelled());
+        tokio::select! {
+            biased;
+            _ = original.cancelled() => {},
+            _ = std::future::ready(()) => panic!("later waiter missed cancellation"),
+        }
+    }
+}

@@ -26,7 +26,7 @@ type Fixture = {
   }
 }
 
-const fixture: Fixture = JSON.parse(readFileSync(new URL("../../../packages/protocol/test/fixtures/swarm-execution.json", import.meta.url), "utf8"))
+const fixture: Fixture = JSON.parse(readFileSync(new URL("./swarm-execution.json", import.meta.url), "utf8"))
 const { expected } = fixture
 const flatten = (node: ExpectedNode, depth = 0): readonly { readonly node: ExpectedNode; readonly depth: number }[] =>
   [{ node, depth }, ...(node.children ?? []).flatMap((child) => flatten(child, depth + 1))]

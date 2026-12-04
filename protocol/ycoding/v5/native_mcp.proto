@@ -1,0 +1,73 @@
+syntax = "proto2";
+package ycoding.v5;
+
+import "ycoding/v5/foundation.proto";
+import "ycoding/v5/operations.proto";
+
+option (ycoding.v5.operation_range) = { first: 4116 last: 4117 };
+
+message NativeMcpTarget {
+  required LosslessString sessionID = 1;
+  required LosslessString expectedDirectory = 2;
+  required LosslessString expectedProjectID = 3;
+}
+
+message native_mcp_list_Request {
+  required NativeMcpTarget target = 1;
+  optional LosslessString server = 2;
+  optional LosslessString cursor = 3;
+  optional uint32 limit = 4;
+  optional bool toolsOnly = 5;
+}
+
+message native_mcp_list_Result {
+  required Value data = 1;
+}
+
+message native_mcp_call_Request {
+  required NativeMcpTarget target = 1;
+  required LosslessString server = 2;
+  required LosslessString tool = 3;
+  required Value arguments = 4;
+}
+
+message native_mcp_call_Result {
+  required Value data = 1;
+}
+
+service server_native_mcp {
+  rpc native_mcp_list(native_mcp_list_Request) returns (native_mcp_list_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4116
+      diagnostic_name: "native.mcp.list"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnknownError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc native_mcp_call(native_mcp_call_Request) returns (native_mcp_call_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4117
+      diagnostic_name: "native.mcp.call"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnknownError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+}

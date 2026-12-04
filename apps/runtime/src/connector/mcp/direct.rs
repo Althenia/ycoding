@@ -1,0 +1,321 @@
+use super::{call, catalog};
+use crate::{Dispatcher, Environment, dispatch::ExternalAdmission};
+use std::{path::PathBuf, sync::Arc};
+use ycoding_core::{
+    tools::{code_mode::Cancellation, context::CurrentCheck, external, registry::Failure},
+    ycoding_ai::llm::{ToolDefinition, ToolOutput},
+    ycoding_schema::{JsonValue, LosslessString, ObjectEncoder},
+};
+
+mod native;
+
+pub(crate) fn unresolved_root(name: &str) -> bool {
+    native::matches(name)
+}
+
+pub(crate) fn application_id(
+    name: &str,
+    input: &JsonValue,
+    wire_id: &str,
+) -> Result<LosslessString, ()> {
+    if !native::matches(name) && direct_spec(name).is_none_or(|spec| !spec.tool.mutation) {
+        return Ok(wire_id.into());
+    }
+    match input {
+        JsonValue::Object(fields) => match fields.get(&"requestID".into()) {
+            Some(JsonValue::String(id)) if !id.is_empty() && id.len() <= 256 => Ok(id.clone()),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+pub(crate) fn outcome(outcome: external::Outcome) -> (JsonValue, bool) {
+    match outcome {
+        external::Outcome::Completed(ToolOutput {
+            structured,
+            content,
+        }) if content.is_empty() => (
+            call::complete(structured).unwrap_or_else(|_| {
+                call::engine_failure("message_too_large", "Result is too large")
+            }),
+            false,
+        ),
+        external::Outcome::Completed(output) => (
+            ObjectEncoder::new()
+                .field("content", &output.content)
+                .field("structuredContent", &output.structured)
+                .finish(),
+            false,
+        ),
+        external::Outcome::Failed(error) => (
+            call::engine_failure(
+                error.r#type.as_str().unwrap_or("tool_error"),
+                error.message.as_str().unwrap_or("Tool failed"),
+            ),
+            false,
+        ),
+        external::Outcome::Cancelled => (
+            call::engine_failure("cancelled", "The request was cancelled"),
+            false,
+        ),
+        external::Outcome::OutcomeUnknown => (
+            call::engine_failure(
+                "outcome_unknown",
+                "The request may have been dispatched; inspect current state before retrying",
+            ),
+            true,
+        ),
+    }
+}
+
+pub(crate) fn catalog(definitions: Vec<ToolDefinition>) -> JsonValue {
+    JsonValue::Array(
+        definitions
+            .into_iter()
+            .map(|definition| {
+                ObjectEncoder::new()
+                    .field("name", &definition.name)
+                    .field("description", &definition.description)
+                    .field("inputSchema", &definition.input_schema)
+                    .optional("outputSchema", &definition.output_schema)
+                    .finish()
+            })
+            .collect(),
+    )
+}
+
+pub(crate) struct Controls {
+    dispatcher: Arc<Dispatcher>,
+    environment: Arc<Environment>,
+    home: Option<PathBuf>,
+}
+
+impl Controls {
+    pub(crate) fn new(dispatcher: Arc<Dispatcher>, environment: Arc<Environment>) -> Self {
+        let home = environment
+            .services
+            .core
+            .as_ref()
+            .and_then(|core| core.roots.as_ref())
+            .map(|roots| roots.home.clone());
+        Self {
+            dispatcher,
+            environment,
+            home,
+        }
+    }
+}
+
+impl external::Controls for Controls {
+    fn catalog(&self) -> Vec<ToolDefinition> {
+        definitions()
+    }
+
+    fn validate<'a>(
+        &'a self,
+        principal: &'a external::Principal,
+        request: &'a external::Request,
+        current: CurrentCheck,
+        cancellation: Cancellation,
+    ) -> external::ExternalFuture<'a, ()> {
+        Box::pin(async move {
+            current().await?;
+            if cancellation.is_cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let name = request.name.as_str().unwrap_or("");
+            let native = native::matches(name);
+            ExternalAdmission::new(
+                principal.admission()?,
+                if native { None } else { request.target.clone() },
+            )
+            .validate(&self.environment)
+            .map_err(|_| Failure::message("Native authority is unavailable"))?;
+            if native {
+                return native::validate(request);
+            }
+            let Some(spec) = direct_spec(name) else {
+                return Err(Failure::message("Unknown direct control"));
+            };
+            if spec.tool.mutation
+                && application_id(spec.tool.name, &request.input, "") != Ok(request.id.clone())
+            {
+                return Err(Failure::message(
+                    "Mutating direct control requestID does not match its application identity",
+                ));
+            }
+            call::validate_direct(spec, &control_input(spec, &request.input))
+        })
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        principal: &'a external::Principal,
+        request: &'a external::Request,
+        current: CurrentCheck,
+        cancellation: Cancellation,
+    ) -> external::ExternalFuture<'a, external::Outcome> {
+        Box::pin(async move {
+            current().await?;
+            if cancellation.is_cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let name = request.name.as_str().unwrap_or("");
+            if native::matches(name) {
+                return Ok(native::invoke(principal, request).await);
+            }
+            let spec =
+                direct_spec(name).ok_or_else(|| Failure::message("Unknown direct control"))?;
+            let external = ExternalAdmission::new(principal.admission()?, request.target.clone());
+            Ok(call::run_direct(
+                self.dispatcher.clone(),
+                self.environment.clone(),
+                self.home.as_deref(),
+                &request.id,
+                spec,
+                &control_input(spec, &request.input),
+                cancellation,
+                external,
+            )
+            .await)
+        })
+    }
+}
+
+fn definitions() -> Vec<ToolDefinition> {
+    let mut definitions = catalog::direct_specs()
+        .iter()
+        .filter(|spec| spec.tool.name != "session_create")
+        .map(|spec| ToolDefinition {
+            name: direct_name(spec).into(),
+            description: if spec.tool.name == catalog::DIRECTORY {
+                "Create a root Session in an existing absolute directory admitted by native Dot authority. Supply a client-generated Session ID and retry an uncertain create with the same ID and directory."
+            } else {
+                spec.description
+            }
+            .into(),
+            input_schema: control_schema(spec),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        })
+        .collect::<Vec<_>>();
+    definitions.extend(native::definitions());
+    definitions
+}
+
+fn direct_spec(name: &str) -> Option<&'static catalog::Spec> {
+    catalog::direct_spec(if name == "session_create" {
+        catalog::DIRECTORY
+    } else {
+        name
+    })
+}
+
+fn direct_name(spec: &catalog::Spec) -> &'static str {
+    if spec.tool.name == catalog::DIRECTORY {
+        "session_create"
+    } else {
+        spec.tool.name
+    }
+}
+
+fn control_schema(spec: &catalog::Spec) -> JsonValue {
+    if !spec.tool.mutation {
+        return spec.schema.clone();
+    }
+    let JsonValue::Object(mut schema) = spec.schema.clone() else {
+        return spec.schema.clone();
+    };
+    let Some(JsonValue::Object(properties)) = schema.get_mut(&"properties".into()) else {
+        return spec.schema.clone();
+    };
+    properties.insert(
+        "requestID".into(),
+        ObjectEncoder::new()
+            .field("type", "string")
+            .field("minLength", &1.0)
+            .field("maxLength", &256.0)
+            .finish(),
+    );
+    match schema.get_mut(&"required".into()) {
+        Some(JsonValue::Array(required)) => required.push(JsonValue::String("requestID".into())),
+        Some(_) => {}
+        None => {
+            schema.insert(
+                "required".into(),
+                JsonValue::Array(vec![JsonValue::String("requestID".into())]),
+            );
+        }
+    }
+    JsonValue::Object(schema)
+}
+
+fn control_input(spec: &catalog::Spec, input: &JsonValue) -> JsonValue {
+    if !spec.tool.mutation {
+        return input.clone();
+    }
+    let JsonValue::Object(mut input) = input.clone() else {
+        return input.clone();
+    };
+    input.remove(&"requestID".into());
+    JsonValue::Object(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connector::mcp::json::{get, object, string};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn direct_catalog_keeps_machine_status_controls() {
+        let names = definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<BTreeSet<_>>();
+        assert!(names.contains(&LosslessString::from("session_status")));
+        assert!(direct_spec("session_status").is_some());
+    }
+
+    #[test]
+    fn direct_catalog_keeps_admission_aware_session_controls() {
+        let names = definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<BTreeSet<_>>();
+        for allowed in [
+            "session_list",
+            "session_get",
+            "session_prompt",
+            "session_interrupt",
+            "session_create",
+        ] {
+            assert!(
+                names.contains(&LosslessString::from(allowed)),
+                "missing {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutating_controls_require_an_independent_application_id() {
+        let spec = catalog::spec("session_interrupt").unwrap();
+        let schema = control_schema(spec);
+        let JsonValue::Array(required) = get(&schema, "required").unwrap() else {
+            panic!("missing required control fields")
+        };
+        assert!(required.contains(&string("requestID")));
+        assert_eq!(application_id(spec.tool.name, &object([]), "7"), Err(()));
+        assert_eq!(
+            application_id(
+                spec.tool.name,
+                &object([("requestID", string("application-one"))]),
+                "7",
+            ),
+            Ok("application-one".into())
+        );
+    }
+}

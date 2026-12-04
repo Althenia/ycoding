@@ -1,0 +1,6 @@
+[
+  {"input":null,"goal":"Goal · Unknown","approval":"Unknown","detail":"Approval mode unknown"},
+  {"input":{"effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":false}},"goal":"Goal · Off","approval":"Auto","detail":"Approval: Auto · Permissions auto, guardrails auto, answers auto · Defer off"},
+  {"input":{"goal":{"text":"Example","status":"active"},"effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":true}},"goal":"Goal · Active","approval":"Auto","detail":"Approval: Auto · Permissions auto, guardrails auto, answers auto · Defer on"},
+  {"input":{"effective":{"permissions":"auto","guardrails":"auto","answers":"manual","deferred":false}},"goal":"Goal · Off","approval":"Mixed","detail":"Approval: Mixed · Permissions auto, guardrails auto, answers manual · Defer off"}
+]

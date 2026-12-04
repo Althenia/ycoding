@@ -95,7 +95,7 @@ export function DotsConnection(props: { readonly returnFocus: HTMLElement; reado
   }
   return <Portal><Modal label="Dots connection" class="overlay--dialog overlay--dots" returnFocus={props.returnFocus} onDismiss={() => setVisible(false)} onClose={props.onClose}>
     <div class="stack dots-connection" aria-busy={view().refreshing || mutation()?.pending === true}>
-      <p class="field__hint">Access covers every existing and future eligible Session on this backend. Disconnect closes the native connection without interrupting admitted work.</p>
+      <p class="field__hint">{view().accessScope}</p>
       <dl class="stack dots-connection__facts">
         <Fact label="Computer" value={view().computer} />
         <Show when={view().name}><Fact label="Name" value={view().name} /></Show>

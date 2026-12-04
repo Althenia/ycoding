@@ -1,0 +1,1221 @@
+use crate::resources::provider_mcp::Proposal;
+use ring::digest::{SHA256, digest};
+use rmcp::model::ToolAnnotations;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::{Path, PathBuf},
+};
+use ycoding_ai::llm;
+use ycoding_schema::{DomainEncode, JsonValue, llm::ToolContent};
+
+/// Authoritative downstream behavioral contract injected into every
+/// subscription-backed downstream inference provider.
+pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use its available MCP tools for all external actions. Do not substitute provider-native execution, skills or subagents for YCoding capabilities. Delegate execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration.";
+
+pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
+pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
+pub const YCODING_MCP_SERVER_NAME: &str = "ycoding";
+
+const CLAUDE_MAX_MCP_TOOL_NAME: usize = 50; // 14 ("mcp__ycoding__") + 50 = 64
+const ANTIGRAVITY_MAX_MCP_TOOL_NAME: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    ClaudeCode,
+    Antigravity,
+}
+
+/// Truthful description of the actual ownership boundary between YCoding and a
+/// downstream subscription provider. Never fabricates unsupported capabilities.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityBoundary {
+    pub provider: &'static str,
+    pub transport: &'static str,
+    pub mcp_protocol_version: &'static str,
+    pub system_prompt_mode: &'static str,
+    pub native_tools_disabled: bool,
+    pub isolated_workspace: bool,
+    pub parallel_tool_calls: bool,
+    pub structured_output_schema: bool,
+    pub multimodal_tool_results: bool,
+    pub dynamic_tool_list_changed: bool,
+    pub inner_loop_owner: &'static str,
+    pub context_compaction_boundary: &'static str,
+    pub prompt_cache_boundary: &'static str,
+    pub usage_reporting_boundary: &'static str,
+}
+
+impl ProviderKind {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => CLAUDE_MCP_PREFIX,
+            Self::Antigravity => ANTIGRAVITY_MCP_PREFIX,
+        }
+    }
+
+    pub fn max_mcp_tool_name(self) -> usize {
+        match self {
+            Self::ClaudeCode => CLAUDE_MAX_MCP_TOOL_NAME,
+            Self::Antigravity => ANTIGRAVITY_MAX_MCP_TOOL_NAME,
+        }
+    }
+
+    pub fn capability_boundary(self) -> CapabilityBoundary {
+        match self {
+            Self::ClaudeCode => CapabilityBoundary {
+                provider: "claude-code",
+                transport: "acp-v1 (claude-agent-acp) + private MCP 2026-07-28 stdio relay",
+                mcp_protocol_version: "2026-07-28",
+                system_prompt_mode: "preset-append (claude_code preset + YCoding downstream contract & instructions; override also supported at protocol layer)",
+                native_tools_disabled: true,
+                isolated_workspace: true,
+                parallel_tool_calls: true,
+                structured_output_schema: true,
+                multimodal_tool_results: true,
+                dynamic_tool_list_changed: true,
+                inner_loop_owner: "provider-suspended-on-mcp-call (YCoding owns tool execution, permissions, guardrails, skills, subagents, and session continuation)",
+                context_compaction_boundary: "YCoding disables provider auto-compact (DISABLE_AUTO_COMPACT=1) and owns selective compaction; provider retains live session context between follow-ups until YCoding opens a fresh session",
+                prompt_cache_boundary: "Provider-controlled; YCoding preserves live session affinity and reports only provider-reported cache_read_input_tokens and cache_creation_input_tokens",
+                usage_reporting_boundary: "Provider-reported raw Anthropic SDK message/result usage and contextUsed; missing fields stay unreported",
+            },
+            Self::Antigravity => CapabilityBoundary {
+                provider: "antigravity",
+                transport: "acp-v1 (agy acp) + private MCP 2026-07-28 stdio relay",
+                mcp_protocol_version: "2026-07-28",
+                system_prompt_mode: "append (_meta.antigravity.systemPrompt.append)",
+                native_tools_disabled: true,
+                isolated_workspace: true,
+                parallel_tool_calls: true,
+                structured_output_schema: true,
+                multimodal_tool_results: true,
+                dynamic_tool_list_changed: true,
+                inner_loop_owner: "provider-suspended-on-mcp-call (YCoding owns tool execution, permissions, guardrails, skills, subagents, and session continuation)",
+                context_compaction_boundary: "YCoding owns selective compaction and reopens a fresh ACP session when compacted history diverges; provider retains live ACP session state between compatible turns",
+                prompt_cache_boundary: "Provider-controlled; YCoding preserves live ACP session affinity and reports only provider-reported cachedReadTokens and cachedWriteTokens",
+                usage_reporting_boundary: "Provider-reported PromptResponse.usage and session/update usage_update; missing fields stay unreported",
+            },
+        }
+    }
+}
+
+/// Isolated empty mode-0700 working directory for downstream provider processes.
+/// Ensures provider processes never execute directly inside the user's workspace.
+pub(crate) struct IsolatedWorkspace(PathBuf);
+
+impl IsolatedWorkspace {
+    pub(crate) fn new(prefix: &str) -> io::Result<Self> {
+        let root = std::env::temp_dir().canonicalize()?;
+        let path = root.join(crate::platform::identifier(prefix)?);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Deterministic, order-independent bidirectional mapping between YCoding
+/// logical tool names and provider-safe MCP tool names.
+///
+/// Unlike positional aliases (`tool_0`, `tool_1`), adding or removing a dynamic
+/// tool never renames existing tools and preserves semantic names for models.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameMap {
+    kind: Option<ProviderKind>,
+    logical_to_mcp: BTreeMap<String, String>,
+    mcp_to_logical: BTreeMap<String, String>,
+}
+
+impl NameMap {
+    pub fn from_logical_names(kind: ProviderKind, logical_names: &[&str]) -> Result<Self, String> {
+        let mut logical_to_mcp = BTreeMap::new();
+        let mut mcp_to_logical = BTreeMap::new();
+        let max_len = kind.max_mcp_tool_name();
+        for &logical in logical_names {
+            if logical.is_empty() {
+                return Err("Empty YCoding tool name".into());
+            }
+            if logical_to_mcp.contains_key(logical) {
+                return Err(format!("Duplicate YCoding tool name: {logical}"));
+            }
+            let mcp = deterministic_mcp_name(logical, max_len);
+            if let Some(existing) = mcp_to_logical.insert(mcp.clone(), logical.to_owned()) {
+                // Deterministic collision resolution with full-length disambiguator
+                let fallback = hashed_mcp_name(logical, max_len);
+                mcp_to_logical.insert(mcp, existing);
+                if mcp_to_logical
+                    .insert(fallback.clone(), logical.to_owned())
+                    .is_some()
+                {
+                    return Err(format!("MCP tool name collision for {logical}"));
+                }
+                logical_to_mcp.insert(logical.to_owned(), fallback);
+            } else {
+                logical_to_mcp.insert(logical.to_owned(), mcp);
+            }
+        }
+        Ok(Self {
+            kind: Some(kind),
+            logical_to_mcp,
+            mcp_to_logical,
+        })
+    }
+
+    pub fn mcp_name(&self, logical: &str) -> Option<&str> {
+        self.logical_to_mcp.get(logical).map(String::as_str)
+    }
+
+    pub fn logical_from_mcp(&self, mcp: &str) -> Option<&str> {
+        self.mcp_to_logical.get(mcp).map(String::as_str)
+    }
+
+    pub fn logical_from_qualified(&self, qualified: &str) -> Option<&str> {
+        let prefix = self.kind?.prefix();
+        let mcp = qualified.strip_prefix(prefix)?;
+        self.logical_from_mcp(mcp)
+    }
+
+    pub fn qualified_name_for_mcp(&self, mcp: &str) -> Option<String> {
+        let prefix = self.kind?.prefix();
+        self.mcp_to_logical
+            .contains_key(mcp)
+            .then(|| format!("{prefix}{mcp}"))
+    }
+
+    pub fn qualified_to_logical(&self) -> BTreeMap<String, String> {
+        let Some(kind) = self.kind else {
+            return BTreeMap::new();
+        };
+        let prefix = kind.prefix();
+        self.mcp_to_logical
+            .iter()
+            .map(|(mcp, logical)| (format!("{prefix}{mcp}"), logical.clone()))
+            .collect()
+    }
+
+    pub fn mcp_names(&self) -> BTreeSet<String> {
+        self.mcp_to_logical.keys().cloned().collect()
+    }
+}
+
+fn is_valid_mcp_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn deterministic_mcp_name(logical: &str, max_len: usize) -> String {
+    if is_valid_mcp_identifier(logical) && logical.len() <= max_len {
+        return logical.to_owned();
+    }
+    hashed_mcp_name(logical, max_len)
+}
+
+fn hashed_mcp_name(logical: &str, max_len: usize) -> String {
+    let sanitized: String = logical
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
+                byte as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let hash = digest(&SHA256, logical.as_bytes());
+    let suffix: String = hash
+        .as_ref()
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let prefix_budget = max_len.saturating_sub(suffix.len() + 1);
+    let prefix: String = sanitized.chars().take(prefix_budget).collect();
+    let trimmed = prefix.trim_end_matches('_');
+    if trimmed.is_empty() {
+        format!("t_{suffix}")
+    } else {
+        format!("{trimmed}_{suffix}")
+    }
+}
+
+/// Base64-encoded image or media attachment returned alongside a tool result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaBlock {
+    pub mime_type: String,
+    pub data: String,
+}
+
+/// Typed tool execution result returned over the private `ycoding` MCP bridge.
+/// Preserves text, structured JSON (`outputSchema` / `structuredContent`),
+/// multimodal base64 images, and error semantics.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolResultPayload {
+    Success {
+        value: Value,
+        structured: Option<Value>,
+        media: Vec<MediaBlock>,
+    },
+    Error(String),
+}
+
+impl ToolResultPayload {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Success {
+            value: Value::String(text.into()),
+            structured: None,
+            media: Vec::new(),
+        }
+    }
+
+    pub fn value(value: Value) -> Self {
+        Self::Success {
+            value,
+            structured: None,
+            media: Vec::new(),
+        }
+    }
+
+    pub fn with_media(value: Value, media: Vec<MediaBlock>) -> Self {
+        Self::Success {
+            value,
+            structured: None,
+            media,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error(message.into())
+    }
+
+    /// Lower a YCoding `llm::ToolResult` into a lossless `ToolResultPayload`,
+    /// retaining human-readable text, structured JSON (`outputSchema`), and
+    /// multimodal base64 image attachments.
+    pub(crate) fn from_llm_tool_result(result: &llm::ToolResult) -> Self {
+        if let llm::ToolResultValue::Error(_) = &result.result {
+            return Self::Error(result.result.to_text().to_utf8().unwrap_or_default());
+        }
+        let mut media = Vec::new();
+        let mut texts = Vec::new();
+        if let llm::ToolResultValue::Content(items) = &result.result {
+            collect_tool_content(items, &mut texts, &mut media);
+        } else if let Some(output) = &result.output {
+            collect_tool_content(&output.content, &mut texts, &mut media);
+        }
+        let structured = result
+            .output
+            .as_ref()
+            .and_then(|output| {
+                serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&output.structured))
+                    .ok()
+            })
+            .filter(|value| value.as_object().is_some_and(|map| !map.is_empty()));
+        let value = match &result.result {
+            llm::ToolResultValue::Json(value) => {
+                serde_json::from_str::<Value>(&ycoding_schema::stringify_json(value))
+                    .unwrap_or_else(|_| {
+                        Value::String(result.result.to_text().to_utf8().unwrap_or_default())
+                    })
+            }
+            llm::ToolResultValue::Content(_) => {
+                let text = if texts.is_empty() && !media.is_empty() {
+                    String::new()
+                } else {
+                    texts.join("\n")
+                };
+                Value::String(text)
+            }
+            llm::ToolResultValue::Text(_) => {
+                Value::String(result.result.to_text().to_utf8().unwrap_or_default())
+            }
+            llm::ToolResultValue::Error(_) => {
+                return Self::Error(result.result.to_text().to_utf8().unwrap_or_default());
+            }
+        };
+        Self::Success {
+            value,
+            structured,
+            media,
+        }
+    }
+
+    /// Encode this payload for internal protocol envelope transport.
+    pub(crate) fn encode_wire(&self) -> JsonValue {
+        let value = match self {
+            Self::Success {
+                value,
+                structured,
+                media,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("error".into(), Value::Bool(false));
+                map.insert("value".into(), value.clone());
+                if let Some(structured) = structured {
+                    map.insert("structured".into(), structured.clone());
+                }
+                let text = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                map.insert("text".into(), Value::String(text));
+                if !media.is_empty() {
+                    map.insert(
+                        "media".into(),
+                        Value::Array(
+                            media
+                                .iter()
+                                .map(|item| {
+                                    json!({
+                                        "mimeType": item.mime_type,
+                                        "data": item.data,
+                                    })
+                                })
+                                .collect(),
+                        ),
+                    );
+                }
+                Value::Object(map)
+            }
+            Self::Error(message) => json!({
+                "error": true,
+                "text": message,
+                "value": message,
+            }),
+        };
+        ycoding_schema::parse_json(&value.to_string()).unwrap_or_else(|_| "".encode())
+    }
+
+    /// Decode a payload previously encoded by `encode_wire` (also compatible with
+    /// legacy `{text, error}` entries).
+    pub(crate) fn decode_wire(entry: &Value) -> Option<Self> {
+        let error = entry["error"].as_bool()?;
+        if error {
+            let message = entry
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("value").and_then(Value::as_str))?;
+            return Some(Self::Error(message.to_owned()));
+        }
+        let value = entry
+            .get("value")
+            .cloned()
+            .or_else(|| entry.get("text").cloned())?;
+        let structured = entry
+            .get("structured")
+            .filter(|value| value.is_object())
+            .cloned();
+        let media = entry
+            .get("media")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some(MediaBlock {
+                            mime_type: item.get("mimeType")?.as_str()?.to_owned(),
+                            data: item.get("data")?.as_str()?.to_owned(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self::Success {
+            value,
+            structured,
+            media,
+        })
+    }
+
+    /// Decode an AI SDK lowered tool output object (`{type, value}`).
+    pub(crate) fn from_ai_sdk_output(output: &Value) -> Option<Self> {
+        let value = output.get("value")?.clone();
+        match output["type"].as_str()? {
+            "text" | "json" => Some(Self::Success {
+                value,
+                structured: None,
+                media: Vec::new(),
+            }),
+            "content" => {
+                let mut texts = Vec::new();
+                let mut media = Vec::new();
+                if let Some(items) = value.as_array() {
+                    for item in items {
+                        match item["type"].as_str() {
+                            Some("text") => {
+                                if let Some(text) = item["text"].as_str() {
+                                    texts.push(text.to_owned());
+                                }
+                            }
+                            Some("media" | "file") => {
+                                let mime = item
+                                    .get("mediaType")
+                                    .or_else(|| item.get("mime"))
+                                    .and_then(Value::as_str);
+                                let data = item
+                                    .get("data")
+                                    .or_else(|| item.get("uri"))
+                                    .and_then(Value::as_str);
+                                if let (Some(mime), Some(raw)) = (mime, data)
+                                    && let Some(block) = parse_media_data(mime, raw)
+                                {
+                                    media.push(block);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let text = texts.join("\n");
+                    return Some(Self::Success {
+                        value: Value::String(text),
+                        structured: None,
+                        media,
+                    });
+                }
+                Some(Self::Success {
+                    value,
+                    structured: None,
+                    media: Vec::new(),
+                })
+            }
+            "error-text" => Some(Self::Error(value.as_str()?.to_owned())),
+            "error-json" => Some(Self::Error(value.to_string())),
+            _ => None,
+        }
+    }
+}
+
+fn collect_tool_content(
+    items: &[ToolContent],
+    texts: &mut Vec<String>,
+    media: &mut Vec<MediaBlock>,
+) {
+    for item in items {
+        match item {
+            ToolContent::Text(text) => texts.push(text.text.to_utf8().unwrap_or_default()),
+            ToolContent::File(file) => {
+                let mime = file.mime.to_utf8().unwrap_or_default();
+                let uri = file.uri.to_utf8().unwrap_or_default();
+                if let Some(block) = parse_media_data(&mime, &uri) {
+                    media.push(block);
+                } else {
+                    texts.push(format!("[file: {mime}]"));
+                }
+            }
+        }
+    }
+}
+
+fn parse_media_data(mime: &str, raw: &str) -> Option<MediaBlock> {
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("data:") {
+        let (header, data) = rest.split_once(',')?;
+        if !header.ends_with(";base64") || data.is_empty() {
+            return None;
+        }
+        let declared_mime = header.strip_suffix(";base64").unwrap_or(mime);
+        let effective_mime = if declared_mime.is_empty() {
+            mime
+        } else {
+            declared_mime
+        };
+        if !effective_mime.starts_with("image/") {
+            return None;
+        }
+        return Some(MediaBlock {
+            mime_type: effective_mime.to_owned(),
+            data: data.to_owned(),
+        });
+    }
+    if raw.is_empty() || raw.contains("://") {
+        return None;
+    }
+    Some(MediaBlock {
+        mime_type: mime.to_owned(),
+        data: raw.to_owned(),
+    })
+}
+
+/// Multi-call batch tracker enabling parallel tool execution across a single
+/// YCoding runner step while preserving strict 1:1 call-ID correlation and
+/// zero duplicate delivery.
+#[derive(Default)]
+pub(crate) struct PendingBatch {
+    calls: Vec<(String, Proposal)>,
+}
+
+impl PendingBatch {
+    pub(crate) fn push(&mut self, call_id: String, proposal: Proposal) {
+        self.calls.push((call_id, proposal));
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Proposal)> {
+        self.calls
+            .iter()
+            .map(|(id, proposal)| (id.as_str(), proposal))
+    }
+
+    pub(crate) fn cancel_all(&mut self, reason: &str) {
+        for (_, proposal) in self.calls.drain(..) {
+            let _ = proposal.reply.send(ToolResultPayload::error(reason));
+        }
+    }
+
+    /// Deliver a complete batch of YCoding tool results to every pending MCP
+    /// proposal in this turn. Rejects missing, duplicate, unknown, or
+    /// name-mismatched results before sending any reply.
+    pub(crate) fn deliver_matched<'a, F>(
+        &mut self,
+        results: Vec<(String, String, ToolResultPayload)>,
+        resolve_logical: F,
+    ) -> Result<(), &'static str>
+    where
+        F: Fn(&str) -> Option<&'a str>,
+    {
+        if self.calls.is_empty() {
+            return Err("no pending tool calls");
+        }
+        if results.len() != self.calls.len() {
+            return Err("tool result count did not match pending batch");
+        }
+        let mut by_id = BTreeMap::new();
+        for (id, name, payload) in results {
+            if by_id.insert(id, (name, payload)).is_some() {
+                return Err("duplicate tool result ID");
+            }
+        }
+        // Validate every pending call before consuming so failures stay atomic.
+        for (call_id, proposal) in &self.calls {
+            if proposal.cancelled.is_cancelled() {
+                return Err("pending tool call was cancelled");
+            }
+            let expected_logical = resolve_logical(&proposal.name).ok_or("unknown bridged tool")?;
+            let Some((result_name, _)) = by_id.get(call_id) else {
+                return Err("missing tool result for pending call");
+            };
+            if result_name != expected_logical {
+                return Err("tool result name did not match pending call");
+            }
+        }
+        let calls = std::mem::take(&mut self.calls);
+        for (call_id, proposal) in calls {
+            let (_, payload) = by_id
+                .remove(&call_id)
+                .ok_or("missing tool result for pending call")?;
+            if proposal.reply.send(payload).is_err() {
+                return Err("downstream provider closed pending tool call");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Compose the downstream provider system prompt with the authoritative
+/// YCoding behavioral contract and provider-specific MCP routing instructions.
+pub(crate) fn compose_system_prompt(
+    kind: ProviderKind,
+    base_sections: &[String],
+    tool_names: &[&str],
+    tool_choice_none: bool,
+) -> String {
+    let mut sections = Vec::new();
+    let already_has_contract = base_sections
+        .iter()
+        .any(|section| section.contains(DOWNSTREAM_CONTRACT));
+    if !already_has_contract {
+        sections.push(DOWNSTREAM_CONTRACT.to_owned());
+    }
+    for section in base_sections {
+        if !section.trim().is_empty() {
+            sections.push(section.clone());
+        }
+    }
+    if tool_choice_none {
+        sections.push(
+            "Tools are disabled for this response. Do not call any tools; answer the user directly in plain text."
+                .to_owned(),
+        );
+    } else if !tool_names.is_empty() {
+        let invocation = match kind {
+            ProviderKind::ClaudeCode => {
+                "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents."
+            }
+            ProviderKind::Antigravity => {
+                "All YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` or via `call_mcp_tool` with `ServerName: \"ycoding\"`. Never attempt to invoke Antigravity native tools, native skills, or native subagents."
+            }
+        };
+        sections.push(invocation.to_owned());
+        let has = |target: &str| tool_names.contains(&target);
+        match kind {
+            ProviderKind::Antigravity => {
+                if has("subagent") {
+                    sections.push("To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description. Antigravity's invoke_subagent creates a different kind of child.".to_owned());
+                }
+                if has("subagent_control") {
+                    sections.push("Use `mcp_ycoding_subagent_control` on the ycoding MCP server to list or control your YCoding children.".to_owned());
+                }
+                if has("subagent_report") {
+                    sections.push("Use `mcp_ycoding_subagent_report` on the ycoding MCP server to report to your YCoding parent.".to_owned());
+                }
+                if has("skill") {
+                    sections.push("Use `mcp_ycoding_skill` on the ycoding MCP server to load and execute YCoding skills.".to_owned());
+                }
+            }
+            ProviderKind::ClaudeCode => {
+                if has("subagent") {
+                    sections.push("To create a YCoding child Session, call `mcp__ycoding__subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description.".to_owned());
+                }
+                if has("skill") {
+                    sections.push("Use `mcp__ycoding__skill` on the ycoding MCP server to load and execute YCoding skills.".to_owned());
+                }
+            }
+        }
+    }
+    sections.join("\n\n")
+}
+
+/// Derive accurate MCP `ToolAnnotations` from YCoding's tool semantics instead
+/// of hardcoding a uniform read-only/destructive hint.
+pub(crate) fn annotate_tool(
+    logical_name: &str,
+    definition: &llm::ToolDefinition,
+) -> ToolAnnotations {
+    let mut annotations = ToolAnnotations::default();
+    if let Some(JsonValue::Object(meta)) = &definition.metadata {
+        if let Some(JsonValue::Bool(read_only)) = meta.get(&"readOnly".into()) {
+            annotations.read_only_hint = Some(*read_only);
+        }
+        if let Some(JsonValue::Bool(destructive)) = meta.get(&"destructive".into()) {
+            annotations.destructive_hint = Some(*destructive);
+        }
+        if let Some(JsonValue::Bool(idempotent)) = meta.get(&"idempotent".into()) {
+            annotations.idempotent_hint = Some(*idempotent);
+        }
+        if let Some(JsonValue::Bool(open_world)) = meta.get(&"openWorld".into()) {
+            annotations.open_world_hint = Some(*open_world);
+        }
+    }
+    match logical_name {
+        "read" | "glob" | "grep" | "meeting_history" => {
+            annotations.read_only_hint.get_or_insert(true);
+            annotations.destructive_hint.get_or_insert(false);
+            annotations.idempotent_hint.get_or_insert(true);
+            annotations.open_world_hint.get_or_insert(false);
+        }
+        "webfetch" | "websearch" => {
+            annotations.read_only_hint.get_or_insert(true);
+            annotations.destructive_hint.get_or_insert(false);
+            annotations.open_world_hint.get_or_insert(true);
+        }
+        "question" | "decision" | "todowrite" | "goal" | "skill" | "subagent_report" => {
+            annotations.read_only_hint.get_or_insert(false);
+            annotations.destructive_hint.get_or_insert(false);
+            annotations.open_world_hint.get_or_insert(false);
+        }
+        "write" | "edit" | "patch" | "shell" | "worktree" | "memory" | "execute" | "subagent"
+        | "subagent_control" | "project" | "task_complete" => {
+            annotations.read_only_hint.get_or_insert(false);
+            annotations.destructive_hint.get_or_insert(true);
+            annotations.open_world_hint.get_or_insert(false);
+        }
+        "browser" | "computer" | "interaction" => {
+            annotations.read_only_hint.get_or_insert(false);
+            annotations.destructive_hint.get_or_insert(true);
+            annotations.open_world_hint.get_or_insert(true);
+        }
+        _ => {
+            annotations.read_only_hint.get_or_insert(false);
+            annotations.open_world_hint.get_or_insert(true);
+        }
+    }
+    annotations
+}
+
+/// Sanitize a YCoding tool input JSON Schema for downstream provider wire
+/// compatibility while preserving properties, descriptions, required fields,
+/// enums, and types.
+pub fn sanitize_input_schema(schema: &JsonValue, kind: ProviderKind) -> Result<Value, String> {
+    let raw: Value = serde_json::from_str(&ycoding_schema::stringify_json(schema))
+        .map_err(|error| format!("Invalid tool input schema: {error}"))?;
+    let sanitized = sanitize_schema_node(&raw);
+    let mut map = match sanitized {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let defs = map
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut seen_refs = Vec::new();
+    while let Some(reference) = map.get("$ref").and_then(Value::as_str).map(str::to_owned) {
+        map.remove("$ref");
+        let Some(name) = reference.strip_prefix("#/$defs/") else {
+            break;
+        };
+        if seen_refs.iter().any(|seen| seen == name) {
+            break;
+        }
+        seen_refs.push(name.to_owned());
+        if let Some(target) = defs.get(name).and_then(Value::as_object) {
+            for (key, value) in target {
+                map.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    for _ in 0..8 {
+        if let Some(all_of) = map.remove("allOf").and_then(|value| match value {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }) {
+            merge_all_of_branches(&mut map, &all_of, &defs);
+            continue;
+        }
+        let union = map
+            .remove("anyOf")
+            .or_else(|| map.remove("oneOf"))
+            .and_then(|value| match value {
+                Value::Array(items) => Some(items),
+                _ => None,
+            });
+        if let Some(variants) = union {
+            flatten_object_union(&mut map, &variants, &defs);
+            continue;
+        }
+        break;
+    }
+    for unsupported in ["$ref", "anyOf", "oneOf", "allOf", "discriminator"] {
+        map.remove(unsupported);
+    }
+    if kind == ProviderKind::Antigravity {
+        // Antigravity/Gemini schema consumers expect resolved `$defs` at top level
+        // without dangling `$schema` meta-references or unsupported `const`.
+        map.remove("$schema");
+    }
+    map.insert("type".to_owned(), Value::String("object".to_owned()));
+    if !matches!(map.get("properties"), Some(Value::Object(_))) {
+        map.insert("properties".to_owned(), Value::Object(Default::default()));
+    }
+    Ok(Value::Object(map))
+}
+
+/// Sanitize an optional tool `outputSchema` into a valid JSON Schema object
+/// compatible with MCP 2026-07-28 `outputSchema` requirements (`type: "object"`).
+pub fn sanitize_output_schema(schema: &JsonValue) -> Option<Value> {
+    let raw: Value = serde_json::from_str(&ycoding_schema::stringify_json(schema)).ok()?;
+    let sanitized = sanitize_schema_node(&raw);
+    let mut map = match sanitized {
+        Value::Object(map) => map,
+        _ => return None,
+    };
+    // MCP requires tool outputSchema to be an object schema (`type: "object"`).
+    if map.get("type").and_then(Value::as_str) != Some("object") {
+        return None;
+    }
+    if !matches!(map.get("properties"), Some(Value::Object(_))) {
+        map.insert("properties".to_owned(), Value::Object(Default::default()));
+    }
+    Some(Value::Object(map))
+}
+
+fn sanitize_schema_node(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sanitize_schema_node).collect()),
+        Value::Object(map) => {
+            let mut result = serde_json::Map::new();
+            let has_items = map.contains_key("items");
+            let has_enum = map.contains_key("enum");
+            for (key, field) in map {
+                match key.as_str() {
+                    "discriminator" | "unevaluatedItems" => {}
+                    "prefixItems" => {
+                        if !has_items && let Some(items) = field.as_array() {
+                            let converted = match items.as_slice() {
+                                [] => json!({}),
+                                [single] => sanitize_schema_node(single),
+                                many => json!({
+                                    "anyOf": many.iter().map(sanitize_schema_node).collect::<Vec<_>>()
+                                }),
+                            };
+                            result.insert("items".to_owned(), converted);
+                        }
+                    }
+                    "const" if !has_enum => {
+                        result.insert("enum".to_owned(), Value::Array(vec![field.clone()]));
+                    }
+                    _ => {
+                        result.insert(key.clone(), sanitize_schema_node(field));
+                    }
+                }
+            }
+            Value::Object(result)
+        }
+        _ => value.clone(),
+    }
+}
+
+fn resolve_branch_object(
+    branch: &Value,
+    defs: &serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut current = branch.as_object()?.clone();
+    let mut visited = Vec::new();
+    while let Some(reference) = current
+        .get("$ref")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        current.remove("$ref");
+        let name = reference.strip_prefix("#/$defs/")?;
+        if visited.iter().any(|seen| seen == name) {
+            return None;
+        }
+        visited.push(name.to_owned());
+        let target = defs.get(name)?.as_object()?;
+        for (key, value) in target {
+            current.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    Some(current)
+}
+
+fn is_disallowed_marker(value: &Value) -> bool {
+    matches!(value.as_object(), Some(map) if map.len() == 1 && map.get("not") == Some(&json!({})))
+}
+
+fn push_property_variant(properties: &mut BTreeMap<String, Vec<Value>>, key: &str, value: &Value) {
+    if is_disallowed_marker(value) {
+        return;
+    }
+    let list = properties.entry(key.to_owned()).or_default();
+    if !list.iter().any(|existing| existing == value) {
+        list.push(value.clone());
+    }
+}
+
+fn merge_all_of_branches(
+    map: &mut serde_json::Map<String, Value>,
+    branches: &[Value],
+    defs: &serde_json::Map<String, Value>,
+) {
+    let mut properties: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if let Some(existing) = map.get("properties").and_then(Value::as_object) {
+        for (key, value) in existing {
+            push_property_variant(&mut properties, key, value);
+        }
+    }
+    let mut required: Vec<String> = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for branch in branches {
+        let Some(branch_map) = resolve_branch_object(branch, defs) else {
+            continue;
+        };
+        if let Some(branch_props) = branch_map.get("properties").and_then(Value::as_object) {
+            for (key, value) in branch_props {
+                push_property_variant(&mut properties, key, value);
+            }
+        }
+        if let Some(branch_req) = branch_map.get("required").and_then(Value::as_array) {
+            for name in branch_req.iter().filter_map(Value::as_str) {
+                if !required.iter().any(|existing| existing == name) {
+                    required.push(name.to_owned());
+                }
+            }
+        }
+    }
+    if !properties.is_empty() {
+        let merged = properties
+            .into_iter()
+            .map(|(key, mut values)| {
+                let value = if values.len() == 1 {
+                    values.remove(0)
+                } else {
+                    json!({ "anyOf": values })
+                };
+                (key, value)
+            })
+            .collect();
+        map.insert("properties".to_owned(), Value::Object(merged));
+    }
+    if !required.is_empty() {
+        map.insert(
+            "required".to_owned(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
+fn flatten_object_union(
+    map: &mut serde_json::Map<String, Value>,
+    variants: &[Value],
+    defs: &serde_json::Map<String, Value>,
+) {
+    let resolved = variants
+        .iter()
+        .filter_map(|variant| resolve_branch_object(variant, defs))
+        .filter(|variant| {
+            variant.get("type").and_then(Value::as_str) == Some("object")
+                || variant.contains_key("properties")
+        })
+        .collect::<Vec<_>>();
+    let mut properties: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if let Some(existing) = map.get("properties").and_then(Value::as_object) {
+        for (key, value) in existing {
+            push_property_variant(&mut properties, key, value);
+        }
+    }
+    for variant in &resolved {
+        if let Some(variant_props) = variant.get("properties").and_then(Value::as_object) {
+            for (key, value) in variant_props {
+                push_property_variant(&mut properties, key, value);
+            }
+        }
+    }
+    let mut required: Vec<String> = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(first) = resolved.first()
+        && let Some(first_required) = first.get("required").and_then(Value::as_array)
+    {
+        for name in first_required.iter().filter_map(Value::as_str) {
+            let shared = resolved.iter().all(|variant| {
+                variant
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .is_some_and(|req| req.iter().any(|item| item.as_str() == Some(name)))
+            });
+            if shared && !required.iter().any(|item| item == name) {
+                required.push(name.to_owned());
+            }
+        }
+    }
+    let merged = properties
+        .into_iter()
+        .map(|(key, mut values)| {
+            let value = if values.len() == 1 {
+                values.remove(0)
+            } else {
+                json!({ "anyOf": values })
+            };
+            (key, value)
+        })
+        .collect();
+    map.insert("properties".to_owned(), Value::Object(merged));
+    if required.is_empty() {
+        map.remove("required");
+    } else {
+        map.insert(
+            "required".to_owned(),
+            Value::Array(required.into_iter().map(Value::String).collect()),
+        );
+    }
+    map.remove("additionalProperties");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn name_map_is_deterministic_and_order_independent() {
+        let long_tool =
+            "mcp_very_long_external_server_namespace_with_extremely_long_operation_name";
+        let map_a = NameMap::from_logical_names(
+            ProviderKind::ClaudeCode,
+            &["read", "shell", long_tool, "subagent"],
+        )
+        .unwrap();
+        let map_b = NameMap::from_logical_names(
+            ProviderKind::ClaudeCode,
+            &["subagent", "dynamic_new_tool", long_tool, "read", "shell"],
+        )
+        .unwrap();
+        assert_eq!(map_a.mcp_name("read"), Some("read"));
+        assert_eq!(map_b.mcp_name("read"), Some("read"));
+        assert_eq!(map_a.mcp_name(long_tool), map_b.mcp_name(long_tool));
+        assert!(map_a.mcp_name(long_tool).unwrap().len() <= CLAUDE_MAX_MCP_TOOL_NAME);
+        assert_eq!(
+            map_a.logical_from_qualified("mcp__ycoding__read"),
+            Some("read")
+        );
+        let qualified_long = map_a
+            .qualified_name_for_mcp(map_a.mcp_name(long_tool).unwrap())
+            .unwrap();
+        assert!(qualified_long.len() <= 64);
+        assert_eq!(
+            map_a.logical_from_qualified(&qualified_long),
+            Some(long_tool)
+        );
+    }
+
+    #[test]
+    fn compose_system_prompt_injects_contract_once() {
+        let prompt = compose_system_prompt(
+            ProviderKind::ClaudeCode,
+            &["Workspace instructions".into()],
+            &["read", "subagent", "skill"],
+            false,
+        );
+        assert!(prompt.contains(DOWNSTREAM_CONTRACT));
+        assert!(prompt.contains("mcp__ycoding__subagent"));
+        assert!(prompt.contains("mcp__ycoding__skill"));
+
+        let twice = compose_system_prompt(
+            ProviderKind::ClaudeCode,
+            &[prompt.clone()],
+            &["read"],
+            false,
+        );
+        assert_eq!(twice.matches(DOWNSTREAM_CONTRACT).count(), 1);
+    }
+
+    #[test]
+    fn pending_batch_delivers_parallel_results_atomically() {
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        let mut batch = PendingBatch::default();
+        batch.push(
+            "call_1".into(),
+            Proposal {
+                id: "1".into(),
+                native_tool_use_id: Some("call_1".into()),
+                name: "read".into(),
+                arguments: json!({"path":"a.txt"}),
+                cancelled: CancellationToken::new(),
+                reply: tx1,
+            },
+        );
+        batch.push(
+            "call_2".into(),
+            Proposal {
+                id: "2".into(),
+                native_tool_use_id: Some("call_2".into()),
+                name: "read".into(),
+                arguments: json!({"path":"b.txt"}),
+                cancelled: CancellationToken::new(),
+                reply: tx2,
+            },
+        );
+        // Reject partial delivery without consuming batch
+        assert!(
+            batch
+                .deliver_matched(
+                    vec![("call_1".into(), "read".into(), ToolResultPayload::text("A"))],
+                    |name| (name == "read").then_some("read"),
+                )
+                .is_err()
+        );
+        assert_eq!(batch.len(), 2);
+        // Deliver both results (even out of order)
+        batch
+            .deliver_matched(
+                vec![
+                    ("call_2".into(), "read".into(), ToolResultPayload::text("B")),
+                    ("call_1".into(), "read".into(), ToolResultPayload::text("A")),
+                ],
+                |name| (name == "read").then_some("read"),
+            )
+            .unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(rx1.try_recv().unwrap(), ToolResultPayload::text("A"));
+        assert_eq!(rx2.try_recv().unwrap(), ToolResultPayload::text("B"));
+    }
+
+    #[test]
+    fn tool_result_payload_preserves_structured_and_image_media() {
+        let result = llm::ToolResult {
+            id: "call_img".into(),
+            name: "browser".into(),
+            result: llm::ToolResultValue::Content(vec![
+                ToolContent::Text(ycoding_schema::llm::ToolTextContent {
+                    text: "Captured screenshot".into(),
+                }),
+                ToolContent::File(ycoding_schema::llm::ToolFileContent {
+                    uri: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    mime: "image/png".into(),
+                    name: Some("screen.png".into()),
+                }),
+            ]),
+            cache: None,
+            provider_executed: Some(false),
+            provider_metadata: None,
+            output: None,
+        };
+        let payload = ToolResultPayload::from_llm_tool_result(&result);
+        match &payload {
+            ToolResultPayload::Success { value, media, .. } => {
+                assert_eq!(value, &Value::String("Captured screenshot".into()));
+                assert_eq!(media.len(), 1);
+                assert_eq!(media[0].mime_type, "image/png");
+                assert_eq!(media[0].data, "iVBORw0KGgo=");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        let wire: Value =
+            serde_json::from_str(&ycoding_schema::stringify_json(&payload.encode_wire())).unwrap();
+        assert_eq!(ToolResultPayload::decode_wire(&wire), Some(payload));
+    }
+
+    #[test]
+    fn sanitize_schema_deduplicates_union_property_variants() {
+        let schema = ycoding_schema::parse_json(
+            r#"{
+                "anyOf": [
+                    {"type":"object","properties":{"path":{"type":"string"},"mode":{"const":"a"}},"required":["path"]},
+                    {"type":"object","properties":{"path":{"type":"string"},"mode":{"const":"b"}},"required":["path"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let sanitized = sanitize_input_schema(&schema, ProviderKind::ClaudeCode).unwrap();
+        assert_eq!(sanitized["type"], "object");
+        // Deduplicated: `path` stays a single `{"type":"string"}`, not `anyOf` with duplicates
+        assert_eq!(sanitized["properties"]["path"], json!({"type": "string"}));
+        assert_eq!(sanitized["required"], json!(["path"]));
+    }
+}

@@ -11,12 +11,30 @@ function gate() {
 }
 
 async function harness(handler: RelayRequestHandler, now?: () => number, deterministicIDs = true) {
-  const relay = await startRelayDouble({ handler, advertisedSessions: ["ses_a", "ses_b"] })
+  let modelDeadline: (() => void) | undefined
+  const relay = await startRelayDouble({ handler: async (request) => {
+    const outcome = await handler(request)
+    if (request.operation === "session.switchModel" && typeof outcome === "object" && outcome !== null && "ok" in outcome && !outcome.ok && outcome.code === "outcome_unknown")
+      return { wire: () => {
+        if (!modelDeadline) throw new Error("Missing model-switch deadline")
+        modelDeadline()
+      } }
+    return outcome
+  }, advertisedSessions: ["ses_a", "ses_b"] })
   let ids = 0
   let transport: ReturnType<typeof createRemoteTransport> | undefined
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
-    createTransport: (deviceID, handlers) => (transport = createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20 })),
+    createTransport: (deviceID, handlers) => (transport = createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20,
+      schedule: (callback, ms) => {
+        if (ms === RemoteLimits.compactionTimeoutMs) {
+          modelDeadline = callback
+          return () => { if (modelDeadline === callback) modelDeadline = undefined }
+        }
+        const timer = setTimeout(callback, ms)
+        return () => clearTimeout(timer)
+      },
+    })),
     ...(deterministicIDs ? { createMessageID: () => `msg_send_${++ids}` } : {}),
     now,
     batchMs: 0,
@@ -30,6 +48,31 @@ async function harness(handler: RelayRequestHandler, now?: () => number, determi
 const source = { id: "ses_a", projectID: "prj_test", location: { directory: "/work" }, title: "Source" }
 
 describe("remote Session nonblocking sends", () => {
+  test("model switching preserves the browser connection through live selection and prompt admission", async () => {
+    const model = { id: "next", providerID: "synthetic", variant: "high", profile: "work" }
+    const selected = gate()
+    const context = await harness((request) => request.operation === "session.switchModel" ? selected.promise : "default")
+    try {
+      const transport = context.transport
+      expect(await context.store.sendPrompt({ text: "Use the selected model", delivery: "steer", model })).toBe(true)
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.switchModel"))
+      expect(context.store.state().transport.kind).toBe("open")
+      expect(context.store.state().connection.kind).toBe("connected")
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
+      context.relay.pushEvent("ses_a", { type: "session.model.selected", data: { sessionID: "ses_a", model },
+        durable: { aggregateID: "ses_a", seq: 1, version: 1 } })
+      await waitFor(() => context.store.state().view?.model?.id === model.id)
+      selected.resolve({ ok: true, value: { data: {} } })
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
+      expect(context.store.state().transport.kind).toBe("open")
+      expect(context.store.state().connection.kind).toBe("connected")
+      expect(context.transport).toBe(transport)
+      expect(context.relay.closeEvents).toEqual([])
+      expect(context.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+    } finally { selected.resolve("default"); await context.stop() }
+  })
+
   test("remote v5 omits local Session fork and refuses to dispatch it", async () => {
     const context = await harness(() => "default")
     try {
@@ -481,7 +524,7 @@ describe("remote Session nonblocking sends", () => {
       expect(await context.store.sendPrompt({ text: "Durable first", delivery: "steer" })).toBe(true)
       await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
       const id = context.store.state().mutations[0]!.id
-      context.relay.pushEvent("ses_a", { type: "session.input.admitted", aggregateID: "ses_a", seq: 1, data: {
+      context.relay.pushEvent("ses_a", { type: "session.input.admitted", durable: { aggregateID: "ses_a", seq: 1, version: 1 }, data: {
         inputID: id, input: { type: "user", delivery: "steer", data: { text: "Durable first" } },
       } })
       await waitFor(() => context.store.state().mutations.length === 0)
@@ -611,7 +654,7 @@ describe("remote Session nonblocking sends", () => {
     const context = await harness(() => "default")
     try {
       expect(await context.store.sendPrompt({ text: "", delivery: "steer" })).toBe(false)
-      expect(await context.store.sendPrompt({ text: "x".repeat(32_768), delivery: "steer" })).toBe(false)
+      expect(await context.store.sendPrompt({ text: "x".repeat(RemoteLimits.maxAttachmentBytes + 1), delivery: "steer" })).toBe(false)
       expect(await context.store.sendPrompt({ text: "Invalid", delivery: "steer", skills: [" "] })).toBe(false)
       expect(await context.store.sendPrompt({ text: "Invalid", delivery: "steer", skills: Array.from({ length: 201 }, () => "audit") })).toBe(false)
       expect(await context.store.runCommand({ command: "", delivery: "steer" })).toBe(false)
@@ -629,7 +672,7 @@ describe("remote Session nonblocking sends", () => {
   test("serializes selection changes through admission acknowledgement and restores a later draft's chosen model", async () => {
     const admission = gate()
     const context = await harness((request) => {
-      if (request.operation === "session.snapshot") return { ok: true, value: { session: { model: { id: "original", providerID: "openai" } }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
+      if (request.operation === "session.snapshot") return { ok: true, value: { sourceEpoch: "epoch_1", session: { ...snapshotInfo, id: request.sessionID, model: { id: "original", providerID: "openai" } }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
       if (request.operation === "session.prompt" && request.input?.text === "First model") return admission.promise
       return "default"
     })
@@ -698,7 +741,7 @@ describe("remote Session nonblocking sends", () => {
         agent = String(request.input?.agent)
         if (++switches === 3) return restoredAgent.promise
       }
-      if (request.operation === "session.snapshot") return { ok: true, value: { session: { agent }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
+      if (request.operation === "session.snapshot") return { ok: true, value: { sourceEpoch: "epoch_1", session: { ...snapshotInfo, id: request.sessionID, agent }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
       if (request.operation === "session.prompt" && request.input?.text === "Original agent" && fail) return { ok: false, code: "internal_error", message: "Admission failed" }
       return "default"
     })

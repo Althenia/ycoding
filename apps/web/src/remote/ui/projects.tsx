@@ -149,7 +149,7 @@ function SessionPicker(props: { readonly data: ProjectsData; readonly selected?:
   })
   return <div class="project-picker"><label class="field"><span class="field__label">Search Sessions</span><input class="input" type="search" value={search()} placeholder="Title or directory" onInput={(event) => setSearch(event.currentTarget.value)} /></label>
     <Show when={listed().isError}><p class="projects__notice" data-tone="danger" role="alert">{listed().error?.message}</p></Show>
-    <Show when={entries().length} fallback={<p role="status">{listed().isFetching ? "Loading Sessions…" : "No Sessions match."}</p>}><ul class="project-members"><For each={entries()}>{(entry) => {
+    <Show when={entries().length} fallback={<p class="project-empty-note" role="status">{listed().isFetching ? "Loading Sessions…" : "No Sessions match."}</p>}><ul class="project-members"><For each={entries()}>{(entry) => {
       const owner = () => projectOf(props.data.groups(), entry.id)
       const unavailable = () => owner() !== undefined && owner()?.detail.id !== props.allowProject
       return <li class="project-pick" data-selected={props.selected === entry.id}><div><strong>{entry.title}</strong><p class="project-meta">{entry.directory}</p><Show when={unavailable()}><p class="project-meta">In {owner()?.detail.name}</p></Show></div><button class="button button--secondary button--small" disabled={unavailable() || props.data.pending() || props.selected === entry.id} aria-label={`${props.label} ${entry.title}`} onClick={() => props.onChoose(entry.id)}>{props.selected === entry.id ? "Selected" : props.label}</button></li>

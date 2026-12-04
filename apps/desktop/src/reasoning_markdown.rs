@@ -1,0 +1,721 @@
+use std::ops::Range;
+
+pub(crate) use pulldown_cmark::Alignment;
+
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Style {
+    pub strong: bool,
+    pub italic: bool,
+    pub struck: bool,
+    pub monospace: bool,
+    pub link: bool,
+    pub color: Option<u32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Block {
+    Text {
+        text: String,
+        spans: Vec<(Range<usize>, Style)>,
+        links: Vec<Link>,
+    },
+    Code {
+        language: String,
+        text: String,
+        quote_depth: usize,
+    },
+    Table {
+        quote_depth: usize,
+        alignment: Vec<Alignment>,
+        header: Vec<Text>,
+        rows: Vec<Vec<Text>>,
+    },
+}
+
+pub(crate) fn language_label(language: &str) -> &'static str {
+    match language
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "md" | "markdown" => "Markdown",
+        "ts" | "tsx" | "typescript" => "TypeScript",
+        "js" | "jsx" | "javascript" | "mjs" | "cjs" => "JavaScript",
+        "rs" | "rust" => "Rust",
+        "py" | "python" => "Python",
+        "json" | "jsonc" => "JSON",
+        "sh" | "bash" | "shell" | "zsh" => "Bash",
+        _ => "Code",
+    }
+}
+
+pub(crate) fn code_scroll_target(key: &str, offset: f32, maximum: f32) -> Option<f32> {
+    let target = match key {
+        "left" => offset + 40.,
+        "right" => offset - 40.,
+        "home" => 0.,
+        "end" => -maximum,
+        _ => return None,
+    };
+    Some(target.clamp(-maximum, 0.))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum JsonSyntax {
+    Comment,
+    Property,
+    String,
+    Number,
+    Literal,
+}
+
+pub(crate) fn json_fence_spans(text: &str) -> Vec<(Range<usize>, Option<JsonSyntax>)> {
+    use JsonSyntax::*;
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let styled = if rest.starts_with("//") {
+            Some((rest.find('\n').unwrap_or(rest.len()), Comment))
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            Some((body.find("*/").map_or(rest.len(), |end| end + 4), Comment))
+        } else if let Some(body) = rest.strip_prefix('"') {
+            let mut end = 1;
+            let mut escaped = false;
+            for ch in body.chars() {
+                if matches!(ch, '\n' | '\r') {
+                    break;
+                }
+                end += ch.len_utf8();
+                if ch == '"' && !escaped {
+                    break;
+                }
+                escaped = ch == '\\' && !escaped;
+            }
+            let role = if rest[end..].trim_start().starts_with(':') {
+                Property
+            } else {
+                String
+            };
+            Some((end, role))
+        } else if let Some(literal) = ["true", "false", "null"].into_iter().find(|literal| {
+            let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+            rest.starts_with(literal)
+                && (offset == 0 || !word(text.as_bytes()[offset - 1]))
+                && !rest
+                    .as_bytes()
+                    .get(literal.len())
+                    .copied()
+                    .is_some_and(word)
+        }) {
+            Some((literal.len(), Literal))
+        } else {
+            json_number_length(rest.as_bytes()).map(|end| (end, Number))
+        };
+        if let Some((length, role)) = styled {
+            if start < offset {
+                spans.push((start..offset, None));
+            }
+            spans.push((offset..offset + length, Some(role)));
+            offset += length;
+            start = offset;
+        } else {
+            offset += rest.chars().next().expect("nonempty suffix").len_utf8();
+        }
+    }
+    if start < offset {
+        spans.push((start..offset, None));
+    }
+    spans
+}
+
+fn json_number_length(bytes: &[u8]) -> Option<usize> {
+    let digits = |offset: usize| {
+        bytes[offset..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let sign = usize::from(bytes.first() == Some(&b'-'));
+    let whole = digits(sign);
+    if whole == 0 {
+        return None;
+    }
+    let mut end = sign + whole;
+    if bytes.get(end) == Some(&b'.') {
+        let fraction = digits(end + 1);
+        if fraction > 0 {
+            end += 1 + fraction;
+        }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let start = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(start);
+        if exponent > 0 {
+            end = start + exponent;
+        }
+    }
+    Some(end)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Link {
+    pub range: Range<usize>,
+    pub target: url::Url,
+}
+
+impl Link {
+    pub(crate) fn label<'a>(&self, text: &'a str) -> Option<&'a str> {
+        text.get(self.range.clone())
+            .filter(|label| !label.trim().is_empty())
+    }
+}
+
+fn allowed_target(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https" | "mailto").then_some(url)
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Text {
+    pub value: String,
+    pub spans: Vec<(Range<usize>, Style)>,
+    pub links: Vec<Link>,
+}
+
+struct Table {
+    alignment: Vec<Alignment>,
+    header: Vec<Text>,
+    rows: Vec<Vec<Text>>,
+    row: Vec<Text>,
+    in_header: bool,
+}
+
+impl Text {
+    fn push(&mut self, text: &str, style: Style) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.value.len();
+        self.value.push_str(text);
+        if let Some((last, active)) = self.spans.last_mut()
+            && *active == style
+        {
+            last.end = self.value.len();
+        } else {
+            self.spans.push((start..self.value.len(), style));
+        }
+    }
+
+    fn finish(&mut self, blocks: &mut Vec<Block>, quote_depth: usize) {
+        if !self.value.trim().is_empty() {
+            if quote_depth > 0 {
+                let prefix = "│ ".repeat(quote_depth);
+                let offset = prefix.len();
+                self.value.insert_str(0, &prefix);
+                for (range, _) in &mut self.spans {
+                    *range = range.start + offset..range.end + offset;
+                }
+                for link in &mut self.links {
+                    link.range = link.range.start + offset..link.range.end + offset;
+                }
+                self.spans.insert(0, (0..offset, Style::default()));
+            }
+            blocks.push(Block::Text {
+                text: std::mem::take(&mut self.value),
+                spans: std::mem::take(&mut self.spans),
+                links: std::mem::take(&mut self.links),
+            });
+        } else {
+            self.value.clear();
+            self.spans.clear();
+            self.links.clear();
+        }
+    }
+}
+
+pub(crate) fn parse(input: &str) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut paragraph = Text::default();
+    let mut code: Option<(String, String)> = None;
+    let mut lists = Vec::<Option<u64>>::new();
+    let mut quote_depth = 0;
+    let mut active_link: Option<(usize, Option<url::Url>)> = None;
+    let mut image_depth = 0usize;
+    let mut image_link = None;
+    let mut table: Option<Table> = None;
+    let (mut strong, mut italic, mut struck) = (0usize, 0usize, 0usize);
+    let options =
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES;
+    for event in Parser::new_ext(input, options) {
+        if let Some((_, source)) = &mut code {
+            match event {
+                Event::End(TagEnd::CodeBlock) => {
+                    let (language, mut text) = code.take().expect("code block");
+                    if text.ends_with('\n') {
+                        text.pop();
+                    }
+                    blocks.push(Block::Code {
+                        language,
+                        text,
+                        quote_depth,
+                    });
+                }
+                Event::Text(text) => source.push_str(&text),
+                _ => {}
+            }
+            continue;
+        }
+        let style = Style {
+            strong: strong > 0 || table.as_ref().is_some_and(|table| table.in_header),
+            italic: italic > 0,
+            struck: struck > 0,
+            monospace: false,
+            color: None,
+            link: active_link
+                .as_ref()
+                .is_some_and(|(_, target)| target.is_some())
+                || image_link.is_some(),
+        };
+        match event {
+            Event::Start(Tag::Table(alignment)) => {
+                paragraph.finish(&mut blocks, quote_depth);
+                table = Some(Table {
+                    alignment,
+                    header: Vec::new(),
+                    rows: Vec::new(),
+                    row: Vec::new(),
+                    in_header: false,
+                });
+            }
+            Event::Start(Tag::TableHead) => {
+                if let Some(table) = &mut table {
+                    table.in_header = true;
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(table) = &mut table {
+                    table.row.push(std::mem::take(&mut paragraph));
+                }
+            }
+            Event::End(TagEnd::TableHead) => {
+                if let Some(table) = &mut table {
+                    table.in_header = false;
+                    table.header = std::mem::take(&mut table.row);
+                }
+            }
+            Event::End(TagEnd::TableRow) => {
+                if let Some(table) = &mut table {
+                    table.rows.push(std::mem::take(&mut table.row));
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(Table {
+                    alignment,
+                    header,
+                    rows,
+                    ..
+                }) = table.take()
+                {
+                    blocks.push(Block::Table {
+                        quote_depth,
+                        alignment,
+                        header,
+                        rows,
+                    });
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                paragraph.finish(&mut blocks, quote_depth);
+                let language = match &kind {
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("text"),
+                    CodeBlockKind::Indented => "text",
+                };
+                code = Some((language.to_owned(), String::new()));
+            }
+            Event::Start(Tag::Link { dest_url, .. }) if image_depth == 0 => {
+                active_link = Some((paragraph.value.len(), allowed_target(&dest_url)));
+            }
+            Event::End(TagEnd::Link) if image_depth == 0 => {
+                if let Some((start, Some(target))) = active_link.take()
+                    && start < paragraph.value.len()
+                {
+                    paragraph.links.push(Link {
+                        range: start..paragraph.value.len(),
+                        target,
+                    });
+                }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if image_depth == 0 && active_link.is_none() {
+                    image_link =
+                        allowed_target(&dest_url).map(|target| (paragraph.value.len(), target));
+                }
+                image_depth += 1;
+            }
+            Event::End(TagEnd::Image) => {
+                image_depth -= 1;
+                if image_depth == 0
+                    && let Some((start, target)) = image_link.take()
+                    && start < paragraph.value.len()
+                {
+                    paragraph.links.push(Link {
+                        range: start..paragraph.value.len(),
+                        target,
+                    });
+                }
+            }
+            Event::Start(Tag::Strong | Tag::Heading { .. }) => strong += 1,
+            Event::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
+            Event::End(TagEnd::Heading(_)) => {
+                strong = strong.saturating_sub(1);
+                paragraph.finish(&mut blocks, quote_depth);
+            }
+            Event::Start(Tag::Emphasis) => italic += 1,
+            Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
+            Event::Start(Tag::Strikethrough) => struck += 1,
+            Event::End(TagEnd::Strikethrough) => struck = struck.saturating_sub(1),
+            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.push(&"  ".repeat(lists.len().saturating_sub(1)), style);
+                if let Some(Some(number)) = lists.last_mut() {
+                    paragraph.push(&format!("{number}. "), style);
+                    *number = number.saturating_add(1);
+                } else {
+                    paragraph.push("• ", style);
+                }
+            }
+            Event::Start(Tag::BlockQuote(_)) => quote_depth += 1,
+            Event::End(TagEnd::BlockQuote(_)) => {
+                paragraph.finish(&mut blocks, quote_depth);
+                quote_depth -= 1;
+            }
+            Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::HtmlBlock) => {
+                paragraph.finish(&mut blocks, quote_depth);
+            }
+            Event::Code(text) => paragraph.push(
+                &text,
+                Style {
+                    monospace: true,
+                    ..style
+                },
+            ),
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                paragraph.push(&text, style);
+            }
+            Event::SoftBreak => paragraph.push("\n", style),
+            Event::HardBreak => paragraph.push("\n", style),
+            Event::Rule => {
+                paragraph.finish(&mut blocks, quote_depth);
+                paragraph.push("────", style);
+                paragraph.finish(&mut blocks, quote_depth);
+            }
+            Event::TaskListMarker(done) => paragraph.push(if done { "☑ " } else { "☐ " }, style),
+            _ => {}
+        }
+    }
+    paragraph.finish(&mut blocks, quote_depth);
+    blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_image_labels_keep_safe_link_targets_without_loading_images() {
+        let source = "**![Café guide](https://example.test/guide)**, \
+            [![nested](https://example.test/image)](https://example.test/page), \
+            ![local](file:///tmp/private), ![script](javascript:alert%281%29), \
+            [![blocked alias](https://example.test/image)](file:///tmp/private)";
+        let blocks = parse(source);
+        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+            panic!("expected selectable text");
+        };
+        assert_eq!(text, "Café guide, nested, local, script, blocked alias");
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| (&text[link.range.clone()], link.target.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Café guide", "https://example.test/guide"),
+                ("nested", "https://example.test/page"),
+            ]
+        );
+        assert!(spans.iter().any(|(range, style)| {
+            &text[range.clone()] == "Café guide" && style.strong && style.link
+        }));
+        assert!(
+            spans
+                .iter()
+                .filter(|(_, style)| style.link)
+                .all(|(range, _)| {
+                    !text[range.clone()].contains("local")
+                        && !text[range.clone()].contains("script")
+                })
+        );
+    }
+
+    #[test]
+    fn reasoning_table_preserves_alignment_and_selectable_inline_cells() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/reasoning-table-journey.json"
+        ))
+        .unwrap();
+        let blocks = parse(fixture["source"].as_str().unwrap());
+        let [
+            Block::Text { text: before, .. },
+            Block::Table {
+                quote_depth: 0,
+                alignment,
+                header,
+                rows,
+            },
+            Block::Text { text: after, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected Markdown blocks {blocks:?}");
+        };
+        assert_eq!(before, "Before table.");
+        assert_eq!(after, "After table.");
+        assert_eq!(
+            alignment,
+            &[Alignment::Left, Alignment::Center, Alignment::Right]
+        );
+        let values = |cells: &[Text]| {
+            cells
+                .iter()
+                .map(|cell| cell.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(serde_json::json!(values(header)), fixture["header"]);
+        assert_eq!(
+            serde_json::json!(rows.iter().map(|row| values(row)).collect::<Vec<_>>()),
+            fixture["rows"]
+        );
+        assert!(header.iter().all(|cell| cell.spans[0].1.strong));
+        let proof = &rows[0][1];
+        assert_eq!(proof.links.len(), 1);
+        assert_eq!(
+            Some(proof.links[0].target.as_str()),
+            fixture["href"].as_str()
+        );
+        assert_eq!(&proof.value[proof.links[0].range.clone()], "🧪 proof");
+        assert!(rows[0][2].spans[0].1.monospace);
+        assert!(rows[1][1].spans[0].1.struck);
+        assert!(rows[1][2].spans.is_empty());
+    }
+
+    #[test]
+    fn reasoning_quote_scope_covers_each_paragraph_and_nested_quote() {
+        let blocks =
+            parse("> First\n>\n> [🧪 proof](https://example.test/a)\n>\n>> Nested\n\nAfter");
+        let text = blocks
+            .iter()
+            .map(|block| match block {
+                Block::Text { text, .. } => text.as_str(),
+                _ => panic!("expected quoted text"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text, ["│ First", "│ 🧪 proof", "│ │ Nested", "After"]);
+        let Block::Text { text, links, .. } = &blocks[1] else {
+            unreachable!()
+        };
+        assert_eq!(&text[links[0].range.clone()], "🧪 proof");
+        assert!(parse(">\n").is_empty());
+    }
+
+    #[test]
+    fn nested_quote_preserves_fences_and_table_cells_without_changing_copy_text() {
+        let blocks = parse(
+            ">> ```js\n>>   const x = 1;\n>> \n>> ```\n>\n> | Left | Right |\n> | --- | --- |\n> | 1 | 2 |\n\nAfter",
+        );
+        let [
+            Block::Code {
+                quote_depth: 2,
+                language,
+                text,
+            },
+            Block::Table {
+                quote_depth: 1,
+                header,
+                rows,
+                ..
+            },
+            Block::Text { text: after, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected reasoning blocks {blocks:?}");
+        };
+        assert_eq!(language, "js");
+        assert_eq!(text, "  const x = 1;\n");
+        assert_eq!(header[0].value, "Left");
+        assert_eq!(rows[0][1].value, "2");
+        assert_eq!(after, "After");
+    }
+
+    #[test]
+    fn fenced_code_keyboard_scroll_stays_in_the_measured_range() {
+        assert_eq!(code_scroll_target("right", 0., 100.), Some(-40.));
+        assert_eq!(code_scroll_target("right", -90., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("left", -20., 100.), Some(0.));
+        assert_eq!(code_scroll_target("end", 0., 100.), Some(-100.));
+        assert_eq!(code_scroll_target("home", -100., 100.), Some(0.));
+        assert_eq!(code_scroll_target("right", 0., 0.), Some(0.));
+        assert_eq!(code_scroll_target("tab", 0., 100.), None);
+    }
+
+    #[test]
+    fn json_fence_matches_bun_roles_and_preserves_all_source_bytes() {
+        use JsonSyntax::*;
+        let text = r#"// note
+{"naïve":"🧪\"","n":-1.25e+3,"ok":true,"none":null}
+/* tail"#;
+        let spans = json_fence_spans(text);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(range, _)| &text[range.clone()])
+                .collect::<std::string::String>(),
+            text
+        );
+        assert_eq!(
+            spans
+                .into_iter()
+                .filter_map(|(range, role)| Some((&text[range], role?)))
+                .collect::<Vec<_>>(),
+            [
+                ("// note", Comment),
+                (r#""naïve""#, Property),
+                (r#""🧪\"""#, String),
+                (r#""n""#, Property),
+                ("-1.25e+3", Number),
+                (r#""ok""#, Property),
+                ("true", Literal),
+                (r#""none""#, Property),
+                ("null", Literal),
+                ("/* tail", Comment),
+            ]
+        );
+    }
+
+    #[test]
+    fn reasoning_fence_language_labels_match_bun_aliases() {
+        for (language, label) in [
+            ("TS", "TypeScript"),
+            ("tsx", "TypeScript"),
+            ("mjs", "JavaScript"),
+            ("rs", "Rust"),
+            ("PY", "Python"),
+            ("jsonc", "JSON"),
+            ("zsh", "Bash"),
+            ("md", "Markdown"),
+            ("unknown", "Code"),
+            ("text", "Code"),
+            ("", "Code"),
+        ] {
+            assert_eq!(language_label(language), label);
+        }
+    }
+
+    #[test]
+    fn keyboard_labels_preserve_unicode_and_exclude_unsafe_link_targets() {
+        let blocks = parse(
+            "[🧪 source](https://example.test/a) [unsafe](file:///private) [✉ mail](mailto:user@example.test)",
+        );
+        let [Block::Text { text, links, .. }] = blocks.as_slice() else {
+            panic!("expected one reasoning paragraph");
+        };
+        assert_eq!(
+            links
+                .iter()
+                .filter_map(|link| link.label(text))
+                .collect::<Vec<_>>(),
+            ["🧪 source", "✉ mail"]
+        );
+        assert_eq!(links[0].label("short"), None);
+    }
+
+    #[test]
+    fn reasoning_links_keep_selectable_labels_and_allow_only_web_and_mail_targets() {
+        let blocks = parse(
+            "[**🧪 docs**](https://example.test/a) [mail](mailto:user@example.test) [blocked](javascript:alert) [local](file:///etc/hosts)",
+        );
+        let [Block::Text { text, spans, links }] = blocks.as_slice() else {
+            panic!("unexpected blocks {blocks:?}");
+        };
+        assert_eq!(text, "🧪 docs mail blocked local");
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].range.clone()], "🧪 docs");
+        assert_eq!(links[0].target.as_str(), "https://example.test/a");
+        assert_eq!(links[1].target.as_str(), "mailto:user@example.test");
+        assert!(spans.iter().any(|(range, style)| {
+            style.link && style.strong && &text[range.clone()] == "🧪 docs"
+        }));
+    }
+
+    #[test]
+    fn reasoning_markdown_keeps_selectable_text_and_exact_fenced_code() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/reasoning-markdown-journey.json"
+        ))
+        .unwrap();
+        let blocks = parse(fixture["source"].as_str().unwrap());
+        let [
+            Block::Text {
+                text: heading,
+                spans: heading_spans,
+                ..
+            },
+            Block::Text { text, spans, .. },
+            Block::Text { text: first, .. },
+            Block::Text { text: second, .. },
+            Block::Code {
+                language,
+                text: code,
+                quote_depth: 0,
+            },
+            Block::Text { text: html, .. },
+        ] = blocks.as_slice()
+        else {
+            panic!("unexpected Markdown blocks: {blocks:?}");
+        };
+        assert_eq!(heading, "Plan");
+        assert!(heading_spans[0].1.strong);
+        assert_eq!(text, "Bold 🧪 and emphasis with --dry-run; gone.");
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.strong && &text[range.clone()] == "Bold 🧪")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.italic && &text[range.clone()] == "emphasis")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.monospace && &text[range.clone()] == "--dry-run")
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|(range, style)| style.struck && &text[range.clone()] == "gone")
+        );
+        assert_eq!((first.as_str(), second.as_str()), ("1. First", "2. Second"));
+        assert_eq!(Some(language.as_str()), fixture["language"].as_str());
+        assert_eq!(Some(code.as_str()), fixture["code"].as_str());
+        assert_eq!(html.trim(), "<span>literal</span>");
+    }
+}

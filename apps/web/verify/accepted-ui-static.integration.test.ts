@@ -13,14 +13,16 @@ const summary = { id: "cgrp_1", name: "Atlas", revision: 1, active: true, master
 const detail = { ...summary, master: participant("ses_a"), members: [participant("ses_b")] }
 const catalog = { agents: [{ id: "god", name: "God", mode: "primary", hidden: false }, { id: "builder", name: "Builder", mode: "primary", hidden: false }, { id: "fail-helper", name: "Fail helper", mode: "subagent", hidden: false }], models: [{ providerID: "openai", id: "gpt-5", name: "GPT-5", variants: ["low", "high"] }], defaultModel: { providerID: "openai", id: "gpt-5" }, commands: [], skills: [], references: [], resources: [] }
 
-async function harness(width: number, height: number, project = false, surfaces = false) {
-  let searches = 0
-  let release: (() => void) | undefined
+async function harness(width: number, height: number, project = false, surfaces = false, holdPrompt = false) {
+  let failedSearch = false
+  const emptySearch = Promise.withResolvers<void>()
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a", "ses_b"],
     handler: async (request) => {
-      if (request.operation === "session.catalog") return { ok: true, value: catalog }
-      if (surfaces && request.operation === "session.snapshot" && request.sessionID === "ses_a") {
+      if (holdPrompt && request.operation === "session.prompt") return "silent"
+      if (request.operation === "session.interaction.status") return { ok: true, value: { data: { state: "unavailable" } } }
+      if (request.operation === "catalog.get") return { ok: true, value: catalog }
+      if ((surfaces || holdPrompt) && request.operation === "session.snapshot" && request.sessionID === "ses_a") {
         const model = { providerID: "openai", id: "gpt-5" }
         return { ok: true, value: { sourceEpoch: "epoch_1", session: { id: "ses_a", title: "Session A", model, time: { created: 1, updated: 4 } }, messages: [
           { id: "msg_user", type: "user", text: "Update the file", time: { created: 1, consumed: 2 } },
@@ -28,7 +30,17 @@ async function harness(width: number, height: number, project = false, surfaces 
         ], watermark: { type: "log.synced", aggregateID: "ses_a", seq: 0 } } }
       }
       if (surfaces && request.operation === "session.capturedChanges.list") return { ok: true, value: { data: [{ placementMessageID: "msg_assistant", path: "src/app.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/app.ts", additions: 2, deletions: 1, status: "modified", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }" }] }] } }
-      if (surfaces && request.operation === "session.subagent.list") return { ok: true, value: { data: [{ sessionID: "ses_child", parentID: "ses_a", description: "Inspect file", agent: "builder", state: "running", revision: 1, time: { created: 1, updated: 2 } }], summary: { total: 1, active: 1 }, cursor: {} } }
+      if (surfaces && request.operation === "session.subagent.list") return {
+        ok: true,
+        value: {
+          data: [{
+            sessionID: "ses_child", parentID: "ses_a", description: "Inspect file", agent: "builder",
+            model: catalog.defaultModel, background: true, state: "running", revision: 1, time: { created: 1, updated: 2 },
+          }],
+          summary: { total: 1, active: 1, running: 1, waiting: 0 },
+          cursor: {},
+        },
+      }
       if (surfaces && request.operation === "session.taskCosts") return { ok: true, value: { data: { tasks: [accountedTask("ses_child")], total: accountedTask("ses_child").total, history: "retained" } } }
       if (surfaces && request.operation === "session.team.economics") return { ok: true, value: { data: [{ sessionID: "ses_child", cost: 0.25, tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 0 } }, cacheHitRatio: 0.75, contextTotal: 800, contextLimit: 2_000, cacheRead: 3, cacheWrite: 0 }] } }
       if (surfaces && request.operation === "session.team.shell.list") return { ok: true, value: { data: [] } }
@@ -42,16 +54,31 @@ async function harness(width: number, height: number, project = false, surfaces 
       }
       if (request.operation === "session.review.list") return { ok: true, value: { data: [] } }
       if (request.operation === "coordination.list") return { ok: true, value: { data: project ? [summary] : [] } }
+      if (request.operation === "coordination.board" && request.input?.groupID === summary.id) return {
+        ok: true,
+        value: { data: {
+          groupID: summary.id,
+          nodes: [
+            { sessionID: "ses_a", title: detail.master.title, role: "master", state: "idle" },
+            { sessionID: "ses_b", title: detail.members[0]!.title, role: "member", state: "idle" },
+          ],
+          tasks: [],
+          handoffs: [],
+          reviews: [],
+        } },
+      }
       if (request.operation === "coordination.get") return { ok: true, value: { data: detail } }
       if (request.operation === "coordination.settings") return { ok: true, value: { data: { enabled: true, categories: ["question", "permission", "review"] } } }
       if (request.operation === "session.attachment.upload" && typeof request.input?.uploadID === "string") return { ok: true, value: { uri: `ycoding-upload://${request.input.uploadID}` } }
-      if (request.operation === "session.file.find") {
-        searches++
+      if (request.operation === "fs.find") {
         if (request.input?.query === "empty") {
-          await new Promise<void>((resolve) => { release = resolve })
+          await emptySearch.promise
           return { ok: true, value: { files: [] } }
         }
-        if (request.input?.query === "fail" && searches === 2) return { ok: false, code: "internal_error", message: "Search failed" }
+        if (request.input?.query === "fail" && !failedSearch) {
+          failedSearch = true
+          return { ok: false, code: "invalid_message", message: "Search failed" }
+        }
         const path = request.input?.query === "fail" ? "src/fail.ts" : "src/file.ts"
         return { ok: true, value: { files: [{ path, uri: `file:///work/${path}`, kind: "file" }] } }
       }
@@ -80,8 +107,25 @@ async function harness(width: number, height: number, project = false, surfaces 
     for (let i = 0; i < 200; i++) { if (relay.requests.some((request) => request.operation === operation)) return; await Bun.sleep(30) }
     throw new Error(`Timed out waiting for ${operation}`)
   }
-  return { relay, browser, page, wait, waitRequest, input, release: () => release?.(), close: async () => { await page.close(); await browser.close(); await relay.stop() } }
+  return { relay, browser, page, wait, waitRequest, input, release: emptySearch.resolve, close: async () => { await page.close(); await browser.close(); await relay.stop() } }
 }
+
+test("the built chat keeps its transcript and never replays a prompt interrupted by reconnect", async () => {
+  const h = await harness(1440, 900, false, false, true)
+  try {
+    await h.wait("document.body.textContent.includes('Updated the file.')")
+    await h.input("This prompt has no reply")
+    await h.wait(`document.querySelector('.composer-resident:not([inert]) [aria-label="Send prompt"]:not([disabled])')`)
+    await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) [aria-label="Send prompt"]').click()`)
+    await h.waitRequest("session.prompt")
+    h.relay.dropConnections(1012, "restart")
+    await h.wait("document.body.textContent.includes('Outcome unknown')")
+    expect(await h.page.evaluate("document.body.textContent.includes('Updated the file.')")).toBe(true)
+    await h.wait("document.body.textContent.includes('Reconnected.')")
+    expect(await h.page.evaluate("document.body.textContent.includes('This prompt has no reply')")).toBe(true)
+    expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+  } finally { await h.close() }
+}, 30000)
 
 for (const [width, height] of [[1440, 900], [390, 844]] as const) {
   test(`workspace search reports loading, empty, failure and retry at ${width}`, async () => {
@@ -89,7 +133,8 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
     try {
       await h.input("@empty")
       await h.wait(`document.body.textContent.includes('Searching project files…')`)
-      await h.waitRequest("session.file.find")
+      await h.waitRequest("fs.find")
+      expect(h.relay.requests.find((request) => request.operation === "fs.find")).toMatchObject({ sessionID: "ses_a", input: { query: "empty" } })
       h.release()
       await h.wait(`document.body.textContent.includes('No matching files in this workspace.')`)
       await h.input("@fail")
@@ -147,6 +192,8 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       expect(await h.page.evaluate(`[...document.querySelectorAll('${nav} a[href]')].filter(item => item.getBoundingClientRect().width > 0).map(item => item.getAttribute('href'))`)).toEqual(expect.arrayContaining(["/remote/sessions", "/remote/usage", "/remote/settings"]))
       await h.wait(`document.querySelector('[aria-label="Open Team"]:not([inert])')?.getBoundingClientRect().width > 0`)
       await h.waitRequest("session.review.list")
+      await h.waitRequest("coordination.board")
+      expect(h.relay.requests.find((request) => request.operation === "coordination.board")?.input).toMatchObject({ groupID: summary.id })
       expect(await h.page.evaluate(`document.body.textContent.includes('Review items could not be loaded')`)).toBe(false)
       if (width < 768) {
         await h.page.evaluate(`document.querySelector('[aria-label="Open sessions"]').click()`)
@@ -217,7 +264,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
         await h.wait(`document.querySelector('.composer__selection-sheet .composer__context-summary')`)
       } else {
         await h.wait(`document.querySelector('.composer__context-trigger')`)
-        await h.page.evaluate(`document.querySelector('.composer__context-trigger').click()`)
+        await h.page.evaluate(`document.querySelector('.composer__context-trigger').focus()`)
         await h.wait(`document.querySelector('.composer__context-popover')`)
       }
       const context = width < 768 ? ".composer__selection-sheet .composer__context-summary" : ".composer__context-popover"
@@ -231,10 +278,11 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await h.wait(`document.querySelector('[aria-label="Open Team"]:not([inert])')`)
       await h.page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
       await h.wait(`document.querySelector('.team-view__usage .team-view__meter')`)
-      expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view__tabs [role=tab] .team-view__tab-label')].map(item => item.textContent)`)).toEqual(["Subagents", "Shell", "Side chats"])
+      expect(h.relay.requests.find((request) => request.operation === "session.subagent.list")?.sessionID).toBe("ses_a")
+      expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view [role="region"] .team-view__group-heading h3')].map(item => item.textContent)`)).toEqual(["Shell processes", "Subagent tasks", "Side chats"])
       expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view__usage dt')].map(item => item.textContent)`)).toEqual(["Tokens (inclusive)", "Cost (inclusive)", "Context", "Cache"])
       if (width < 768) await h.page.pressEscape()
-      else await h.page.evaluate(`document.querySelector('[aria-label="Close Team"]').click()`)
+      else await h.page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
       const nav = width < 768 ? ".bottom-nav" : ".activity-bar"
       await h.page.evaluate(`document.querySelector('${nav} a[href="/remote/usage"]').click()`)
       await h.wait(`location.pathname === '/remote/usage' && document.body.textContent.includes('Model incidents')`)

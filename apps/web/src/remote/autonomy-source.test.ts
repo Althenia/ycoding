@@ -40,6 +40,12 @@ test("every retired symbol, control and command remains rejected beside a real a
   }
 })
 
+test("a typed reply attribution can describe auto-answer without enabling an independent control", () => {
+  expect(removedAutonomyLines('type Reply = { via?: "auto-answer" | "goal" }')).toEqual([])
+  expect(removedAutonomyLines('type Control = { mode?: "auto-answer" | "goal" }')).toEqual([1])
+  expect(removedAutonomyLines('type Reply = { via?: "auto-permission" | "goal" }')).toEqual([1])
+})
+
 test("comments, displayed comparisons and other literal uses do not earn an attribution exception", () => {
   for (const source of [
     '// source.via === "auto-answer"',
@@ -67,26 +73,24 @@ test("CSS text cannot introduce a TypeScript attribution exception", () => {
   expect(removedAutonomyLines('a { content: \'source.via === "auto-answer"\'; }', "fixture.css")).toEqual([1])
 })
 
-test("the Autonomous trigger and dialog replace the YOLO trigger and popover in the footer", async () => {
+test("the approval chip cycles the Session's approval mode in place instead of opening a dialog", async () => {
   const source = await Bun.file(path.join(root, "remote/ui/status-bar.tsx")).text()
-  expect(source).toContain("AutonomousDialog")
-  expect(source).toContain("aria-haspopup=\"dialog\"")
-  expect(source).not.toMatch(/session-status__yolo|yoloTrigger|type="checkbox"/)
+  expect(source).toContain("onClick={(event) => props.onCycleApproval(event.currentTarget)}")
+  expect(source).not.toMatch(/AutonomousDialog|aria-haspopup=\{autonomy|session-status__yolo|yoloTrigger|type="checkbox"/)
+  expect(await Bun.file(path.join(root, "remote/ui/autonomous-dialog.tsx")).exists()).toBe(false)
+  expect(await Bun.file(path.join(root, "remote/ui/autonomous-panel.tsx")).exists()).toBe(false)
 })
 
-test("the Autonomous dialog uses the shared Modal for focus containment, Escape, and focus return", async () => {
-  const source = await Bun.file(path.join(root, "remote/ui/autonomous-dialog.tsx")).text()
-  expect(source).toContain("<Modal")
-  expect(source).toContain("returnFocus")
-  expect(source).not.toContain("setTimeout")
-})
-
-test("saving a YOLO default reuses the dialog's risk confirmation and sends acceptance only after it", async () => {
-  const source = await Bun.file(path.join(root, "remote/ui/autonomous-dialog.tsx")).text()
-  expect(source).toContain("Accept risk & save YOLO default")
-  expect(source).toContain("YOLO disables all blockers in the selected categories")
-  expect(source).toContain("persistDefault(change, false)")
-  expect(source).toContain("persistDefault(request().change, true)")
+test("chip, companion pill and approval commands share the composer's YOLO risk acceptance", async () => {
+  const composer = await Bun.file(path.join(root, "remote/ui/composer.tsx")).text()
+  const shell = await Bun.file(path.join(root, "remote/ui/shell.tsx")).text()
+  expect(composer).toContain("void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID, undefined, trigger)")
+  expect(composer).toContain(": value.kind === \"approvalMode\" ? await approve(value.mode, sessionID, draft)")
+  expect(composer).toContain("if (!requiresYoloConfirmation(current.autonomy, change)) return remote.store.setAutonomous(change)")
+  expect(shell).toContain("void paletteApproval()?.(nextApprovalMode(view.autonomy.effective ?? view.autonomy), view.id, event.currentTarget)")
+  const risk = await Bun.file(path.join(root, "remote/ui/autonomy-risk.tsx")).text()
+  expect(risk).toContain("YOLO disables all blockers in the selected categories")
+  expect(risk).toContain("Accept risk & enable YOLO")
 })
 
 function removedAutonomyLines(source: string, fileName = "fixture.tsx") {
@@ -101,6 +105,13 @@ function removedAutonomyLines(source: string, fileName = "fixture.tsx") {
       const literal = operands.find(expression => ts.isStringLiteral(expression) && expression.text === "auto-answer")
       if (literal && operands.some(expression => ts.isPropertyAccessExpression(expression) && expression.name.text === "via")) {
         attribution.set(literal.getStart(file), literal.end)
+      }
+    }
+    if (ts.isPropertySignature(node) && ts.isIdentifier(node.name) && node.name.text === "via" && node.type) {
+      for (const type of ts.isUnionTypeNode(node.type) ? node.type.types : [node.type]) {
+        if (ts.isLiteralTypeNode(type) && ts.isStringLiteral(type.literal) && type.literal.text === "auto-answer") {
+          attribution.set(type.literal.getStart(file), type.literal.end)
+        }
       }
     }
     ts.forEachChild(node, visit)

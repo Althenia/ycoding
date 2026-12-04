@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4112 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4115 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -1649,13 +1649,6 @@ enum Recall_Freshness {
   RECALL_FRESHNESS_UNKNOWN = 3 [(ycoding.v5.domain_label) = "unknown"];
 }
 
-enum Recall_FreshnessReason {
-  RECALL_FRESHNESS_REASON_MISSING_DEADLINE = 1 [(ycoding.v5.domain_label) = "missing_deadline"];
-  RECALL_FRESHNESS_REASON_INVALID_DEADLINE = 2 [(ycoding.v5.domain_label) = "invalid_deadline"];
-  RECALL_FRESHNESS_REASON_NON_EXPIRING = 3 [(ycoding.v5.domain_label) = "non_expiring"];
-  RECALL_FRESHNESS_REASON_REVIEW_DUE = 4 [(ycoding.v5.domain_label) = "review_due"];
-}
-
 enum Recall_Lifecycle {
   RECALL_LIFECYCLE_ACTIVE = 1 [(ycoding.v5.domain_label) = "active"];
   RECALL_LIFECYCLE_DRAFT = 2 [(ycoding.v5.domain_label) = "draft"];
@@ -2499,6 +2492,8 @@ message session_autonomy_get_Result {
 }
 
 message SessionAutonomyView {
+  optional GoalRequest goalRequest = 13;
+  optional uint64 revision = 14;
   required SessionAutonomyMode mode = 1;
   required SessionAutonomy_DecisionMode permissions = 10;
   required SessionAutonomy_DecisionMode guardrails = 11;
@@ -2592,6 +2587,8 @@ message SessionAutonomySet {
 }
 
 message SessionAutonomySetValue1 {
+  optional uint64 expectedRevision = 6 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 generation = 5 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
   required SessionAutonomySetValue1_goal goal = 2;
   optional uint64 maxNoProgress = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
   reserved 1, 4;
@@ -2599,7 +2596,7 @@ message SessionAutonomySetValue1 {
 
 message SessionAutonomySetValue1_goal {
   oneof kind {
-    LosslessString value_1 = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+    LosslessString value_1 = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
     bool value_2 = 2 [(ycoding.v5.domain_literal) = "true"];
     Empty clear = 3;
   }
@@ -2784,7 +2781,26 @@ message session_command_Request {
 }
 
 message session_command_Result {
-  required SessionPending_User data = 1;
+  required SessionAdmissionReceipt data = 1;
+}
+
+enum SessionAdmissionReceipt_type {
+  SESSION_ADMISSION_RECEIPT_TYPE_USER = 1 [(ycoding.v5.domain_label) = "user"];
+  SESSION_ADMISSION_RECEIPT_TYPE_SYNTHETIC = 2 [(ycoding.v5.domain_label) = "synthetic"];
+}
+
+enum SessionAdmissionReceipt_delivery {
+  SESSION_ADMISSION_RECEIPT_DELIVERY_STEER = 1 [(ycoding.v5.domain_label) = "steer"];
+  SESSION_ADMISSION_RECEIPT_DELIVERY_QUEUE = 2 [(ycoding.v5.domain_label) = "queue"];
+}
+
+message SessionAdmissionReceipt {
+  required uint64 admittedSeq = 1 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString id = 2;
+  required LosslessString sessionID = 3;
+  required double timeCreated = 4;
+  required SessionAdmissionReceipt_type type = 5;
+  required SessionAdmissionReceipt_delivery delivery = 6;
 }
 
 message SessionPending_User {
@@ -4946,6 +4962,7 @@ message session_prompt_Request_payload {
   optional bool resume = 7;
   reserved 8;
   reserved "remoteSource";
+  optional LosslessString textUpload = 9;
 }
 
 message session_prompt_Request_payload_files {
@@ -4971,7 +4988,7 @@ message session_prompt_Request {
 }
 
 message session_prompt_Result {
-  required SessionPending_User data = 1;
+  required SessionAdmissionReceipt data = 1;
 }
 
 message session_promptCosts_Request_params {
@@ -5908,7 +5925,7 @@ message session_synthetic_Request {
 }
 
 message session_synthetic_Result {
-  required SessionPending_Synthetic data = 1;
+  required SessionAdmissionReceipt data = 1;
 }
 
 message session_taskCosts_Request_params {
@@ -6069,6 +6086,7 @@ message session_wait_Result {
 message SessionLogItem {
   oneof kind {
     SessionLogItemValue1 value_1 = 1;
+    SessionLogItemValue86 value_86 = 86;
     SessionLogItemValue67 value_67 = 67;
     SessionLogItemValue2 value_2 = 2;
     SessionLogItemValue3 value_3 = 3;
@@ -7866,6 +7884,7 @@ message SessionLogItemValue17_durable {
 
 message SessionLogItemValue17_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional LosslessString appServerTurnID = 2;
 }
 
 message SessionLogItemValue18 {
@@ -7896,6 +7915,7 @@ message SessionLogItemValue18_durable {
 
 message SessionLogItemValue18_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional LosslessString appServerTurnID = 2;
 }
 
 message SessionLogItemValue19 {
@@ -7927,6 +7947,7 @@ message SessionLogItemValue19_durable {
 message SessionLogItemValue19_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required Session_StructuredError error = 2;
+  optional LosslessString appServerTurnID = 3;
 }
 
 message SessionLogItemValue20 {
@@ -7958,6 +7979,7 @@ message SessionLogItemValue20_durable {
 message SessionLogItemValue20_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required SessionLogItemValue20_data_reason reason = 2;
+  optional LosslessString appServerTurnID = 3;
 }
 
 message SessionLogItemValue21 {
@@ -8477,6 +8499,7 @@ message Recall_Item {
   required Recall_Source source = 8;
   optional Recall_Okf okf = 9;
   optional uint64 tokens = 10 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Item" integer_min: "0" integer_max: "9007199254740991" }];
+  optional LosslessString activationMessageID = 11;
 }
 
 message Recall_Scores {
@@ -8496,8 +8519,6 @@ message Recall_Okf {
   required Recall_Trust trust = 2;
   required Recall_Freshness freshness = 3;
   required Recall_Lifecycle lifecycle = 4;
-  optional Recall_FreshnessReason freshnessReason = 5;
-  optional uint64 currentVerifications = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Okf" integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionLogItemValue78 {
@@ -9663,6 +9684,7 @@ message SessionLogItemValue52 {
 }
 
 message SessionAutonomyState {
+  optional GoalRequest goalRequest = 12;
   required SessionAutonomyMode mode = 1;
   required SessionAutonomy_DecisionMode permissions = 9;
   required SessionAutonomy_DecisionMode guardrails = 10;
@@ -11227,6 +11249,122 @@ service server_session {
   }
 }
 
+service native_turn {
+  rpc session_turn_start(session_turn_start_Request) returns (session_turn_start_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4113
+      diagnostic_name: "session.turn.start"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: DURABLY_ADMITTED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: SECRET
+    };
+  }
+  rpc session_turn_steer(session_turn_steer_Request) returns (session_turn_steer_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4114
+      diagnostic_name: "session.turn.steer"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: DURABLY_ADMITTED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: SECRET
+    };
+  }
+  rpc session_turn_interrupt(session_turn_interrupt_Request) returns (session_turn_interrupt_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4115
+      diagnostic_name: "session.turn.interrupt"
+      error_types: "ycoding.v5.ConflictError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+}
+
+message NativeTurnParams {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_id.rs#Id" }];
+}
+
+message session_turn_start_Request {
+  required NativeTurnParams params = 1;
+  required NativeTurnStartPayload payload = 2;
+}
+
+message NativeTurnStartPayload {
+  required LosslessString directory = 1;
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  optional LosslessString id = 3 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+}
+
+message session_turn_start_Result {
+  required NativeTurnStartReceipt data = 1;
+}
+
+message NativeTurnStartReceipt {
+  required LosslessString turnID = 1;
+  required NativeTurnStartStatus status = 2;
+}
+
+enum NativeTurnStartStatus {
+  NATIVE_TURN_START_STATUS_IN_PROGRESS = 1 [(ycoding.v5.domain_label) = "inProgress"];
+}
+
+message session_turn_steer_Request {
+  required NativeTurnParams params = 1;
+  required NativeTurnSteerPayload payload = 2;
+}
+
+message NativeTurnSteerPayload {
+  required LosslessString directory = 1;
+  required LosslessString text = 2 [(ycoding.v5.constraints) = { utf16_min: 1 }];
+  optional LosslessString id = 3 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+  required LosslessString turnID = 4 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+}
+
+message session_turn_steer_Result {
+  required NativeTurnReceipt data = 1;
+}
+
+message NativeTurnReceipt {
+  required LosslessString turnID = 1;
+}
+
+message session_turn_interrupt_Request {
+  required NativeTurnParams params = 1;
+  required NativeTurnInterruptPayload payload = 2;
+}
+
+message NativeTurnInterruptPayload {
+  required LosslessString directory = 1;
+  required LosslessString turnID = 2 [(ycoding.v5.constraints) = { domain_obligations: "rust/crates/schema/src/session_message_id.rs#Id" }];
+}
+
+message session_turn_interrupt_Result {
+  required Empty data = 1;
+}
+
 service server_guardrail {
   rpc session_guardrail_request_list(session_guardrail_request_list_Request) returns (session_guardrail_request_list_Result) {
     option (ycoding.v5.operation) = {
@@ -11518,4 +11656,63 @@ service server_interaction {
       sensitivity: PRIVATE
     };
   }
+}
+
+enum SessionLogItemValue86_type {
+  SESSIONLOGITEMVALUE86_TYPE_SESSION_AUTONOMY_UPDATED = 1 [(ycoding.v5.domain_label) = "session.autonomy.updated"];
+}
+
+enum GoalRequestStatus {
+  GOALREQUESTSTATUS_ACCEPTED = 1 [(ycoding.v5.domain_label) = "accepted"];
+  GOALREQUESTSTATUS_GENERATING = 2 [(ycoding.v5.domain_label) = "generating"];
+  GOALREQUESTSTATUS_ACTIVE = 3 [(ycoding.v5.domain_label) = "active"];
+  GOALREQUESTSTATUS_FAILED = 4 [(ycoding.v5.domain_label) = "failed"];
+}
+
+enum GoalRequestFailure {
+  GOALREQUESTFAILURE_MODEL_UNAVAILABLE = 1 [(ycoding.v5.domain_label) = "model_unavailable"];
+  GOALREQUESTFAILURE_CALCULATION_FAILED = 2 [(ycoding.v5.domain_label) = "calculation_failed"];
+  GOALREQUESTFAILURE_INTERRUPTED = 3 [(ycoding.v5.domain_label) = "interrupted"];
+  GOALREQUESTFAILURE_SUPERSEDED = 4 [(ycoding.v5.domain_label) = "superseded"];
+}
+
+message GoalRequest {
+  required uint64 generation = 1;
+  required LosslessString text = 2;
+  required GoalRequestStatus status = 3;
+  optional GoalRequestFailure failure = 4;
+  required uint64 maxNoProgress = 5;
+}
+
+message SessionLogItemValue86 {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
+  optional SessionLogItemValue86_metadata metadata = 3;
+  required LosslessString sourceEpoch = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+  required SessionLogItemValue86_type type = 5;
+  required SessionLogItemValue86_durable durable = 6;
+  optional Location_Ref location = 7;
+  required SessionLogItemValue86_data data = 8;
+}
+
+message SessionLogItemValue86_metadata {
+  repeated SessionLogItemValue86_metadataEntry entries = 1;
+}
+
+message SessionLogItemValue86_metadataEntry {
+  required LosslessString key = 1;
+  required Value value = 2;
+}
+
+message SessionLogItemValue86_durable {
+  required LosslessString aggregateID = 1;
+  required uint64 seq = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  required int64 version = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message SessionLogItemValue86_data {
+  optional bool effectiveChanged = 4;
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required SessionAutonomyState state = 2;
+  required uint64 revision = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
 }

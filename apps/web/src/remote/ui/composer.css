@@ -363,3 +363,5 @@
   .app--team-open .composer__controls :is(.session-status__autonomous-trigger,.session-status__goal-trigger) { padding-inline:calc(var(--yc-space-1) / 2); }
 }
 .app--conversation.app--selected .composer { padding-inline:var(--conversation-inset, var(--yc-gutter)); }
+.overlay--autonomous .overlay__body { padding:var(--yc-space-4); }
+.composer-toolbar[data-overflow="true"] .composer-toolbar__items :is(.mini-picker__trigger,.model-control__trigger) { max-inline-size:100%; }

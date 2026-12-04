@@ -6,10 +6,11 @@ import { declarationsWhere, parseStylesheet } from "../../styles/css-rules"
 const providers = ["anthropic", "openrouter", "openai", "meta", "github-copilot", "xai", "zai", "zai-coding-plan", "cursor", "opencode-go"]
 
 test("provider marks cover exactly the built-in account usage adapters", async () => {
-  const source = await Bun.file(new URL("../../../../../packages/core/src/provider-usage.ts", import.meta.url)).text()
-  const adapters = source.match(/adapters:\s*\{([\s\S]*?)\n\s*\},\n\s*ttlMs/)
-  expect(adapters).not.toBeNull()
-  const ids = [...adapters![1]!.matchAll(/^\s*(?:"([^"]+)"|(\w+))(?::.*)?,\s*$/gm)].map((match) => match[1] ?? match[2])
+  const source = await Bun.file(new URL("../../../../core/src/resources/model/quota/service.rs", import.meta.url)).text()
+  const dispatch = source.match(/^ {8}match provider\.0\.as_str\(\) \{([\s\S]*?)^ {12}_ => Err\(Error::InvalidResponse\),/m)
+  expect(dispatch).not.toBeNull()
+  const ids = [...dispatch![1]!.matchAll(/^ {12}Some\(([^)]+)\) =>/gm)]
+    .flatMap((arm) => [...arm[1]!.matchAll(/"([^"]+)"/g)].map((provider) => provider[1]!))
   expect(ids.sort()).toEqual([...providers].sort())
   const component = await Bun.file(new URL("./provider-logo.tsx", import.meta.url)).text()
   expect([...component.matchAll(/\[\s*"([^"]+)"\s*,/g)].map((match) => match[1]).sort()).toEqual([...providers].sort())

@@ -1,0 +1,1307 @@
+use std::process::Command;
+
+#[test]
+fn decision_list_rejects_unknown_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+        .args(["decision", "list", "--invalid"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--invalid"), "{error}");
+    assert!(!error.contains("[directory]"), "{error}");
+}
+
+use prost::Message;
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    time::timeout,
+};
+use ycoding_moq::{Incoming, Listener};
+use ycoding_protocol::{
+    OPERATIONS,
+    connection::{Budgets, Config, Connection, Decision, Direction, EventMetadata},
+    domain_json, limits, v5,
+};
+
+const ROOT: &str = "ses_root";
+const CHILD: &str = "ses_child";
+const SOURCE: &str = "synthetic-source";
+const EPOCH: &str = "synthetic-connection";
+const CHECKPOINT: &str = "eyJ2ZXJzaW9uIjoxLCJyb290U2Vzc2lvbklEIjoic2VzX3Jvb3QiLCJzb3VyY2VFcG9jaCI6InN5bnRoZXRpYy1zb3VyY2UiLCJjdXJzb3JzIjpbeyJzZXNzaW9uSUQiOiJzZXNfcm9vdCIsImFmdGVyIjowfSx7InNlc3Npb25JRCI6InNlc19jaGlsZCIsImFmdGVyIjowfV19";
+
+fn payload(name: &str, data: &Value) -> v5::TypedPayload {
+    let value = ycoding_client::from_json(ycoding_schema::parse_json(&data.to_string()).unwrap());
+    v5::TypedPayload {
+        type_name: name.into(),
+        payload: domain_json::encode(name, &value, limits::INLINE_BODY_BYTES as usize)
+            .unwrap_or_else(|error| panic!("{name}: {error:?} for {data}")),
+    }
+}
+
+fn item(session: &str) -> Value {
+    json!({"kind":"permission","id":"per_fixture","sessionID":session,"sessionTitle":"Fixture","directory":"/synthetic/with space","summary":"Read a fixture","decide":[{"label":"Reply","argv":["ycoding","api","session.permission.reply","--param",format!("sessionID={session}"),"--param","requestID=per_fixture","--data","{\"reply\":\"a'b\"}"],"template":true,"hint":"Replace the reply"}]})
+}
+
+fn session(id: &str) -> Value {
+    let mut value = json!({"id":id,"title":"Fixture","projectID":"global","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":0,"updated":0},"location":{"directory":"/synthetic"},"scope":"bound"});
+    if id == CHILD {
+        value["parentID"] = json!(ROOT);
+    }
+    value
+}
+
+fn synced(id: &str, seq: Option<u64>) -> Value {
+    let mut result = json!({"type":"log.synced","sourceEpoch":SOURCE,"aggregateID":id});
+    if let Some(seq) = seq {
+        result["seq"] = json!(seq);
+    }
+    result
+}
+
+fn event(id: &str, seq: u64, kind: &str, mut data: Value) -> Value {
+    data["sessionID"] = json!(id);
+    json!({"id":format!("evt_{id}_{seq}"),"type":kind,"created":seq * 1000,"sourceEpoch":SOURCE,"data":data,"durable":{"aggregateID":id,"seq":seq,"version":1}})
+}
+
+#[derive(Default)]
+struct Fixture {
+    logs: HashMap<&'static str, Vec<Value>>,
+    decisions: Vec<Value>,
+    family: bool,
+    stall: Option<&'static str>,
+    delivery: bool,
+    reject: bool,
+    prune_proof: bool,
+    active_child: bool,
+    follow_live: bool,
+    review_form: bool,
+    live_session_form: bool,
+    saved_session: bool,
+    fail_saved_session: bool,
+    saved_session_directory: Option<&'static str>,
+}
+
+impl Fixture {
+    fn handle(
+        &self,
+        name: &str,
+        request: &Value,
+        sends: &mut Vec<Value>,
+    ) -> Option<Result<Value, Value>> {
+        let id = request["params"]["sessionID"].as_str().unwrap_or(ROOT);
+        let log = self.logs.get(id);
+        if self.stall == Some(name) {
+            return None;
+        }
+        if self.saved_session {
+            let mut session = session(ROOT);
+            session["title"] = json!("Saved Neon Session");
+            session["model"] =
+                json!({"providerID":"antigravity","id":"gemini-4-neon","variant":"low"});
+            if let Some(directory) = self.saved_session_directory {
+                session["location"]["directory"] = json!(directory);
+            }
+            return match name {
+                "location.get" => {
+                    let requested = request["query"]["location"]["directory"].as_str().unwrap();
+                    let directory = self
+                        .saved_session_directory
+                        .filter(|path| *path == requested)
+                        .unwrap_or("/synthetic");
+                    Some(Ok(
+                        json!({"data":{"directory":directory,"project":{"id":"global","directory":directory}}}),
+                    ))
+                }
+                "session.get" => {
+                    assert_eq!(*request, json!({"params":{"sessionID":ROOT}}));
+                    Some(Ok(json!({"data":session})))
+                }
+                "session.snapshot" => {
+                    assert_eq!(
+                        *request,
+                        json!({"params":{"sessionID":ROOT},"query":{"limit":100}})
+                    );
+                    Some(Ok(json!({"data":{"session":session,"sourceEpoch":SOURCE,
+                        "messages":[{"id":"msg_saved","type":"user","text":"Recover this saved transcript","time":{"created":0}}],
+                        "watermark":{"type":"log.synced","aggregateID":ROOT,"seq":2}}})))
+                }
+                "session.autonomy.get" => {
+                    assert_eq!(*request, json!({"params":{"sessionID":ROOT}}));
+                    Some(Ok(
+                        json!({"data":{"mode":"normal","permissions":"auto","guardrails":"auto","answers":"auto","revision":1,
+                        "effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":false,"guardrailsEnabled":true,"inherited":{}}}}),
+                    ))
+                }
+                "session.pending.list"
+                | "session.todo.list"
+                | "session.guardrail.request.list"
+                | "session.permission.list"
+                | "session.form.list"
+                | "session.question.list"
+                | "session.review.list" => Some(Ok(json!({"data":[]}))),
+                "session.subagent.list" => Some(Ok(
+                    json!({"data":{"data":[],"cursor":{},"summary":{"total":0,"active":0,"running":0,"waiting":0}}}),
+                )),
+                _ => None,
+            };
+        }
+        if self.review_form {
+            let directory = &request["query"]["location"]["directory"];
+            let location =
+                json!({"directory":directory, "project":{"id":"global","directory":directory}});
+            return Some(Ok(match name {
+                "location.get" => json!({"data":location}),
+                "form.request.list" => json!({"location":location, "data":[{
+                    "id":"frm_terminal","sessionID":"global","title":"Choose a label",
+                    "fields":[{"key":"label","title":"Label","type":"string","required":true}]
+                }]}),
+                "session.form.reply" => json!({"data":{}}),
+                _ => return None,
+            }));
+        }
+        Some(Ok(match name {
+            "decision.list" => {
+                assert_eq!(*request, json!({}));
+                json!({"data":self.decisions})
+            }
+            "session.get" if id == "ses_missing" => {
+                return Some(Err(
+                    json!({"_tag":"SessionNotFoundError","sessionID":id,"message":"Synthetic Session missing"}),
+                ));
+            }
+            "session.get" => json!({"data":session(id)}),
+            "session.snapshot" => {
+                let messages = if request["query"]["limit"] == 200 {
+                    json!([
+                        {"id":"msg_input","type":"user","text":"Synthetic","time":{"created":0}},
+                        {"id":"msg_answer","type":"assistant","agent":"build","model":{"providerID":"fixture","id":"model"},"content":[{"type":"text","text":" Final answer. "}],"time":{"created":0}},
+                        {"id":"msg_later","type":"user","text":"Later","time":{"created":0}},
+                        {"id":"msg_other","type":"assistant","agent":"build","model":{"providerID":"fixture","id":"model"},"content":[{"type":"text","text":" Do not borrow. "}],"time":{"created":0}}
+                    ])
+                } else {
+                    json!([])
+                };
+                let mut watermark = synced(
+                    id,
+                    log.and_then(|log| log.last())
+                        .and_then(|entry| entry["durable"]["seq"].as_u64()),
+                );
+                watermark.as_object_mut().unwrap().remove("sourceEpoch");
+                json!({"data":{"session":session(id),"sourceEpoch":SOURCE,"messages":messages,"watermark":watermark}})
+            }
+            "session.list" => {
+                json!({"data":{"data":if self.family && request["query"]["parentID"] == ROOT { vec![session(CHILD)] } else { vec![] },"cursor":{}}})
+            }
+            "session.active" => json!({"data":{}}),
+            "session.outstanding" => {
+                let active = if self.active_child {
+                    vec![CHILD]
+                } else {
+                    vec![]
+                };
+                json!({"data":active,"running":active,"failed":[],"lost":[]})
+            }
+            "session.todo.list" | "session.pending.list" | "coordination.list" => {
+                json!({"data":[]})
+            }
+            "session.subagent.list" => {
+                json!({"data":{"data":[],"cursor":{},"summary":{"total":0,"active":0,"running":0,"waiting":0}}})
+            }
+            "dots.threads" if self.delivery => {
+                json!({"data":{"dotID":"dot_fixture","rootThreadID":"thr_fixture","threads":[{"threadID":"thr_fixture","kind":"root","status":"idle"}],"tasks":[]}})
+            }
+            "dots.thread.send" if self.delivery => {
+                assert_eq!(request["params"]["threadID"], "thr_fixture");
+                assert_eq!(request["payload"]["mode"], "send");
+                let uuid = request["payload"]["clientMessageID"].as_str().unwrap();
+                assert_eq!((uuid.len(), &uuid[14..15]), (36, "8"));
+                sends.push(request.clone());
+                if self.reject {
+                    return Some(Err(
+                        json!({"_tag":"InvalidRequestError","message":"ChatGPT refused the request.","rejection":{"code":-32602,"message":"queue\u{1b}[2Jnot accepted"}}),
+                    ));
+                }
+                if sends.len() == 1 {
+                    return Some(Ok(json!({"data":{"admission":"unknown"}})));
+                }
+                assert_eq!(request, &sends[0]);
+                json!({"data":{"admission":"duplicate"}})
+            }
+            _ => panic!("unexpected operation {name}: {request}"),
+        }))
+    }
+}
+
+struct Peer {
+    connection: Connection,
+    socket: ycoding_moq::Carrier,
+    public: Option<(String, v5::Scope)>,
+    open: BTreeSet<String>,
+}
+
+impl Peer {
+    fn queue(&mut self, class: v5::LedgerClass, body: v5::frame::Body) {
+        let size = v5::Frame {
+            revision: limits::REVISION as u32,
+            connection_epoch: Some(EPOCH.into()),
+            ledger: Some(class as i32),
+            delivery_ordinal: Some(u64::MAX),
+            tiny_consumed_through: Some(u64::MAX),
+            body: Some(body.clone()),
+        }
+        .encoded_len() as u64;
+        self.connection.enqueue(body, size, 0).unwrap();
+    }
+
+    fn flush(&mut self) {
+        while let Some(prepared) = self.connection.prepare_handoff(0) {
+            let bytes = prepared.frame().encode_to_vec();
+            assert!(matches!(
+                self.connection
+                    .handoff(prepared, bytes.len() as u64, 0)
+                    .unwrap()
+                    .as_slice(),
+                [Decision::Send(_)]
+            ));
+            assert!(self.socket.send(bytes));
+        }
+    }
+
+    fn reply(
+        &mut self,
+        request: &v5::Request,
+        operation: &v5::OperationDescriptor,
+        answer: Result<Value, Value>,
+    ) {
+        let outcome = match answer {
+            Ok(value) => v5::result::Outcome::Success(payload(&operation.result_type, &value)),
+            Err(value) => v5::result::Outcome::Error(payload(
+                &format!("ycoding.v5.{}", value["_tag"].as_str().unwrap()),
+                &value,
+            )),
+        };
+        self.queue(
+            v5::LedgerClass::Normal,
+            v5::frame::Body::Result(v5::Result {
+                request_id: request.request_id.clone(),
+                operation_id: request.operation_id,
+                settlement: operation.settlement,
+                outcome: Some(outcome),
+            }),
+        );
+        self.flush();
+    }
+
+    fn stream(
+        &mut self,
+        request: &v5::Request,
+        operation: &v5::OperationDescriptor,
+        value: &Value,
+        fixture: &Fixture,
+    ) {
+        let public = operation.diagnostic_name == "event.subscribe";
+        let id = format!("sub-{}", request.request_id);
+        self.reply(request, operation, Ok(json!({"subscription_id":id})));
+        let scope = if public {
+            v5::EventSubscribeRequest::decode(request.payload.as_slice())
+                .unwrap()
+                .scope
+        } else {
+            request.scope.clone()
+        };
+        self.connection
+            .accept_subscription(
+                &request.request_id,
+                id.clone(),
+                scope.clone(),
+                0,
+                Direction::Send,
+                None,
+            )
+            .unwrap();
+        if public {
+            self.open.insert(id.clone());
+            self.public = Some((id, scope));
+            return;
+        }
+        let session = value["params"]["sessionID"].as_str().unwrap();
+        let follow = value["query"]["follow"].as_bool().unwrap_or(false);
+        let after = value["query"]["after"].as_u64();
+        let log = fixture
+            .logs
+            .get(session)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let seq = log
+            .last()
+            .and_then(|event| event["durable"]["seq"].as_u64());
+        let sync = synced(session, seq);
+        for entry in log
+            .iter()
+            .filter(|entry| {
+                let seq = entry["durable"]["seq"].as_u64().unwrap();
+                after.is_none_or(|after| seq > after)
+                    && !(fixture.prune_proof && after == Some(1) && seq == 2)
+            })
+            .chain([&sync])
+        {
+            let seq = entry["durable"]["seq"]
+                .as_u64()
+                .or_else(|| entry["seq"].as_u64())
+                .unwrap_or(0);
+            self.connection
+                .enqueue_event(
+                    v5::EventRecord {
+                        event_id: entry["id"].as_str().unwrap_or("evt_sync").into(),
+                        created_ms: entry["created"].as_i64().unwrap_or(0),
+                        durable: Some(v5::DurablePosition {
+                            aggregate_id: session.into(),
+                            sequence: seq,
+                            version: 1,
+                        }),
+                        event: payload("ycoding.v5.SessionLogItem", entry),
+                    },
+                    EventMetadata {
+                        subscription_id: id.clone(),
+                        scope: scope.clone(),
+                        source_epoch: SOURCE.into(),
+                        message_id: None,
+                        priority: v5::PriorityMode::Interactive,
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        self.flush();
+        if fixture.follow_live && follow && session == ROOT {
+            let started = event(ROOT, 1, "session.execution.started", json!({}));
+            let replied = json!({"id":"evt_permission_reply","created":2000,"sourceEpoch":SOURCE,"type":"permission.replied","data":{"sessionID":ROOT,"requestID":"per_fixture","reply":"once"}});
+            let (public, public_scope) = self.public.as_ref().unwrap();
+            for (entry, subscription, scope, event_type, durable) in [
+                (
+                    &started,
+                    &id,
+                    &scope,
+                    "ycoding.v5.SessionLogItem",
+                    Some(v5::DurablePosition {
+                        aggregate_id: ROOT.into(),
+                        sequence: 1,
+                        version: 1,
+                    }),
+                ),
+                (
+                    &replied,
+                    public,
+                    public_scope,
+                    "ycoding.v5.PublicEvent",
+                    None,
+                ),
+            ] {
+                self.connection
+                    .enqueue_event(
+                        v5::EventRecord {
+                            event_id: entry["id"].as_str().unwrap().into(),
+                            created_ms: entry["created"].as_i64().unwrap(),
+                            durable,
+                            event: payload(event_type, entry),
+                        },
+                        EventMetadata {
+                            subscription_id: subscription.clone(),
+                            scope: scope.clone(),
+                            source_epoch: SOURCE.into(),
+                            message_id: None,
+                            priority: v5::PriorityMode::Interactive,
+                        },
+                        0,
+                    )
+                    .unwrap();
+            }
+            self.flush();
+        }
+        if !follow {
+            self.end(id);
+        } else {
+            self.open.insert(id);
+        }
+    }
+
+    fn end(&mut self, id: String) {
+        self.queue(
+            v5::LedgerClass::Event,
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: id,
+            }),
+        );
+        self.flush();
+    }
+
+    fn report_neon_context(&mut self) {
+        let entry = json!({"id":"evt_neon_context","type":"session.diagnostics.updated","created":3000,"sourceEpoch":SOURCE,
+        "data":{"sessionID":ROOT,"diagnostics":{
+            "model":{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"},
+            "context":{"total":42000,"limit":1048576},
+            "tokens":{"uncachedInput":0,"output":0,"reasoning":0,"cacheRead":0,"cacheWrite":0},
+            "cache":{"eligible":0,"mechanism":"provider-reported","readReported":false,"writeReported":false}
+        }}});
+        self.public_event(&entry);
+    }
+
+    fn public_event(&mut self, entry: &Value) {
+        let (subscription, scope) = self.public.as_ref().unwrap();
+        self.connection
+            .enqueue_event(
+                v5::EventRecord {
+                    event_id: entry["id"].as_str().unwrap().into(),
+                    created_ms: entry["created"].as_i64().unwrap(),
+                    durable: None,
+                    event: payload("ycoding.v5.PublicEvent", entry),
+                },
+                EventMetadata {
+                    subscription_id: subscription.clone(),
+                    scope: scope.clone(),
+                    source_epoch: SOURCE.into(),
+                    message_id: None,
+                    priority: v5::PriorityMode::Interactive,
+                },
+                0,
+            )
+            .unwrap();
+        self.flush();
+    }
+}
+
+async fn run(
+    args: &[&str],
+    fixture: Fixture,
+    cancel_on_delivery: bool,
+) -> (std::process::Output, Vec<(String, Value)>) {
+    let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+    let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = health.local_addr().unwrap();
+    let document = json!({"healthy":true,"version":option_env!("YCODING_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"pid":1,"sourceEpoch":SOURCE,"moq":{"port":listener.port(),"certificateSha256":listener.certificate_sha256()}}).to_string();
+    let health_server = async {
+        let (mut stream, _) = health.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}",document.len()).as_bytes()).await.unwrap();
+    };
+    #[cfg(unix)]
+    let pending_seen = tokio::sync::Notify::new();
+    #[cfg(unix)]
+    let snapshot_ready = tokio::sync::Notify::new();
+    #[cfg(unix)]
+    let live_form_transition = tokio::sync::Notify::new();
+    let requests = RefCell::new(Vec::new());
+    let peer = async {
+        let incoming = listener.accept().await.unwrap();
+        let socket = incoming.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
+        let connection = Connection::new(
+            Config {
+                local_role: v5::PeerRole::Server,
+                peer_role: v5::PeerRole::LocalClient,
+                source_epoch: SOURCE.into(),
+                connection_epoch: EPOCH.into(),
+                budgets: Budgets {
+                    interactive_coalesce_ms: 0,
+                    ..Budgets::default()
+                },
+                authorized_sessions: BTreeSet::new(),
+                authorized_workspaces: BTreeSet::new(),
+                reservation: None,
+                event_types: BTreeSet::from([
+                    "ycoding.v5.SessionLogItem".into(),
+                    "ycoding.v5.PublicEvent".into(),
+                ]),
+            },
+            OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        let mut peer = Peer {
+            socket,
+            connection,
+            public: None,
+            open: BTreeSet::new(),
+        };
+        let mut sends = Vec::new();
+        let (mut snapshots, mut activity) = (0, 0);
+        let form = json!({"id":"frm_live_terminal","sessionID":ROOT,"title":"Input arrived while editing",
+            "fields":[{"key":"label","title":"Live label","type":"string","required":true}]});
+        let mut form_open = false;
+        loop {
+            #[cfg(unix)]
+            let incoming = tokio::select! {
+                _ = live_form_transition.notified(), if fixture.live_session_form => {
+                    form_open = !form_open;
+                    let entry = if form_open {
+                        json!({"id":"evt_live_form","created":4000,"sourceEpoch":SOURCE,
+                            "type":"form.created","data":{"form":form}})
+                    } else {
+                        json!({"id":"evt_settled_form","created":5000,"sourceEpoch":SOURCE,
+                            "type":"form.replied","data":{"sessionID":ROOT,"id":form["id"],"answer":{"label":"external"}}})
+                    };
+                    peer.public_event(&entry);
+                    continue;
+                }
+                _ = pending_seen.notified(), if fixture.saved_session => return,
+                incoming = peer.socket.recv() => incoming,
+            };
+            #[cfg(not(unix))]
+            let incoming = peer.socket.recv().await;
+            let Incoming::Frame(bytes) = incoming else {
+                break;
+            };
+            let token = peer.connection.admit_incoming(bytes.len() as u64).unwrap();
+            let frame = ycoding_protocol::decode_strict::<v5::Frame>(&bytes).unwrap();
+            let ordinal = frame.delivery_ordinal;
+            let is_request = matches!(frame.body, Some(v5::frame::Body::Request(_)));
+            let actions = peer.connection.accept_incoming(&token, frame, 0).unwrap();
+            if is_request {
+                peer.connection
+                    .consume(v5::LedgerClass::Normal, ordinal.unwrap(), 0)
+                    .unwrap();
+            }
+            for action in actions {
+                if let Decision::Request(request) = action {
+                    let operation = OPERATIONS
+                        .iter()
+                        .find(|op| op.operation_id == request.operation_id)
+                        .unwrap();
+                    let name = operation.diagnostic_name.as_str();
+                    let value =
+                        domain_json::decode(&operation.request_type, &request.payload).unwrap();
+                    let value: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+                        &ycoding_client::to_json(value).unwrap(),
+                    ))
+                    .unwrap();
+                    requests.borrow_mut().push((name.to_owned(), value.clone()));
+                    if matches!(name, "event.subscribe" | "session.log") {
+                        peer.stream(&request, operation, &value, &fixture);
+                    } else if name == "event.unsubscribe" {
+                        let id = value["subscription_id"].as_str().unwrap();
+                        peer.reply(&request, operation, Ok(json!({"data":{}})));
+                        if peer.open.remove(id) {
+                            peer.end(id.into());
+                        }
+                    } else if fixture.live_session_form && name == "session.form.list" {
+                        assert_eq!(value, json!({"params":{"sessionID":ROOT}}));
+                        let data = if form_open {
+                            vec![form.clone()]
+                        } else {
+                            vec![]
+                        };
+                        peer.reply(&request, operation, Ok(json!({"data":data})));
+                    } else if fixture.live_session_form && name == "session.permission.list" {
+                        assert_eq!(value, json!({"params":{"sessionID":ROOT}}));
+                    } else if fixture.saved_session && name == "session.active" {
+                        assert_eq!(value, json!({}));
+                        activity += 1;
+                        if !fixture.fail_saved_session {
+                            peer.report_neon_context();
+                        } else if activity == 1 {
+                            peer.reply(&request, operation, Err(json!({"_tag":"InvalidRequestError","message":"synthetic private detail"})));
+                        } else {
+                            peer.reply(&request, operation, Ok(json!({"data":{}})));
+                        }
+                    } else if let Some(answer) = fixture.handle(name, &value, &mut sends) {
+                        #[cfg(unix)]
+                        if fixture.review_form && name == "session.form.reply" {
+                            pending_seen.notified().await;
+                        }
+                        if fixture.saved_session && name == "session.snapshot" {
+                            snapshots += 1;
+                            if fixture.fail_saved_session && snapshots == 1 {
+                                peer.reply(&request, operation, Err(json!({"_tag":"InvalidRequestError","message":"synthetic private detail"})));
+                                continue;
+                            }
+                            #[cfg(unix)]
+                            if !fixture.fail_saved_session {
+                                snapshot_ready.notified().await;
+                            }
+                        }
+                        peer.reply(&request, operation, answer);
+                    }
+                } else if matches!(action, Decision::Closed(_)) {
+                    return;
+                }
+            }
+            peer.flush();
+        }
+    };
+    let command = async {
+        #[cfg(unix)]
+        if fixture.live_session_form {
+            return review_terminal::live_session_form(
+                address,
+                &snapshot_ready,
+                &live_form_transition,
+            )
+            .await;
+        }
+        #[cfg(unix)]
+        if fixture.saved_session {
+            return review_terminal::saved_session(
+                address,
+                &snapshot_ready,
+                &pending_seen,
+                fixture.fail_saved_session,
+            )
+            .await;
+        }
+        #[cfg(unix)]
+        if fixture.review_form {
+            return review_terminal::interact(address, &pending_seen).await;
+        }
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+            .env_remove("YCODING_PASSWORD")
+            .arg(format!("--server=http://{address}"))
+            .arg("decision")
+            .args(args)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if !cancel_on_delivery && !fixture.follow_live {
+            return child.wait_with_output().await.unwrap();
+        }
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut bytes = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            if stdout.read_until(b'\n', &mut line).await.unwrap() == 0 {
+                break;
+            }
+            bytes.extend(&line);
+            if serde_json::from_slice::<Value>(&line).is_ok_and(|value| {
+                value["kind"] == "delivery" && value["outcome"] == "delivered"
+                    || fixture.follow_live && value["kind"] == "heartbeat"
+            }) {
+                assert_eq!(
+                    unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGINT) },
+                    0
+                );
+                break;
+            }
+        }
+        stdout.read_to_end(&mut bytes).await.unwrap();
+        let mut result = child.wait_with_output().await.unwrap();
+        result.stdout = bytes;
+        result
+    };
+    let workflow = async {
+        tokio::pin!(health_server, peer, command);
+        tokio::select! {
+            output = &mut command => output,
+            () = &mut health_server => tokio::select! {
+                biased;
+                () = &mut peer => command.await,
+                output = &mut command => output,
+            },
+        }
+    };
+    let output = timeout(Duration::from_secs(12), workflow)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "Decision command did not exit: {args:?}; requests: {:?}",
+                requests.borrow()
+            )
+        });
+    (output, requests.into_inner())
+}
+
+fn output(result: &std::process::Output, exit: i32) -> Value {
+    assert_eq!(
+        result.status.code(),
+        Some(exit),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn decision_list_uses_typed_peer_for_json_and_exact_shell_text() {
+    let (result, calls) = run(
+        &["list", "--json"],
+        Fixture {
+            decisions: vec![item(ROOT)],
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert_eq!(output(&result, 0), json!([item(ROOT)]));
+    assert_eq!(calls, [("decision.list".into(), json!({}))]);
+    let (text, _) = run(
+        &["list"],
+        Fixture {
+            decisions: vec![item(ROOT)],
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert!(text.status.success() && text.stderr.is_empty());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("Fixture (ses_root)  /synthetic/with space"));
+    assert!(text.contains("Reply [template]: ycoding api session.permission.reply --param sessionID=ses_root --param requestID=per_fixture --data '{\"reply\":\"a'\\''b\"}'\n    Replace the reply"));
+}
+
+#[tokio::test]
+async fn decision_watch_correlates_retained_start_and_never_borrows_later_response() {
+    for prune in [false, true] {
+        let log = vec![
+            event(ROOT, 2, "session.execution.started", json!({})),
+            event(
+                ROOT,
+                3,
+                "session.input.promoted",
+                json!({"inputID":"msg_input"}),
+            ),
+            event(ROOT, 4, "session.execution.succeeded", json!({})),
+            event(ROOT, 5, "session.execution.started", json!({})),
+            event(ROOT, 6, "session.execution.succeeded", json!({})),
+        ];
+        let (result, calls) = run(
+            &[
+                "watch",
+                ROOT,
+                "--input",
+                "msg_input",
+                "--after",
+                "2",
+                "--json",
+                "--timeout",
+                "3",
+            ],
+            Fixture {
+                logs: HashMap::from([(ROOT, log)]),
+                prune_proof: prune,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let value = output(&result, 0);
+        assert_eq!(value["outcome"], "settled");
+        assert_eq!(value["after"], 4);
+        assert_eq!(value["work"]["state"], "incomplete");
+        assert!(
+            !value["resume"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("--input"))
+        );
+        assert!(calls.iter().any(|(name, req)| name == "session.log"
+            && req["query"]["after"] == 1
+            && req["query"]["follow"] == false));
+        if prune {
+            assert_eq!(
+                value["execution"],
+                json!({"status":"unknown","inputIDs":["msg_input"]})
+            );
+        } else {
+            assert_eq!(
+                value["execution"],
+                json!({"status":"succeeded","inputIDs":["msg_input"],"startedAt":"1970-01-01T00:00:02.000Z","settledAt":"1970-01-01T00:00:04.000Z","startEvent":{"id":"evt_ses_root_2","seq":2},"endEvent":{"id":"evt_ses_root_4","seq":4},"response":"Final answer."})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn decision_watch_family_replays_checkpoint_and_scopes_decisions() {
+    let logs = || {
+        HashMap::from([
+            (
+                ROOT,
+                vec![event(
+                    ROOT,
+                    0,
+                    "session.agent.selected",
+                    json!({"agent":"build"}),
+                )],
+            ),
+            (
+                CHILD,
+                vec![event(CHILD, 1, "session.execution.succeeded", json!({}))],
+            ),
+        ])
+    };
+    let args = [
+        "watch",
+        ROOT,
+        "--family",
+        "--after",
+        "0",
+        "--checkpoint",
+        CHECKPOINT,
+        "--timeout",
+        "1",
+        "--json",
+    ];
+    let (child, calls) = run(
+        &args,
+        Fixture {
+            logs: logs(),
+            family: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let child = output(&child, 0);
+    assert_eq!(child["outcome"], "family");
+    assert_eq!(child["after"], 0);
+    assert_eq!(
+        child["changes"],
+        json!([{"sessionID":CHILD,"type":"session.execution.succeeded","id":"evt_ses_child_1","seq":1}])
+    );
+    let checkpoint = child["checkpoint"].as_str().unwrap();
+    assert_ne!(checkpoint, CHECKPOINT);
+    assert!(calls.iter().any(|(n, req)| n == "session.log"
+        && req["params"]["sessionID"] == CHILD
+        && req["query"]["after"] == 0));
+    let (timeout, calls) = run(
+        &[
+            "watch",
+            ROOT,
+            "--family",
+            "--checkpoint",
+            checkpoint,
+            "--timeout",
+            "1",
+            "--json",
+        ],
+        Fixture {
+            logs: logs(),
+            family: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let timeout = output(&timeout, 3);
+    assert_eq!(timeout["progress"]["state"], "idle");
+    assert!(calls.iter().any(|(n, req)| n == "session.log"
+        && req["params"]["sessionID"] == CHILD
+        && req["query"]["after"] == 1));
+    let (pending, _) = run(
+        &args,
+        Fixture {
+            logs: logs(),
+            family: true,
+            decisions: vec![item(CHILD), item("ses_other"), item(CHILD)],
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert_eq!(output(&pending, 2)["decisions"], json!([item(CHILD)]));
+    let (single, _) = run(
+        &["watch", ROOT, "--timeout", "1", "--json"],
+        Fixture {
+            decisions: vec![item(ROOT), item(CHILD)],
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert_eq!(output(&single, 2)["decisions"], json!([item(ROOT)]));
+}
+
+#[tokio::test]
+async fn decision_watch_expiry_and_canonical_errors_leave_stdout_unambiguous() {
+    let (timeout, _) = run(
+        &["watch", ROOT, "--timeout", "1", "--json"],
+        Fixture {
+            stall: Some("session.active"),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let timeout = output(&timeout, 3);
+    assert_eq!(timeout["assessment"], "unavailable");
+    assert_eq!(timeout["progress"]["state"], "unconfirmed");
+    let (missing, calls) = run(
+        &["watch", "ses_missing", "--json"],
+        Fixture::default(),
+        false,
+    )
+    .await;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Synthetic Session missing"));
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["session.get"]
+    );
+    for (args, error) in [
+        (vec!["--follow"], "--follow requires --family"),
+        (
+            vec!["--family", "--after", "1", "--checkpoint", CHECKPOINT],
+            "--after conflicts with checkpoint",
+        ),
+        (
+            vec!["--timeout", "0"],
+            "--timeout must be between 1 and 3600",
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+        let result = cmd
+            .args(["decision", "watch", ROOT, "--server", "http://127.0.0.1:1"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(error));
+    }
+}
+
+#[tokio::test]
+async fn decision_follow_persists_typed_dot_delivery_and_retains_rejected_batch() {
+    let path = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("ycoding-decision-peer-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let path = Directory(path);
+    for reject in [false, true] {
+        let filename = path.0.join(if reject {
+            "reject.json"
+        } else {
+            "deliver.json"
+        });
+        let log = vec![event(
+            ROOT,
+            0,
+            "session.agent.selected",
+            json!({"agent":"build"}),
+        )];
+        let (result, calls) = run(
+            &[
+                "watch",
+                ROOT,
+                "--family",
+                "--follow",
+                "--state",
+                filename.to_str().unwrap(),
+                "--deliver",
+                "dot",
+                "--timeout",
+                "1",
+            ],
+            Fixture {
+                logs: HashMap::from([(ROOT, log)]),
+                decisions: vec![item(ROOT)],
+                delivery: true,
+                reject,
+                active_child: true,
+                family: true,
+                ..Default::default()
+            },
+            !reject,
+        )
+        .await;
+        assert_eq!(
+            result.status.code(),
+            Some(i32::from(reject)),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let receipts: Vec<Value> = String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let ready = receipts
+            .iter()
+            .position(|record| record["kind"] == "ready")
+            .unwrap();
+        let delivery = receipts
+            .iter()
+            .position(|record| record["kind"] == "delivery")
+            .unwrap();
+        assert!(ready < delivery);
+        assert!(receipts.iter().any(|record| record["kind"] == "pending"
+            && record["id"] == "per_fixture"
+            && record.get("decide").is_none()));
+        assert!(
+            calls
+                .iter()
+                .filter(|(name, _)| name == "dots.thread.send")
+                .all(|(_, body)| body["payload"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("permission per_fixture pending in ses_root."))
+        );
+        let state: Value = serde_json::from_slice(&std::fs::read(&filename).unwrap()).unwrap();
+        assert!(!filename.with_extension("json.lock").exists());
+        assert_eq!(state["sourceEpoch"], SOURCE);
+        assert_eq!(
+            state["cursors"],
+            json!([{"sessionID":CHILD},{"sessionID":ROOT,"after":0}])
+        );
+        let target = &state["delivery"]["targets"][0];
+        assert_eq!(target["target"], "dot");
+        assert_eq!(target["outbox"], json!([]));
+        if reject {
+            assert_eq!(
+                receipts[delivery]["rejection"],
+                json!({"code":-32602,"message":"queue [2Jnot accepted"})
+            );
+            assert!(String::from_utf8_lossy(&result.stderr).contains("[delivery-failed]"));
+            assert_eq!(target["inflight"]["events"][0]["id"], "per_fixture");
+        } else {
+            assert_eq!(receipts[delivery]["outcome"], "unknown");
+            assert_eq!(receipts[delivery + 1]["admission"], "duplicate");
+            assert_eq!(
+                receipts[delivery]["clientMessageID"],
+                receipts[delivery + 1]["clientMessageID"]
+            );
+            assert!(target.get("inflight").is_none());
+            assert_eq!(receipts.last().unwrap()["kind"], "closed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn decision_watch_timeout_anchor_replays_open_execution_to_settlement() {
+    let mut retained = vec![
+        event(ROOT, 1, "session.execution.started", json!({})),
+        event(
+            ROOT,
+            2,
+            "session.input.promoted",
+            json!({"inputID":"msg_input"}),
+        ),
+    ];
+    let (timed_out, _) = run(
+        &[
+            "watch",
+            ROOT,
+            "--input",
+            "msg_input",
+            "--timeout",
+            "1",
+            "--json",
+        ],
+        Fixture {
+            logs: HashMap::from([(ROOT, retained.clone())]),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let timed_out = output(&timed_out, 3);
+    assert_eq!(timed_out["after"], 0);
+    assert_eq!(
+        timed_out["progress"],
+        json!({"state":"unconfirmed","startedAt":"1970-01-01T00:00:01.000Z","toolCalls":0,"input":"promoted"})
+    );
+    assert_eq!(timed_out["work"]["state"], "unconfirmed");
+    retained.push(event(
+        ROOT,
+        3,
+        "session.execution.interrupted",
+        json!({"reason":"user"}),
+    ));
+    let cursor = timed_out["after"].to_string();
+    let (settled, _) = run(
+        &[
+            "watch",
+            ROOT,
+            "--input",
+            "msg_input",
+            "--after",
+            &cursor,
+            "--timeout",
+            "1",
+            "--json",
+        ],
+        Fixture {
+            logs: HashMap::from([(ROOT, retained)]),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let settled = output(&settled, 0);
+    assert_eq!(settled["execution"]["status"], "interrupted");
+    assert_eq!(settled["execution"]["startEvent"]["seq"], 1);
+    assert_eq!(settled["execution"]["endEvent"]["seq"], 3);
+    assert_eq!(settled["execution"]["reason"], "user");
+}
+
+#[tokio::test]
+async fn decision_watch_keeps_an_explicit_future_cursor() {
+    let (result, calls) = run(
+        &[
+            "watch",
+            ROOT,
+            "--family",
+            "--after",
+            "9",
+            "--timeout",
+            "1",
+            "--json",
+        ],
+        Fixture {
+            logs: HashMap::from([(
+                ROOT,
+                vec![event(ROOT, 4, "session.execution.succeeded", json!({}))],
+            )]),
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let value = output(&result, 3);
+    assert_eq!(value["after"], 9);
+    assert!(
+        calls
+            .iter()
+            .any(|(name, request)| name == "session.log" && request["query"]["after"] == 4)
+    );
+    assert!(
+        value["resume"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|args| args == ["--after", "9"])
+    );
+}
+
+#[tokio::test]
+async fn decision_watch_rejects_a_checkpoint_ahead_of_retained_history() {
+    let (result, calls) = run(
+        &[
+            "watch",
+            ROOT,
+            "--family",
+            "--checkpoint",
+            CHECKPOINT,
+            "--input",
+            "msg_input",
+            "--timeout",
+            "1",
+            "--json",
+        ],
+        Fixture::default(),
+        false,
+    )
+    .await;
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("Checkpoint cursor is ahead of current Session history")
+    );
+    assert!(!calls.iter().any(|(name, _)| name == "session.log"));
+}
+
+#[tokio::test]
+async fn decision_follow_observes_typed_live_log_and_reply_before_cancellation() {
+    let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "ycoding-decision-observation-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let filename = path.join("state.json");
+    let (result, requests) = run(
+        &[
+            "watch",
+            ROOT,
+            "--family",
+            "--follow",
+            "--state",
+            filename.to_str().unwrap(),
+            "--timeout",
+            "1",
+        ],
+        Fixture {
+            logs: HashMap::from([(
+                ROOT,
+                vec![event(
+                    ROOT,
+                    0,
+                    "session.agent.selected",
+                    json!({"agent":"build"}),
+                )],
+            )]),
+            decisions: vec![item(ROOT)],
+            follow_live: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    let saved = std::fs::read(&filename);
+    let locked = filename.with_extension("json.lock").exists();
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!locked);
+    assert!(
+        !requests
+            .iter()
+            .any(|(name, _)| name.starts_with("dots.") || name.ends_with(".reply"))
+    );
+    let lines: Vec<Value> = String::from_utf8(result.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (kind, id) in [
+        ("pending", "per_fixture"),
+        ("durable", "evt_ses_root_1"),
+        ("reply-observed", "per_fixture"),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["kind"] == kind && line["id"] == id),
+            "Missing {kind}/{id}: {lines:?}"
+        );
+    }
+    assert_eq!(lines.last().unwrap()["kind"], "closed");
+    let saved: Value = serde_json::from_slice(&saved.unwrap()).unwrap();
+    assert_eq!(saved["cursors"], json!([{"sessionID":ROOT,"after":1}]));
+    assert_eq!(saved["pending"], json!([]));
+    assert_eq!(saved["terminalSeen"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[path = "decision_cli/review_terminal.rs"]
+mod review_terminal;

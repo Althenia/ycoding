@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test"
-import type { Form } from "../../../../packages/schema/src/form"
-import { SessionID } from "../../../../packages/schema/src/session-id"
+import type { FormAssessment, FormDotsClientReplySource, FormFieldAssessment } from "./presentation/contracts"
 import { applySessionEvent, createSessionView, readFormAssessment, readFormReplySource, readForms, type FormReplySourceView, type FormView } from "./projection"
 
 test("native form readers retain validation, input hints and multiselect constraints", () => {
@@ -40,8 +39,8 @@ test("question assessments survive reads and live updates without reviving settl
 
 test("assessment readers reject malformed bounded grades rather than displaying invented values", () => {
   const grade = { choice: "a", confidence: 0.9, evidence: "Reported evidence." }
-  const field: Form.FieldAssessment = { key: "q0", status: "assessed", reason: "Supported.", grades: [grade], recommendation: ["a"] }
-  const assessment: Form.Assessment = { mode: "yolo", sourceSessionID: "ses_source", fields: [field] }
+  const field: FormFieldAssessment = { key: "q0", status: "assessed", reason: "Supported.", grades: [grade], recommendation: ["a"] }
+  const assessment: FormAssessment = { mode: "yolo", sourceSessionID: "ses_source", fields: [field] }
   for (const invalid of [null, { ...assessment, mode: "enabled" }, { ...assessment, sourceSessionID: 42 },
     ...[{ ...field, status: "allowed" }, { ...field, reason: " " }, { ...field, reason: "x".repeat(501) }, { ...field, grades: {} }, { ...field, recommendation: [1] },
       ...[-0.1, 1.1, Infinity, NaN].map(confidence => ({ ...field, grades: [{ ...grade, confidence }] })),
@@ -86,13 +85,13 @@ test("Dots delegated reply sources keep their exact external attribution without
 test("authenticated Dots reply sources retain delegation attribution without client or grant identity", () => {
   const source = {
     kind: "dots-client",
-    anchorSessionID: SessionID.make("ses_anchor"),
+    anchorSessionID: "ses_anchor",
     bindingID: "binding_1",
     delegationID: "delegation_two",
     revision: 4,
     exchangeID: "exchange_two",
     principal: { ownerID: "own_1", deviceID: "dev_1", clientID: "cli_1", grantID: "grt_1", epoch: "epoch_1" },
-  } satisfies Form.DotsClientReplySource
+  } satisfies FormDotsClientReplySource
   const view = readFormReplySource(source)
   expect(view).toEqual({ kind: "dots-client", anchorSessionID: "ses_anchor", delegationID: "delegation_two", revision: 4, exchangeID: "exchange_two" })
   for (const privateValue of ["binding_1", "own_1", "dev_1", "cli_1", "grt_1", "epoch_1"])

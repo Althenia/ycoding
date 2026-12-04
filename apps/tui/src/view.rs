@@ -1,0 +1,5150 @@
+use crate::{
+    chrome,
+    launch::VERSION,
+    session::{App, Modal, context_estimate_prefix},
+    terminal::{self, Frame, Hit, Ink, Line},
+    transcript::{Anchor, HISTORY_STATUS},
+    wire::field,
+};
+use crossterm::style::Color;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+const WINDOW: usize = 400;
+const HEADER_ROWS: usize = 3;
+const FOOTER_ROWS: usize = 3;
+const DRAFT_ROWS: usize = 6;
+
+struct TranscriptBlock<'a> {
+    id: &'a str,
+    start: usize,
+    lines: Arc<[Line]>,
+    changes: Vec<Line>,
+}
+
+impl TranscriptBlock<'_> {
+    fn len(&self) -> usize {
+        self.lines.len() + self.changes.len()
+    }
+}
+
+struct TranscriptLayout<'a> {
+    first: usize,
+    at_end: bool,
+    len: usize,
+    blocks: Vec<TranscriptBlock<'a>>,
+}
+
+impl<'a> TranscriptLayout<'a> {
+    fn push(&mut self, id: &'a str, lines: Arc<[Line]>, changes: Vec<Line>) {
+        let block = TranscriptBlock {
+            id,
+            start: self.len,
+            lines,
+            changes,
+        };
+        if block.len() > 0 {
+            self.len += block.len();
+            self.blocks.push(block);
+        }
+    }
+
+    fn block_at(&self, index: usize) -> Option<usize> {
+        (index < self.len).then(|| self.blocks.partition_point(|block| block.start <= index) - 1)
+    }
+
+    fn anchor_at(&self, index: usize) -> Option<Anchor> {
+        let block = &self.blocks[self.block_at(index)?];
+        Some(Anchor {
+            id: block.id.into(),
+            line: index - block.start,
+        })
+    }
+
+    fn visible(&self, start: usize, rows: usize) -> impl Iterator<Item = Line> + '_ {
+        let block = self.block_at(start).unwrap_or(self.blocks.len());
+        self.blocks[block..]
+            .iter()
+            .flat_map(move |block| {
+                block
+                    .lines
+                    .iter()
+                    .chain(&block.changes)
+                    .skip(start.saturating_sub(block.start))
+            })
+            .take(rows)
+            .cloned()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TranscriptCache {
+    context: Option<LayoutContext>,
+    messages: BTreeMap<String, CachedMessage>,
+    #[cfg(test)]
+    constructed: usize,
+}
+
+#[derive(PartialEq)]
+struct LayoutContext {
+    width: usize,
+    root: bool,
+    directory: String,
+    title: Value,
+    models: Vec<Value>,
+    agents: Vec<Value>,
+    shells: Vec<String>,
+    expanded: BTreeSet<Hit>,
+    theme: String,
+    thinking: bool,
+    grouping: bool,
+    diff_wrap: bool,
+    diff_preference: Option<bool>,
+    still: bool,
+    zone: Option<i64>,
+}
+
+struct CachedMessage {
+    message: Value,
+    closing: bool,
+    time: Option<u64>,
+    receipt: Option<(String, Color, bool)>,
+    active_part: Option<String>,
+    todo_key: Option<(bool, Option<String>)>,
+    markdown: crate::message::MarkdownCache,
+    lines: Arc<[Line]>,
+}
+
+fn dimensions((width, height): (usize, usize)) -> (usize, usize, usize) {
+    let inset = if width >= 12 { 3 } else { 0 };
+    (width.saturating_sub(inset * 2).max(1), height, inset)
+}
+
+pub(crate) fn captured_picker_rows(
+    group: &Value,
+    size: (usize, usize),
+    split: Option<bool>,
+    wrap: bool,
+) -> Vec<Line> {
+    let (width, _, _) = dimensions(size);
+    let Some(path) = field(group, "path") else {
+        return vec![Line::new("Diff unavailable", Ink::Subdued)];
+    };
+    let mut rows = Vec::new();
+    for file in group["files"].as_array().into_iter().flatten() {
+        if field(file, "path") != Some(path) {
+            continue;
+        }
+        let patch = field(file, "diff")
+            .filter(|_| file["unavailable"] != true)
+            .map(|text| crate::message::captured_diff(text, path, width, split, wrap))
+            .unwrap_or_default();
+        if patch.is_empty() {
+            rows.push(Line::new("Diff unavailable", Ink::Subdued));
+        } else {
+            rows.extend(patch);
+        }
+    }
+    if rows.is_empty() {
+        rows.push(Line::new("Diff unavailable", Ink::Subdued));
+    }
+    rows
+}
+
+fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
+    let latest_todo = crate::message::latest_todo(&app.transcript.messages);
+    let mut messages = app.transcript.messages.iter().collect::<Vec<_>>();
+    for entry in crate::recall::resident_entries(app) {
+        let created = entry["time"]["created"].as_u64().unwrap_or_default();
+        let linked = field(&entry["cue"], "messageID").and_then(|id| {
+            messages
+                .iter()
+                .position(|message| field(message, "id") == Some(id))
+                .map(|at| {
+                    let mut next = at + 1;
+                    while next < messages.len()
+                        && field(&messages[next]["cue"], "messageID") == Some(id)
+                    {
+                        next += 1;
+                    }
+                    next
+                })
+        });
+        let at = linked.unwrap_or_else(|| {
+            messages
+                .iter()
+                .position(|message| {
+                    message["time"]["created"]
+                        .as_u64()
+                        .is_some_and(|time| time > created)
+                })
+                .unwrap_or(messages.len())
+        });
+        messages.insert(at, entry);
+    }
+    let anchor = app.transcript.anchor.as_ref().and_then(|anchor| {
+        messages
+            .iter()
+            .position(|message| field(message, "id") == Some(&anchor.id))
+    });
+    let first = if app
+        .transcript
+        .anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.id == HISTORY_STATUS)
+    {
+        0
+    } else {
+        anchor.map_or(messages.len().saturating_sub(WINDOW), |index| {
+            index.saturating_sub(WINDOW / 2)
+        })
+    };
+    let last = (first + WINDOW).min(messages.len());
+    let replaced_activations = messages[first..last]
+        .iter()
+        .filter(|message| message["type"] == "recall")
+        .flat_map(|entry| crate::recall::activation_ids(entry))
+        .collect::<BTreeSet<_>>();
+    let root = app.transcript.info["parentID"].is_null();
+    let closing = (!app.transcript.running)
+        .then(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["type"] == "assistant")
+                .and_then(|message| field(message, "id"))
+        })
+        .flatten();
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
+    let active = crate::find::active(app);
+    let context = LayoutContext {
+        width,
+        root,
+        directory: app.location.directory.clone(),
+        title: app.transcript.info["title"].clone(),
+        models: app.models.clone(),
+        agents: app.agents.clone(),
+        shells: app.shells.iter().map(|shell| shell.id.clone()).collect(),
+        expanded: app.expanded_changes.clone(),
+        theme: crate::history::theme(app).into(),
+        thinking: app.settings.thinking_hidden(),
+        grouping: app.settings.grouping(),
+        diff_wrap: app.settings.diff_wrap(),
+        diff_preference: app.settings.diff_viewer().2,
+        still: app.transcript.still || !app.settings.animations(),
+        zone: app.transcript.zone,
+    };
+    let mut cache = app.transcript_layout.borrow_mut();
+    if cache.context.as_ref() != Some(&context) {
+        cache.messages.clear();
+        cache.context = Some(context);
+    }
+    if cache.messages.len() > WINDOW * 2 {
+        let present = messages[first..last]
+            .iter()
+            .filter_map(|message| field(message, "id"))
+            .collect::<BTreeSet<_>>();
+        cache.messages.retain(|id, _| present.contains(id.as_str()));
+    }
+    let mut result = TranscriptLayout {
+        first,
+        at_end: last == messages.len(),
+        len: 0,
+        blocks: Vec::with_capacity(last - first + 1),
+    };
+    let history = if app.paging {
+        Some("Loading older history…")
+    } else if first > 0 {
+        Some("Earlier loaded history available")
+    } else if app.transcript.before.is_some() {
+        Some("Load older history")
+    } else if app.transcript.checkpoint || !app.transcript.loaded_older() {
+        None
+    } else {
+        Some("Beginning of history")
+    };
+    if let Some(label) = history {
+        result.push(
+            HISTORY_STATUS,
+            Arc::new([crate::message::history(label, width + 2)]),
+            Vec::new(),
+        );
+    }
+    let mut captured: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for group in &app.changes {
+        if let Some(id) = field(group, "placementMessageID") {
+            captured.entry(id).or_default().push(group);
+        }
+    }
+    for &message in &messages[first..last] {
+        let Some(id) = field(message, "id") else {
+            continue;
+        };
+        if message["type"] == "skill" && replaced_activations.contains(id) {
+            continue;
+        }
+        let closing = closing == Some(id);
+        let selected = active.as_ref().filter(|found| found.message == id);
+        let time = crate::message::clock_dependent(
+            message,
+            app.transcript.still || !app.settings.animations(),
+            &app.shells,
+        )
+        .then_some(now);
+        let receipt = (message["type"] == "user").then(|| {
+            let receipt = crate::message::receipt(app, message);
+            (receipt.label, receipt.color, receipt.retry)
+        });
+        let todo_key = message["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(crate::message::completed_todo))
+            .then(|| {
+                (
+                    latest_todo.is_some(),
+                    latest_todo
+                        .and_then(|(message, part)| (message == id).then(|| part.to_owned())),
+                )
+            });
+        let cached = cache.messages.get(id).filter(|entry| {
+            message["type"] != "compaction"
+                && entry.message == *message
+                && entry.closing == closing
+                && entry.time == time
+                && entry.receipt == receipt
+                && entry.todo_key == todo_key
+                && entry.active_part.as_deref() == selected.map(|found| found.part.as_str())
+        });
+        let lines = if let Some(entry) = cached {
+            Arc::clone(&entry.lines)
+        } else {
+            let mut markdown = cache
+                .messages
+                .remove(id)
+                .map(|entry| entry.markdown)
+                .unwrap_or_default();
+            let lines: Arc<[Line]> = message_lines(
+                app,
+                message,
+                (root, closing),
+                now,
+                width,
+                (selected, latest_todo),
+                &mut markdown,
+            )
+            .into();
+            cache.messages.insert(
+                id.into(),
+                CachedMessage {
+                    message: message.clone(),
+                    closing,
+                    time,
+                    receipt,
+                    active_part: selected.map(|found| found.part.clone()),
+                    todo_key,
+                    markdown,
+                    lines: Arc::clone(&lines),
+                },
+            );
+            #[cfg(test)]
+            {
+                cache.constructed += 1;
+            }
+            lines
+        };
+        let mut changes = Vec::new();
+        if let Some(groups) = captured.get(id) {
+            let hit = Hit::Change {
+                message: id.into(),
+                path: None,
+            };
+            let expanded = app.expanded_changes.contains(&hit);
+            let breakdown = ["created", "modified", "deleted"]
+                .into_iter()
+                .filter_map(|status| {
+                    let n = groups.iter().filter(|g| g["status"] == status).count();
+                    (n > 0).then(|| format!("{n} {status}"))
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let label = format!(
+                "   {}  Captured changes {} {}",
+                if expanded { "-" } else { "+" },
+                groups.len(),
+                if groups.len() == 1 { "file" } else { "files" }
+            );
+            changes.push(Line::new("", Ink::Normal));
+            changes.push(Line::new(spaced(&label, &breakdown, width), Ink::Subdued).action(hit));
+            if expanded {
+                for group in groups {
+                    let Some(path) = field(group, "path") else {
+                        continue;
+                    };
+                    let hit = Hit::Change {
+                        message: id.into(),
+                        path: Some(path.into()),
+                    };
+                    let expanded = app.expanded_changes.contains(&hit);
+                    let counts = [("additions", "+"), ("deletions", "−")]
+                        .into_iter()
+                        .filter_map(|(k, sign)| {
+                            group[k]
+                                .as_u64()
+                                .filter(|n| *n > 0)
+                                .map(|n| format!("{sign}{n}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("   ");
+                    let label = format!("     {}  {path}", if expanded { "-" } else { "+" });
+                    changes
+                        .push(Line::new(spaced(&label, &counts, width), Ink::Normal).action(hit));
+                    if expanded {
+                        for file in group["files"].as_array().into_iter().flatten() {
+                            if let Some(text) = field(file, "diff") {
+                                changes.extend(crate::message::captured_diff(
+                                    text,
+                                    path,
+                                    width,
+                                    app.settings.diff_viewer().2,
+                                    app.settings.diff_wrap(),
+                                ));
+                            } else {
+                                changes.push(Line::new("      Diff unavailable", Ink::Subdued));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result.push(id, lines, changes);
+    }
+    if last == messages.len() {
+        for pending in &app.transcript.pending {
+            let Some(id) = field(pending, "id") else {
+                continue;
+            };
+            if pending["type"] != "user"
+                || app.transcript.find(id).is_some()
+                || app.receipt.as_ref().is_some_and(|receipt| receipt.id == id)
+            {
+                continue;
+            }
+            let text = field(&pending["data"], "text").unwrap_or_default();
+            let receipt = crate::message::receipt(app, pending);
+            result.push(
+                id,
+                crate::message::user(
+                    text,
+                    pending["data"]["files"]
+                        .as_array()
+                        .map_or(&[], Vec::as_slice),
+                    pending["data"]["metadata"]["skills"]
+                        .as_array()
+                        .map_or(&[], Vec::as_slice),
+                    &receipt,
+                    root,
+                    width + 2,
+                    crate::history::theme(app),
+                )
+                .into(),
+                Vec::new(),
+            );
+        }
+        if let Some(receipt) = &app.receipt
+            && app.transcript.find(&receipt.id).is_none()
+        {
+            let message = serde_json::json!({"id": receipt.id, "type": "user", "time": {}});
+            let label = crate::message::receipt(app, &message);
+            result.push(
+                &receipt.id,
+                crate::message::user(
+                    receipt.text(),
+                    &receipt.files(),
+                    receipt.skills(),
+                    &label,
+                    root,
+                    width + 2,
+                    crate::history::theme(app),
+                )
+                .into(),
+                Vec::new(),
+            );
+        }
+    }
+    result
+}
+
+fn message_lines(
+    app: &App,
+    message: &Value,
+    (root, closing): (bool, bool),
+    now: u64,
+    width: usize,
+    (active_find, latest_todo): (Option<&crate::find::Match>, Option<(&str, &str)>),
+    markdown_cache: &mut crate::message::MarkdownCache,
+) -> Vec<Line> {
+    let width = width + 2;
+    let mut context = crate::message::Assistant {
+        app,
+        root,
+        closing,
+        now,
+        still: app.transcript.still || !app.settings.animations(),
+        active_find,
+        latest_todo,
+        markdown_cache,
+    };
+    match field(message, "type") {
+        Some("recall") => {
+            let hit = Hit::Toggle {
+                message: field(message, "id").unwrap_or_default().into(),
+                part: "recall".into(),
+                target: "recall".into(),
+            };
+            let withheld = Hit::Toggle {
+                message: field(message, "id").unwrap_or_default().into(),
+                part: "recall-withheld".into(),
+                target: "recall".into(),
+            };
+            let mut lines = crate::recall::lines(
+                message,
+                app.expanded_changes.contains(&hit),
+                app.expanded_changes.contains(&withheld),
+                width.saturating_sub(2),
+            );
+            for line in &mut lines {
+                if !line.spans.is_empty() {
+                    line.text.insert_str(0, "   ");
+                    line.spans
+                        .insert(0, (crossterm::style::ContentStyle::default(), "   ".into()));
+                }
+            }
+            if !lines.is_empty() {
+                lines.splice(
+                    0..0,
+                    [
+                        Line::new("", Ink::Normal),
+                        crate::message::activity_border(width + 4),
+                    ],
+                );
+            }
+            lines
+        }
+        Some("user") => crate::message::user(
+            message["text"].as_str().unwrap_or_default(),
+            message["files"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            message["metadata"]["skills"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
+            &crate::message::receipt(app, message),
+            root,
+            width,
+            crate::history::theme(app),
+        ),
+        Some("assistant") => crate::message::assistant(&mut context, message, width),
+        _ => crate::message::other(&context, message, width),
+    }
+}
+
+fn transcript_start(app: &App, layout: &TranscriptLayout<'_>, height: usize) -> usize {
+    let tail = layout.len.saturating_sub(height);
+    let anchor = app.transcript.anchor.as_ref();
+    let aligned = anchor.is_some_and(|anchor| app.navigation.aligned.as_ref() == Some(&anchor.id));
+    anchor
+        .and_then(|anchor| {
+            layout
+                .blocks
+                .iter()
+                .find(|block| block.id == anchor.id && anchor.line < block.len())
+                .map(|block| block.start + anchor.line)
+                .or_else(|| {
+                    layout
+                        .blocks
+                        .iter()
+                        .rfind(|block| block.id == anchor.id)
+                        .map(|block| block.start + block.len() - 1)
+                })
+        })
+        .map_or(tail, |position| {
+            if aligned {
+                position
+            } else {
+                position.min(tail)
+            }
+        })
+}
+
+fn transcript_width(app: &App, width: usize) -> usize {
+    if app.settings.scrollbar() && app.id.is_some() {
+        return width.saturating_sub(3).max(1);
+    }
+    width
+}
+
+fn scrollbar(lines: &mut [Line], width: usize, column: usize, total: usize, start: usize) {
+    let height = lines.len();
+    if height == 0 {
+        return;
+    }
+    let track = height * 2;
+    let range = total.saturating_sub(height);
+    let size = if range == 0 {
+        track
+    } else {
+        (track / (range + 1)).clamp(1, track)
+    };
+    let begin = if range == 0 {
+        0
+    } else {
+        (start.min(range) as f64 / range as f64 * (track - size) as f64).round() as usize
+    };
+    let end = begin + size;
+    let background = Color::Rgb {
+        r: 37,
+        g: 42,
+        b: 51,
+    };
+    let thumb = Color::Rgb {
+        r: 59,
+        g: 66,
+        b: 77,
+    };
+    for (row, line) in lines.iter_mut().enumerate() {
+        let cell = (row * 2, row * 2 + 2);
+        let covered = end.min(cell.1).saturating_sub(begin.max(cell.0));
+        let glyph = match covered {
+            0 => " ",
+            1 if begin.max(cell.0) == cell.0 => "▀",
+            1 => "▄",
+            _ => "█",
+        };
+        paint(
+            line,
+            width,
+            column,
+            glyph,
+            crate::dialog::style(thumb, background, false),
+        );
+    }
+}
+
+pub(crate) fn paint(
+    line: &mut Line,
+    width: usize,
+    column: usize,
+    glyph: &str,
+    style: crossterm::style::ContentStyle,
+) {
+    let mut cells = terminal::cells(line, width);
+    let Some(cell) = cells.get_mut(column) else {
+        return;
+    };
+    *cell = (style, glyph.into());
+    let mut spans: Vec<(crossterm::style::ContentStyle, String)> = Vec::new();
+    for (style, text) in cells.into_iter().filter(|(_, text)| !text.is_empty()) {
+        match spans.last_mut() {
+            Some((last, value)) if *last == style => value.push_str(&text),
+            _ => spans.push((style, text)),
+        }
+    }
+    line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+    line.spans = spans;
+}
+
+fn normal_body_height(app: &App, width: usize, height: usize) -> usize {
+    if height < 4 {
+        return 0;
+    }
+    let max = ((height - 3) / 3).clamp(1, 5);
+    let composer = app.draft.view(width.saturating_sub(2), max).0.len().max(1);
+    height.saturating_sub(3 + composer)
+}
+
+fn spaced(left: &str, right: &str, width: usize) -> String {
+    let right = terminal::trim_cells(right, width);
+    let left = terminal::trim_cells(left, width.saturating_sub(terminal::cell_width(&right) + 1));
+    let gap = width.saturating_sub(terminal::cell_width(&left) + terminal::cell_width(&right));
+    format!("{left}{}{right}", " ".repeat(gap))
+}
+
+fn shell_frame(
+    shell: &crate::shell::Shell,
+    text: &str,
+    notice: &str,
+    back: usize,
+    size: (usize, usize),
+    now: u64,
+) -> Frame {
+    let (width, height, inset) = dimensions(size);
+    let pad = " ".repeat(inset);
+    let elapsed = crate::shell::elapsed(&shell.info, now);
+    let pid = shell.info["pid"].as_u64().map(|pid| format!("pid {pid}"));
+    let title = format!(
+        "y. ycoding · {}{}",
+        shell.label,
+        pid.as_ref()
+            .map_or(String::new(), |pid| format!(" · {pid}"))
+    );
+    let mut lines = vec![
+        Line::new("", Ink::Normal),
+        Line::new(
+            spaced(&title, &format!("{} {elapsed}", shell.status()), width),
+            Ink::Mint,
+        ),
+        Line::new("", Ink::Normal),
+        Line::new(shell.command(), Ink::Primary),
+    ];
+    let metadata_height = if height >= 24 { 11 } else { 0 };
+    let footer = height.saturating_sub(3);
+    let metadata = footer.saturating_sub(metadata_height);
+    lines.resize_with(7.min(metadata), || Line::new("", Ink::Normal));
+    if !notice.is_empty() {
+        lines.push(Line::new(notice, Ink::Warning));
+    }
+    let rows = terminal::wrap(
+        if text.is_empty() {
+            "No captured output"
+        } else {
+            text
+        },
+        width,
+    );
+    let room = metadata.saturating_sub(lines.len());
+    let start = rows.len().saturating_sub(room).saturating_sub(back);
+    lines.extend(
+        rows.into_iter()
+            .skip(start)
+            .take(room)
+            .map(|row| Line::new(row, Ink::Normal)),
+    );
+    lines.resize_with(metadata, || Line::new("", Ink::Normal));
+    if metadata_height > 0 {
+        lines.resize_with(metadata + 3, || Line::new("", Ink::Composer));
+        let cols = if width >= 150 {
+            [48, 47, 47]
+        } else {
+            [width / 4, width / 4, width / 4]
+        };
+        let cells = |parts: [&str; 4]| {
+            let mut row = String::new();
+            for (index, part) in parts.into_iter().enumerate() {
+                let len = cols
+                    .get(index)
+                    .copied()
+                    .unwrap_or(width.saturating_sub(cols.iter().sum()));
+                let cell = terminal::trim_cells(part, len.saturating_sub(1));
+                row.push_str(&cell);
+                if index < 3 {
+                    row.push_str(&" ".repeat(len.saturating_sub(terminal::cell_width(&cell))));
+                }
+            }
+            row
+        };
+        lines.push(Line::new(
+            cells(["Owner", "Status", "Started", "Capture"]),
+            Ink::Composer,
+        ));
+        lines.push(Line::new("", Ink::Composer));
+        lines.push(Line::new(
+            cells([
+                &shell.label,
+                shell.status(),
+                &format!("{elapsed} ago"),
+                field(&shell.info, "file").unwrap_or_default(),
+            ]),
+            Ink::Composer,
+        ));
+        lines.resize_with(footer, || Line::new("", Ink::Composer));
+    }
+    lines.push(Line::new("", Ink::Normal));
+    let left = [Some(shell.id.as_str()), pid.as_deref(), Some(&shell.label)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ");
+    lines.push(Line::new(
+        spaced(
+            &left,
+            if shell.status() == "running" {
+                "⌃x k kill · Esc back"
+            } else {
+                "Esc back"
+            },
+            width,
+        ),
+        Ink::Subdued,
+    ));
+    lines.push(Line::new("", Ink::Normal));
+    lines.truncate(height);
+    for line in &mut lines {
+        line.text = format!(
+            "{pad}{}",
+            terminal::trim_cells(&terminal::safe(&line.text), width)
+        );
+    }
+    Frame {
+        width: size.0,
+        lines,
+        cursor: None,
+    }
+}
+
+pub(crate) fn shell_history(text: &str, size: (usize, usize)) -> usize {
+    let (width, height, _) = dimensions(size);
+    terminal::wrap(text, width)
+        .len()
+        .saturating_sub(height.saturating_sub(if height >= 24 { 21 } else { 10 }))
+}
+
+pub(crate) fn chat_rows(app: &App, size: (usize, usize)) -> usize {
+    chat_geometry(app, size).1
+}
+
+fn chat_geometry(app: &App, size: (usize, usize)) -> (usize, usize) {
+    if size.1 >= 14 {
+        let layout = SessionGeometry::new(app, size);
+        return (layout.content_width, layout.chat_rows());
+    }
+    let (width, height, _) = dimensions(size);
+    (width, normal_body_height(app, width, height))
+}
+
+pub(crate) fn message_starts(app: &App, size: (usize, usize)) -> (Vec<(String, usize)>, usize) {
+    let (width, rows) = chat_geometry(app, size);
+    let layout = transcript(app, width);
+    let start = transcript_start(app, &layout, rows.max(1));
+    let mut seen = BTreeSet::new();
+    let starts = layout
+        .blocks
+        .iter()
+        .filter(|block| seen.insert(block.id))
+        .map(|block| (block.id.into(), block.start))
+        .collect();
+    (starts, start)
+}
+
+pub(crate) fn scroll(app: &mut App, size: (usize, usize), back: bool, step: Option<usize>) -> bool {
+    let (width, rows) = chat_geometry(app, size);
+    let rows = rows.max(1);
+    let layout = transcript(app, width);
+    let current = transcript_start(app, &layout, rows);
+    let tail = layout.len.saturating_sub(rows);
+    let step = step.unwrap_or_else(|| rows.saturating_sub(1).max(1));
+    let next = if back {
+        current.saturating_sub(step)
+    } else {
+        current.saturating_add(step).min(tail)
+    };
+    let anchor = if !back && next >= tail && layout.at_end {
+        None
+    } else {
+        layout.anchor_at(if next == 0 && layout.first > 0 {
+            1
+        } else {
+            next
+        })
+    };
+    let older = back && layout.first == 0 && next <= 2;
+    crate::navigate::scrolled(app);
+    app.transcript.anchor = anchor;
+    older
+}
+
+fn landing(lines: &mut Vec<Line>, width: usize, height: usize) {
+    let mark = [
+        "██        ██",
+        "██        ██",
+        "██▄▄▄   ▄▄██",
+        "██▀▀▀   ▀▀██",
+        "██        ██",
+        "     ██     ",
+    ];
+    let mut hero = Vec::new();
+    if height >= 12 && width >= 12 {
+        hero.extend(mark.map(|row| Line::new(row, Ink::Mint)));
+        hero.extend([Line::new("", Ink::Normal), Line::new("", Ink::Normal)]);
+    }
+    hero.push(Line::new("What should we build?", Ink::Normal));
+    if height >= hero.len() + 3 {
+        hero.extend([Line::new("", Ink::Normal), Line::new("", Ink::Normal)]);
+        hero.extend(
+            terminal::wrap(
+                "Describe a goal, paste an error, or press ^p for commands.",
+                width,
+            )
+            .into_iter()
+            .map(|line| Line::new(line, Ink::Subdued)),
+        );
+    }
+    let above = (height.saturating_sub(hero.len()) * 262 + 270) / 541;
+    let hero_width = hero
+        .iter()
+        .map(|line| terminal::cell_width(&line.text))
+        .max()
+        .unwrap_or(0)
+        .min(width);
+    let hero_left = width.saturating_sub(hero_width).div_ceil(2);
+    lines.resize_with(lines.len() + above, || Line::new("", Ink::Normal));
+    for mut line in hero.into_iter().take(height) {
+        let pad = hero_left + hero_width.saturating_sub(terminal::cell_width(&line.text)) / 2;
+        line.text = format!("{}{text}", " ".repeat(pad), text = line.text);
+        lines.push(line);
+    }
+}
+
+pub(crate) fn frontend_slot_lines(
+    app: &App,
+    name: crate::frontend_extensions::Slot,
+) -> impl Iterator<Item = &str> {
+    app.frontend_manifests()
+        .iter()
+        .flat_map(|manifest| &manifest.slots)
+        .filter(move |slot| slot.name == name)
+        .flat_map(|slot| slot.lines.iter().map(String::as_str))
+}
+
+fn fill_frontend_app_bottom(app: &App, rows: &mut [Line], width: usize) {
+    for (row, text) in rows.iter_mut().zip(frontend_slot_lines(
+        app,
+        crate::frontend_extensions::Slot::AppBottom,
+    )) {
+        *row = chrome::body(text, chrome::TEXT, 3, width);
+    }
+}
+
+pub(crate) fn landing_frame(
+    app: &App,
+    (width, height): (usize, usize),
+    entries: &[crate::slash::Entry],
+) -> Frame {
+    let LandingDraft {
+        inset,
+        lines: draft,
+        width: draft_width,
+        viewport,
+        caret,
+        first,
+        ..
+    } = landing_draft(app, (width, height));
+    let home = std::env::var("HOME").ok();
+    let model = crate::target::model(app);
+    let identity = chrome::Identity {
+        version: VERSION,
+        path: Some(app.location.directory.as_str()),
+        home: home.as_deref(),
+        branch: app.branch.as_deref(),
+        agent: crate::target::agent(app).and_then(|agent| {
+            let id = field(agent, "id")?;
+            Some((
+                field(agent, "name").map_or_else(|| chrome::titlecase(id), str::to_owned),
+                chrome::agent_color(&app.agents, id),
+            ))
+        }),
+        profile: model.as_ref().and_then(|model| field(model, "profile")),
+        model: model
+            .as_ref()
+            .and_then(|model| chrome::model_label(model, &app.models, &app.providers)),
+        variant: model.as_ref().and_then(|model| field(model, "variant")),
+        pending: Vec::new(),
+        leader: app
+            .leader
+            .is_some_and(|when| when.elapsed() <= std::time::Duration::from_secs(2)),
+    };
+    let status = if app.danger && app.online {
+        chrome::Status {
+            label: terminal::safe(&app.notice),
+            color: chrome::ERROR,
+            spinner: None,
+        }
+    } else {
+        session_status(app, width, 0)
+    };
+    let mut lines = chrome::header(&identity, &status, width);
+    let rule = first - 2;
+    let room = rule.saturating_sub(lines.len());
+    if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
+        landing(&mut lines, width, room);
+    }
+    if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
+        lines.extend(
+            frontend_slot_lines(app, crate::frontend_extensions::Slot::HomeBottom)
+                .take(rule.saturating_sub(lines.len()))
+                .map(|text| chrome::body(text, chrome::TEXT, inset, width)),
+        );
+    }
+    lines.resize_with(rule, || Line::new("", Ink::Normal));
+    lines.push(Line::new("─".repeat(width), Ink::Mint));
+    if app.clipboard_notice.is_none()
+        && let Some(name) = crate::drafting::home_copy_name(app)
+    {
+        lines.push(chrome::body(
+            &format!("New copy: {name}"),
+            chrome::PLACEHOLDER,
+            inset,
+            width,
+        ));
+    } else {
+        lines.push(clipboard_notice(app, width));
+    }
+    for (index, text) in draft.into_iter().enumerate() {
+        let (value, ink) = if app.draft.text().is_empty() {
+            ("Message YCoding…", Ink::Subdued)
+        } else {
+            (text.as_str(), Ink::Normal)
+        };
+        let mut line = Line::new(format!("{}{value}", " ".repeat(inset)), ink);
+        highlight_clipboard(
+            &mut line,
+            app.draft.clipboard_columns(index, draft_width, viewport),
+            inset,
+            width,
+        );
+        terminal::highlight_skills(
+            &mut line,
+            app.draft
+                .skill_columns(index, draft_width, viewport, &app.skill_catalog),
+            inset,
+            width,
+        );
+        highlight_draft_selection(
+            &mut line,
+            app.draft.selected_columns(index, draft_width, viewport),
+            &text,
+            inset,
+            width,
+        );
+        lines.push(line);
+    }
+    let app_bottom = lines.len().min(height - 3);
+    lines.resize_with(height - 3, || Line::new("", Ink::Normal));
+    if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app) {
+        fill_frontend_app_bottom(app, &mut lines[app_bottom..], width);
+    }
+    for line in &mut lines {
+        line.text = terminal::trim_cells(&line.text, width);
+    }
+    lines.extend(chrome::landing_footer(
+        &app.home_autonomy,
+        &[("⌃x shift+u", "usage"), ("⌃p", "commands")],
+        width,
+    ));
+    if let Some(selected) = app.slash {
+        overlay_slash(&mut lines, app, width, width, rule + 2, entries, selected);
+    }
+    overlay_completion(&mut lines, app, width, width, rule);
+    Frame {
+        width,
+        lines,
+        cursor: Some((
+            (inset + caret.0).min(width - 1) as u16,
+            (first + caret.1).min(height - 1) as u16,
+        )),
+    }
+}
+
+fn clipboard_notice(app: &App, width: usize) -> Line {
+    let Some((label, error)) = &app.clipboard_notice else {
+        return chrome::empty(width);
+    };
+    chrome::body(
+        &terminal::safe(label),
+        if *error {
+            chrome::ERROR
+        } else {
+            chrome::PLACEHOLDER
+        },
+        3,
+        width,
+    )
+}
+
+fn highlight_clipboard(
+    line: &mut Line,
+    ranges: Vec<std::ops::Range<usize>>,
+    inset: usize,
+    width: usize,
+) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut cells = terminal::cells(line, width);
+    for range in ranges {
+        for (style, _) in cells
+            .iter_mut()
+            .take(inset.saturating_add(range.end))
+            .skip(inset.saturating_add(range.start))
+        {
+            style.foreground_color = Some(chrome::INFO);
+        }
+    }
+    line.spans = cells;
+}
+
+fn highlight_draft_selection(
+    line: &mut Line,
+    selection: Option<std::ops::Range<usize>>,
+    text: &str,
+    inset: usize,
+    width: usize,
+) {
+    let Some(selection) = selection else { return };
+    let start = inset.saturating_add(selection.start);
+    let end = inset.saturating_add(selection.end.min(terminal::cell_width(text)));
+    if start >= end {
+        return;
+    }
+    let mut cells = terminal::cells(line, width);
+    for (style, _) in cells.iter_mut().take(end).skip(start) {
+        style.foreground_color = Some(crate::dialog::FOCUSED_TEXT);
+        style.background_color = Some(crate::dialog::FOCUSED);
+    }
+    line.spans = cells;
+}
+
+struct LandingDraft {
+    inset: usize,
+    width: usize,
+    viewport: usize,
+    lines: Vec<String>,
+    caret: (usize, usize),
+    first: usize,
+}
+
+fn landing_draft(app: &App, (width, height): (usize, usize)) -> LandingDraft {
+    let inset = if width >= 8 { 3 } else { 0 };
+    let text_width = width.saturating_sub(inset * 2).max(1);
+    let bottom_pad = (height / 16).clamp(1, 4) - 1;
+    let viewport = height.saturating_sub(9 + bottom_pad).clamp(1, 5);
+    let (lines, caret) = app.draft.view(text_width, viewport);
+    let first = height.saturating_sub(5 + bottom_pad + lines.len()) + 2;
+    LandingDraft {
+        inset,
+        width: text_width,
+        viewport,
+        lines,
+        caret,
+        first,
+    }
+}
+
+fn scrap_frame((width, height): (usize, usize)) -> Frame {
+    let mut lines = vec![Line::new("", Ink::Normal); height.saturating_sub(1)];
+    if width > 0 && height > 0 {
+        let path = "~/code/ycoding";
+        let hint = "esc home";
+        let footer = if width >= path.len() + hint.len() + 3 {
+            let gap = width - path.len() - hint.len() - 2;
+            format!(" {path}{:gap$}{hint} ", "")
+        } else if width >= hint.len() + 2 {
+            format!("{:>right$} ", hint, right = width - 1)
+        } else {
+            terminal::trim_cells(hint, width)
+        };
+        lines.push(Line::new(footer, Ink::ElevatedSubdued));
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
+    let now = std::time::Instant::now();
+    let scrap = matches!(app.modal, Modal::Scrap);
+    let mut frame = if scrap {
+        scrap_frame(size)
+    } else {
+        workspace_frame(app, size)
+    };
+    let reconnect = app.reconnect_overlay_age(now);
+    if let Some(age) = reconnect {
+        frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
+    }
+    if app.online && app.id.is_some() && app.live_decisions().next().is_some() {
+        keep_waiting_cue_visible(&mut frame);
+    }
+    if !scrap && reconnect.is_none() {
+        if let Some(selection) = app
+            .text_selection
+            .as_ref()
+            .filter(|selection| selection.chrome)
+        {
+            selection.highlight(&mut frame);
+        }
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
+    }
+    if let Some(hint) = app.quit_hint(now) {
+        crate::actions::overlay_toast(
+            &mut frame,
+            size,
+            crate::actions::Variant::Warning,
+            None,
+            hint,
+        );
+    }
+    if crate::system::mode(app) == "light" {
+        crate::theme::apply_light(&mut frame, crate::history::theme(app));
+    } else {
+        crate::theme::apply(&mut frame, crate::history::theme(app));
+    }
+    if !scrap
+        && reconnect.is_none()
+        && let Some(selection) = app
+            .text_selection
+            .as_ref()
+            .filter(|selection| !selection.chrome)
+    {
+        selection.highlight(&mut frame);
+    }
+    frame
+}
+
+fn approval_mode(value: Option<&str>) -> Option<(&'static str, crossterm::style::Color)> {
+    let mode = match value? {
+        "manual" => ("Manual", chrome::SUCCESS),
+        "auto" => ("Auto", chrome::WARNING),
+        "yolo" => ("YOLO", chrome::WARNING),
+        _ => return None,
+    };
+    Some(mode)
+}
+
+fn approval_dialog(
+    app: &App,
+    selected: usize,
+    size: (usize, usize),
+) -> crate::dialog::CompactPanel {
+    let state = app.approval();
+    let options = [
+        ("permissions", "Permissions"),
+        ("guardrails", "Guardrails"),
+        ("answers", "Answers"),
+    ]
+    .map(|(key, title)| {
+        let local = approval_mode(field(state, key));
+        let effective = approval_mode(field(&state["effective"], key));
+        let inherited = effective.and_then(|_| field(&state["effective"]["inherited"], key));
+        let (mode, ink) = effective
+            .or(local)
+            .unwrap_or(("unknown", chrome::PLACEHOLDER));
+        let default = approval_mode(field(&app.autonomy_defaults, key));
+        crate::dialog::CompactOption {
+            title: title.into(),
+            description: default.map(|(mode, _)| format!("Default: {mode}")),
+            value: Some((
+                if inherited.is_some() {
+                    format!("{mode} · inherited")
+                } else {
+                    mode.into()
+                },
+                ink,
+            )),
+            detail: inherited.map(|source| {
+                format!(
+                    "Inherited from {source} · this Session: {}",
+                    local.map_or("unknown", |(mode, _)| mode),
+                )
+            }),
+        }
+    });
+    let key = |action: &str| app.keymap.display(action);
+    let shortcuts = |actions: &[(&str, &str)]| {
+        actions
+            .iter()
+            .filter_map(|(action, label)| {
+                let binding = key(action);
+                (!binding.is_empty()).then(|| format!("{binding} {label}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let previous = key("dialog.autonomous.mode_previous");
+    let next = key("dialog.autonomous.mode_next");
+    let cycle = [previous, next]
+        .into_iter()
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    let select = if cycle.is_empty() {
+        "↑/↓ select".into()
+    } else {
+        format!("↑/↓ select · {cycle} cycle")
+    };
+    let footer = [
+        select,
+        shortcuts(&[
+            ("dialog.autonomous.all_manual", "all Manual"),
+            ("dialog.autonomous.all_yolo", "all YOLO"),
+            ("dialog.autonomous.all_auto", "all Auto"),
+        ]),
+        shortcuts(&[
+            ("dialog.autonomous.default_save", "save as default"),
+            ("dialog.autonomous.default_reset", "reset default"),
+        ]),
+    ]
+    .into_iter()
+    .filter(|line| !line.is_empty())
+    .collect::<Vec<_>>();
+    crate::dialog::compact_panel("Autonomous", &options, selected, "", &footer, size)
+}
+
+fn help_options(app: &App, cols: usize) -> Vec<crate::dialog::CompactOption> {
+    let keys = &app.keymap;
+    let interrupt = keys.display("session_interrupt");
+    let rows = [
+        vec![
+            ("enter".to_owned(), "send/steer"),
+            ("⌃q".to_owned(), "queue"),
+            ("⌃j".to_owned(), "new line"),
+        ],
+        vec![
+            (
+                [
+                    keys.display("messages_page_up"),
+                    keys.display("messages_page_down"),
+                ]
+                .into_iter()
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / "),
+                "scroll",
+            ),
+            ("⌃r".to_owned(), "refresh"),
+        ],
+        vec![
+            (keys.display("session_list"), "Sessions"),
+            (keys.display("session_new"), "new Session"),
+        ],
+        vec![
+            (keys.led("⌃x r"), "decision requests"),
+            (keys.display("session_queued_prompts"), "pending inputs"),
+        ],
+        vec![
+            (keys.display("prompt_steer"), "steer"),
+            (
+                if interrupt.is_empty() {
+                    interrupt
+                } else {
+                    format!("{interrupt} then ⌃g")
+                },
+                "interrupt",
+            ),
+        ],
+        vec![
+            (keys.display("model_list"), "switch model"),
+            (keys.display("variant_cycle"), "cycle variant"),
+            (keys.display("command_list"), "commands"),
+        ],
+        vec![
+            (
+                crate::keymap::footer(app, crate::palette::Command::Exit, ""),
+                "quit",
+            ),
+            ("/retry-send".to_owned(), "retry unresolved send"),
+            ("/discard-send".to_owned(), "restore unresolved draft"),
+        ],
+    ];
+    let rows = rows.into_iter().map(|row| {
+        row.into_iter()
+            .filter(|(binding, _)| !binding.is_empty())
+            .map(|(binding, label)| format!("{binding} {label}"))
+            .collect::<Vec<_>>()
+            .join("  ·  ")
+    });
+    rows.flat_map(|line| {
+        if terminal::cell_width(&line) <= cols {
+            vec![line]
+        } else {
+            crate::rail::words(&line, cols)
+        }
+    })
+    .map(crate::dialog::CompactOption::from)
+    .collect()
+}
+
+fn help_dialog(
+    app: &App,
+    size: (usize, usize),
+    scroll: usize,
+) -> (crate::dialog::CompactPanel, usize) {
+    let (_, _, width, _) = crate::dialog::compact_geometry(size);
+    let options = help_options(app, width.saturating_sub(10));
+    let show = |options| {
+        crate::dialog::compact_panel(
+            "Keyboard shortcuts",
+            options,
+            usize::MAX,
+            "",
+            &["Esc close · Ctrl+C quit".into()],
+            size,
+        )
+    };
+    let initial = show(&options[..]);
+    let limit = options.len().saturating_sub(initial.options.len().max(1));
+    let scroll = scroll.min(limit);
+    let mut panel = if scroll == 0 {
+        initial
+    } else {
+        show(&options[scroll..])
+    };
+    panel.options.clear();
+    (panel, limit)
+}
+
+pub(crate) fn legacy_help_scroll_limit(app: &App, size: (usize, usize)) -> usize {
+    help_dialog(app, size, 0).1
+}
+
+fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::CompactPanel> {
+    let (title, rows, selected, empty, footer): (&str, Vec<String>, usize, &str, &str) =
+        match app.modal {
+            Modal::Approval(selected) => return Some(approval_dialog(app, selected, size)),
+            Modal::Decision => return Some(crate::review_dialog::layout(app, size).dialog),
+            Modal::Help => return Some(help_dialog(app, size, app.legacy_help_scroll).0),
+            Modal::Attachments(selected) => (
+                "Export attachment",
+                crate::attachment::list(&app.transcript.messages)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect(),
+                selected,
+                "No Session attachments",
+                "↑↓ select · Enter export · Esc back",
+            ),
+            Modal::AttachmentLoading(_) => (
+                "Export attachment",
+                Vec::new(),
+                usize::MAX,
+                "Reading attachment…",
+                "Esc cancel",
+            ),
+            Modal::Terminals(selected) => (
+                "Terminals",
+                app.terminals
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "{} · {}",
+                            field(t, "title").unwrap_or_default(),
+                            field(t, "status").unwrap_or_default()
+                        )
+                    })
+                    .collect(),
+                selected,
+                "No Session terminals",
+                "↑↓ select · Enter inspect · r refresh · Esc back",
+            ),
+            Modal::Shells(selected) => (
+                "Shells",
+                app.shells
+                    .iter()
+                    .map(|s| format!("{} · {} · {}", s.owner, s.command(), s.status()))
+                    .collect(),
+                selected,
+                if app.shell_notice.is_empty() {
+                    "No shell commands"
+                } else {
+                    &app.shell_notice
+                },
+                "↑↓ select · Enter view output · r retry · Esc back",
+            ),
+            Modal::Changes {
+                selected,
+                detail: None,
+            } => (
+                if app.changes_status.is_empty() {
+                    "Captured changes"
+                } else {
+                    &app.changes_status
+                },
+                app.changes
+                    .iter()
+                    .map(|group| {
+                        format!(
+                            "{}  +{} -{}",
+                            field(group, "path").unwrap_or("?"),
+                            group["additions"],
+                            group["deletions"]
+                        )
+                    })
+                    .collect(),
+                selected,
+                "No captured changes",
+                "↑↓ navigate · Enter view diff · Ctrl+R retry · Esc back",
+            ),
+            Modal::Decisions(selected) => (
+                "Pending decisions",
+                app.live_decisions()
+                    .map(|item| item.title.clone())
+                    .collect(),
+                selected,
+                if app.fresh {
+                    "No pending requests"
+                } else {
+                    "Waiting for current request state"
+                },
+                "↑↓ select · Enter inspect · Ctrl+R refresh · Esc close",
+            ),
+            Modal::Pending(_) => (
+                "Pending inputs",
+                app.transcript
+                    .pending
+                    .iter()
+                    .map(|item| {
+                        let state = field(item, "delivery").unwrap_or("pending");
+                        let text = field(&item["data"], "text").unwrap_or("Non-user input");
+                        format!("{state} · {text}")
+                    })
+                    .collect(),
+                app.pending_target
+                    .as_deref()
+                    .and_then(|id| {
+                        app.transcript
+                            .pending
+                            .iter()
+                            .position(|item| field(item, "id") == Some(id))
+                    })
+                    .unwrap_or(usize::MAX),
+                "No pending inputs",
+                "↑↓ select · s steer · d withdraw · Esc close",
+            ),
+            _ => return None,
+        };
+    let options: Vec<_> = rows
+        .into_iter()
+        .map(crate::dialog::CompactOption::from)
+        .collect();
+    Some(crate::dialog::compact_panel(
+        title,
+        &options,
+        selected,
+        empty,
+        &[footer.into()],
+        size,
+    ))
+}
+
+pub(crate) fn legacy_dialog_geometry(
+    app: &App,
+    size: (usize, usize),
+) -> Option<(usize, usize, usize, usize)> {
+    let panel = legacy_dialog(app, size)?.panel;
+    Some((panel.x, panel.y, panel.width, panel.lines.len()))
+}
+
+pub(crate) fn legacy_dialog_close_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> bool {
+    let Some(dialog) = legacy_dialog(app, size) else {
+        return false;
+    };
+    let panel = dialog.panel;
+    let start = panel.x + panel.width.saturating_sub(7);
+    dialog.close_row < panel.lines.len()
+        && row == panel.y + dialog.close_row
+        && (start..(start + 3).min(panel.x + panel.width)).contains(&col)
+}
+
+pub(crate) fn legacy_dialog_index(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<usize> {
+    let dialog = legacy_dialog(app, size)?;
+    if col.checked_sub(dialog.panel.x)? >= dialog.panel.width {
+        return None;
+    }
+    let row = row.checked_sub(dialog.panel.y)?;
+    dialog
+        .options
+        .into_iter()
+        .find_map(|(visible, index)| (visible == row).then_some(index))
+}
+
+fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
+    let palette = matches!(
+        app.modal,
+        Modal::Commands(_)
+            | Modal::Agents(_)
+            | Modal::Models { .. }
+            | Modal::Mcp(_)
+            | Modal::Service(_)
+            | Modal::Chrome(_)
+            | Modal::SessionMemory(_)
+            | Modal::Sessions(_)
+            | Modal::ConfirmYolo(..)
+            | Modal::ConfirmDefaultYolo(..)
+    );
+    let docked = decision_dock(app, size).is_some();
+    let compact = if docked {
+        None
+    } else {
+        legacy_dialog(app, size)
+    };
+    let mut frame = frame_for(
+        app,
+        if palette || compact.is_some() || docked {
+            &Modal::None
+        } else {
+            &app.modal
+        },
+        size,
+    );
+    crate::history::overlay(app, &mut frame, size);
+    crate::actions::overlay(app, &mut frame, size);
+    crate::drafting::overlay(app, &mut frame, size);
+    crate::navigate::overlay(app, &mut frame, size);
+    crate::skills::overlay(app, &mut frame, size);
+    if matches!(app.modal, Modal::None)
+        && let Some(confirm) = crate::composer::project_confirmation(app)
+    {
+        confirm.overlay(&mut frame, size);
+    }
+    if let Some(compact) = compact {
+        crate::dialog::overlay(&mut frame, compact.panel);
+    }
+    if let Some(panel) = picker_panel(app, size) {
+        crate::dialog::overlay(&mut frame, panel);
+        return frame;
+    }
+    match &app.modal {
+        Modal::Mcp(state) => {
+            crate::dialog::overlay(&mut frame, crate::mcp::panel(&app.mcp, state, size))
+        }
+        Modal::Service(dialog) => {
+            crate::dialog::overlay(&mut frame, crate::services::panel(app, dialog, size))
+        }
+        Modal::SessionMemory(memory) => crate::dialog::overlay(&mut frame, memory.panel(size)),
+        Modal::Chrome(scroll) => {
+            crate::dialog::overlay(&mut frame, crate::dialog::chrome_panel(*scroll, size))
+        }
+        Modal::ConfirmYolo(_, _, confirm) | Modal::ConfirmDefaultYolo(_, confirm) => {
+            confirm.overlay(&mut frame, size)
+        }
+        _ => {}
+    }
+    frame
+}
+
+pub(crate) fn picker_panel(app: &App, size: (usize, usize)) -> Option<crate::dialog::Panel> {
+    match &app.modal {
+        Modal::Commands(select) => Some(commands_panel(app, select, size)),
+        Modal::Agents(select) => Some(agents_panel(app, select, size)),
+        Modal::Models { .. } => crate::model::panel(app, size),
+        Modal::Sessions(select) => Some(crate::switcher::panel(app, select, size)),
+        _ => None,
+    }
+}
+
+fn reconnecting_frame((width, height): (usize, usize), elapsed_ms: u128, animated: bool) -> Frame {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let symbol = if animated {
+        SPINNER[(elapsed_ms / 80 % SPINNER.len() as u128) as usize]
+    } else {
+        "⋯"
+    };
+    let label = format!("{symbol} Waiting for background service...");
+    let left = width.saturating_sub(label.chars().count()) / 2;
+    let mut lines = vec![Line::new("", Ink::Normal); height];
+    if let Some(line) = lines.get_mut(height.saturating_sub(1) / 2) {
+        *line = Line::new(format!("{}{label}", " ".repeat(left)), Ink::Subdued);
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+#[test]
+fn reconnecting_frame_centers_the_bun_label_and_obeys_motion() {
+    let static_frame = reconnecting_frame((62, 9), 160, false);
+    assert_eq!(
+        static_frame.lines[4].text,
+        "             ⋯ Waiting for background service..."
+    );
+    assert_eq!(static_frame.lines[4].ink, Ink::Subdued);
+    assert_eq!(
+        static_frame
+            .lines
+            .iter()
+            .filter(|line| !line.text.is_empty())
+            .count(),
+        1
+    );
+    assert_eq!(static_frame.cursor, None);
+    let moving_frame = reconnecting_frame((62, 9), 160, true);
+    assert!(moving_frame.lines[4].text.trim_start().starts_with("⠹ "));
+    assert!(reconnecting_frame((0, 0), 0, true).lines.is_empty());
+}
+
+pub(crate) fn commands_panel(
+    app: &App,
+    select: &crate::dialog::Select,
+    size: (usize, usize),
+) -> crate::dialog::Panel {
+    let (options, promoted, _) = crate::palette::options(app, size.0);
+    let view = crate::dialog::View::new(&options, &select.filter.text(), &promoted);
+    crate::dialog::select_panel(
+        "Commands",
+        select,
+        &options,
+        &view,
+        size,
+        crate::dialog::Layout::Palette,
+    )
+}
+
+pub(crate) fn agents_panel(
+    app: &App,
+    select: &crate::dialog::Select,
+    size: (usize, usize),
+) -> crate::dialog::Panel {
+    let options = app.agent_options();
+    let view = crate::dialog::View::new(&options, &select.filter.text(), &[]);
+    crate::dialog::select_panel(
+        "Select agent",
+        select,
+        &options,
+        &view,
+        size,
+        crate::dialog::Layout::Dialog,
+    )
+}
+
+fn frontend_route_frame(
+    route: &crate::frontend_extensions::Route,
+    (width, height): (usize, usize),
+) -> Frame {
+    let mut lines = Vec::new();
+    if height >= 2 {
+        lines.push(chrome::body(&route.title, chrome::TEXT, 3, width));
+        lines.extend(
+            route
+                .lines
+                .iter()
+                .take(height - 2)
+                .map(|text| chrome::body(text, chrome::TEXT, 3, width)),
+        );
+        lines.resize_with(height - 1, || chrome::empty(width));
+    }
+    if height > 0 {
+        lines.push(chrome::body("Esc  back", chrome::SUBDUED, 0, width));
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+#[test]
+fn frontend_route_preserves_the_close_hint_when_the_body_is_clipped() {
+    let route = crate::frontend_extensions::Route {
+        name: "guide".into(),
+        title: "Guide".into(),
+        lines: vec!["First line".into(), "Second line".into()],
+    };
+    let view = frontend_route_frame(&route, (40, 3));
+    assert_eq!(view.lines.len(), 3);
+    assert!(view.lines[0].text.contains("Guide"));
+    assert!(view.lines[1].text.contains("First line"));
+    assert!(view.lines[2].text.contains("Esc"));
+    assert!(view.cursor.is_none());
+
+    assert!(frontend_route_frame(&route, (40, 0)).lines.is_empty());
+    assert!(
+        frontend_route_frame(&route, (40, 1)).lines[0]
+            .text
+            .contains("Esc")
+    );
+}
+
+fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
+    let now = app.presentation_time();
+    match modal {
+        Modal::Projects(state) => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            return state.render(size, now, &home, (now / 80) as usize);
+        }
+        Modal::Swarm(page) => return crate::swarm::render(app, page, size, now),
+        Modal::Workspaces(state) => {
+            let home = std::env::var("HOME").ok();
+            return state.render_with_keys(
+                size,
+                now,
+                &app.location.directory,
+                home.as_deref(),
+                &app.keymap,
+            );
+        }
+        _ => {}
+    }
+    if matches!(modal, Modal::None)
+        && !crate::actions::engaged(app)
+        && let Some(route) = app.frontend_route()
+    {
+        return frontend_route_frame(route, size);
+    }
+    let (width, height, inset) = dimensions(size);
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    if height == 0 || size.0 == 0 {
+        return Frame {
+            width: size.0,
+            lines,
+            cursor,
+        };
+    }
+    let title = field(&app.transcript.info, "title").unwrap_or(if app.id.is_some() {
+        "Session"
+    } else {
+        "New Session"
+    });
+    let state = if !app.online {
+        "Disconnected"
+    } else if app.live_decisions().next().is_some() {
+        LIVE_DECISION_STATUS
+    } else if !app.fresh {
+        "Synchronizing"
+    } else if app.transcript.running {
+        "Running"
+    } else {
+        "Ready"
+    };
+    if app.id.is_none() && matches!(modal, Modal::None) && height >= 10 && app.receipt.is_none() {
+        let entries = if app.slash.is_some() {
+            crate::slash::catalog(app)
+        } else {
+            Vec::new()
+        };
+        return landing_frame(app, (size.0, height), &entries);
+    }
+    if matches!(modal, Modal::None) && height >= 14 {
+        let tick = (now / 160) as usize;
+        let home = std::env::var("HOME").ok();
+        return session_frame(
+            app,
+            size,
+            VERSION,
+            home.as_deref(),
+            &[("⌃x ⇧u", "usage"), ("⌃p", "commands")],
+            tick,
+        );
+    }
+    let selected = app
+        .preferred_models
+        .get(&app.id)
+        .unwrap_or(&app.transcript.info["model"]);
+    let model = field(selected, "id");
+    let profile = field(selected, "profile");
+    let review = review_count_label(app);
+    let mut header = if state == LIVE_DECISION_STATUS || review.is_some() {
+        format!("{state}{} · YCoding {VERSION}", review.unwrap_or_default())
+    } else {
+        format!("YCoding {VERSION} · {state}")
+    };
+    if let Some(model) = model {
+        header.push_str(&format!(" · {model}"));
+    }
+    if let Some(profile) = profile {
+        header.push_str(&format!(" · {profile}"));
+    }
+    lines.push(Line::new(header, Ink::Chrome));
+    if height >= 2 {
+        let status = if app.leader.is_some() {
+            "Ctrl+X then: l Sessions · n New · q Pending · r Decisions · d Steer · ? Help".into()
+        } else if app.paging {
+            "Loading older messages".into()
+        } else {
+            format!("{title} · {}", app.notice)
+        };
+        lines.push(Line::new(
+            status,
+            if app.danger {
+                Ink::Warning
+            } else {
+                Ink::Subdued
+            },
+        ));
+    }
+    let body = height.saturating_sub(lines.len() + 1);
+    match modal {
+        Modal::Scrap => return scrap_frame(size),
+        Modal::Usage(usage) => return usage.frame(size, now as f64, &app.keymap),
+        Modal::Context(scroll) => {
+            let diagnostics = app.diagnostics.as_ref().unwrap_or(&Value::Null);
+            let info = &app.transcript.info;
+            let model = if diagnostics["model"].is_object() {
+                &diagnostics["model"]
+            } else {
+                &info["model"]
+            };
+            let number = |value: &Value| -> String {
+                let Some(value) = value.as_u64() else {
+                    return "—".into();
+                };
+                let digits = value.to_string();
+                let mut text = String::new();
+                for (index, ch) in digits.chars().enumerate() {
+                    if index > 0 && (digits.len() - index) % 3 == 0 {
+                        text.push(',');
+                    }
+                    text.push(ch);
+                }
+                text
+            };
+            let text = |value: &Value| value.as_str().map_or("—".to_owned(), terminal::safe);
+            let mut rows = vec![
+                format!("Session                 {}", text(&info["title"])),
+                format!(
+                    "{}Messages                {}",
+                    if app.transcript.before.is_some() {
+                        "Loaded "
+                    } else {
+                        ""
+                    },
+                    app.transcript.messages.len()
+                ),
+                format!(
+                    "Provider                {}",
+                    field(model, "providerID").unwrap_or_default()
+                ),
+                format!(
+                    "Model                   {}{}{}",
+                    text(&model["id"]),
+                    model["profile"]
+                        .as_str()
+                        .map_or(String::new(), |value| format!(
+                            " ({})",
+                            terminal::safe(value)
+                        )),
+                    model["variant"]
+                        .as_str()
+                        .map_or(String::new(), |value| format!("#{}", terminal::safe(value)))
+                ),
+                format!(
+                    "Context limit           {}",
+                    number(&diagnostics["context"]["limit"])
+                ),
+                format!(
+                    "Total tokens            {}{}",
+                    context_estimate_prefix(diagnostics),
+                    number(&diagnostics["context"]["total"])
+                ),
+                format!(
+                    "Usage                   {}",
+                    diagnostics["context"]["percent"]
+                        .as_f64()
+                        .map_or("—".into(), |n| format!(
+                            "{}{n}%",
+                            context_estimate_prefix(diagnostics)
+                        ))
+                ),
+            ];
+            for (label, key, reported) in [
+                ("Input", "uncachedInput", None),
+                ("Output", "output", None),
+                ("Reasoning", "reasoning", None),
+                ("Cache read", "cacheRead", Some("readReported")),
+                ("Cache write", "cacheWrite", Some("writeReported")),
+            ] {
+                let value = if reported.is_none_or(|field| diagnostics["cache"][field] == true) {
+                    &diagnostics["tokens"][key]
+                } else {
+                    &Value::Null
+                };
+                rows.push(format!("{label:23} {}", number(value)));
+            }
+            for kind in ["user", "assistant"] {
+                let count = app
+                    .transcript
+                    .messages
+                    .iter()
+                    .filter(|message| message["type"] == kind)
+                    .count();
+                rows.push(format!(
+                    "{}{kind} messages       {count}",
+                    if app.transcript.before.is_some() {
+                        "Loaded "
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let cost = app.usage_summary().and_then(|value| value["cost"].as_f64());
+            rows.push(format!(
+                "Estimated total cost    {}",
+                cost.map_or("—".into(), |n| format!("${n:.2}"))
+            ));
+            for (label, key) in [
+                ("Created (Unix ms)", "created"),
+                ("Last activity (Unix ms)", "active"),
+            ] {
+                rows.push(format!("{label:23} {}", number(&info["time"][key])));
+            }
+            rows.push(String::new());
+            rows.push("Context breakdown".into());
+            let breakdown = &diagnostics["contextBreakdown"];
+            if breakdown.is_object() {
+                let categories = [
+                    ("System", "system"),
+                    ("Tools", "tools"),
+                    ("User", "user"),
+                    ("Assistant", "assistant"),
+                    ("Reasoning", "reasoning"),
+                    ("Tool calls", "toolCalls"),
+                    ("Other", "other"),
+                ];
+                let total = categories
+                    .iter()
+                    .filter_map(|(_, key)| breakdown[*key].as_u64())
+                    .fold(0_u64, u64::saturating_add);
+                for (label, key) in categories {
+                    let value = breakdown[key].as_u64();
+                    let percent = value.map_or("—".into(), |value| {
+                        format!(
+                            "{:.1}%",
+                            if total == 0 {
+                                0.0
+                            } else {
+                                value as f64 * 100.0 / total as f64
+                            }
+                        )
+                    });
+                    rows.push(format!("{label:23} {}  {percent}", number(&breakdown[key])));
+                }
+                rows.push(format!(
+                    "{:23} {}  {}",
+                    "Total",
+                    number(&Value::from(total)),
+                    if total == 0 { "0.0%" } else { "100.0%" }
+                ));
+            } else {
+                rows.push("The breakdown appears after this Session's next model step.".into());
+            }
+            let room = height.saturating_sub(3);
+            let start = (*scroll).min(rows.len().saturating_sub(room));
+            let mut lines = vec![
+                Line::new("Context breakdown", Ink::Chrome),
+                Line::new("", Ink::Normal),
+            ];
+            lines.extend(
+                rows.into_iter()
+                    .skip(start)
+                    .take(room)
+                    .map(|line| Line::new(terminal::trim_cells(&line, width), Ink::Normal)),
+            );
+            if height >= 3 {
+                lines.resize_with(height - 1, || Line::new("", Ink::Normal));
+                lines.push(Line::new("↑↓ scroll · Esc back", Ink::Subdued));
+            }
+            lines.truncate(height);
+            return Frame {
+                width,
+                lines,
+                cursor: None,
+            };
+        }
+        Modal::None => {
+            let composer_rows = ((height.saturating_sub(3)) / 3).clamp(1, 5).min(body);
+            let prediction = app.prediction_text();
+            let answer = app.answer_question();
+            let question = answer.clone().or_else(|| parent_question(app));
+            let (draft, caret) = if question.is_some() {
+                if answer.is_some() {
+                    app.child_answer
+                        .view(width.saturating_sub(2).max(1), composer_rows)
+                } else {
+                    app.draft
+                        .view(width.saturating_sub(2).max(1), composer_rows)
+                }
+            } else if crate::composer::worker(app) {
+                (Vec::new(), (0, 0))
+            } else if let Some(prediction) = prediction {
+                (
+                    crate::prediction::lines(
+                        prediction,
+                        &app.prediction_shortcut(),
+                        width.saturating_sub(2).max(1),
+                        composer_rows,
+                    ),
+                    (0, 0),
+                )
+            } else {
+                app.draft.view(width.saturating_sub(2), composer_rows)
+            };
+            let editor = app
+                .offered_editor_selection()
+                .filter(|_| !crate::composer::worker(app) && answer.is_none());
+            let chat = body.saturating_sub(draft.len() + usize::from(editor.is_some()));
+            let all = transcript(app, width);
+            let start = transcript_start(app, &all, chat);
+            if let Some(question) = &question {
+                lines.extend(child_question_lines(
+                    app,
+                    question,
+                    width,
+                    chat,
+                    answer.is_some(),
+                ));
+            } else if all.len == 0 && app.id.is_none() {
+                landing(&mut lines, width, chat);
+            } else if all.len == 0 && chat > 0 {
+                let text = if app.fresh {
+                    "No messages in this Session."
+                } else {
+                    "Loading Session"
+                };
+                lines.push(Line::new(text, Ink::Subdued));
+            }
+            if question.is_none() {
+                lines.extend(all.visible(start, chat));
+            }
+            while lines.len()
+                < height.saturating_sub(draft.len() + 1 + usize::from(editor.is_some()))
+            {
+                lines.push(Line::new("", Ink::Normal));
+            }
+            if let Some(editor) = editor {
+                lines.push(Line::new(
+                    format!(
+                        "  Editor: {} · {}",
+                        editor["filePath"].as_str().unwrap_or_default(),
+                        if app.editor_sent { "sent" } else { "pending" }
+                    ),
+                    Ink::Subdued,
+                ));
+            }
+            if composer_rows > 0 && !draft.is_empty() {
+                let first = lines.len();
+                for (index, text) in draft.into_iter().enumerate() {
+                    let mut line = Line::new(
+                        if index == 0
+                            && app.child_answer_submitted()
+                            && app.child_answer.text().is_empty()
+                        {
+                            "> Answer accepted".into()
+                        } else if index == 0
+                            && answer.is_some()
+                            && app.child_answer.text().is_empty()
+                        {
+                            "> Enter answer".into()
+                        } else if index == 0 && app.id.is_none() && app.draft.text().is_empty() {
+                            "> Message YCoding…".into()
+                        } else {
+                            format!("{}{text}", if index == 0 { "> " } else { "  " })
+                        },
+                        if prediction.is_some() {
+                            Ink::Subdued
+                        } else {
+                            Ink::Composer
+                        },
+                    );
+                    if question.is_none() && prediction.is_none() {
+                        highlight_clipboard(
+                            &mut line,
+                            app.draft.clipboard_columns(
+                                index,
+                                width.saturating_sub(2).max(1),
+                                composer_rows,
+                            ),
+                            2,
+                            width,
+                        );
+                        terminal::highlight_skills(
+                            &mut line,
+                            app.draft.skill_columns(
+                                index,
+                                width.saturating_sub(2).max(1),
+                                composer_rows,
+                                &app.skill_catalog,
+                            ),
+                            2,
+                            width,
+                        );
+                        highlight_draft_selection(
+                            &mut line,
+                            app.draft.selected_columns(
+                                index,
+                                width.saturating_sub(2).max(1),
+                                composer_rows,
+                            ),
+                            &text,
+                            2,
+                            width,
+                        );
+                    }
+                    lines.push(line);
+                }
+                cursor = (!app.child_answer_submitted() || !app.child_answer.text().is_empty())
+                    .then_some((
+                        (inset + 2 + caret.0).min(size.0 - 1) as u16,
+                        (first + caret.1).min(height - 1) as u16,
+                    ));
+            }
+        }
+        Modal::Models {
+            stage,
+            filter,
+            selected,
+        } => {
+            let rows = crate::model::options(
+                &app.models,
+                stage,
+                &filter.text(),
+                app.actions.models.as_ref(),
+                &app.providers,
+            )
+            .into_iter()
+            .map(|choice| choice.title)
+            .collect::<Vec<_>>();
+            let title = crate::model::title(stage, &app.models, &app.providers);
+            picker(
+                &mut lines,
+                &format!("{title}  {}", filter.text()),
+                &rows,
+                *selected,
+                body,
+                "No matching models",
+            );
+        }
+        Modal::Approval(_)
+        | Modal::Attachments(_)
+        | Modal::AttachmentLoading(_)
+        | Modal::Terminals(_)
+        | Modal::Shells(_)
+        | Modal::Decisions(_)
+        | Modal::Pending(_) => {}
+        Modal::ShellOutput {
+            shell, text, back, ..
+        } => {
+            return shell_frame(shell, text, &app.shell_notice, *back, size, now);
+        }
+        Modal::Changes { selected, detail } => {
+            if let Some(group) =
+                detail.and_then(|offset| app.changes.get(*selected).map(|group| (group, offset)))
+            {
+                let (group, offset) = group;
+                let diff = captured_picker_rows(
+                    group,
+                    size,
+                    app.settings.diff_viewer().2,
+                    app.settings.diff_wrap(),
+                );
+                lines.push(Line::new(
+                    field(group, "path").unwrap_or("Captured changes"),
+                    Ink::Primary,
+                ));
+                let room = body.saturating_sub(1);
+                let first = offset.min(diff.len().saturating_sub(room));
+                lines.extend(diff.into_iter().skip(first).take(room));
+            }
+        }
+        Modal::Commands(_)
+        | Modal::Agents(_)
+        | Modal::Mcp(_)
+        | Modal::Service(_)
+        | Modal::Chrome(_)
+        | Modal::Projects(_)
+        | Modal::Swarm(_)
+        | Modal::Workspaces(_)
+        | Modal::Sessions(_)
+        | Modal::ConfirmYolo(..)
+        | Modal::ConfirmDefaultYolo(..)
+        | Modal::SessionMemory(_) => {}
+        Modal::Decision | Modal::Help => {}
+    }
+    if height >= 3 {
+        lines.resize_with(height - 1, || Line::new("", Ink::Normal));
+        let footer = match modal {
+            Modal::None if matches!(app.modal, Modal::Decision) => "",
+            Modal::None if width < 60 => {
+                if app.fresh {
+                    "Enter send · ^Q queue · ^X ? help"
+                } else {
+                    "Draft retained · ^R refresh · ^C quit"
+                }
+            }
+            Modal::None => {
+                if app.fresh {
+                    "Enter send · Ctrl+Q queue · Ctrl+X ? shortcuts · Ctrl+C quit"
+                } else {
+                    "Draft retained · Ctrl+R refresh · Ctrl+C quit"
+                }
+            }
+            Modal::Models { .. } => "Type to filter · ↑↓ select · Enter choose · Esc close",
+            Modal::ShellOutput { shell, .. } if shell.status() == "running" => {
+                "↑↓ scroll · Ctrl+X k kill · r retry · Esc back"
+            }
+            Modal::ShellOutput { .. } => "↑↓ scroll · PgUp/PgDn page · r retry · Esc back",
+            Modal::Changes {
+                detail: Some(_), ..
+            } => "↑↓ scroll · Home/End jump · Ctrl+R retry · Esc back",
+            Modal::Commands(_)
+            | Modal::Agents(_)
+            | Modal::Mcp(_)
+            | Modal::Service(_)
+            | Modal::Chrome(_)
+            | Modal::Projects(_)
+            | Modal::Swarm(_)
+            | Modal::Workspaces(_)
+            | Modal::Usage(_)
+            | Modal::Scrap
+            | Modal::Sessions(_)
+            | Modal::ConfirmYolo(..)
+            | Modal::ConfirmDefaultYolo(..)
+            | Modal::Approval(_)
+            | Modal::Terminals(_)
+            | Modal::Attachments(_)
+            | Modal::AttachmentLoading(_)
+            | Modal::Shells(_)
+            | Modal::Changes { .. }
+            | Modal::Decisions(_)
+            | Modal::Pending(_)
+            | Modal::Decision
+            | Modal::Help => "",
+            Modal::SessionMemory(_) => "",
+            Modal::Context(_) => "↑↓ scroll · Esc back",
+        };
+        let history = if app.transcript.checkpoint {
+            Some("History checkpoint")
+        } else if normal_history_start(app) {
+            Some("Beginning of history")
+        } else {
+            None
+        };
+        let footer = if width >= 84 && matches!(modal, Modal::None) {
+            history.map_or_else(|| footer.into(), |state| format!("{footer} · {state}"))
+        } else {
+            footer.into()
+        };
+        lines.push(Line::new(footer, Ink::Subdued));
+    }
+    lines.truncate(height);
+    for line in &mut lines {
+        let text = terminal::trim_cells(&terminal::safe(&line.text), width);
+        line.text = format!("{}{text}", " ".repeat(inset));
+        if inset > 0 && !line.spans.is_empty() {
+            line.spans
+                .insert(0, (Default::default(), " ".repeat(inset)));
+        }
+    }
+    Frame {
+        width: size.0,
+        lines,
+        cursor,
+    }
+}
+
+fn normal_history_start(app: &App) -> bool {
+    app.transcript.anchor.is_some() && app.transcript.before.is_none() && app.fresh
+}
+
+pub(crate) fn picker_start(selected: usize, count: usize, body: usize) -> usize {
+    if selected >= count {
+        0
+    } else {
+        selected.saturating_sub(body.saturating_sub(2))
+    }
+}
+
+fn picker(
+    lines: &mut Vec<Line>,
+    title: &str,
+    items: &[String],
+    selected: usize,
+    body: usize,
+    empty: &str,
+) {
+    if body == 0 {
+        return;
+    }
+    lines.push(Line::new(title, Ink::Primary));
+    if body == 1 {
+        return;
+    }
+    if items.is_empty() {
+        lines.push(Line::new(empty, Ink::Subdued));
+        return;
+    }
+    let first = picker_start(selected, items.len(), body);
+    lines.extend(
+        items
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(body - 1)
+            .map(|(index, text)| {
+                if index == selected {
+                    Line::new(format!("▸ {text}"), Ink::Selected)
+                } else {
+                    Line::new(format!("  {text}"), Ink::Normal)
+                }
+            }),
+    );
+}
+
+pub(crate) fn session_identity<'a>(
+    app: &'a App,
+    version: &'a str,
+    home: Option<&'a str>,
+) -> chrome::Identity<'a> {
+    let info = &app.transcript.info;
+    let model = app.preferred_models.get(&app.id).unwrap_or(&info["model"]);
+    chrome::Identity {
+        version,
+        path: Some(app.location.directory.as_str()),
+        home,
+        branch: app.branch.as_deref(),
+        agent: field(info, "agent").map(|agent| {
+            (
+                chrome::titlecase(agent),
+                chrome::agent_color(&app.agents, agent),
+            )
+        }),
+        profile: field(model, "profile"),
+        model: chrome::model_label(model, &app.models, &app.providers),
+        variant: field(model, "variant"),
+        pending: pending_agent(app).into_iter().collect(),
+        leader: app
+            .leader
+            .is_some_and(|when| when.elapsed() <= std::time::Duration::from_secs(2)),
+    }
+}
+
+fn pending_agent(app: &App) -> Option<String> {
+    let pending = app.preferred_agents.get(&app.id)?;
+    let agent = app
+        .agents
+        .iter()
+        .find(|agent| field(agent, "id") == Some(pending.as_str()));
+    let name = agent
+        .and_then(|agent| field(agent, "name"))
+        .map_or_else(|| chrome::titlecase(pending), str::to_owned);
+    let current = field(&app.transcript.info, "agent").map(chrome::titlecase);
+    (current.map(|agent| agent.to_lowercase()) != Some(name.to_lowercase()))
+        .then(|| format!("→ {name}"))
+}
+
+const LIVE_DECISION_STATUS: &str = "? awaiting input";
+
+fn keep_waiting_cue_visible(frame: &mut Frame) {
+    let width = frame.width;
+    if frame
+        .lines
+        .iter()
+        .any(|line| terminal::trim_cells(&line.text, width).contains(LIVE_DECISION_STATUS))
+    {
+        return;
+    }
+    let Some(start) = width.checked_sub(terminal::cell_width(LIVE_DECISION_STATUS) + 1) else {
+        return;
+    };
+    let slot = [0, 1, frame.lines.len().saturating_sub(1)]
+        .into_iter()
+        .chain(0..frame.lines.len())
+        .find(|&row| {
+            frame.cursor.is_none_or(|(_, y)| usize::from(y) != row)
+                && frame.lines.get(row).is_some_and(|line| {
+                    line.hit.is_none() && terminal::cell_width(line.text.trim_end()) < start
+                })
+        });
+    if let Some(row) = slot {
+        let line = &mut frame.lines[row];
+        let mut cells = terminal::cells(line, width);
+        for ((style, text), ch) in cells[start..].iter_mut().zip(LIVE_DECISION_STATUS.chars()) {
+            style.foreground_color = Some(chrome::WARNING);
+            text.clear();
+            text.push(ch);
+        }
+        line.text = cells.iter().map(|(_, text)| text.as_str()).collect();
+        line.spans = cells;
+    }
+}
+
+fn review_count_label(app: &App) -> Option<String> {
+    let count = crate::composer::review_count(app);
+    (app.online && app.id.is_some() && count > 0).then(|| format!(" · Review {count}"))
+}
+
+pub(crate) enum SessionCue {
+    LiveInput,
+    Review,
+}
+
+pub(crate) fn session_cue_at(
+    app: &App,
+    frame: &Frame,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<SessionCue> {
+    if !app.online || app.id.is_none() || row != usize::from(size.1 >= 14) || col >= size.0 {
+        return None;
+    }
+    let line = &frame.lines.get(row)?.text;
+    let at = |label: &str| {
+        let start = line.rfind(label)?;
+        let first = terminal::cell_width(&line[..start]);
+        (first..first + terminal::cell_width(label))
+            .contains(&col)
+            .then_some(())
+    };
+    if app.live_decisions().next().is_some() && at(LIVE_DECISION_STATUS).is_some() {
+        return Some(SessionCue::LiveInput);
+    }
+    let review = review_count_label(app)?;
+    at(review.trim_start_matches(" · "))?;
+    Some(SessionCue::Review)
+}
+
+pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::Status {
+    use crossterm::style::Color;
+    const SUBDUED: Color = Color::Rgb {
+        r: 152,
+        g: 162,
+        b: 179,
+    };
+    const WARNING: Color = Color::Rgb {
+        r: 240,
+        g: 190,
+        b: 98,
+    };
+    const SUCCESS: Color = Color::Rgb {
+        r: 103,
+        g: 215,
+        b: 164,
+    };
+    if !app.online {
+        let label = if app.notice == "Connecting" {
+            "Connecting…"
+        } else {
+            "Reconnecting…"
+        };
+        return chrome::Status {
+            label: label.into(),
+            color: SUBDUED,
+            spinner: None,
+        };
+    }
+    if let Some(error) = &app.session_sync_error {
+        return chrome::Status {
+            label: format!("{} · Ctrl+R", terminal::safe(error)),
+            color: WARNING,
+            spinner: None,
+        };
+    }
+    if app.id.is_some() && !app.transcript.info.is_object() {
+        return chrome::Status {
+            label: "Loading session…".into(),
+            color: SUBDUED,
+            spinner: None,
+        };
+    }
+    let requests = app.live_decisions().count();
+    let live = requests > 0;
+    let (label, color, spinner) = if live {
+        (LIVE_DECISION_STATUS, WARNING, None)
+    } else if app.transcript.running {
+        let frame = if app.settings.animations() {
+            ["..●", ".●.", "●.."][tick % 3]
+        } else {
+            "⋯"
+        };
+        ("cooking", SUCCESS, Some(frame))
+    } else if app
+        .transcript
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message["type"] == "assistant")
+        .and_then(|message| field(&message["error"], "type"))
+        .is_some_and(|kind| kind.starts_with("provider."))
+    {
+        (
+            "provider error",
+            Color::Rgb {
+                r: 239,
+                g: 125,
+                b: 132,
+            },
+            None,
+        )
+    } else if app.id.is_some() && !app.fresh {
+        ("Synchronizing session…", SUBDUED, None)
+    } else {
+        ("ready", SUBDUED, None)
+    };
+    let deferred = app.autonomy["effective"]["deferred"] == true;
+    const ERROR: Color = Color::Rgb {
+        r: 239,
+        g: 125,
+        b: 132,
+    };
+    let color = if chrome::automated(&app.autonomy) == Some(true) {
+        ERROR
+    } else {
+        color
+    };
+    let mut label = if deferred {
+        format!("deferred · {label}")
+    } else {
+        label.into()
+    };
+    if requests > 1 {
+        label.push_str(&format!(" ({requests})"));
+    }
+    if live && width >= 60 {
+        label.push_str(" ⌃x r");
+    }
+    if let Some(review) = review_count_label(app) {
+        label.push_str(&review);
+    }
+    chrome::Status {
+        label,
+        color,
+        spinner,
+    }
+}
+
+pub(crate) fn rail_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<crate::rail::Target> {
+    let placement = crate::rail::placement(app, size.0)?;
+    let cols = crate::rail::columns(placement, size.0);
+    if !(size.0 - cols..size.0).contains(&col)
+        || !(HEADER_ROWS..size.1.saturating_sub(FOOTER_ROWS)).contains(&row)
+    {
+        return None;
+    }
+    let rows = size.1.saturating_sub(HEADER_ROWS + FOOTER_ROWS);
+    let rail = crate::rail::render(app, cols, crate::rail::width(size.0), rows);
+    rail.targets
+        .into_iter()
+        .find(|(target_row, _)| *target_row + HEADER_ROWS == row)
+        .map(|(_, target)| target)
+}
+
+struct SessionGeometry {
+    sibling_rows: usize,
+    placement: Option<crate::rail::Placement>,
+    rail_cols: usize,
+    main: usize,
+    text_width: usize,
+    content_width: usize,
+    draft: Vec<String>,
+    ghost: bool,
+    caret: (usize, usize),
+    picker: Vec<Line>,
+    picker_caret: Option<(u16, u16)>,
+    economics: Vec<Line>,
+    find: Option<(Vec<Line>, usize)>,
+    rule: usize,
+    footer_start: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DecisionDock {
+    pub width: usize,
+    pub top: usize,
+    pub height: usize,
+}
+
+pub(crate) fn decision_dock(app: &App, (width, height): (usize, usize)) -> Option<DecisionDock> {
+    if !matches!(app.modal, Modal::Decision)
+        || app.id.is_none()
+        || app.frontend_route().is_some()
+        || width == 0
+        || height < 14
+    {
+        return None;
+    }
+    let placement = crate::rail::placement(app, width);
+    let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
+    let bottom = height - FOOTER_ROWS;
+    let body = bottom - HEADER_ROWS;
+    let height = crate::review_dialog::dock_rows(height)
+        .min((body * 2 / 3).max(body.saturating_sub(1).min(7)));
+    Some(DecisionDock {
+        width: session_main_width(width, placement, rail_cols),
+        top: bottom - height,
+        height,
+    })
+}
+
+impl SessionGeometry {
+    fn new(app: &App, (width, height): (usize, usize)) -> Self {
+        let dock = decision_dock(app, (width, height));
+        let placement = crate::rail::placement(app, width);
+        let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
+        let main = session_main_width(width, placement, rail_cols);
+        let text_width = main.saturating_sub(6).max(1);
+        let answering = app.answer_question().is_some();
+        let prediction = app.prediction_text();
+        let (draft, caret) = if answering {
+            app.child_answer
+                .view(text_width, height.saturating_sub(13).clamp(1, DRAFT_ROWS))
+        } else if let Some(prediction) = prediction {
+            (
+                crate::prediction::lines(
+                    prediction,
+                    &app.prediction_shortcut(),
+                    text_width,
+                    height.saturating_sub(12).max(1),
+                ),
+                (0, 0),
+            )
+        } else {
+            app.draft.view(text_width, DRAFT_ROWS)
+        };
+        let footer_start = height.saturating_sub(FOOTER_ROWS);
+        let (mut picker, picker_caret) = if dock.is_some() {
+            (Vec::new(), None)
+        } else {
+            crate::composer::panel(app, main, height, app.presentation_time())
+        };
+        let economics = if dock.is_some()
+            || answering
+            || crate::composer::blocked(app)
+            || app.child_answer_blocked()
+        {
+            Vec::new()
+        } else {
+            crate::composer::economics(app, text_width)
+        };
+        let find = dock
+            .is_none()
+            .then(|| crate::find::bar(app, main))
+            .flatten();
+        picker.extend(find.iter().flat_map(|(lines, _)| lines.iter().cloned()));
+        let bottom_pad = (height / 16).clamp(1, 4) - 1;
+        let rule = dock.map_or_else(
+            || {
+                if economics.is_empty() {
+                    height.saturating_sub(7 + bottom_pad + draft.len().max(1))
+                } else {
+                    footer_start.saturating_sub(economics.len() + 2)
+                }
+                .max(HEADER_ROWS + picker.len())
+                .min(footer_start.saturating_sub(1))
+                .max(HEADER_ROWS)
+            },
+            |dock| dock.top,
+        );
+        Self {
+            sibling_rows: if (!answering || height >= 21)
+                && rule >= HEADER_ROWS + picker.len() + 3
+                && crate::composer::siblings(app, text_width).is_some()
+            {
+                3
+            } else {
+                0
+            },
+            placement,
+            rail_cols,
+            main,
+            text_width,
+            content_width: transcript_width(app, text_width),
+            draft,
+            ghost: prediction.is_some(),
+            caret,
+            picker,
+            picker_caret,
+            economics,
+            find,
+            rule,
+            footer_start,
+        }
+    }
+
+    fn chat_rows(&self) -> usize {
+        self.rule
+            .saturating_sub(HEADER_ROWS + self.picker.len() + self.siblings())
+    }
+
+    fn siblings(&self) -> usize {
+        self.sibling_rows
+    }
+
+    fn draft_start(&self) -> usize {
+        self.rule + 3
+    }
+}
+
+fn parent_question(app: &App) -> Option<crate::composer::ChildQuestion> {
+    if app.child_answer_blocked()
+        || app.slash.is_some()
+        || crate::find::engaged(app)
+        || crate::composer::visible(app).is_some()
+    {
+        return None;
+    }
+    crate::composer::parent_question(app)
+        .filter(|question| !app.child_answer_done(&question.target))
+}
+
+fn child_question_text(question: &crate::composer::ChildQuestion, width: usize) -> Vec<String> {
+    question
+        .text
+        .lines()
+        .flat_map(|line| terminal::wrap(&terminal::safe(line), width.saturating_sub(6).max(1)))
+        .collect()
+}
+
+pub(crate) fn child_question_viewport(
+    app: &App,
+    size: (usize, usize),
+    question: &crate::composer::ChildQuestion,
+) -> (usize, usize) {
+    let (width, room) = if size.1 >= 14 {
+        let layout = SessionGeometry::new(app, size);
+        (layout.main, layout.chat_rows())
+    } else {
+        let (width, height, _) = dimensions(size);
+        let body = height.saturating_sub(3);
+        let composer = (height.saturating_sub(3) / 3).clamp(1, 5).min(body);
+        let (draft, _) = app
+            .child_answer
+            .view(width.saturating_sub(2).max(1), composer);
+        (width, body.saturating_sub(draft.len()))
+    };
+    (
+        room.saturating_sub(2).min(6),
+        child_question_text(question, width).len(),
+    )
+}
+
+fn child_question_lines(
+    app: &App,
+    question: &crate::composer::ChildQuestion,
+    width: usize,
+    room: usize,
+    answering: bool,
+) -> Vec<Line> {
+    if room == 0 {
+        return Vec::new();
+    }
+    let shortcut = app.keymap.display("session_child_first");
+    let label = if answering && app.child_answer_stale() {
+        "question changed or resolved"
+    } else {
+        "awaiting input"
+    };
+    let hint = if shortcut.is_empty() {
+        "Subagents".to_owned()
+    } else {
+        format!("{shortcut} Subagents")
+    };
+    let title = format!("? {} {label} · {hint}", terminal::safe(&question.agent));
+    let mut lines = vec![chrome::body(&title, chrome::WARNING, 3, width)];
+    let text = child_question_text(question, width);
+    let limit = room.saturating_sub(2).min(6);
+    let offset = if answering {
+        app.child_answer_offset
+            .min(text.len().saturating_sub(limit))
+    } else {
+        0
+    };
+    lines.extend(
+        text.iter()
+            .skip(offset)
+            .take(limit)
+            .map(|line| chrome::body(line, chrome::WARNING, 3, width)),
+    );
+    if lines.len() < room {
+        if answering {
+            let paging = text.len() > limit;
+            let notice = &app.child_answer_notice;
+            let hint = if paging {
+                "Esc cancel · PgUp/PgDn question"
+            } else {
+                "Esc cancel"
+            };
+            let text = if notice.is_empty() {
+                hint.to_owned()
+            } else {
+                format!("{hint} · {notice}")
+            };
+            lines.push(chrome::body(&text, chrome::SUBDUED, 3, width));
+        } else {
+            lines.push(
+                chrome::body("Answer", chrome::INFO, 3, width).action(Hit::Toggle {
+                    target: "child-answer".into(),
+                    message: question.target.child.clone(),
+                    part: question.target.question.clone(),
+                }),
+            );
+        }
+    }
+    lines
+}
+
+pub(crate) fn composer_width(app: &App, size: (usize, usize)) -> usize {
+    let (width, height, _) = dimensions(size);
+    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
+        size.0
+            .saturating_sub(if size.0 >= 8 { 6 } else { 0 })
+            .max(1)
+    } else if height >= 14 {
+        let placement = crate::rail::placement(app, size.0);
+        let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, size.0));
+        session_main_width(size.0, placement, rail_cols)
+            .saturating_sub(6)
+            .max(1)
+    } else {
+        width.saturating_sub(2).max(1)
+    }
+}
+
+pub(crate) fn transcript_columns(app: &App, size: (usize, usize)) -> std::ops::Range<usize> {
+    if size.1 >= 14 {
+        let layout = SessionGeometry::new(app, size);
+        let visible = if layout.placement == Some(crate::rail::Placement::Overlay) {
+            size.0.saturating_sub(layout.rail_cols)
+        } else {
+            layout.main
+        };
+        3.min(visible)..(3 + layout.content_width).min(visible)
+    } else {
+        let (width, _, inset) = dimensions(size);
+        inset..(inset + width).min(size.0)
+    }
+}
+
+pub(crate) fn chrome_selection_plane(
+    app: &App,
+    (width, height): (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    if col >= width || row >= height {
+        return None;
+    }
+    let landing = app.id.is_none() && app.receipt.is_none() && height >= 10;
+    let (header, footer) = if landing || height >= 14 {
+        (HEADER_ROWS, FOOTER_ROWS)
+    } else {
+        (2, 1)
+    };
+    if row < header {
+        return Some((0..header.min(height), 0..width));
+    }
+    let footer_start = height.saturating_sub(footer);
+    if row >= footer_start {
+        return Some((footer_start..height, 0..width));
+    }
+    let placement = crate::rail::placement(app, width).filter(|_| height >= 14 && !landing)?;
+    let rail = width - crate::rail::columns(placement, width);
+    let content = rail.saturating_add(1).min(width);
+    (col >= content).then_some((header..footer_start, content..width))
+}
+
+fn session_main_width(
+    width: usize,
+    placement: Option<crate::rail::Placement>,
+    rail_cols: usize,
+) -> usize {
+    if placement == Some(crate::rail::Placement::Docked) {
+        width.saturating_sub(rail_cols)
+    } else {
+        width
+    }
+}
+
+pub(crate) struct ComposerArea {
+    pub top: usize,
+    pub left: usize,
+    pub rows: usize,
+    pub columns: usize,
+    pub width: usize,
+    pub viewport: usize,
+}
+
+impl ComposerArea {
+    pub(crate) fn hit(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        let row = row.checked_sub(self.top)?;
+        let col = col.checked_sub(self.left)?;
+        (row < self.rows && col < self.columns).then_some((row, col))
+    }
+
+    pub(crate) fn endpoint(&self, row: usize, col: usize) -> (usize, usize) {
+        if row < self.top {
+            return (0, 0);
+        }
+        if row >= self.top + self.rows {
+            return (self.rows - 1, self.columns - 1);
+        }
+        (
+            row - self.top,
+            col.saturating_sub(self.left).min(self.columns - 1),
+        )
+    }
+}
+
+pub(crate) fn composer_area(app: &App, size: (usize, usize)) -> Option<ComposerArea> {
+    if !matches!(app.modal, Modal::None)
+        || app.slash.is_some()
+        || crate::find::engaged(app)
+        || crate::composer::worker(app)
+        || app.inline_child_answer()
+    {
+        return None;
+    }
+    let (width, height) = size;
+    if width == 0 || height < 4 {
+        return None;
+    }
+    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
+        let draft = landing_draft(app, size);
+        return Some(ComposerArea {
+            top: draft.first,
+            left: draft.inset,
+            rows: draft.lines.len(),
+            columns: draft.width,
+            width: draft.width,
+            viewport: draft.viewport,
+        });
+    }
+    if height < 14 {
+        let (inner, _, inset) = dimensions(size);
+        let viewport = ((height - 3) / 3).clamp(1, 5);
+        let width = inner.saturating_sub(2).max(1);
+        let rows = app.draft.view(width, viewport).0.len();
+        let columns = inner.saturating_sub(2);
+        return (columns > 0).then_some(ComposerArea {
+            top: height - 1 - rows,
+            left: inset + 2,
+            rows,
+            columns,
+            width,
+            viewport,
+        });
+    }
+    let layout = SessionGeometry::new(app, size);
+    let visible_width = if layout.placement == Some(crate::rail::Placement::Overlay) {
+        width - layout.rail_cols
+    } else {
+        layout.main
+    };
+    let top = layout.draft_start();
+    let rows = layout
+        .footer_start
+        .saturating_sub(top)
+        .min(if layout.ghost {
+            1
+        } else {
+            layout.draft.len().max(1)
+        });
+    let columns = layout.text_width.min(visible_width.saturating_sub(3));
+    (rows > 0 && columns > 0).then_some(ComposerArea {
+        top,
+        left: 3,
+        rows,
+        columns,
+        width: layout.text_width,
+        viewport: DRAFT_ROWS,
+    })
+}
+
+pub(crate) fn composer_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let area = composer_area(app, size)?;
+    let (row, col) = area.hit(row, col)?;
+    Some((row, col, area.width, area.viewport))
+}
+
+pub(crate) fn overlay_slash(
+    lines: &mut [crate::terminal::Line],
+    app: &App,
+    width: usize,
+    main: usize,
+    rule: usize,
+    entries: &[crate::slash::Entry],
+    selected: usize,
+) {
+    let draft = app.draft.text();
+    let search = crate::slash::search(&draft, app.draft.cursor());
+    let shown = crate::slash::matches(entries, search);
+    let popup = crate::slash::popup(entries, &shown, selected, search, main, rule);
+    for (offset, line) in popup.lines.into_iter().enumerate() {
+        if let Some(base) = lines.get_mut(popup.top + offset) {
+            *base = crate::slash::splice(base, width, line, main);
+        }
+    }
+}
+
+fn overlay_completion(lines: &mut [Line], app: &App, width: usize, main: usize, rule: usize) {
+    let Some(state) = &app.completion else { return };
+    if !matches!(app.modal, Modal::None) {
+        return;
+    }
+    let entries = state.entries(&app.agents, &app.skill_catalog);
+    let empty = if state.failed {
+        "Could not search files. Keep typing to try again."
+    } else if state.trigger.mode == crate::completion::Mode::Mention
+        && state.pending
+        && state.files.is_empty()
+    {
+        "Searching…"
+    } else {
+        match state.trigger.mode {
+            crate::completion::Mode::Mention => "No matching files, agents, or references",
+            crate::completion::Mode::Resource => "No matching skills or agents",
+            crate::completion::Mode::Skill => "No matching skills",
+        }
+    };
+    let popup = crate::slash::completion_popup(&entries, state.selected, main, rule, empty);
+    for (offset, line) in popup.lines.into_iter().enumerate() {
+        if let Some(base) = lines.get_mut(popup.top + offset) {
+            *base = crate::slash::splice(base, width, line, main);
+        }
+    }
+}
+
+fn btw_back_label(app: &App, width: usize) -> Option<String> {
+    if !crate::drafting::side_chat(app) {
+        return None;
+    }
+    let label = if width < 40 {
+        "↑"
+    } else if width < 60 {
+        "main"
+    } else {
+        "Back to main"
+    };
+    let hint = if width >= 120 {
+        app.keymap.led("⌃x ↑")
+    } else {
+        String::new()
+    };
+    let text = if hint.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{hint} {label}")
+    };
+    Some(terminal::trim_cells(&text, width.saturating_sub(3)))
+}
+
+fn project_identity_label(app: &App, width: usize) -> Option<String> {
+    let max = match width {
+        0..=59 => return None,
+        60..=99 => 12,
+        100..=139 => 24,
+        _ => 42,
+    };
+    crate::composer::project_identity(app).map(|(identity, _)| terminal::trim_cells(&identity, max))
+}
+
+pub(crate) fn project_identity_hit(
+    app: &App,
+    size: (usize, usize),
+    row: usize,
+    col: usize,
+) -> bool {
+    row == size.1.saturating_sub(2)
+        && project_identity_label(app, size.0)
+            .is_some_and(|label| (3..3 + terminal::cell_width(&label)).contains(&col))
+}
+
+pub(crate) fn btw_back_hit(app: &App, size: (usize, usize), row: usize, col: usize) -> bool {
+    let Some(label) = btw_back_label(app, size.0) else {
+        return false;
+    };
+    size.1 >= HEADER_ROWS + FOOTER_ROWS
+        && row == size.1 - 2
+        && (3..3 + terminal::cell_width(&label)).contains(&col)
+}
+
+pub(crate) fn session_frame(
+    app: &App,
+    size: (usize, usize),
+    version: &str,
+    home: Option<&str>,
+    hints: &[(&str, &str)],
+    tick: usize,
+) -> Frame {
+    let (width, height) = size;
+    let identity = session_identity(app, version, home);
+    let status = session_status(app, width, tick);
+    let mut lines = chrome::header(&identity, &status, width);
+    if (app.live_decisions().next().is_some() || review_count_label(app).is_some())
+        && lines[1].text.rfind(&status.label).is_some_and(|start| {
+            terminal::cell_width(&lines[1].text[..start + status.label.len()]) > width
+        })
+    {
+        let ink = crossterm::style::ContentStyle {
+            foreground_color: Some(status.color),
+            background_color: Some(chrome::CHROME),
+            ..Default::default()
+        };
+        lines[1] = chrome::line(
+            vec![(ink, format!(" {}", status.label))],
+            width,
+            chrome::CHROME,
+        );
+    }
+    let header_rows = lines.len();
+    let decision =
+        decision_dock(app, size).map(|_| crate::review_dialog::layout(app, size).dialog.panel);
+    let deciding = decision.is_some();
+    let layout = SessionGeometry::new(app, size);
+    let chat = layout.chat_rows();
+    let first = layout.draft_start();
+    let SessionGeometry {
+        sibling_rows,
+        placement,
+        rail_cols,
+        main,
+        text_width,
+        content_width,
+        draft,
+        ghost,
+        caret,
+        picker,
+        picker_caret,
+        economics,
+        find,
+        rule,
+        footer_start,
+    } = layout;
+    if sibling_rows > 0 {
+        lines.push(Line::new("", Ink::Normal));
+        lines.push(chrome::body(
+            &crate::composer::siblings(app, text_width).unwrap_or_default(),
+            chrome::TEXT,
+            3,
+            main,
+        ));
+        lines.push(Line::new("", Ink::Normal));
+    }
+    let mut back = btw_back_label(app, width).or_else(|| project_identity_label(app, width));
+    if width >= 200
+        && let Some(speed) = crate::composer::worker_speed(app)
+    {
+        back = Some(match back {
+            Some(label) => format!("{label}  ·  {speed}"),
+            None => speed,
+        });
+    }
+    let project_shortcut = app.keymap.display("project_members");
+    let mut project_hints = hints.to_vec();
+    if width >= 80
+        && !project_shortcut.is_empty()
+        && crate::composer::project_identity(app).is_some()
+    {
+        let position = project_hints
+            .iter()
+            .position(|(_, label)| *label == "usage")
+            .map_or(0, |index| index + 1);
+        project_hints.insert(position, (&project_shortcut, "project"));
+    }
+    let back_width = back
+        .as_ref()
+        .map_or(0, |label| terminal::cell_width(label) + 2);
+    let mut footer = chrome::footer(
+        &chrome::FooterInput {
+            branch: app.branch.as_deref(),
+            subagents: app.subagents,
+            shells: crate::composer::running(app),
+            autonomy: &app.autonomy,
+            hints: &project_hints,
+        },
+        width.saturating_sub(back_width),
+    );
+    if let Some(label) = back {
+        use crossterm::style::ContentStyle;
+        let muted = ContentStyle {
+            foreground_color: Some(chrome::TEXT),
+            background_color: Some(chrome::CHROME),
+            ..ContentStyle::default()
+        };
+        let action = ContentStyle {
+            foreground_color: Some(chrome::INFO),
+            background_color: Some(chrome::CHROME),
+            ..ContentStyle::default()
+        };
+        let mut spans = vec![(muted, "   ".into()), (action, label), (muted, "  ".into())];
+        spans.extend(footer[1].spans.iter().skip(1).cloned());
+        footer[1] = chrome::line(spans, width, chrome::CHROME);
+        footer[0] = chrome::line(vec![], width, chrome::CHROME);
+        footer[2] = chrome::line(vec![], width, chrome::CHROME);
+    }
+    let answer = (!deciding).then(|| app.answer_question()).flatten();
+    let question = (!deciding)
+        .then(|| answer.clone().or_else(|| parent_question(app)))
+        .flatten();
+    let question_lines = question.as_ref().map_or_else(Vec::new, |question| {
+        child_question_lines(app, question, main, chat, answer.is_some())
+    });
+    let chat = if crate::composer::worker(app) && answer.is_some() {
+        0
+    } else {
+        chat.saturating_sub(question_lines.len())
+    };
+    let all = transcript(app, content_width);
+    let start = transcript_start(app, &all, chat);
+    let total = all.len;
+    for mut line in all.visible(start, chat) {
+        if line.spans.is_empty() {
+            line.text = format!(
+                "   {}",
+                terminal::trim_cells(&terminal::safe(&line.text), content_width)
+            );
+        }
+        lines.push(line);
+    }
+    while lines.len() + picker.len() + question_lines.len() < rule {
+        lines.push(chrome::empty(main));
+    }
+    if content_width < text_width {
+        let start_row = header_rows + sibling_rows;
+        let end = (start_row + chat).min(lines.len());
+        scrollbar(
+            &mut lines[start_row..end],
+            main,
+            main.saturating_sub(3),
+            total,
+            start,
+        );
+    }
+    let room = rule.saturating_sub(lines.len());
+    let picker_start = lines.len() + question_lines.len();
+    let project_caret = picker_caret.and_then(|(column, row)| {
+        let row = picker_start + usize::from(row);
+        (row < rule).then_some((column, row as u16))
+    });
+    lines.extend(question_lines.into_iter().chain(picker).take(room));
+    let decision_cursor = decision.as_ref().and_then(|panel| panel.cursor);
+    if let Some(panel) = decision {
+        lines.extend(panel.lines);
+    } else {
+        lines.push(chrome::rule(main, chrome::rule_color(&app.autonomy)));
+        if !economics.is_empty() {
+            for line in economics {
+                lines.push(chrome::body(
+                    &line.text,
+                    match line.ink {
+                        Ink::Primary => chrome::INFO,
+                        Ink::Subdued => chrome::SUBDUED,
+                        _ => chrome::TEXT,
+                    },
+                    3,
+                    main,
+                ));
+            }
+        } else if app.clipboard_notice.is_some() {
+            lines.push(clipboard_notice(app, main));
+        } else if let Some(editor) = app
+            .offered_editor_selection()
+            .filter(|_| !crate::composer::worker(app) && answer.is_none())
+        {
+            lines.push(chrome::body(
+                &format!(
+                    "Editor: {} · {}",
+                    editor["filePath"].as_str().unwrap_or_default(),
+                    if app.editor_sent { "sent" } else { "pending" }
+                ),
+                chrome::PLACEHOLDER,
+                3,
+                main,
+            ));
+        } else {
+            lines.push(chrome::empty(main));
+        }
+        if !crate::composer::worker(app)
+            || answer.is_some()
+            || crate::composer::blocked(app)
+            || app.child_answer_blocked()
+            || crate::composer::economics(app, text_width).is_empty()
+        {
+            lines.push(chrome::empty(main));
+            if app.child_answer_submitted() && app.child_answer.text().is_empty() {
+                lines.push(chrome::body(
+                    "Answer accepted",
+                    chrome::PLACEHOLDER,
+                    3,
+                    main,
+                ));
+            } else if answer.is_some() && app.child_answer.text().is_empty() {
+                lines.push(chrome::body("Enter answer", chrome::PLACEHOLDER, 3, main));
+            } else if answer.is_some() {
+                for text in draft {
+                    lines.push(chrome::body(&text, chrome::DRAFT, 3, main));
+                }
+            } else if crate::composer::worker(app) {
+                lines.push(chrome::empty(main));
+            } else if ghost {
+                for text in draft {
+                    lines.push(chrome::body(&text, chrome::PLACEHOLDER, 3, main));
+                }
+            } else if app.draft.text().is_empty() {
+                lines.push(chrome::body(
+                    "Message YCoding…",
+                    chrome::PLACEHOLDER,
+                    3,
+                    main,
+                ));
+            } else {
+                for (index, text) in draft.into_iter().enumerate() {
+                    let mut line = chrome::body(&text, chrome::DRAFT, 3, main);
+                    highlight_clipboard(
+                        &mut line,
+                        app.draft.clipboard_columns(index, text_width, DRAFT_ROWS),
+                        3,
+                        main,
+                    );
+                    terminal::highlight_skills(
+                        &mut line,
+                        app.draft
+                            .skill_columns(index, text_width, DRAFT_ROWS, &app.skill_catalog),
+                        3,
+                        main,
+                    );
+                    highlight_draft_selection(
+                        &mut line,
+                        app.draft.selected_columns(index, text_width, DRAFT_ROWS),
+                        &text,
+                        3,
+                        main,
+                    );
+                    lines.push(line);
+                }
+            }
+        }
+        let app_bottom = lines.len();
+        while lines.len() < footer_start {
+            lines.push(chrome::empty(main));
+        }
+        if app.slash.is_none() && matches!(app.modal, Modal::None) && !crate::actions::engaged(app)
+        {
+            fill_frontend_app_bottom(app, &mut lines[app_bottom..], main);
+        }
+    }
+    lines.truncate(footer_start.max(header_rows));
+    if let Some(placement) = placement {
+        let rows = footer_start.saturating_sub(header_rows);
+        let rail = crate::rail::render(app, rail_cols, crate::rail::width(width), rows);
+        for (index, rail_line) in rail.lines.into_iter().enumerate() {
+            if deciding
+                && placement == crate::rail::Placement::Overlay
+                && header_rows + index >= rule
+            {
+                break;
+            }
+            let line = &mut lines[header_rows + index];
+            *line = match placement {
+                crate::rail::Placement::Docked => crate::rail::join(line.clone(), rail_line, main),
+                crate::rail::Placement::Overlay => {
+                    crate::rail::cover(line, width, rail_line, rail_cols)
+                }
+            };
+        }
+    }
+    lines.extend(footer);
+    lines.truncate(height);
+    if deciding {
+        return Frame {
+            width,
+            lines,
+            cursor: decision_cursor.map(|(x, y)| (x as u16, y as u16)),
+        };
+    }
+    if let Some(selected) = app.slash {
+        let entries = crate::slash::catalog(app);
+        overlay_slash(&mut lines, app, width, main, rule, &entries, selected);
+    }
+    overlay_completion(&mut lines, app, width, main, rule);
+    if let Some((bar, column)) = find {
+        let row = rule.saturating_sub(bar.len()).min(height.saturating_sub(1));
+        return Frame {
+            width,
+            lines,
+            cursor: Some((column.min(width.saturating_sub(1)) as u16, row as u16)),
+        };
+    }
+    Frame {
+        width,
+        lines,
+        cursor: project_caret.or_else(|| {
+            ((!crate::composer::worker(app) || answer.is_some())
+                && (!app.child_answer_submitted() || !app.child_answer.text().is_empty())
+                && first + caret.1 < footer_start)
+                .then(|| {
+                    (
+                        (3 + caret.0).min(width.saturating_sub(1)) as u16,
+                        (first + caret.1).min(height.saturating_sub(1)) as u16,
+                    )
+                })
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{compare, encode, fixture};
+    use serde_json::json;
+
+    #[test]
+    fn quit_confirmation_uses_the_toast_without_replacing_the_footer() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        let size = (100, 30);
+        let baseline = frame(&app, size);
+        assert_eq!(app.probe(terminal::Key::CtrlCPress, size), "none");
+        let actual = frame(&app, size);
+        assert_eq!(
+            actual.lines.last().unwrap().text,
+            baseline.lines.last().unwrap().text
+        );
+        assert_eq!(actual.cursor, baseline.cursor);
+        assert!(
+            actual
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Press Ctrl+C again to exit"))
+        );
+        assert!(
+            actual
+                .lines
+                .iter()
+                .any(|line| line.text.contains("! Warning"))
+        );
+        assert_eq!(app.probe(terminal::Key::Char('x'), size), "none");
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .all(|line| !line.text.contains("Press Ctrl+C again to exit"))
+        );
+    }
+
+    #[test]
+    fn autonomous_panel_centers_reference_cells_and_keeps_home() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.home_autonomy = json!({"permissions":"auto","guardrails":"manual","answers":"yolo"});
+        app.autonomy_defaults =
+            json!({"permissions":"manual","guardrails":"manual","answers":"manual"});
+        for (size, expected) in [
+            ((120, 36), (11, 12, 98, 12)),
+            ((80, 20), (1, 4, 78, 12)),
+            ((60, 12), (1, 1, 58, 10)),
+        ] {
+            app.modal = Modal::None;
+            let home = frame(&app, size);
+            app.modal = Modal::Approval(0);
+            assert_eq!(legacy_dialog_geometry(&app, size), Some(expected));
+            let (x, y, width, _) = expected;
+            let dialog = approval_dialog(&app, 0, size);
+            let display_row = |label: &str| {
+                dialog
+                    .panel
+                    .lines
+                    .iter()
+                    .position(|line| line.text.contains(label))
+                    .unwrap()
+            };
+            let heading = display_row("Autonomous");
+            let permissions = display_row("Permissions");
+            let guardrails = display_row("Guardrails");
+            let answers = display_row("Answers");
+            assert_eq!(dialog.panel.lines[heading].text.find("Autonomous"), Some(3));
+            assert!(
+                dialog.panel.lines[permissions]
+                    .text
+                    .starts_with("   ●  Permissions Default: Manual")
+            );
+            assert_eq!(
+                dialog.panel.lines[permissions]
+                    .text
+                    .trim_end()
+                    .strip_suffix("Auto")
+                    .unwrap()
+                    .trim_end(),
+                "   ●  Permissions Default: Manual"
+            );
+            assert!(
+                dialog.panel.lines[guardrails]
+                    .text
+                    .trim_end()
+                    .ends_with("Manual")
+            );
+            assert!(
+                dialog.panel.lines[answers]
+                    .text
+                    .trim_end()
+                    .ends_with("YOLO")
+            );
+            let band = terminal::cells(&dialog.panel.lines[permissions], width);
+            assert!(
+                band.iter()
+                    .all(|(style, _)| style.background_color == Some(crate::dialog::FOCUSED))
+            );
+            assert!(legacy_dialog_close_hit(
+                &app,
+                size,
+                y + heading,
+                x + width - 7
+            ));
+            assert_eq!(
+                legacy_dialog_index(&app, size, y + guardrails, x + 6),
+                Some(1)
+            );
+            assert!(
+                dialog
+                    .panel
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("1 all Manual · 2 all YOLO · 3 all Auto"))
+            );
+            let overlay = frame(&app, size);
+            assert_eq!(
+                overlay.lines[0].text.trim_end(),
+                home.lines[0].text.trim_end()
+            );
+            assert!(overlay.cursor.is_none());
+        }
+    }
+
+    #[test]
+    fn compact_autonomous_inherited_details_have_no_option_hit() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_fixture".into()),
+        );
+        app.modal = Modal::Approval(0);
+        app.autonomy = json!({
+            "permissions":"manual",
+            "effective":{"permissions":"auto","inherited":{"permissions":"ses_parent"}}
+        });
+        let dialog = approval_dialog(&app, 0, (120, 36));
+        let detail = dialog
+            .panel
+            .lines
+            .iter()
+            .position(|line| line.text.contains("Inherited from ses_parent"))
+            .unwrap();
+        let row = dialog.panel.y + detail;
+        let col = dialog.panel.x + 6;
+        assert_eq!(legacy_dialog_index(&app, (120, 36), row, col), None);
+        assert_eq!(legacy_dialog_index(&app, (120, 36), row + 1, col), Some(1));
+    }
+
+    #[test]
+    fn compact_help_scrolls_to_the_last_shortcut_at_small_height() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let size = (80, 9);
+        app.online = true;
+        app.fresh = true;
+        app.modal = Modal::Help;
+        let limit = legacy_help_scroll_limit(&app, size);
+        assert!(limit > 0);
+        app.legacy_help_scroll = limit;
+        let view = frame(&app, size);
+        assert!(
+            view.lines
+                .iter()
+                .any(|line| line.text.contains("/discard-send"))
+        );
+        assert!(view.cursor.is_none());
+    }
+
+    #[test]
+    fn worker_economics_occupies_composer_below_rule() {
+        let mut app = crate::browse::sample();
+        app.transcript.info =
+            json!({"id":"child","parentID":"parent","agent":"worker","cost":1.25});
+        app.diagnostics = Some(json!({"context":{"total":500000,"limit":1000000}}));
+        let size = (110, 40);
+        let rule = SessionGeometry::new(&app, size).rule;
+        let rendered = frame(&app, size);
+        let row = rendered
+            .lines
+            .iter()
+            .position(|line| line.text.contains("SUBAGENT ECONOMICS"))
+            .unwrap();
+        assert!(row > rule);
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .any(|line| line.text.contains("500k / 1M"))
+        );
+    }
+
+    #[test]
+    fn worker_economics_has_compact_composer_spacing() {
+        let mut app = crate::browse::sample();
+        app.transcript.info =
+            json!({"id":"child","parentID":"parent","agent":"worker","cost":1.25});
+        app.diagnostics = Some(json!({"context":{"total":500000,"limit":1000000}}));
+        for size in [(110, 40), (48, 24)] {
+            let layout = SessionGeometry::new(&app, size);
+            let frame = frame(&app, size);
+            let value = frame
+                .lines
+                .iter()
+                .position(|line| line.text.contains("500k / 1M"))
+                .unwrap();
+            assert!(
+                layout.footer_start.saturating_sub(value + 1) <= 1,
+                "{size:?} value={value} footer={}",
+                layout.footer_start
+            );
+            assert_eq!(terminal::cells(&frame.lines[value], size.0)[3].1, "5");
+        }
+    }
+
+    #[test]
+    fn recall_needs_resident_messages_before_rendering() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages.clear();
+        app.recall.event(&json!({"id":"old","type":"session.recall.recorded","created":2,"data":{"key":"old","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        let layout = transcript(&app, 90);
+        assert!(layout.blocks.iter().all(|block| block.id != "old"));
+    }
+
+    #[test]
+    fn automatic_skill_recall_replaces_only_its_activation_row() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages = vec![
+            json!({"id":"prompt","type":"user","text":"hello","time":{"created":1,"consumed":1}}),
+            json!({"id":"auto","type":"skill","skill":"review","name":"Review from recall","text":"Instructions","time":{"created":2}}),
+            json!({"id":"explicit","type":"skill","skill":"review","name":"Explicit review","text":"Instructions","time":{"created":4}}),
+            json!({"id":"failed","type":"assistant","time":{"created":5},"content":[{"type":"tool","id":"t","name":"skill","state":{"status":"error","input":{"id":"review"},"error":{"message":"denied"}}}]}),
+        ];
+        let visible = |app: &_| {
+            let layout = transcript(app, 105);
+            layout.visible(0, layout.len).collect::<Vec<_>>()
+        };
+        assert!(
+            visible(&app)
+                .iter()
+                .any(|line| line.text.contains("Review from recall"))
+        );
+        app.recall.event(&json!({"id":"cue-event","type":"session.cue.detected","created":1,"data":{"cueID":"cue","kind":"path","messageID":"prompt"}}));
+        app.recall.event(&json!({"id":"receipt","type":"session.recall.recorded","created":3,"data":{"key":"receipt","trigger":"cue","cueID":"cue","methods":["cue"],"outcome":"injected","items":[{"kind":"skill","id":"review","stage":"injected","method":"cue","source":{"id":"review","revision":"r1"},"activationMessageID":"auto"}],"elapsedMs":2,"injectedTokens":9}}));
+        app.recall.event(&json!({"id":"memory","type":"session.recall.recorded","created":5,"data":{"key":"memory","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"guide","revision":"r1"}}],"elapsedMs":3,"injectedTokens":4}}));
+        let toggle = Hit::Toggle {
+            message: "receipt".into(),
+            part: "recall".into(),
+            target: "recall".into(),
+        };
+        let lines = visible(&app);
+        let receipt = lines
+            .iter()
+            .find(|line| line.hit.as_ref() == Some(&toggle))
+            .unwrap();
+        assert!(receipt.text.contains("Recalled 1 skill: review"));
+        assert!(receipt.text.contains("2 ms") && receipt.text.contains("9 tokens"));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.contains("Review from recall"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Explicit review") && line.text.contains("Loaded"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("review") && line.text.contains("failed"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 memory: guide"))
+        );
+
+        app.expanded_changes.insert(toggle);
+        app.transcript.messages.remove(0);
+        let lines = visible(&app);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 skill: review"))
+        );
+        assert!(lines.iter().any(|line| line.text.contains("r1")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.text.contains("Review from recall"))
+        );
+        app.transcript.messages.remove(0);
+        assert!(
+            !visible(&app)
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 skill: review"))
+        );
+    }
+
+    #[test]
+    fn wrapped_user_selection_excludes_bubble_decoration() {
+        let mut app = crate::browse::sample();
+        let source = "Literal │ ─ ╭ 😀 text followed by enough words to wrap across the user bubble boundary.";
+        app.transcript.messages = vec![
+            json!({"id":"user","type":"user","text":source,"time":{"created":1,"consumed":1}}),
+        ];
+        let frame = frame(&app, (70, 30));
+        let top = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains('╭'))
+            .unwrap();
+        let bottom = frame
+            .lines
+            .iter()
+            .enumerate()
+            .skip(top + 1)
+            .find(|(_, line)| line.text.contains('╰'))
+            .unwrap()
+            .0;
+        assert!(bottom > top + 2);
+        let mut selection = crate::text_selection::Selection::new(frame.clone(), top, 0, false);
+        let mut hover = frame.clone();
+        selection.highlight(&mut hover);
+        assert_eq!(hover, frame);
+        selection.update(bottom, 69);
+        let copy = selection.text();
+        assert_eq!(copy.lines().collect::<Vec<_>>().join(" "), source);
+        let mut painted = frame.clone();
+        selection.highlight(&mut painted);
+        let mut display =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 30)).unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &painted, false))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let top_cells = terminal::cells(&frame.lines[top], 70);
+        let left = top_cells
+            .iter()
+            .position(|(_, glyph)| glyph == "╭")
+            .unwrap();
+        let right = top_cells
+            .iter()
+            .position(|(_, glyph)| glyph == "╮")
+            .unwrap();
+        for (row, line) in painted.lines.iter().enumerate().take(bottom + 1).skip(top) {
+            let cells = terminal::cells(line, 70);
+            for (index, (style, _)) in cells.iter().enumerate() {
+                if row == top || row == bottom || index <= left + 1 || index >= right - 1 {
+                    assert_ne!(
+                        style.background_color,
+                        Some(crossterm::style::Color::DarkGrey)
+                    );
+                    assert_ne!(
+                        buffer.cell((index as u16, row as u16)).unwrap().bg,
+                        ratatui::style::Color::DarkGray
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recall_and_neighboring_tool_share_activity_spacing() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages = vec![
+            json!({"id":"prompt","type":"user","text":"hello","time":{"created":1,"consumed":1}}),
+            json!({"id":"tool","type":"assistant","time":{"created":3},"content":[{"type":"tool","id":"t","name":"skill","state":{"status":"completed","input":{"id":"rust-developer"}}}]}),
+        ];
+        app.recall.event(&json!({"id":"recall","type":"session.recall.recorded","created":2,"data":{"key":"recall","trigger":"prompt","methods":["bm25"],"outcome":"restored","items":[{"kind":"memory","id":"guide","stage":"restored","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        let layout = transcript(&app, 90);
+        let lines = layout.visible(0, layout.len).collect::<Vec<_>>();
+        let row = lines
+            .iter()
+            .position(|line| line.text.contains("Restored 1 memory"))
+            .unwrap();
+        assert!(lines[row - 2].text.trim().is_empty());
+        assert!(lines[row - 1].text.contains('─'));
+        assert!(lines[row + 1].text.trim().is_empty());
+        assert!(lines[row + 2].text.contains('─'));
+        let screen = terminal::Frame {
+            width: 96,
+            lines,
+            cursor: None,
+        };
+        let mut display = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            96,
+            screen.lines.len() as u16,
+        ))
+        .unwrap();
+        display
+            .draw(|target| terminal::render_screen(target, &screen, true))
+            .unwrap();
+        let buffer = display.backend().buffer();
+        let rule = |y: usize| {
+            (0..96)
+                .filter(|&x| buffer.cell((x, y as u16)).unwrap().symbol() == "─")
+                .count()
+        };
+        assert_eq!(rule(row - 1), rule(row + 2));
+        assert!(rule(row - 1) > 80);
+    }
+
+    #[test]
+    fn image_only_pending_prompt_does_not_expose_old_recall() {
+        let mut app = crate::browse::sample();
+        app.transcript.messages = vec![
+            json!({"id":"checkpoint","type":"synthetic","metadata":{"compactionCheckpoint":{}},"time":{"created":1}}),
+        ];
+        let file = json!({"name":"clipboard.png","mime":"image/png","mention":{"start":0,"end":9,"text":"[Image 1]"},"content":{"type":"managed","digest":"synthetic"}});
+        app.transcript.pending = vec![
+            json!({"id":"msg_image", "type":"user", "data":{"text":"[Image 1]", "files":[file.clone()]}}),
+        ];
+        for i in 0..6 {
+            app.recall.event(&json!({"id":format!("old{i}"),"type":"session.recall.recorded","created":2+i,"data":{"key":format!("old{i}"),"trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        }
+        for settled in [false, true] {
+            if settled {
+                app.transcript.pending.clear();
+                app.transcript.messages.push(json!({"id":"msg_image","type":"user","text":"[Image 1]","files":[file.clone()],"time":{"created":20,"consumed":21}}));
+            }
+            let layout = transcript(&app, 90);
+            assert!(
+                layout
+                    .blocks
+                    .iter()
+                    .all(|block| !block.id.starts_with("old"))
+            );
+            let image = layout
+                .blocks
+                .iter()
+                .find(|block| block.id == "msg_image")
+                .unwrap();
+            let line = image
+                .lines
+                .iter()
+                .find(|line| line.text.contains("[Image 1]"))
+                .unwrap();
+            let cells = terminal::cells(line, 100);
+            let token = cells
+                .windows(9)
+                .find(|cells| {
+                    cells.iter().map(|cell| cell.1.as_str()).collect::<String>() == "[Image 1]"
+                })
+                .unwrap();
+            assert!(
+                token
+                    .iter()
+                    .all(|cell| cell.0.foreground_color == Some(chrome::INFO))
+            );
+            assert!(
+                image
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("clipboard.png"))
+            );
+        }
+    }
+
+    #[test]
+    fn composer_clipboard_cells_respect_token_ranges_and_selection() {
+        let mut app = crate::browse::sample();
+        app.draft.clear();
+        app.draft.insert("[Image 1] ");
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "clipboard.png".into(),
+            mime: "image/png",
+            bytes: vec![1],
+        }]);
+        let (rows, _) = app.draft.view(50, 4);
+        let mut line = Line::new(rows[0].clone(), Ink::Composer);
+        highlight_clipboard(&mut line, app.draft.clipboard_columns(0, 50, 4), 0, 50);
+        let cells = terminal::cells(&line, 50);
+        assert_ne!(cells[0].0.foreground_color, Some(chrome::INFO));
+        let start = cells
+            .iter()
+            .position(|cell| cell.0.foreground_color == Some(chrome::INFO))
+            .unwrap();
+        assert_eq!(
+            cells[start..start + 9]
+                .iter()
+                .map(|cell| cell.1.as_str())
+                .collect::<String>(),
+            "[Image 1]"
+        );
+        highlight_draft_selection(&mut line, Some(start..start + 9), &rows[0], 0, 50);
+        assert_eq!(
+            terminal::cells(&line, 50)[start].0.foreground_color,
+            Some(crate::dialog::FOCUSED_TEXT)
+        );
+    }
+
+    #[test]
+    fn skill_mentions_use_reference_ink_and_copy_literal_text() {
+        use ratatui_crossterm::FromCrossterm as _;
+        let painted = |frame: &Frame, row: usize, col: usize| {
+            let backend =
+                ratatui::backend::TestBackend::new(frame.width as u16, frame.lines.len() as u16);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|target| crate::terminal::render_screen(target, frame, false))
+                .unwrap();
+            let cell = &terminal.backend().buffer()[(col as u16, row as u16)];
+            assert_eq!(cell.symbol(), "★");
+            assert_eq!(cell.fg, ratatui::style::Color::from_crossterm(chrome::INFO));
+        };
+        let mut app = crate::browse::sample();
+        app.skill_catalog = vec![json!({"id":"ycoding","name":"YCoding"})];
+        app.draft.clear();
+        app.draft.insert("$ycoding $HOME $20");
+        let size = (100, 30);
+        let frame = super::frame(&app, size);
+        let (row, col) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let cells = terminal::cells(line, size.0);
+                cells
+                    .windows(8)
+                    .position(|cells| {
+                        cells.iter().map(|cell| cell.1.as_str()).collect::<String>() == "★ycoding"
+                    })
+                    .map(|col| (row, col))
+            })
+            .expect("highlighted composer skill");
+        let cells = terminal::cells(&frame.lines[row], size.0);
+        assert!(
+            cells[col..col + 8]
+                .iter()
+                .all(|cell| cell.0.foreground_color == Some(chrome::INFO))
+        );
+        painted(&frame, row, col);
+        assert_eq!(app.draft.text(), "$ycoding $HOME $20");
+        let mut selection = crate::text_selection::Selection::new(frame, row, col, false);
+        selection.update(row, col + 7);
+        assert_eq!(selection.text(), "$ycoding");
+
+        app.draft.clear();
+        app.transcript.messages.push(json!({"id":"skill_msg","type":"user","text":"A long wrapped message before invoking $ycoding and then another phrase $HOME $20","metadata":{"skills":[{"id":"ycoding","name":"YCoding"}]},"time":{"created":1,"consumed":1}}));
+        let frame = super::frame(&app, size);
+        let (row, col) = frame
+            .lines
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                let cells = terminal::cells(line, size.0);
+                cells
+                    .windows(8)
+                    .position(|cells| {
+                        cells.iter().map(|cell| cell.1.as_str()).collect::<String>() == "★ycoding"
+                    })
+                    .map(|col| (row, col))
+            })
+            .expect("highlighted sent skill");
+        let cells = terminal::cells(&frame.lines[row], size.0);
+        assert!(
+            cells[col..col + 8]
+                .iter()
+                .all(|cell| cell.0.foreground_color == Some(chrome::INFO))
+        );
+        let background = cells[col].0.background_color;
+        assert!(
+            cells[col..col + 8]
+                .iter()
+                .all(|cell| cell.0.background_color == background)
+        );
+        assert_ne!(cells[col + 8].0.background_color, background);
+        painted(&frame, row, col);
+        let mut selection = crate::text_selection::Selection::new(frame, row, col, false);
+        selection.update(row, col + 7);
+        assert_eq!(selection.text(), "$ycoding");
+    }
+
+    #[test]
+    fn wrapped_skill_display_keeps_caret_and_non_skill_dollars() {
+        let mut app = crate::browse::sample();
+        app.draft.clear();
+        app.draft
+            .insert("😀 abcdefghijklmnop $extraordinarilylongskill $HOME $20");
+        let size = (55, 20);
+        let plain = super::frame(&app, size);
+        let original = app.draft.text();
+        app.skill_catalog = vec![json!({"id":"extraordinarilylongskill","name":"Example"})];
+        let styled = super::frame(&app, size);
+        assert_eq!(styled.cursor, plain.cursor);
+        assert_eq!(app.draft.text(), original);
+        let visible = styled
+            .lines
+            .iter()
+            .flat_map(|line| terminal::cells(line, size.0))
+            .map(|cell| cell.1)
+            .collect::<String>();
+        assert!(visible.contains("★extraordinarily"), "{visible:?}");
+        assert!(
+            visible.contains("$HOME") && visible.contains("$20"),
+            "{visible:?}"
+        );
+    }
+
+    #[test]
+    fn wheel_keeps_an_expanded_recall_anchored_during_live_text_and_refresh() {
+        let size = (144, 24);
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.running = true;
+        let page = |seq, text: &str| {
+            json!({"sourceEpoch":"epoch","session":{"id":"ses_test","title":"Fixture"},"watermark":{"aggregateID":"ses_test","seq":seq},"messages":[
+                {"id":"msg_user","type":"user","text":"Please check the quoted filename and parser output. ".repeat(8),"time":{"created":1,"consumed":1}},
+                {"id":"msg_live","type":"assistant","content":[{"type":"text","text":text}],"time":{"created":3}}
+            ]})
+        };
+        let cooking = (0..18)
+            .map(|i| format!("Working on parser case {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        app.transcript
+            .latest("ses_test", "epoch", page(10, &cooking))
+            .unwrap();
+        let recall = json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}});
+        app.recall.event(&recall);
+        app.expanded_changes.insert(Hit::Toggle {
+            message: "evt_recall".into(),
+            part: "recall".into(),
+            target: "recall".into(),
+        });
+        let before = frame(&app, size);
+        let (width, rows) = chat_geometry(&app, size);
+        let layout = transcript(&app, width);
+        let recall_block = layout
+            .blocks
+            .iter()
+            .find(|block| block.id == "evt_recall")
+            .unwrap();
+        let expected = Anchor {
+            id: "evt_recall".into(),
+            line: recall_block
+                .lines
+                .iter()
+                .position(|line| line.text.contains("trigger prompt"))
+                .unwrap(),
+        };
+        let step = transcript_start(&app, &layout, rows) - (recall_block.start + expected.line);
+        app.settings
+            .update(&["scroll", "speed"], json!(step))
+            .unwrap();
+        let wheel = |up| terminal::Key::Wheel {
+            up,
+            row: 5,
+            col: 12,
+        };
+        app.press(wheel(true), size);
+        assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
+        let moved = frame(&app, size);
+        assert_ne!(before.lines[HEADER_ROWS], moved.lines[HEADER_ROWS]);
+        assert!(moved.lines[HEADER_ROWS].text.contains("trigger prompt"));
+        let delta = json!({"type":"session.text.delta","sourceEpoch":"epoch","durable":{"aggregateID":"ses_test","seq":11},"data":{"assistantMessageID":"msg_live","delta":"\n\nNew streamed output"}});
+        assert_eq!(
+            app.transcript.event("ses_test", "epoch", &delta),
+            crate::transcript::Event::Applied
+        );
+        app.recall.event(&json!({"id":"evt_recall_second","type":"session.recall.recorded","created":4,"data":{"key":"second","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"another","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":3,"injectedTokens":4}}));
+        app.transcript
+            .latest(
+                "ses_test",
+                "epoch",
+                page(12, &format!("{cooking}\n\nNew streamed output")),
+            )
+            .unwrap();
+        assert_eq!(app.transcript.anchor.as_ref(), Some(&expected));
+        assert_eq!(
+            frame(&app, size).lines[HEADER_ROWS].text,
+            moved.lines[HEADER_ROWS].text
+        );
+        app.settings
+            .update(&["scroll", "speed"], json!(200))
+            .unwrap();
+        app.press(wheel(false), size);
+        assert!(app.transcript.anchor.is_none());
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("New streamed output"))
+        );
+    }
+
+    #[test]
+    fn scrolled_snapshot_window_moves_to_loaded_history_when_anchor_ages_out() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let size = (144, 24);
+        let page = |seq, offset| json!({"sourceEpoch":"epoch","session":{"id":"ses_test","title":"Fixture"},"watermark":{"aggregateID":"ses_test","seq":seq},"before":format!("older_{offset}"),"messages":(offset..offset+100).map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("User message {i}")})).collect::<Vec<_>>()});
+        app.transcript
+            .latest("ses_test", "epoch", page(100, 0))
+            .unwrap();
+        let (width, rows) = chat_geometry(&app, size);
+        let step = transcript(&app, width).len - rows - 1;
+        assert!(scroll(&mut app, size, true, Some(step)));
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "msg_0");
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("User message 0"))
+        );
+        app.transcript
+            .latest("ses_test", "epoch", page(120, 20))
+            .unwrap();
+        assert!(app.transcript.find("msg_0").is_none());
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("User message 20"))
+        );
+        assert!(scroll(&mut app, size, true, Some(3)));
+    }
+
+    #[test]
+    fn scrolling_to_a_cached_window_boundary_does_not_jump_back_to_tail() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let size = (144, 24);
+        app.transcript.info = json!({"id":"ses_test"});
+        app.transcript.before = Some("older".into());
+        app.transcript.messages = (0..500).map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("Boundary message {i}")})).collect();
+        assert!(!scroll(&mut app, size, true, Some(10_000)));
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "msg_100");
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Boundary message 100"))
+        );
+        assert!(scroll(&mut app, size, true, Some(10_000)));
+        assert!(
+            frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Boundary message 0"))
+        );
+    }
+
+    #[test]
+    fn composer_hit_uses_visible_draft_rows_and_rail_occlusion() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.info = json!({"id":"ses_test"});
+        let docked = (144, 28);
+        let draft_row = frame(&app, docked).cursor.unwrap().1 as usize;
+        assert_eq!(
+            composer_hit(&app, docked, draft_row, 3),
+            Some((0, 0, 95, 6))
+        );
+        assert_eq!(composer_hit(&app, docked, draft_row, 108), None);
+        assert_eq!(composer_hit(&app, docked, draft_row - 1, 3), None);
+        assert_eq!(composer_hit(&app, docked, 27, 3), None);
+        app.rail.open = true;
+        app.draft.insert(&"wide wrapped draft ".repeat(12));
+        let overlay = (100, 28);
+        let draft_start = SessionGeometry::new(&app, overlay).draft_start();
+        assert_eq!(
+            composer_hit(&app, overlay, draft_start + 1, 5),
+            Some((1, 2, 94, 6))
+        );
+        assert_eq!(composer_hit(&app, overlay, draft_start + 1, 68), None);
+        crate::find::open(&mut app);
+        assert_eq!(composer_hit(&app, overlay, draft_start, 3), None);
+    }
+
+    #[test]
+    fn captured_transcript_diff_respects_split_threshold_and_wrap() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.info = json!({"id":"ses_test"});
+        app.transcript.messages =
+            vec![json!({"id":"msg_capture","type":"user","text":"Make the reported edit"})];
+        let long = "continuation ".repeat(14);
+        app.changes = vec![json!({
+            "path": "file.txt", "placementMessageID": "msg_capture",
+            "additions": 1, "deletions": 1, "status": "modified",
+            "files": [{"path":"file.txt","diff": format!("--- a/file.txt\n+++ b/file.txt\n@@ -3,2 +8,2 @@\n-before-edit {long}lastword\n+after-edit {long}lastword\n context-edit")}],
+        })];
+        app.expanded_changes.insert(Hit::Change {
+            message: "msg_capture".into(),
+            path: None,
+        });
+        app.expanded_changes.insert(Hit::Change {
+            message: "msg_capture".into(),
+            path: Some("file.txt".into()),
+        });
+        let rendered = |app: &App, width| {
+            let layout = transcript(app, width);
+            layout
+                .visible(0, layout.len)
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+        };
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"diffs":{"view":"split","wrap":"none"}}),
+        ));
+        let narrow = rendered(&app, 116);
+        assert!(
+            narrow
+                .iter()
+                .any(|line| line.contains("before-edit") && !line.contains("after-edit"))
+        );
+        assert!(
+            narrow
+                .iter()
+                .any(|line| line.contains("after-edit") && !line.contains("before-edit"))
+        );
+        let wide = rendered(&app, 117);
+        assert!(
+            wide.iter()
+                .any(|line| line.contains("before-edit") && line.contains("after-edit"))
+        );
+        assert!(wide.iter().any(|line| line.contains("4")
+            && line.contains("9")
+            && line.matches("context-edit").count() == 2));
+        assert!(!wide.iter().any(|line| line.contains("lastword")
+            || line.contains("@@")
+            || line.contains("+++ b/")));
+
+        app.apply_settings(crate::settings::Settings::with(
+            json!({"diffs":{"view":"unified","wrap":"word"}}),
+        ));
+        let wrapped = rendered(&app, 117);
+        assert!(wrapped.iter().any(|line| line.contains("lastword")));
+        assert!(
+            wrapped
+                .iter()
+                .all(|line| !line.contains("before-edit") || !line.contains("after-edit"))
+        );
+        app.changes_status = "Captured changes unavailable · Backend timeout".into();
+        assert_eq!(rendered(&app, 117), wrapped);
+    }
+
+    #[test]
+    fn captured_refresh_error_keeps_session_frame_unchanged() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let size = (144, 24);
+        app.transcript.info = json!({"id":"ses_test"});
+        app.transcript.messages = (0..20).map(|i| json!({"id":format!("msg_{i}"),"type":"user","text":format!("Parser test {i}")})).collect();
+        let rows = HEADER_ROWS..HEADER_ROWS + chat_rows(&app, size);
+        let ready = frame(&app, size);
+        app.changes_status = "Captured changes unavailable · Backend timeout".into();
+        let failed = frame(&app, size);
+        assert_eq!(failed.lines[rows.clone()], ready.lines[rows.clone()]);
+        assert!(app.transcript.anchor.is_none());
+        assert_eq!(failed.lines, ready.lines);
+        for size in [(80, 10), (144, 24)] {
+            app.changes_status.clear();
+            let ready = frame(&app, size);
+            app.changes_status = "Captured changes unavailable · Backend timeout".into();
+            assert_eq!(frame(&app, size).lines, ready.lines);
+        }
+        scroll(&mut app, size, true, Some(3));
+        let anchor = app.transcript.anchor.clone();
+        let failed = frame(&app, size);
+        app.changes_status = "Loading captured changes".into();
+        assert_eq!(frame(&app, size).lines[rows.clone()], failed.lines[rows]);
+        assert_eq!(app.transcript.anchor, anchor);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn docked_rail_draws_aligned_through_recall_and_compaction_rows() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let size = (144, 40);
+        let cols = crate::rail::columns(crate::rail::Placement::Docked, size.0);
+        let main = size.0 - cols;
+        app.system_light = false;
+        app.transcript.info = json!({"id":"ses_test","title":"Synthetic session"});
+        app.transcript.messages = vec![
+            json!({"id":"msg_user","type":"user","text":"Inspect the transcript","time":{"created":1,"consumed":1}}),
+            json!({"id":"msg_compaction","type":"compaction","jobID":"cmp_1","trigger":"manual","status":"completed","metrics":{"excludedMessages":12,"inputTokens":1200,"retainedTokens":300},"time":{"created":5,"completed":6}}),
+        ];
+        for (id, created, outcome, item) in [
+            ("first", 2, "injected", "parser".to_owned()),
+            ("restored", 4, "restored", "guide".to_owned()),
+            ("long", 8, "injected", "long-notice-".repeat(30)),
+        ] {
+            app.recall.event(&json!({"id":id,"type":"session.recall.recorded","created":created,"data":{"key":id,"trigger":"prompt","methods":["bm25"],"outcome":outcome,"items":[{"kind":"memory","id":item,"stage":if outcome == "restored" {"restored"} else {"injected"},"method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        }
+        app.todos = (0..8)
+            .map(|i| json!({"content":format!("Task {i}"),"status":"pending"}))
+            .collect();
+        let frame = frame(&app, size);
+        for text in ["Recalled", "Restored", "long-notice", "compacted"] {
+            assert!(
+                frame.lines.iter().any(|line| line.text.contains(text)),
+                "missing {text}"
+            );
+        }
+        let rail = crate::rail::render(
+            &app,
+            cols,
+            crate::rail::width(size.0),
+            size.1 - HEADER_ROWS - FOOTER_ROWS,
+        );
+        let mut output = Vec::new();
+        {
+            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
+            let mut terminal = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
+                        0,
+                        0,
+                        size.0 as u16,
+                        size.1 as u16,
+                    )),
+                },
+            )
+            .unwrap();
+            terminal
+                .draw(|target| terminal::render_screen(target, &frame, false))
+                .unwrap();
+        }
+        let mut screen = vt100::Parser::new(size.1 as u16, size.0 as u16, 0);
+        screen.process(&output);
+        for (row, _) in
+            frame.lines.iter().enumerate().filter(|(_, line)| {
+                line.text.contains("Recalled") || line.text.contains("Restored")
+            })
+        {
+            let left = screen.screen().cell(row as u16, (main - 1) as u16).unwrap();
+            let previous = screen.screen().cell(row as u16, (main - 2) as u16).unwrap();
+            assert_eq!(
+                left.bgcolor(),
+                previous.bgcolor(),
+                "transcript edge row {row}"
+            );
+        }
+        let right = Frame {
+            width: cols,
+            lines: rail.lines,
+            cursor: None,
+        };
+        output.clear();
+        {
+            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
+            let mut terminal = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
+                        0,
+                        0,
+                        cols as u16,
+                        size.1 as u16,
+                    )),
+                },
+            )
+            .unwrap();
+            terminal
+                .draw(|target| terminal::render_screen(target, &right, false))
+                .unwrap();
+        }
+        let mut expected = vt100::Parser::new(size.1 as u16, cols as u16, 0);
+        expected.process(&output);
+        for row in 0..right.lines.len() {
+            for col in 0..cols {
+                let actual = screen
+                    .screen()
+                    .cell((HEADER_ROWS + row) as u16, (main + col) as u16)
+                    .unwrap();
+                let wanted = expected.screen().cell(row as u16, col as u16).unwrap();
+                assert_eq!(
+                    (actual.contents(), actual.bgcolor(), actual.fgcolor()),
+                    (wanted.contents(), wanted.bgcolor(), wanted.fgcolor()),
+                    "row {} col {col}",
+                    HEADER_ROWS + row
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn docked_rail_keeps_its_columns_on_short_transcript_and_capture_warning_rows() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        let size = (192, 34);
+        let cols = crate::rail::columns(crate::rail::Placement::Docked, size.0);
+        let main = size.0 - cols;
+        app.system_light = false;
+        app.transcript.info = json!({"id":"ses_test","title":"Parser migration"});
+        app.transcript.before = Some("older".into());
+        app.transcript.messages = vec![
+            json!({"id":"msg_current","type":"user","text":"Check the parser","time":{"created":1}}),
+        ];
+        app.recall.event(&json!({"id":"evt_recall","type":"session.recall.recorded","created":2,"data":{"key":"parser","trigger":"prompt","methods":["bm25"],"outcome":"injected","items":[{"kind":"memory","id":"guide","stage":"injected","method":"bm25","source":{"id":"fixture","revision":"r1"}}],"elapsedMs":2,"injectedTokens":9}}));
+        app.todos = (0..10)
+            .map(|i| json!({"content":format!("Review sample path {i}"),"status":"pending"}))
+            .collect();
+        let right = crate::rail::render(
+            &app,
+            cols,
+            crate::rail::width(size.0),
+            size.1 - HEADER_ROWS - FOOTER_ROWS,
+        );
+        let verify = |frame: Frame| {
+            for (offset, expected) in right.lines.iter().enumerate() {
+                let line = &frame.lines[HEADER_ROWS + offset];
+                let cells = terminal::cells(line, size.0);
+                assert_eq!(
+                    cells[main].1,
+                    "│",
+                    "separator on row {}",
+                    HEADER_ROWS + offset
+                );
+                assert_eq!(
+                    &cells[main..],
+                    terminal::cells(expected, cols),
+                    "right pane on row {}",
+                    HEADER_ROWS + offset
+                );
+            }
+        };
+        let ready = frame(&app, size);
+        assert!(
+            ready
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Load older history"))
+        );
+        assert!(
+            ready
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Recalled 1 memory: guide"))
+        );
+        assert!(
+            ready
+                .lines
+                .iter()
+                .any(|line| line.text.contains("TODO LIST"))
+        );
+        verify(ready);
+        app.changes_status = format!(
+            "Captured changes unavailable · {}",
+            "接続に失敗しました ".repeat(30)
+        );
+        let failed = frame(&app, size);
+        assert!(failed.lines.iter().all(|line| !line.text.contains("Retry")));
+        verify(failed);
+        app.changes_status = "Loading captured changes".into();
+        verify(frame(&app, size));
+    }
+
+    #[test]
+    fn child_and_btw_transcripts_render_full_width_without_the_root_rail() {
+        let size = (192, 34);
+        for (id, agent) in [("ses_child", "build"), ("ses_btw", "btw")] {
+            let mut app = App::new(
+                ycoding_client::Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                crate::launch::Selection::Exact(id.into()),
+            );
+            app.rail.open = true;
+            app.transcript.info = json!({"id":id,"parentID":"ses_root","agent":agent,"title":"Parser side conversation"});
+            app.transcript.messages = vec![
+                json!({"id":"msg_user","type":"user","text":"Check parser behavior"}),
+                json!({"id":"msg_reply","type":"assistant","content":[{"type":"text","text":"The child session keeps its own transcript."}]}),
+            ];
+            assert_eq!(chat_geometry(&app, size).0, size.0 - 6);
+            let frame = frame(&app, size);
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Check parser behavior"))
+            );
+            assert!(frame.lines.iter().any(|line| {
+                line.text
+                    .contains("The child session keeps its own transcript.")
+            }));
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .all(|line| !line.text.contains("TODO LIST"))
+            );
+        }
+    }
+
+    #[test]
+    fn finished_shell_rows_reuse_layout_while_active_shell_rows_advance() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.clock = Some(2_100);
+        app.transcript.running = true;
+        app.transcript.messages = vec![
+            json!({"id":"done","type":"assistant","content":[{"type":"tool","id":"t0","name":"bash","state":{"status":"completed","input":{"command":"cargo test parser"}},"time":{"created":1000,"completed":2000}}]}),
+            json!({"id":"active","type":"assistant","content":[{"type":"tool","id":"t1","name":"bash","state":{"status":"running","input":{"command":"cargo check parser"}},"time":{"created":1000}}]}),
+        ];
+        let size = (100, 30);
+        let before = frame(&app, size);
+        assert_eq!(app.transcript_layout.borrow().constructed, 2);
+        app.transcript.clock = Some(5_100);
+        let after = frame(&app, size);
+        assert_eq!(app.transcript_layout.borrow().constructed, 3);
+        assert_ne!(before, after);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(after, frame(&app, size));
+    }
+
+    #[test]
+    fn advancing_clock_reuses_settled_tools_and_updates_live_elapsed() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.running = true;
+        app.transcript.still = true;
+        app.transcript.clock = Some(10_000);
+        app.transcript.messages = (0..25).map(|i| json!({"id":format!("m{i}"),"type":"assistant","content":[{"type":"tool","id":format!("t{i}"),"name":"read","time":{"created":1000,"completed":2000},"state":{"status":"completed","input":{"path":"file.txt"}}}]})).collect();
+        app.transcript.messages.push(json!({"id":"live","type":"assistant","content":[{"type":"tool","id":"live-tool","name":"read","time":{"created":1000},"state":{"status":"running","input":{"path":"file.txt"}}}]}));
+        let first = frame(&app, (110, 40));
+        assert!(first.lines.iter().any(|line| line.text.contains("9s")));
+        assert_eq!(app.transcript_layout.borrow().constructed, 26);
+        frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 26);
+        app.transcript.clock = Some(12_000);
+        let next = frame(&app, (110, 40));
+        assert!(next.lines.iter().any(|line| line.text.contains("11s")));
+        assert_eq!(app.transcript_layout.borrow().constructed, 27);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(next, frame(&app, (110, 40)));
+    }
+
+    #[test]
+    fn advancing_clock_updates_animated_reasoning_and_incomplete_settled_tool() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.running = true;
+        app.transcript.clock = Some(10_000);
+        app.transcript.messages = vec![
+            json!({"id":"reason","type":"assistant","content":[{"type":"reasoning","text":"thinking"}]}),
+            json!({"id":"tool","type":"assistant","content":[{"type":"tool","id":"t","name":"write","state":{"status":"completed","input":{}}}]}),
+        ];
+        let before = frame(&app, (110, 40));
+        app.transcript.clock = Some(10_080);
+        let after = frame(&app, (110, 40));
+        assert_ne!(before, after);
+        assert_eq!(app.transcript_layout.borrow().constructed, 4);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(after, frame(&app, (110, 40)));
+    }
+
+    #[test]
+    fn transcript_layout_reuses_unchanged_rows_and_invalidates_changed_state() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.clock = Some(10_000);
+        app.transcript.still = true;
+        app.transcript.messages = (0..40).map(|i| json!({"id":format!("msg_{i}"),"type":"assistant","content":[{"type":"text","text":format!("message {i}")}],"time":{"created":1,"completed":2}})).collect();
+        let first = frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 40);
+        app.draft.insert("x");
+        let warm = frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 40);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(warm, frame(&app, (110, 40)));
+        app.transcript.messages[39]["content"][0]["text"] = json!("updated");
+        let changed = frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 41);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(changed, frame(&app, (110, 40)));
+        let resized = frame(&app, (80, 25));
+        assert_eq!(app.transcript_layout.borrow().constructed, 80);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(resized, frame(&app, (80, 25)));
+        assert_ne!(first, changed);
+    }
+
+    #[test]
+    fn streaming_parts_reuse_markdown_across_message_rebuilds() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.clock = Some(10_000);
+        app.transcript.running = true;
+        app.transcript.messages = vec![json!({
+            "id": "stream", "type": "assistant",
+            "content": [
+                {"type":"text", "text":"**stable first**"},
+                {"type":"tool", "name":"read", "state":{"status":"running", "input":{"path":"a"}}},
+                {"type":"text", "text":"live second"}
+            ]
+        })];
+        let initial = frame(&app, (110, 40));
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            2
+        );
+
+        app.transcript.clock = Some(10_100);
+        let clock = frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 2);
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            2
+        );
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(clock, frame(&app, (110, 40)));
+
+        app.transcript.messages[0]["content"][2]["text"] = json!("live second updated");
+        let delta = frame(&app, (110, 40));
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            3
+        );
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(delta, frame(&app, (110, 40)));
+        assert_ne!(initial, delta);
+
+        let resized = frame(&app, (80, 25));
+        assert_eq!(
+            app.transcript_layout.borrow().messages["stream"]
+                .markdown
+                .rebuilds(),
+            2
+        );
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(resized, frame(&app, (80, 25)));
+    }
+
+    #[test]
+    fn find_navigation_reuses_unaffected_transcript_and_keeps_highlights_visible() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.fresh = true;
+        app.transcript.running = true;
+        app.transcript.messages = (0..6)
+            .map(|index| {
+                json!({
+                    "id": format!("m{index}"), "type": "assistant",
+                    "content": [{"type":"text", "text": format!("needle {index}")}]
+                })
+            })
+            .collect();
+        crate::find::open(&mut app);
+        crate::find::key(&mut app, &terminal::Key::Paste("needle".into()));
+        let initial = frame(&app, (110, 40));
+        let built = app.transcript_layout.borrow().constructed;
+        assert_eq!(built, 6);
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "m0");
+        crate::find::key(&mut app, &terminal::Key::Down);
+        let next = frame(&app, (110, 40));
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "m1");
+        assert_eq!(app.transcript_layout.borrow().constructed, built + 2);
+        assert_eq!(
+            app.transcript_layout.borrow().messages["m0"]
+                .markdown
+                .rebuilds(),
+            1
+        );
+        assert_eq!(
+            app.transcript_layout.borrow().messages["m1"]
+                .markdown
+                .rebuilds(),
+            1
+        );
+        assert_ne!(initial, next);
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(next, frame(&app, (110, 40)));
+        crate::find::key(&mut app, &terminal::Key::Up);
+        assert_eq!(app.transcript.anchor.as_ref().unwrap().id, "m0");
+        let previous = frame(&app, (110, 40));
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(previous, frame(&app, (110, 40)));
+    }
+
+    #[test]
+    fn cached_transcript_replaces_the_previous_completed_todo() {
+        for parent in [Value::Null, json!("ses_parent")] {
+            let mut app = App::new(
+                ycoding_client::Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                crate::launch::Selection::Exact("ses_test".into()),
+            );
+            app.fresh = true;
+            app.transcript.running = true;
+            app.transcript.clock = Some(1000);
+            app.transcript.info = json!({"parentID": parent});
+            app.transcript.messages = vec![
+                json!({"id":"old", "type":"assistant", "content":[{"id":"old-todo", "type":"tool", "name":"todowrite", "state":{"status":"completed", "input":{"todos":[{"content":"Old task", "status":"pending"}]}, "structured":{"todos":[{"content":"Old task", "status":"pending"}]}}}]}),
+                json!({"id":"unrelated", "type":"assistant", "content":[{"type":"text", "text":"Unrelated message"}]}),
+            ];
+            let text = |app: &App| {
+                frame(app, (110, 40))
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert!(text(&app).contains("Old task"));
+            let before = app.transcript_layout.borrow().constructed;
+            app.transcript.messages.push(json!({"id":"new", "type":"assistant", "content":[{"id":"new-todo", "type":"tool", "name":"todowrite", "state":{"status":"completed", "input":{"todos":[{"content":"New task", "status":"pending"}]}, "structured":{"todos":[{"content":"New task", "status":"pending"}]}}}]}));
+            let warm = text(&app);
+            assert!(!warm.contains("Old task"));
+            assert!(warm.contains("New task"));
+            assert_eq!(app.transcript_layout.borrow().constructed - before, 2);
+            *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+            assert_eq!(warm, text(&app));
+        }
+    }
+
+    #[test]
+    fn cached_transcript_matches_fresh_frames_across_rendering_changes() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.fresh = true;
+        app.transcript.running = true;
+        app.transcript.clock = Some(10_000);
+        app.transcript.messages = vec![
+            json!({"id":"m1","type":"assistant","content":[{"type":"reasoning","text":"thinking"},{"type":"text","text":"Some result"},{"type":"tool","id":"t1","name":"read","state":{"status":"running","time":{"created":1000}}}]}),
+            json!({"id":"m2","type":"user","text":"hello","time":{}}),
+        ];
+        let check = |app: &App| {
+            let warm = frame(app, (110, 40));
+            *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+            assert_eq!(warm, frame(app, (110, 40)));
+        };
+        check(&app);
+        app.transcript.clock = Some(11_000);
+        check(&app);
+        app.settings
+            .update(&["session", "thinking"], json!("hide"))
+            .unwrap();
+        check(&app);
+        app.settings
+            .update(&["theme", "name"], json!("dracula"))
+            .unwrap();
+        check(&app);
+        app.expanded_changes.insert(Hit::Toggle {
+            message: "m1".into(),
+            part: "t1".into(),
+            target: "output".into(),
+        });
+        check(&app);
+        app.changes.push(json!({"placementMessageID":"m1","path":"test.txt","status":"modified","files":[{"diff":"+hello"}]}));
+        check(&app);
+        app.expanded_changes.insert(Hit::Change {
+            message: "m1".into(),
+            path: None,
+        });
+        check(&app);
+        app.expanded_changes.insert(Hit::Change {
+            message: "m1".into(),
+            path: Some("test.txt".into()),
+        });
+        check(&app);
+        app.expanded_changes.clear();
+        check(&app);
+        app.settings.update(&["animations"], json!(false)).unwrap();
+        check(&app);
+        crate::find::open(&mut app);
+        crate::find::key(&mut app, &terminal::Key::Char('r'));
+        check(&app);
+        let mut selection =
+            crate::text_selection::Selection::new(frame(&app, (110, 40)), 5, 2, false);
+        selection.update(5, 12);
+        app.text_selection = Some(selection);
+        check(&app);
+        app.transcript
+            .pending
+            .push(json!({"id":"m3","type":"user","data":{"text":"queued"},"delivery":"queue"}));
+        check(&app);
+        app.transcript.anchor = Some(Anchor {
+            id: "m1".into(),
+            line: 0,
+        });
+        check(&app);
+        app.transcript.running = false;
+        check(&app);
+    }
+
+    #[test]
+    fn scrolling_between_tail_and_loaded_window_reuses_rows() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.clock = Some(1000);
+        app.transcript.messages=(0..400).map(|i|json!({"id":format!("m{i}"),"type":"assistant","content":[{"type":"text","text":format!("message {i}")}]})).collect();
+        frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 400);
+        scroll(&mut app, (110, 40), true, Some(3));
+        frame(&app, (110, 40));
+        scroll(&mut app, (110, 40), false, Some(3));
+        frame(&app, (110, 40));
+        assert_eq!(app.transcript_layout.borrow().constructed, 400);
+    }
+
+    fn bun_home_catalog() -> Vec<crate::slash::Entry> {
+        let aliases = fixture("palette-catalog-home.tsv")
+            .lines()
+            .filter_map(|line| {
+                let mut names = line
+                    .split('\t')
+                    .nth(4)?
+                    .split(' ')
+                    .filter_map(|name| name.strip_prefix('/'));
+                let first = names.next()?.to_owned();
+                Some((first, names.map(str::to_owned).collect::<Vec<_>>()))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        fixture("home-slash-catalog.tsv")
+            .lines()
+            .map(|line| {
+                let (name, description) = line.split_once('\t').unwrap();
+                let name = name.trim_start_matches('/').to_owned();
+                crate::slash::Entry {
+                    aliases: aliases.get(&name).cloned().unwrap_or_default(),
+                    name,
+                    description: description.into(),
+                    command: None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn home_slash_popup_cells_match_the_bun_oracle() {
+        let entries = bun_home_catalog();
+        assert_eq!(entries.len(), 32);
+        let cases = [
+            ("home-slash-all-110x50", (110, 50), "/", 0),
+            ("home-slash-all-80x24", (80, 24), "/", 0),
+            ("home-slash-all-140x40", (140, 40), "/", 0),
+            ("home-slash-mo-110x50", (110, 50), "/mo", 0),
+            ("home-slash-none-110x50", (110, 50), "/zzqx", 0),
+            ("home-slash-down12-110x50", (110, 50), "/", 12),
+        ];
+        let mut failures = Vec::new();
+        for (name, (width, height), text, selected) in cases {
+            let mut app = App::new(
+                ycoding_client::Location {
+                    directory: "/tmp/ycoding/palette-keyboard".into(),
+                    workspace_id: None,
+                },
+                crate::launch::Selection::Home,
+            );
+            app.draft.insert(text);
+            app.slash = Some(selected);
+            let frame = landing_frame(&app, (width, height), &entries);
+            let rows = height - 6 - ((height / 16).clamp(1, 4) - 1);
+            let expected = fixture(&format!("{name}.panel"));
+            let expected = std::iter::once(format!("panel 0 3 {width} {rows}"))
+                .chain(expected.lines().skip(7).take(rows * 2).map(str::to_owned))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            failures.extend(compare(
+                name,
+                &expected,
+                &encode(&frame, (0, 3, width, rows)),
+            ));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn shell_output_matches_mock_rendered_bun_frames() {
+        let shell = crate::shell::Shell {
+            owner: "ses_shell_capture".into(),
+            label: "Main chat".into(),
+            id: "sh_0f21…".into(),
+            location: ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            info: json!({"command":"bun test provider","status":"running","pid":48213,"file":"~/.ycoding/shell/sh_0f21.log","time":{"started":0}}),
+        };
+        let output = "$ bun test provider\n\n\nbun test v1.3.14\n\npackages/core/test/usage.test.ts:\n\n✓ records cache read counters   [2.11ms]\n\n✓ records cache write counters  [0.94ms]\n\n✗ returns 0 ratio when nothing read  [1.02ms]\n\n    expected: 0   received: undefined\n\n\n\n14 pass · 2 fail · 1 skip\n\n…streaming";
+        for (width, now, want) in [
+            (
+                189,
+                73000,
+                crate::testing::fixture("shell-output-189x69.txt"),
+            ),
+            (
+                220,
+                73000,
+                crate::testing::fixture("shell-output-220x69.txt"),
+            ),
+        ] {
+            let frame = shell_frame(&shell, output, "", 0, (width, 69), now);
+            let rows = frame
+                .lines
+                .iter()
+                .map(|l| format!("|{}", l.text.trim_end()))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            assert_eq!(rows, want);
+        }
+    }
+
+    #[test]
+    fn hidden_assistant_parts_do_not_reserve_empty_rows() {
+        let app = App::new(
+            ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_a".into()),
+        );
+        assert!(message_lines(&app, &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"subagent","state":{"status":"running"}}]}),(true,false),0,20,(None,None),&mut Default::default()).is_empty());
+        let lines = message_lines(
+            &app,
+            &json!({"id":"msg_a","type":"assistant","content":[{"type":"tool","name":"decision","state":{"status":"completed","content":"secret"}},{"type":"text","text":"Reply"}]}),
+            (true, false),
+            0,
+            70,
+            (None, None),
+            &mut Default::default(),
+        );
+        let text = lines
+            .iter()
+            .map(|line| line.text.trim())
+            .filter(|text| !text.trim().is_empty() && !text.starts_with('─'))
+            .collect::<Vec<_>>();
+        assert_eq!(text.len(), 3);
+        assert!(text[0].starts_with("ok     Decision · unknown provider · 0 questions"));
+        assert!(text[0].ends_with("done"));
+        assert_eq!(text[1..], ["YCODING", "Reply"]);
+    }
+}

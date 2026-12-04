@@ -239,7 +239,7 @@ describe("responsive contract", () => {
     expect(columnSteps(remote, ".defs__row")).toEqual([{ min: 1024, tracks: 2 }])
   })
 
-  test("keeps Session and Settings tracks centered while directory columns retain their start edge", async () => {
+  test("fills the workspace for data screens and centers Session, Settings and form tracks", async () => {
     const remote = await readStylesheet("remote.css")
     const listed = (selector: string, min?: number) =>
       declarationsWhere(remote, (rule) =>
@@ -248,11 +248,20 @@ describe("responsive contract", () => {
           ? rule.conditions.length === 0
           : rule.conditions.some((condition) => widthThreshold(condition)?.min === min)),
       )
-    for (const screen of ["sessions", "usage"]) {
-      expect(listed(`.app--${screen} .workspace__scroll > .route-panel`)["max-inline-size"]).toBe("var(--yc-content-max)")
-      expect(listed(`.app--${screen} .workspace__scroll > .route-panel`)["margin-inline"]).toBe("0")
-      expect(listed(`.app--${screen} .workspace__scroll > .route-panel`, 1600)["max-inline-size"]).toBe("var(--yc-content-max-wide)")
+    for (const screen of ["sessions", "usage", "projects", "workspaces"]) {
+      const panel = `.app--${screen} .workspace__scroll > .route-panel`
+      expect(listed(panel)["inline-size"]).toBe("100%")
+      expect(listed(panel)["max-inline-size"]).toBeUndefined()
+      expect(listed(panel)["margin-inline"]).toBeUndefined()
+      expect(listed(panel, 1600)).toEqual({})
     }
+    const tokens = await readStylesheet("tokens.css")
+    expect(declarationsWhere(tokens, () => true)["--yc-content-max-wide"]).toBeUndefined()
+    const projects = await readStylesheet("../remote/ui/projects.css")
+    const form = declarationsWhere(projects, (rule) => rule.header === ".project-create" && rule.conditions.length === 0)
+    expect(form["inline-size"]).toBe("min(100%, 64rem)")
+    expect(form["margin-inline"]).toBe("auto")
+    expect(form["max-inline-size"]).toBeUndefined()
     for (const block of [".app--settings .page-head", ".app--settings .pane"]) {
       expect(listed(block)["inline-size"]).toBe("min(100%, 64rem)")
       expect(listed(block)["margin-inline"]).toBe("auto")
@@ -279,6 +288,29 @@ describe("responsive contract", () => {
       rule.conditions.some((condition) => condition.startsWith("@supports (scrollbar-gutter: stable)")),
     )
     expect(gutter["scrollbar-gutter"]).toBe("stable")
+  })
+
+  test("owns the selected segmented fill in one rule for every consumer", async () => {
+    const docs = await readStylesheet("docs.css")
+    const remote = await readStylesheet("remote.css")
+    const projects = await readStylesheet("../remote/ui/projects.css")
+    const only = (sheet: Stylesheet, header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
+    expect(only(docs, ".filters__option--active")).toMatchObject({ background: "var(--yc-green-tonal)", color: "var(--yc-green-ink)", "font-weight": "var(--yc-weight-semibold)" })
+    expect(only(docs, ".filters--inline .filters__option").background).toBeUndefined()
+    expect(only(docs, ".filters--inline .filters__option:not(.filters__option--active)").background).toBe("var(--yc-plane-raised)")
+    expect(only(remote, ".appearance-segments .filters__option").background).toBeUndefined()
+    expect(remote.rules.filter((rule) => rule.header.includes(".appearance-segments .filters__option--active"))).toEqual([])
+    expect(only(projects, ".project-step h2 > span")["line-height"]).toBe("1")
+    expect(only(projects, ".project-empty-note").color).toBe("var(--yc-ink-secondary)")
+  })
+
+  test("reserves the workspace scrollbar gutter at the header's end edge", async () => {
+    const remote = await readStylesheet("remote.css")
+    const header = declarationsWhere(remote, (rule) =>
+      rule.header.split(",").map((part) => part.trim()).includes(".app:not(.app--empty) > .app-header .app-header__inner") &&
+      rule.conditions.some((condition) => condition.startsWith("@supports (scrollbar-gutter: stable)")),
+    )
+    expect(header["padding-inline-end"]).toBe("calc(var(--yc-gutter) + var(--yc-scrollbar-size))")
   })
 
   test("keeps compact navigation to one row of five labeled targets above the bottom safe area", async () => {

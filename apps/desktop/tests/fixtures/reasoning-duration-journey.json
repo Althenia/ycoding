@@ -1,0 +1,12 @@
+[
+  {"type": "reasoning", "text": "First thought", "time": {"created": 1000, "completed": 1300}},
+  {"type": "reasoning", "text": "  ", "time": {"created": 0, "completed": 10000}},
+  {"type": "text", "text": "  "},
+  {"type": "reasoning", "text": "Later thought", "time": {"created": 2700, "completed": 3500}},
+  {"type": "text", "text": "A visible divider"},
+  {"type": "reasoning", "text": "Unfinished thought", "time": {"created": 5000}},
+  {"type": "text", "text": "Another divider"},
+  {"type": "reasoning", "text": "Clock skew", "time": {"created": 9000, "completed": 8000}},
+  {"type": "text", "text": "Final divider"},
+  {"type": "reasoning", "text": "Unreported timing"}
+]

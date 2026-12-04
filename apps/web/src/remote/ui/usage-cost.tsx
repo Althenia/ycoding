@@ -12,7 +12,7 @@ export function UsageStatisticsDetails(props: {
 }) {
   const count = (value: number) => value.toLocaleString("en-US")
   return <details class="usage-unit-cost__details usage-statistics-details"><summary><Icon name="chevron-right" size={12} /> Usage details</summary>
-    <p>Input {count(props.tokens.input)} · Visible output {count(props.tokens.output)} · Reasoning {count(props.tokens.reasoning)}</p>
+    <p>Input {count(props.tokens.input)} · Output (excluding reported reasoning) {count(props.tokens.output)} · Reported reasoning {count(props.tokens.reasoning)}</p>
     <p>Cache read {count(props.tokens.cache.read)} · Cache write {count(props.tokens.cache.write)}</p>
     <Show when={props.cost}>{(cost) => <p>{costCoverage(cost())}</p>}</Show>
     <For each={measuredSpeedLines(props.speed)}>{(line) => <p>{line}</p>}</For>

@@ -11,14 +11,17 @@ const review = {
 }
 const permission = { id: "per_1", sessionID: "ses_a", action: "edit", resources: ["src/**"] }
 
-async function harness() {
+async function harness(reviewRead?: () => Promise<void>) {
   let items: unknown[] = []
   let permissions: unknown[] = []
   let events: unknown[] = []
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a"], watermark: 1,
-    handler: (request) => {
-      if (request.operation === "session.review.list") return { ok: true, value: { data: items } }
+    handler: async (request) => {
+      if (request.operation === "session.review.list") {
+        await reviewRead?.()
+        return { ok: true, value: { data: items } }
+      }
       if (request.operation === "session.permission.list") return { ok: true, value: { data: permissions } }
       if (request.operation === "session.log") return { ok: true, value: { data: events } }
       return "default"
@@ -66,6 +69,29 @@ async function harness() {
     stop: async () => { store.dispose(); await relay.stop() },
   }
 }
+
+test("an interrupted review refresh keeps the last confirmed items without showing a load error", async () => {
+  let blocked: Promise<void> | undefined
+  const h = await harness(async () => { await blocked })
+  const release = Promise.withResolvers<void>()
+  try {
+    h.setItems([review])
+    await h.store.reloadReview()
+    const before = h.count("session.review.list")
+    blocked = release.promise
+    const interrupted = h.store.reloadReview()
+    await h.until(() => h.count("session.review.list") > before)
+    h.relay.dropConnections(1006, "")
+    await interrupted
+    expect(h.store.state().view?.review).toMatchObject({
+      status: "ready",
+      items: [{ itemID: "rvw_recovery" }],
+    })
+    blocked = undefined
+    release.resolve()
+    await h.until(() => h.store.state().notice?.startsWith("Reconnected.") === true)
+  } finally { release.resolve(); await h.stop() }
+})
 
 test("case a: reconnect reads a newly added review once", async () => {
   const h = await harness()

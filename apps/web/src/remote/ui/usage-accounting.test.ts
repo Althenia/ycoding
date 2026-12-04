@@ -1,8 +1,16 @@
 import { expect, test } from "bun:test"
+import { renderToString } from "solid-js/web"
+import { UsageStatisticsDetails } from "./usage-cost"
 import { consumptionNeedsProfile, consumptionRow, costCoverage, costText, forecastDetails, forecastStatus, joinParts, measuredSpeedLines, providerProvenanceLines, residentUnitCosts, unitCostLines, type UnitCostPresentation } from "./usage-accounting"
 
 const zero = { total: 0, known: 0, pricedRequests: 1, unpricedRequests: 0 }
 const partial = { known: 0, pricedRequests: 1, unpricedRequests: 2 }
+
+test("usage details separate reported reasoning without claiming all remaining output is visible", () => {
+  const text = renderToString(() => UsageStatisticsDetails({ tokens: { input: 1, output: 18, reasoning: 2, cache: { read: 0, write: 0 } } })).replace(/<!--[^>]*-->/g, "")
+  expect(text).toContain("Output (excluding reported reasoning) 18")
+  expect(text).toContain("Reported reasoning 2")
+})
 const unit: UnitCostPresentation = { inputID: "first", cost: partial, main: zero, children: partial, helpers: [{ label: "Decision", cost: zero }], settled: false, complete: false, reason: "Historical attribution is partial" }
 
 test("cost shows the known amount, keeps an explicit zero, and is empty when nothing is priced", () => {

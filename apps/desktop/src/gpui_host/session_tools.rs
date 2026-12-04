@@ -1,0 +1,1886 @@
+use super::*;
+use crate::{
+    client::Cancellation,
+    inspector::{self, Command as TerminalCommand, Content as Inspection, Kind},
+    palette::SessionTool,
+    session_tools::{
+        Action as Operation, Memory, Output, Owner, Progress, Purpose, Request, Terminal, UndoDraft,
+    },
+    workspace::WorkspaceError,
+};
+use ycoding_client::terminal::{Control, Owner as TerminalOwner};
+
+const TERMINAL_FONT: &str = "Menlo";
+const TERMINAL_GLYPH: f32 = 13.;
+const TERMINAL_ROW: f32 = 16.;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Tab {
+    Shell,
+    Editor,
+    SideChat,
+    Parent,
+    Assist,
+    Terminals,
+    Draft,
+    Undo,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Shell => "Shell",
+            Self::Editor => "Editor context",
+            Self::SideChat => "Side chat",
+            Self::Parent => "Message parent",
+            Self::Assist => "Prompt assistance",
+            Self::Terminals => "Terminals",
+            Self::Draft => "Edit prompt draft",
+            Self::Undo => "Undo last turn",
+        }
+    }
+
+    fn field(self) -> Option<&'static str> {
+        match self {
+            Self::Shell => Some("Shell command"),
+            Self::Editor => Some("Editor context to send"),
+            Self::SideChat => Some("Side-chat message (optional)"),
+            Self::Parent => Some("Message for parent"),
+            Self::Assist => Some("Prompt intent or prediction hint"),
+            Self::Draft => Some("Prompt draft"),
+            Self::Terminals | Self::Undo => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Event {
+    Close,
+    Tab(Tab),
+    Changed,
+    Submit,
+    Assist(bool),
+    Purpose(Purpose),
+    Memory(Memory),
+    UseDraft,
+    Refresh,
+    Terminal(String),
+    TerminalInput(u64, u64, TerminalCommand),
+    FitTerminal(u64, u64),
+    CopyTerminal(u64),
+    UseIdeSelection,
+    ExternalEditor,
+    Model(Option<ui::ModelIdentity>),
+    Profile(Option<String>),
+    Variant(Option<String>),
+    CommitRevert(String),
+}
+
+pub(super) struct Editor {
+    owner: Owner,
+    revision: Option<u64>,
+    generation: u64,
+    opener: Option<FocusHandle>,
+    focus: FocusHandle,
+    tab: Tab,
+    input: Option<Input>,
+    text: String,
+    command: Option<String>,
+    assist: Option<bool>,
+    purpose: Purpose,
+    memory: Vec<Memory>,
+    model: Option<ui::ModelChoice>,
+    ticket: Option<(u64, Operation)>,
+    last_token: Option<u64>,
+    drafted: Option<(String, bool)>,
+    terminals: Vec<Terminal>,
+    selected_terminal: Option<String>,
+    terminal: Option<Terminal>,
+    inspector: Option<Inspector>,
+    terminal_focus: FocusHandle,
+    terminal_scroll: ScrollHandle,
+    editing_external: bool,
+    undo: Option<UndoDraft>,
+    notice: Option<String>,
+    error: Option<String>,
+    uncertain: bool,
+}
+
+struct Inspector {
+    token: u64,
+    cancel: Cancellation,
+}
+
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Editor {
+    fn current(&self, state: &State) -> bool {
+        self.generation == state.connection.generation
+            && self.revision == state.connection.revision()
+            && state.page == Page::Chat
+            && match &self.owner {
+                Owner::Session(owner) => state.chat.tool_session.as_ref() == Some(owner),
+                Owner::NewChat(_) => state.chat.session.is_none(),
+            }
+    }
+
+    fn text(&self) -> String {
+        self.input
+            .as_ref()
+            .map_or_else(|| self.text.clone(), Input::text)
+    }
+
+    fn parent(&self) -> Option<&str> {
+        match &self.owner {
+            Owner::Session(owner) if owner.btw => owner.parent_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.ticket.is_some() || self.editing_external
+    }
+
+    fn can_write(&self, state: &State, draft: &DraftEditor) -> bool {
+        !self.busy()
+            && !self.uncertain
+            && !draft.locked()
+            && !state.chat.pending_input_busy
+            && !state.session_action.busy
+            && state.session_action.uncertain.is_none()
+    }
+
+    fn inspection<'a>(&self, state: &'a State) -> Option<(u64, &'a Inspection)> {
+        let inspector = self.inspector.as_ref()?;
+        let (token, content) = state.inspector.as_ref()?;
+        (*token == inspector.token).then_some((*token, content))
+    }
+
+    fn directory(&self) -> Option<&str> {
+        let directory = match &self.owner {
+            Owner::Session(owner) if !owner.standalone => Some(owner.directory.as_str()),
+            Owner::NewChat(directory) => directory.as_deref(),
+            _ => None,
+        }?;
+        std::path::Path::new(directory)
+            .is_absolute()
+            .then_some(directory)
+    }
+}
+
+impl Desktop {
+    pub(super) fn open_tools(
+        &mut self,
+        tool: SessionTool,
+        from_composer: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.state.page == Page::Team {
+            self.notice = Some("Open Chat to use Session tools.".into());
+            return;
+        }
+        if self.tools.is_some()
+            || self.state.page != Page::Chat
+            || self.opening_session.is_some()
+            || self.composer.is_composing()
+        {
+            return;
+        }
+        self.read_composer();
+        let revision = self.state.connection.revision();
+        let owner = match &self.state.chat.tool_session {
+            Some(owner) => Owner::Session(owner.clone()),
+            None if self.state.chat.session.is_none() => {
+                Owner::NewChat(self.draft.directory.clone())
+            }
+            None => {
+                self.notice = Some("Refresh this Session before opening its actions.".into());
+                return;
+            }
+        };
+        let mut assist = None;
+        let (tab, text) = match tool {
+            SessionTool::Assist => (
+                Tab::Assist,
+                if from_composer {
+                    String::new()
+                } else {
+                    self.draft.text().into()
+                },
+            ),
+            SessionTool::Terminals => (Tab::Terminals, String::new()),
+            SessionTool::SideChat(text) => (Tab::SideChat, text),
+            SessionTool::MessageParent(text) => (Tab::Parent, text),
+            SessionTool::Prediction(text) => {
+                assist = Some(true);
+                (Tab::Assist, text)
+            }
+            SessionTool::Generation(text) => {
+                assist = Some(false);
+                (Tab::Assist, text)
+            }
+            SessionTool::EditDraft if !self.draft.locked() => {
+                let draft = self.draft.text();
+                let empty_command = from_composer
+                    && matches!(crate::slash::composer_slash(draft, &[]), crate::slash::SlashAction::Local { name, args } if name == "editor" && args.is_empty());
+                (
+                    Tab::Draft,
+                    if empty_command {
+                        String::new()
+                    } else {
+                        draft.into()
+                    },
+                )
+            }
+            SessionTool::EditDraft => return,
+            SessionTool::Undo => (Tab::Undo, String::new()),
+        };
+        if tab != Tab::Draft && revision.is_none() {
+            self.notice = Some("Connect to a backend to open Session actions.".into());
+            return;
+        }
+        if matches!(owner, Owner::NewChat(_))
+            && !(tab == Tab::Draft || tab == Tab::Assist && assist == Some(false))
+        {
+            self.notice = Some(ui::NEEDS_SESSION.into());
+            return;
+        }
+        let editor = Editor {
+            owner,
+            revision,
+            generation: self.state.connection.generation,
+            opener: window.focused(cx),
+            focus: cx.focus_handle(),
+            tab,
+            input: None,
+            text,
+            command: from_composer.then(|| self.draft.text().into()),
+            assist,
+            purpose: Purpose::Start,
+            memory: Vec::new(),
+            model: None,
+            ticket: None,
+            last_token: None,
+            drafted: None,
+            terminals: Vec::new(),
+            selected_terminal: None,
+            terminal: None,
+            inspector: None,
+            terminal_focus: cx.focus_handle(),
+            terminal_scroll: ScrollHandle::new(),
+            editing_external: false,
+            undo: None,
+            notice: None,
+            error: None,
+            uncertain: false,
+        };
+        if tab == Tab::Parent && editor.parent().is_none() {
+            self.notice = Some("Only a BTW side chat can message its parent.".into());
+            return;
+        }
+        self.tools = Some(editor);
+        self.focus_tool_input(window, cx);
+        self.load_tool_tab();
+    }
+
+    fn focus_tool_input(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(editor) = &mut self.tools else {
+            return;
+        };
+        editor.input = None;
+        if let Some(label) = editor.tab.field() {
+            let sender = self.sender.clone();
+            match Input::new(
+                window,
+                cx,
+                label,
+                Rc::new(move |event| match event {
+                    InputEvent::Changed(_) => sender.send(Action::Tool(Event::Changed)).is_ok(),
+                    InputEvent::Command {
+                        command: InputCommand::Escape,
+                        ..
+                    } => sender.send(Action::Tool(Event::Close)).is_ok(),
+                    InputEvent::Command {
+                        command: command @ (InputCommand::Tab | InputCommand::Backtab),
+                        shift,
+                    } => sender
+                        .send(Action::Traverse(shift || command == InputCommand::Backtab))
+                        .is_ok(),
+                    _ => false,
+                }),
+            ) {
+                Ok(input) => {
+                    input.set_text(&editor.text);
+                    window.focus(&input.focus_handle(cx), cx);
+                    editor.input = Some(input);
+                }
+                Err(error) => editor.error = Some(error),
+            }
+        }
+        if editor.input.is_none() {
+            window.focus(&editor.focus, cx);
+        }
+    }
+
+    fn load_tool_tab(&mut self) {
+        let Some(editor) = &self.tools else {
+            return;
+        };
+        match editor.tab {
+            Tab::Terminals => self.start_tool(Operation::Terminals),
+            Tab::Editor if editor.directory().is_some() => self.start_inspector(Kind::Editor),
+            Tab::Draft => self.open_external_editor(),
+            Tab::Undo => self.start_tool(Operation::PreviewUndo),
+            Tab::SideChat => {
+                if let (Some(revision), Owner::Session(owner)) = (editor.revision, &editor.owner) {
+                    self.write(Intent::ReadModels {
+                        revision,
+                        source: ui::ModelSource::Session(owner.id.clone()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_external_editor(&mut self) {
+        let Some(editor) = self
+            .tools
+            .as_mut()
+            .filter(|editor| editor.tab == Tab::Draft && !editor.busy() && !self.draft.locked())
+        else {
+            return;
+        };
+        let Some(directory) = editor.directory().map(str::to_owned) else {
+            return;
+        };
+        let text = editor.text();
+        editor.notice = None;
+        editor.error = None;
+        self.start_inspector(Kind::Draft { directory, text });
+    }
+
+    fn start_inspector(&mut self, kind: Kind) {
+        let Some(editor) = self
+            .tools
+            .as_mut()
+            .filter(|editor| editor.current(&self.state))
+        else {
+            return;
+        };
+        editor.inspector = None;
+        self.tool_sequence = self.tool_sequence.wrapping_add(1);
+        let token = self.tool_sequence;
+        let cancel = Cancellation::default();
+        let editing = matches!(kind, Kind::Draft { .. });
+        let request = inspector::Request {
+            token,
+            revision: editor.revision,
+            generation: editor.generation,
+            owner: editor.owner.clone(),
+            kind,
+            cancel: cancel.clone(),
+        };
+        match self.application.submit(Intent::Inspect(request)) {
+            Ok(()) => {
+                editor.inspector = Some(Inspector { token, cancel });
+                editor.editing_external = editing;
+                if editing && let Some(input) = &editor.input {
+                    input.set_editable(false);
+                }
+            }
+            Err(error) => editor.error = Some(error.into()),
+        }
+    }
+
+    fn close_tools(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(editor) = self.tools.take() else {
+            return;
+        };
+        if let Some(token) = editor.last_token {
+            self.write(Intent::CloseSessionTool(token));
+            if editor
+                .ticket
+                .is_some_and(|(_, operation)| operation.durable())
+            {
+                self.notice = Some(
+                    "An action was already requested. Check the Session before trying it again."
+                        .into(),
+                );
+            }
+        }
+        if let Some(opener) = editor.opener {
+            window.focus(&opener, cx);
+        } else {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
+    }
+
+    fn start_tool(&mut self, operation: Operation) {
+        let Some(editor) = self.tools.as_ref() else {
+            return;
+        };
+        let Some(revision) = editor.revision else {
+            return;
+        };
+        if editor.busy()
+            || !editor.current(&self.state)
+            || operation.durable() && !editor.can_write(&self.state, &self.draft)
+        {
+            return;
+        }
+        self.tool_sequence = self.tool_sequence.wrapping_add(1);
+        let token = self.tool_sequence;
+        let request = Request {
+            token,
+            revision,
+            owner: editor.owner.clone(),
+            action: operation.clone(),
+        };
+        let accepted = self.application.submit(Intent::SessionTool(request));
+        if let Some(editor) = &mut self.tools {
+            editor.notice = None;
+            editor.error = accepted.err().map(str::to_owned);
+            if accepted.is_ok() {
+                if matches!(
+                    operation,
+                    Operation::Predict { .. } | Operation::Generate { .. }
+                ) {
+                    editor.drafted = None;
+                }
+                if operation == Operation::Terminals {
+                    editor.inspector = None;
+                    editor.terminals.clear();
+                    editor.terminal = None;
+                }
+                editor.last_token = Some(token);
+                editor.ticket = Some((token, operation));
+                if let Some(input) = &editor.input {
+                    input.set_editable(false);
+                }
+            }
+        }
+    }
+
+    pub(super) fn refresh_tools(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some((revision, id, _)) = &self.new_assistance {
+            if self.state.connection.revision() != Some(*revision) || self.state.page != Page::Chat
+            {
+                self.new_assistance = None;
+            } else if self
+                .state
+                .chat
+                .tool_session
+                .as_ref()
+                .is_some_and(|owner| owner.id == *id)
+            {
+                if let Some((_, _, intent)) = self.new_assistance.take() {
+                    self.open_tools(SessionTool::Generation(intent), false, window, cx);
+                }
+            } else if self.opening_session.is_none() {
+                self.new_assistance = None;
+            }
+        }
+        let Some(editor) = &self.tools else {
+            return;
+        };
+        if !editor.current(&self.state) {
+            self.close_tools(window, cx);
+            return;
+        }
+        if editor.editing_external
+            && let Some((_, outcome)) = editor.inspection(&self.state)
+        {
+            let same_draft = !self.draft.locked()
+                && editor
+                    .command
+                    .as_deref()
+                    .is_none_or(|text| text == self.draft.text())
+                && match &editor.owner {
+                    Owner::Session(_) => true,
+                    Owner::NewChat(directory) => directory == &self.draft.directory,
+                };
+            match outcome {
+                Inspection::Draft(Some(text)) if same_draft => {
+                    let text = text.clone();
+                    self.use_tool_draft(text, window, cx);
+                    return;
+                }
+                Inspection::Draft(_) | Inspection::Error(_) => {
+                    let notice = match outcome {
+                        Inspection::Draft(None) => {
+                            "No external editor is configured. Continue editing here.".into()
+                        }
+                        Inspection::Error(error) => error.clone(),
+                        _ => "The composer changed. The draft was not replaced.".into(),
+                    };
+                    let editor = self.tools.as_mut().expect("The draft dialog is open");
+                    editor.editing_external = false;
+                    editor.inspector = None;
+                    editor.notice = Some(notice);
+                    if let Some(input) = &editor.input {
+                        input.set_editable(true);
+                        if same_draft {
+                            window.focus(&input.focus_handle(cx), cx);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some((expected, _)) = editor.ticket.as_ref() else {
+            return;
+        };
+        let Some(Progress::Settled { token, outcome }) = &self.state.session_tool else {
+            return;
+        };
+        if expected != token {
+            return;
+        }
+        let outcome = outcome.clone();
+        let Some(editor) = &mut self.tools else {
+            return;
+        };
+        let Some((_, operation)) = editor.ticket.take() else {
+            return;
+        };
+        if let Some(input) = &editor.input {
+            input.set_editable(true);
+        }
+        match outcome {
+            Err(error) => {
+                editor.uncertain = operation.durable()
+                    && matches!(
+                        error,
+                        WorkspaceError::NotConfirmed(_) | WorkspaceError::SideChatSetup(_)
+                    );
+                editor.error = Some(error.to_string());
+            }
+            Ok(Output::Notice(message)) => {
+                if let Some(input) = &editor.input {
+                    input.set_text("");
+                }
+                editor.text.clear();
+                editor.notice = Some(message);
+                if editor.command.as_deref() == Some(self.draft.text()) {
+                    self.draft.clear();
+                    self.draft_sync = true;
+                    self.caret = 0;
+                    editor.command = None;
+                }
+            }
+            Ok(Output::Opened(id)) => {
+                let Some(revision) = editor.revision else {
+                    return;
+                };
+                if editor.command.as_deref() == Some(self.draft.text()) {
+                    self.draft.clear();
+                    self.draft_sync = true;
+                    self.caret = 0;
+                }
+                if operation == Operation::CreateSession {
+                    self.new_assistance = Some((revision, id.clone(), editor.text()));
+                }
+                self.close_tools(window, cx);
+                self.dispatch(Intent::SelectSession {
+                    revision,
+                    session_id: id,
+                });
+            }
+            Ok(Output::Assistance(text)) => {
+                editor.notice = text.is_none().then(|| "No suggestion is available.".into());
+                editor.drafted = text.map(|text| {
+                    (
+                        text,
+                        matches!(
+                            operation,
+                            Operation::Generate {
+                                purpose: Purpose::Goal,
+                                ..
+                            }
+                        ),
+                    )
+                });
+            }
+            Ok(Output::Terminals(terminals)) => {
+                editor.terminals = terminals;
+                editor.terminal = None;
+                if let Some(id) = editor
+                    .selected_terminal
+                    .clone()
+                    .filter(|id| editor.terminals.iter().any(|item| item.id == *id))
+                {
+                    self.start_tool(Operation::Terminal(id));
+                } else {
+                    editor.selected_terminal = None;
+                }
+            }
+            Ok(Output::Terminal(terminal)) => {
+                let id = terminal.id.clone();
+                editor.terminal = Some(terminal);
+                self.start_inspector(Kind::Terminal(id));
+            }
+            Ok(Output::Undo(undo)) if matches!(operation, Operation::StageUndo { .. }) => {
+                if let (Owner::Session(owner), Some(undo)) = (&editor.owner, undo) {
+                    self.draft.restore_undo(owner.id.clone(), undo);
+                    self.draft_sync = true;
+                    self.caret = self.draft.text().encode_utf16().count();
+                    self.close_tools(window, cx);
+                    self.notice =
+                        Some("Revert staged. Review the restored draft before sending.".into());
+                    window.focus(&self.composer.focus_handle(cx), cx);
+                }
+            }
+            Ok(Output::Undo(undo)) => editor.undo = undo,
+            Ok(Output::RevertCommitted) => editor.notice = Some("Revert committed.".into()),
+        }
+    }
+
+    pub(super) fn handle_tool(
+        &mut self,
+        event: Event,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if self.dialog {
+            return;
+        }
+        if matches!(event, Event::Close) {
+            self.close_tools(window, cx);
+            return;
+        }
+        let Some(editor) = &mut self.tools else {
+            return;
+        };
+        if !editor.current(&self.state)
+            || editor.busy()
+            || editor.input.as_ref().is_some_and(Input::is_composing)
+        {
+            return;
+        }
+        let can_write = editor.can_write(&self.state, &self.draft);
+        match event {
+            Event::Close | Event::Changed => {}
+            Event::Tab(tab) if editor.tab != tab && tabs(editor).contains(&tab) => {
+                editor.inspector = None;
+                editor.tab = tab;
+                editor.text.clear();
+                editor.assist = None;
+                editor.drafted = None;
+                editor.notice = None;
+                if !editor.uncertain {
+                    editor.error = None;
+                }
+                self.focus_tool_input(window, cx);
+                self.load_tool_tab();
+            }
+            Event::Tab(_) => {}
+            Event::Refresh => {
+                editor.uncertain = false;
+                editor.error = None;
+                self.write(Intent::Refresh);
+                self.load_tool_tab();
+            }
+            Event::Terminal(id)
+                if editor.tab == Tab::Terminals
+                    && editor.terminals.iter().any(|item| item.id == id) =>
+            {
+                editor.inspector = None;
+                editor.terminal_scroll = ScrollHandle::new();
+                editor.selected_terminal = Some(id.clone());
+                editor.terminal = None;
+                self.start_tool(Operation::Terminal(id));
+            }
+            Event::Terminal(_) => {}
+            Event::TerminalInput(token, epoch, command) => {
+                if editor.tab == Tab::Terminals
+                    && editor
+                        .inspector
+                        .as_ref()
+                        .is_some_and(|inspector| inspector.token == token)
+                {
+                    if matches!(&command, TerminalCommand::Paste(text) if text.len() > 65_524) {
+                        editor.error = Some("Paste less than 64 KiB at a time.".into());
+                    } else if let Err(error) = self
+                        .application
+                        .submit(Intent::TerminalCommand(token, epoch, command))
+                    {
+                        editor.error = Some(error.into());
+                    }
+                }
+            }
+            Event::FitTerminal(token, epoch) if editor.tab == Tab::Terminals => {
+                if let Some((current, Inspection::Terminal(terminal))) =
+                    editor.inspection(&self.state)
+                    && token == current
+                    && terminal.epoch == epoch
+                    && terminal.synchronized
+                    && terminal.owner == TerminalOwner::User
+                {
+                    let bounds = editor.terminal_scroll.bounds().size;
+                    let system = window.text_system();
+                    let cell = system.advance(
+                        system.resolve_font(&gpui::font(TERMINAL_FONT)),
+                        px(TERMINAL_GLYPH),
+                        '0',
+                    );
+                    let width: f32 = bounds.width.into();
+                    let height: f32 = bounds.height.into();
+                    if let Ok(cell) = cell
+                        && cell.width > px(0.)
+                        && width > 2.
+                        && height > 2.
+                    {
+                        let cell_width: f32 = cell.width.into();
+                        let rows = ((height - 2.) / TERMINAL_ROW).clamp(1., 200.) as u16;
+                        let cols = ((width - 2.) / cell_width).clamp(1., 500.) as u16;
+                        if let Err(error) = self.application.submit(Intent::TerminalCommand(
+                            token,
+                            epoch,
+                            TerminalCommand::Fit { rows, cols },
+                        )) {
+                            editor.error = Some(error.into());
+                        }
+                    } else {
+                        editor.error = Some("The terminal viewport could not be measured.".into());
+                    }
+                }
+            }
+            Event::FitTerminal(_, _) => {}
+            Event::CopyTerminal(token) if editor.tab == Tab::Terminals => {
+                if let Some((current, Inspection::Terminal(terminal))) =
+                    editor.inspection(&self.state)
+                    && token == current
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(view::safe_text(
+                        &terminal.contents,
+                    )));
+                }
+            }
+            Event::CopyTerminal(_) => {}
+            Event::UseIdeSelection if editor.tab == Tab::Editor => {
+                if let Some((
+                    _,
+                    Inspection::Editor {
+                        selection: Some(selection),
+                        ..
+                    },
+                )) = editor.inspection(&self.state)
+                    && let Some(text) = ycoding_client::editor::context(selection)
+                    && text.encode_utf16().count() <= 200_000
+                    && !text.contains('\0')
+                    && let Some(input) = &editor.input
+                    && input.text().trim().is_empty()
+                {
+                    input.set_text(&text);
+                    editor.text = text;
+                }
+            }
+            Event::UseIdeSelection => {}
+            Event::ExternalEditor => self.open_external_editor(),
+            Event::Purpose(purpose) => editor.purpose = purpose,
+            Event::Memory(scope) => {
+                if editor.memory.contains(&scope) {
+                    editor.memory.retain(|item| *item != scope);
+                } else {
+                    editor.memory.push(scope);
+                }
+            }
+            Event::Model(identity) => {
+                editor.model = identity.map(|identity| ui::ModelChoice {
+                    identity,
+                    profile: None,
+                    variant: None,
+                });
+            }
+            Event::Profile(profile) => {
+                if let Some(model) = &mut editor.model {
+                    model.profile = profile;
+                    model.variant = None;
+                }
+            }
+            Event::Variant(variant) => {
+                if let Some(model) = &mut editor.model {
+                    model.variant = variant;
+                }
+            }
+            Event::UseDraft if !self.draft.locked() => {
+                let Some((text, goal)) = editor.drafted.clone() else {
+                    return;
+                };
+                let draft = if goal { format!("/goal {text}") } else { text };
+                if self.draft.text().trim().is_empty()
+                    || editor.command.as_deref() == Some(self.draft.text())
+                {
+                    self.use_tool_draft(draft, window, cx);
+                } else {
+                    self.prompt(
+                        "Replace the composer draft?",
+                        "Using the generated text does not send it or change the Session goal.",
+                        &["Cancel", "Use draft"],
+                        window,
+                        cx,
+                        move |root, window, cx| root.use_tool_draft(draft, window, cx),
+                    );
+                }
+            }
+            Event::UseDraft => {}
+            Event::Assist(predict)
+                if matches!(editor.owner, Owner::Session(_)) && editor.tab == Tab::Assist =>
+            {
+                let text = editor.text();
+                let sources = editor
+                    .memory
+                    .iter()
+                    .map(|source| source.value())
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                let title = if predict {
+                    "Predict the next prompt?"
+                } else {
+                    "Generate a prompt draft?"
+                };
+                let operation = if predict {
+                    Operation::Predict {
+                        hint: text,
+                        memory: editor.memory.clone(),
+                    }
+                } else if !text.trim().is_empty() {
+                    Operation::Generate {
+                        intent: text,
+                        purpose: editor.purpose,
+                        memory: editor.memory.clone(),
+                    }
+                } else {
+                    return;
+                };
+                let detail = if sources.is_empty() {
+                    "Use this Session without memory sources.".into()
+                } else {
+                    format!("Use this Session and {sources} memory.")
+                };
+                self.confirm_tool(title, &detail, operation, window, cx);
+            }
+            Event::Assist(_) => {}
+            Event::CommitRevert(boundary) if can_write => self.confirm_tool(
+                "Commit the staged revert?",
+                "This removes the reverted turns. No message will be sent.",
+                Operation::CommitRevert(boundary),
+                window,
+                cx,
+            ),
+            Event::CommitRevert(_) => {}
+            Event::Submit if editor.tab == Tab::Draft && !self.draft.locked() => {
+                if editor.input.is_some() {
+                    let text = editor.text();
+                    self.use_tool_draft(text, window, cx);
+                }
+            }
+            Event::Submit if can_write => {
+                let input = editor.text();
+                let no_revert =
+                    view::visible(&self.state.chat.revert, editor.revision) == Some(&None);
+                let nonempty = !input.trim().is_empty();
+                let (title, detail, operation) = match editor.tab {
+                    Tab::Shell
+                        if nonempty
+                            && no_revert
+                            && self
+                                .state
+                                .chat
+                                .session
+                                .as_ref()
+                                .is_some_and(|row| row.status_known && !row.running) =>
+                    {
+                        (
+                            "Run this shell command in the Session workspace?",
+                            input.clone(),
+                            Operation::Shell(input),
+                        )
+                    }
+                    Tab::Editor if nonempty && no_revert => (
+                        "Send this editor context to the Session?",
+                        input.clone(),
+                        Operation::EditorContext(input),
+                    ),
+                    Tab::SideChat if no_revert => {
+                        let choice = editor.model.clone();
+                        if choice
+                            .as_ref()
+                            .is_some_and(|choice| !valid_model(&self.state, editor, choice))
+                        {
+                            return;
+                        }
+                        let detail = choice.as_ref().map_or_else(
+                            || "Use the parent model and profile.".into(),
+                            |choice| {
+                                format!(
+                                    "Use {} / {}{}{}.",
+                                    choice.identity.provider_id,
+                                    choice.identity.id,
+                                    choice
+                                        .profile
+                                        .as_ref()
+                                        .map_or_else(String::new, |value| format!(" · {value}")),
+                                    choice
+                                        .variant
+                                        .as_ref()
+                                        .map_or_else(String::new, |value| format!(" · {value}"))
+                                )
+                            },
+                        );
+                        let detail = if nonempty {
+                            format!("{detail}\n\nSend this optional message:\n{input}")
+                        } else {
+                            detail
+                        };
+                        (
+                            "Open a BTW side chat?",
+                            detail,
+                            Operation::SideChat {
+                                message: input,
+                                model: choice,
+                            },
+                        )
+                    }
+                    Tab::Parent if nonempty && no_revert => {
+                        let Some(parent) = editor.parent() else {
+                            return;
+                        };
+                        (
+                            "Send this message to the parent Session?",
+                            format!("{parent}\n\n{input}"),
+                            Operation::MessageParent(input),
+                        )
+                    }
+                    Tab::Assist if matches!(editor.owner, Owner::NewChat(_)) => (
+                        "Create a Session to generate a prompt draft?",
+                        "No message is sent. Review the generated draft before submitting it."
+                            .into(),
+                        Operation::CreateSession,
+                    ),
+                    Tab::Undo
+                        if self
+                            .state
+                            .chat
+                            .session
+                            .as_ref()
+                            .is_some_and(|row| row.status_known && !row.running) =>
+                    {
+                        let Some(undo) = &editor.undo else {
+                            return;
+                        };
+                        let detail = "Stage the previous turn’s revert and put its message back in the composer. This replaces the current draft.".into();
+                        (
+                            "Undo the selected turn?",
+                            detail,
+                            Operation::StageUndo {
+                                message_id: undo.id.clone(),
+                                previous: undo.previous.clone(),
+                            },
+                        )
+                    }
+                    _ => return,
+                };
+                self.confirm_tool(title, &detail, operation, window, cx);
+            }
+            Event::Submit => {}
+        }
+    }
+
+    fn confirm_tool(
+        &mut self,
+        title: &str,
+        detail: &str,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        self.prompt(
+            title,
+            &view::safe_text(detail),
+            &["Cancel", "Confirm"],
+            window,
+            cx,
+            move |root, _, _| root.start_tool(operation),
+        );
+    }
+
+    fn use_tool_draft(&mut self, text: String, window: &mut Window, cx: &mut App) {
+        if self.draft.locked()
+            || !self
+                .tools
+                .as_ref()
+                .is_some_and(|editor| editor.current(&self.state))
+        {
+            return;
+        }
+        self.draft.edit(text);
+        self.draft_sync = true;
+        self.caret = self.draft.text().encode_utf16().count();
+        self.close_tools(window, cx);
+        window.focus(&self.composer.focus_handle(cx), cx);
+    }
+
+    pub(super) fn tools_panel(&self, _: &mut Window, _: &mut App) -> AnyElement {
+        let Some(editor) = &self.tools else {
+            return div().into_any_element();
+        };
+        let busy = editor.busy();
+        let can_write = editor.can_write(&self.state, &self.draft);
+        let has_session = matches!(editor.owner, Owner::Session(_));
+        let can_submit_work =
+            can_write && view::visible(&self.state.chat.revert, editor.revision) == Some(&None);
+        let mut content = column()
+            .child(title(editor.tab.label()))
+            .when_some(editor.error.as_deref(), |body, error| {
+                body.child(
+                    div()
+                        .id("session-tool-error")
+                        .role(Role::Alert)
+                        .child(view::safe_text(error)),
+                )
+            })
+            .when_some(editor.notice.as_deref(), |body, note| {
+                body.child(
+                    div()
+                        .id("session-tool-status")
+                        .role(Role::Status)
+                        .child(view::safe_text(note)),
+                )
+            })
+            .when(busy, |body| {
+                body.child(div().id("session-tool-working").role(Role::Status).child(
+                    if editor.editing_external {
+                        "Waiting for the external editor…"
+                    } else {
+                        "Working…"
+                    },
+                ))
+            })
+            .when(
+                has_session
+                    && view::visible(&self.state.chat.revert, editor.revision)
+                        .is_some_and(Option::is_some),
+                |body| body.child("Resolve the staged revert before submitting new Session work."),
+            )
+            .when_some(
+                editor.parent().filter(|_| editor.tab == Tab::Parent),
+                |body, parent| body.child(format!("Target parent Session: {parent}")),
+            )
+            .when_some(editor.input.as_ref(), |body, input| {
+                body.child(editor.tab.field().unwrap_or_default())
+                    .child(div().w_full().h(px(130.)).child(input.view()))
+            });
+        let nonempty = editor.input.is_some() && !editor.text().trim().is_empty();
+        match editor.tab {
+            Tab::Shell => {
+                let idle = self
+                    .state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|row| row.status_known && !row.running);
+                let placed = matches!(&editor.owner, Owner::Session(owner) if !owner.standalone && !owner.directory.is_empty());
+                content = content.when(!idle, |body| body.child("Stop the running response or refresh Session status before starting a shell command."))
+                    .when(!placed, |body| body.child("This Session has no working folder for shell commands."))
+                    .child(self.tool_option("Run shell command", can_submit_work && nonempty && idle && placed, Event::Submit));
+            }
+            Tab::Editor => {
+                content = content.child("Review IDE context here before sending it separately from the composer draft.")
+                    .child(self.tool_option("Send editor context", can_submit_work && nonempty, Event::Submit));
+                match editor.inspection(&self.state) {
+                    Some((_, Inspection::Editor { status, selection })) => {
+                        content =
+                            content.child(div().id("ide-status").role(Role::Status).child(*status));
+                        if let Some(selection) = selection {
+                            let path = selection["filePath"].as_str().unwrap_or_default();
+                            let readable =
+                                ycoding_client::editor::context(selection).is_some_and(|text| {
+                                    text.encode_utf16().count() <= 200_000 && !text.contains('\0')
+                                });
+                            content = content
+                                .child(title("IDE selection"))
+                                .child(view::safe_text(path));
+                            for range in selection["ranges"].as_array().into_iter().flatten() {
+                                if let Some(text) =
+                                    range["text"].as_str().filter(|text| !text.is_empty())
+                                {
+                                    content = content.child(view::safe_text(text));
+                                }
+                            }
+                            if !readable {
+                                content =
+                                    content.child("Select less text in the IDE to send it here.");
+                            }
+                            content = content.child(self.tool_option(
+                                "Copy selection to context field",
+                                readable && !busy && !nonempty && editor.input.is_some(),
+                                Event::UseIdeSelection,
+                            ));
+                        }
+                    }
+                    Some((_, Inspection::Error(error))) => {
+                        content = content.child(view::safe_text(error))
+                    }
+                    _ if editor.directory().is_none() => {
+                        content = content.child("This Session has no folder for IDE discovery.")
+                    }
+                    _ => content = content.child("Connecting to IDE…"),
+                }
+                if let Some(Some(id)) = view::visible(&self.state.chat.revert, editor.revision) {
+                    content = content
+                        .child(
+                            self.tool_option(
+                                "Commit staged revert",
+                                can_write
+                                    && self
+                                        .state
+                                        .chat
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|row| row.status_known && !row.running),
+                                Event::CommitRevert(id.clone()),
+                            ),
+                        )
+                        .child("Use /redo to restore the reverted turns.");
+                }
+            }
+            Tab::Parent => {
+                content = content.child(self.tool_option(
+                    "Send to parent",
+                    can_submit_work && nonempty,
+                    Event::Submit,
+                ))
+            }
+            Tab::SideChat => {
+                content = content.child(self.side_models(editor)).child(
+                    self.tool_option(
+                        "Open side chat",
+                        can_submit_work
+                            && editor.input.is_some()
+                            && editor
+                                .model
+                                .as_ref()
+                                .is_none_or(|choice| valid_model(&self.state, editor, choice)),
+                        Event::Submit,
+                    ),
+                );
+            }
+            Tab::Assist if has_session => {
+                if let Some(predict) = editor.assist {
+                    content = content.child(if predict {
+                        "Choose memory sources, then predict the next prompt."
+                    } else {
+                        "Choose the purpose and memory sources, then generate a draft."
+                    });
+                }
+                let mut purposes = div()
+                    .id("prompt-purpose")
+                    .role(Role::Group)
+                    .aria_label("Generated prompt purpose")
+                    .flex()
+                    .gap_1()
+                    .flex_wrap();
+                for (purpose, label) in [
+                    (Purpose::Start, "Start"),
+                    (Purpose::Steer, "Steer"),
+                    (Purpose::Queue, "Queue"),
+                    (Purpose::Goal, "Goal"),
+                ] {
+                    purposes = purposes.child(self.tool_choice(
+                        label,
+                        editor.purpose == purpose,
+                        !busy,
+                        Event::Purpose(purpose),
+                    ));
+                }
+                let mut memory = div()
+                    .id("prompt-memory")
+                    .role(Role::Group)
+                    .aria_label("Memory sources")
+                    .flex()
+                    .gap_1()
+                    .flex_wrap();
+                for (scope, label) in [
+                    (Memory::Repository, "Repository memory"),
+                    (Memory::Knowledge, "Shared knowledge"),
+                ] {
+                    memory = memory.child(self.tool_choice(
+                        label,
+                        editor.memory.contains(&scope),
+                        !busy,
+                        Event::Memory(scope),
+                    ));
+                }
+                content = content.child(purposes).child(memory).child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(self.tool_option(
+                            "Predict next prompt",
+                            !busy && editor.input.is_some(),
+                            Event::Assist(true),
+                        ))
+                        .child(self.tool_option(
+                            "Generate prompt draft",
+                            !busy && nonempty,
+                            Event::Assist(false),
+                        )),
+                );
+                if let Some((text, _)) = &editor.drafted {
+                    content = content
+                        .child(title("Generated draft"))
+                        .child(view::safe_text(text))
+                        .child("Using this draft does not send it or change the Session goal.")
+                        .child(self.tool_option(
+                            "Use draft in composer",
+                            !busy && !self.draft.locked(),
+                            Event::UseDraft,
+                        ));
+                }
+            }
+            Tab::Assist => {
+                content = content.child(self.tool_option(
+                    "Create Session",
+                    can_write && editor.input.is_some(),
+                    Event::Submit,
+                ))
+            }
+            Tab::Draft => {
+                content = content
+                    .child(self.tool_option(
+                        "Apply to composer",
+                        !busy && !self.draft.locked() && editor.input.is_some(),
+                        Event::Submit,
+                    ))
+                    .child(self.tool_option(
+                        "Open external editor",
+                        !busy && !self.draft.locked() && editor.directory().is_some(),
+                        Event::ExternalEditor,
+                    ));
+                if editor.directory().is_none() {
+                    content = content.child("Choose a working folder to open an external editor.");
+                }
+            }
+            Tab::Terminals => {
+                if editor.terminals.is_empty() && !busy && editor.error.is_none() {
+                    content = content.child("No terminals are attached to this Session.");
+                }
+                for item in &editor.terminals {
+                    let title = if item.title.is_empty() {
+                        &item.command
+                    } else {
+                        &item.title
+                    };
+                    let status = match editor.inspection(&self.state) {
+                        Some((_, Inspection::Terminal(current)))
+                            if editor.selected_terminal.as_deref() == Some(&item.id) =>
+                        {
+                            if current.running { "running" } else { "exited" }
+                        }
+                        _ => item.status.as_str(),
+                    };
+                    let label =
+                        view::safe_text(&format!("{title} · {status} · {}", item.directory));
+                    content = content.child(self.tool_choice(
+                        &label,
+                        editor.selected_terminal.as_ref() == Some(&item.id),
+                        !busy,
+                        Event::Terminal(item.id.clone()),
+                    ));
+                }
+                if let Some(item) = &editor.terminal {
+                    let command = std::iter::once(item.command.as_str())
+                        .chain(item.args.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let (status, cols, rows, exit_code) = match editor.inspection(&self.state) {
+                        Some((_, Inspection::Terminal(current))) => (
+                            if current.running { "running" } else { "exited" },
+                            u64::from(current.cols),
+                            u64::from(current.rows),
+                            current.exit_code,
+                        ),
+                        _ => (item.status.as_str(), item.cols, item.rows, item.exit_code),
+                    };
+                    content = content.child(title("Terminal details"))
+                        .child(view::safe_text(&format!("Command: {command}\nDirectory: {}\nStatus: {status}\nProcess: {}\nSize: {cols} × {rows}", item.directory, item.pid)))
+                        .when_some(exit_code, |body, code| body.child(format!("Exit code: {code}")))
+                        .child(self.inspector_panel(editor));
+                }
+            }
+            Tab::Undo => {
+                if let Some(undo) = &editor.undo {
+                    let idle = self
+                        .state
+                        .chat
+                        .session
+                        .as_ref()
+                        .is_some_and(|row| row.status_known && !row.running);
+                    content = content
+                        .child(view::safe_text(&undo.text))
+                        .child(self.tool_option(
+                            "Stage revert and restore draft",
+                            can_write && idle,
+                            Event::Submit,
+                        ));
+                } else if !busy && editor.error.is_none() {
+                    content = content.child("No earlier user message is available to undo.");
+                }
+            }
+        }
+        let tx = self.sender.clone();
+        let action: Rc<dyn Fn(Event)> = Rc::new(move |event| {
+            let _ = tx.send(Action::Tool(event));
+        });
+        tool_panel(
+            &editor.focus,
+            tabs(editor),
+            editor.tab,
+            !busy,
+            has_session,
+            content.into_any_element(),
+            action,
+        )
+        .into_any_element()
+    }
+
+    fn inspector_panel(&self, editor: &Editor) -> AnyElement {
+        let status = |text: &str| {
+            div()
+                .id("terminal-status")
+                .role(Role::Status)
+                .child(text.to_owned())
+        };
+        let Some((token, inspection)) = editor.inspection(&self.state) else {
+            return status("Opening terminal output…").into_any_element();
+        };
+        let Inspection::Terminal(terminal) = inspection else {
+            return match inspection {
+                Inspection::Error(error) => status(&view::safe_text(error)),
+                _ => status("Opening terminal output…"),
+            }
+            .into_any_element();
+        };
+        let epoch = terminal.epoch;
+        let command = |command| Event::TerminalInput(token, epoch, command);
+        let control = terminal.synchronized && terminal.owner == TerminalOwner::User;
+        let sender = self.sender.clone();
+        let focus = editor.terminal_focus.clone();
+        let contents = view::safe_text(&terminal.contents);
+        let viewport = terminal_screen(
+            &focus,
+            &editor.terminal_scroll,
+            contents.clone(),
+            control,
+            move |command| {
+                let _ = sender.send(Action::Tool(Event::TerminalInput(token, epoch, command)));
+            },
+        );
+        let controls = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(self.tool_option(
+                "Take control",
+                terminal.synchronized && terminal.owner != TerminalOwner::User,
+                command(TerminalCommand::Control(Control::Take)),
+            ))
+            .child(self.tool_option(
+                "Pause control",
+                control,
+                command(TerminalCommand::Control(Control::Pause)),
+            ))
+            .child(self.tool_option(
+                "Resume agent",
+                terminal.synchronized && terminal.owner == TerminalOwner::Paused,
+                command(TerminalCommand::Control(Control::Agent)),
+            ))
+            .child(self.tool_option(
+                "Fit terminal to pane",
+                control,
+                Event::FitTerminal(token, epoch),
+            ))
+            .child(self.tool_option(
+                "Scroll up",
+                !contents.is_empty(),
+                command(TerminalCommand::Scroll(12)),
+            ))
+            .child(self.tool_option(
+                "Scroll down",
+                !contents.is_empty(),
+                command(TerminalCommand::Scroll(-12)),
+            ))
+            .child(self.tool_option(
+                "Copy screen output",
+                !contents.is_empty(),
+                Event::CopyTerminal(token),
+            ));
+        column().child(status(&terminal.status))
+            .child(match terminal.owner { TerminalOwner::Agent => "Agent control", TerminalOwner::User => "User control", TerminalOwner::Paused => "Control paused" })
+            .when(control, |body| body.child("Focus the terminal to type. Ctrl+] pauses control and returns keyboard navigation."))
+            .child(viewport).child(controls).into_any_element()
+    }
+
+    fn tool_option(&self, label: &str, enabled: bool, event: Event) -> AnyElement {
+        self.tool_control(label, None, enabled, event)
+    }
+
+    fn tool_choice(&self, label: &str, selected: bool, enabled: bool, event: Event) -> AnyElement {
+        self.tool_control(label, Some(selected), enabled, event)
+    }
+
+    fn tool_control(
+        &self,
+        label: &str,
+        selected: Option<bool>,
+        enabled: bool,
+        event: Event,
+    ) -> AnyElement {
+        let tx = self.sender.clone();
+        control(
+            label,
+            selected,
+            enabled,
+            event,
+            Rc::new(move |event| {
+                let _ = tx.send(Action::Tool(event));
+            }),
+        )
+    }
+
+    fn side_models(&self, editor: &Editor) -> Div {
+        let mut panel = column().child("The side chat inherits the parent model and profile unless you choose another model.")
+            .child(self.tool_choice("Inherit parent model", editor.model.is_none(), !editor.busy(), Event::Model(None)));
+        let Some(catalog) = side_catalog(&self.state, editor) else {
+            return match &self.state.models {
+                Read::Failed(error) => panel.child(view::safe_text(error)),
+                _ => panel.child("Reading side-chat models…"),
+            };
+        };
+        let enabled = !editor.busy();
+        let mut models = div().flex().flex_wrap().gap_1();
+        for item in catalog
+            .items
+            .iter()
+            .filter(|item| item.enabled || !item.profiles.is_empty())
+        {
+            let selected = editor
+                .model
+                .as_ref()
+                .is_some_and(|choice| choice.identity == item.identity);
+            let label = view::safe_text(&format!("{} · {}", item.name, item.identity.provider_id));
+            models = models.child(self.tool_choice(
+                &label,
+                selected,
+                enabled,
+                Event::Model(Some(item.identity.clone())),
+            ));
+        }
+        panel = panel.child(models);
+        if let Some(choice) = &editor.model
+            && let Some(item) = catalog
+                .items
+                .iter()
+                .find(|item| item.identity == choice.identity)
+        {
+            let mut profiles = div().flex().flex_wrap().gap_1();
+            if item.enabled {
+                profiles = profiles.child(self.tool_choice(
+                    "Default profile",
+                    choice.profile.is_none(),
+                    enabled,
+                    Event::Profile(None),
+                ));
+            }
+            for profile in &item.profiles {
+                profiles = profiles.child(self.tool_choice(
+                    &view::safe_text(&profile.name),
+                    choice.profile.as_ref() == Some(&profile.name),
+                    enabled,
+                    Event::Profile(Some(profile.name.clone())),
+                ));
+            }
+            panel = panel.child(profiles);
+            if let Some(variants) = view::variants(item, choice.profile.as_deref()) {
+                let mut options = div().flex().flex_wrap().gap_1().child(self.tool_choice(
+                    "Default reasoning effort",
+                    choice.variant.is_none(),
+                    enabled,
+                    Event::Variant(None),
+                ));
+                for variant in variants {
+                    options = options.child(self.tool_choice(
+                        &view::safe_text(&variant),
+                        choice.variant.as_ref() == Some(&variant),
+                        enabled,
+                        Event::Variant(Some(variant)),
+                    ));
+                }
+                panel = panel.child(options);
+            }
+        }
+        panel
+    }
+}
+
+fn terminal_screen(
+    focus: &FocusHandle,
+    scroll: &ScrollHandle,
+    contents: String,
+    control: bool,
+    action: impl Fn(TerminalCommand) + 'static,
+) -> impl IntoElement {
+    let focus = focus.clone();
+    div()
+        .id("terminal-screen")
+        .aria_label("Terminal output and keyboard input")
+        .track_focus(&focus)
+        .tab_stop(true)
+        .focus_visible(|style| style.border_color(rgb(0x5983b3)))
+        .border_1()
+        .border_color(rgb(0x727981))
+        .font_family(TERMINAL_FONT)
+        .text_size(px(TERMINAL_GLYPH))
+        .line_height(px(TERMINAL_ROW))
+        .whitespace_nowrap()
+        .overflow_scroll()
+        .track_scroll(scroll)
+        .h(px(290.))
+        .child(contents)
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            window.focus(&focus, cx)
+        })
+        .on_key_down(move |event, _, cx| {
+            let key = &event.keystroke;
+            let mods = key.modifiers;
+            let text = key.key_char.clone();
+            let command = if mods.shift
+                && !mods.control
+                && !mods.platform
+                && !mods.alt
+                && matches!(key.key.as_str(), "pageup" | "pagedown")
+            {
+                let lines = if key.key == "pageup" { 16 } else { -16 };
+                TerminalCommand::Scroll(lines)
+            } else if control && mods.control && !mods.platform && !mods.alt && key.key == "]" {
+                TerminalCommand::Control(Control::Pause)
+            } else if control && mods.platform && !mods.control && !mods.alt && key.key == "v" {
+                let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                    return;
+                };
+                TerminalCommand::Paste(text)
+            } else if control && !mods.platform {
+                TerminalCommand::Key {
+                    key: key.key.clone(),
+                    text,
+                    control: mods.control,
+                    alt: mods.alt,
+                    shift: mods.shift,
+                }
+            } else {
+                return;
+            };
+            action(command);
+            cx.stop_propagation();
+        })
+}
+
+fn tabs(editor: &Editor) -> &[Tab] {
+    if matches!(editor.tab, Tab::Draft | Tab::Undo) || matches!(editor.owner, Owner::NewChat(_)) {
+        return &[];
+    }
+    if editor.parent().is_some() {
+        &[
+            Tab::Shell,
+            Tab::Editor,
+            Tab::SideChat,
+            Tab::Parent,
+            Tab::Assist,
+            Tab::Terminals,
+        ]
+    } else {
+        &[
+            Tab::Shell,
+            Tab::Editor,
+            Tab::SideChat,
+            Tab::Assist,
+            Tab::Terminals,
+        ]
+    }
+}
+
+fn side_catalog<'a>(state: &'a State, editor: &Editor) -> Option<&'a ui::ModelCatalog> {
+    let Owner::Session(owner) = &editor.owner else {
+        return None;
+    };
+    view::visible(&state.models, editor.revision).filter(
+        |catalog| matches!(&catalog.source, ui::ModelSource::Session(id) if id == &owner.id),
+    )
+}
+
+fn valid_model(state: &State, editor: &Editor, choice: &ui::ModelChoice) -> bool {
+    side_catalog(state, editor).is_some_and(|catalog| {
+        catalog.items.iter().any(|item| {
+            item.identity == choice.identity
+                && view::variants(item, choice.profile.as_deref()).is_some_and(|variants| {
+                    choice
+                        .variant
+                        .as_ref()
+                        .is_none_or(|variant| variants.contains(variant))
+                })
+        })
+    })
+}
+
+fn control(
+    label: &str,
+    selected: Option<bool>,
+    enabled: bool,
+    event: Event,
+    action: Rc<dyn Fn(Event)>,
+) -> AnyElement {
+    let id = match &event {
+        Event::Terminal(id) => format!("session-tool-terminal-{id}"),
+        Event::Model(Some(identity)) => format!(
+            "session-tool-model-{}-{}",
+            identity.provider_id, identity.id
+        ),
+        _ => format!("session-tool-{label}"),
+    };
+    if enabled {
+        gpui_view::action_button(
+            id,
+            label.into(),
+            label.into(),
+            selected,
+            Rc::new(move || action(event.clone())),
+        )
+        .into_any_element()
+    } else {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(format!("{label}, unavailable"))
+            .when_some(selected, |button, selected| {
+                button.aria_toggled(if selected {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+            })
+            .px_2()
+            .py_1()
+            .opacity(0.6)
+            .child(label.to_owned())
+            .into_any_element()
+    }
+}
+
+fn tool_panel(
+    focus: &FocusHandle,
+    tabs: &[Tab],
+    selected: Tab,
+    enabled: bool,
+    refresh: bool,
+    content: AnyElement,
+    action: Rc<dyn Fn(Event)>,
+) -> impl IntoElement {
+    let name = if selected == Tab::Draft {
+        selected.label()
+    } else {
+        "Session actions"
+    };
+    let mut navigation = div()
+        .id("session-tool-tabs")
+        .role(Role::Group)
+        .aria_label("Session action")
+        .flex()
+        .flex_wrap()
+        .gap_1();
+    for &tab in tabs {
+        navigation = navigation.child(control(
+            tab.label(),
+            Some(selected == tab),
+            enabled,
+            Event::Tab(tab),
+            action.clone(),
+        ));
+    }
+    let escape = action.clone();
+    div()
+        .id("session-tools")
+        .role(Role::Dialog)
+        .aria_label(name.to_owned())
+        .track_focus(focus)
+        .size_full()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .gap_3()
+        .px_6()
+        .py_4()
+        .on_key_down(
+            move |event, window, cx| match event.keystroke.key.as_str() {
+                "escape" => {
+                    escape(Event::Close);
+                    cx.stop_propagation();
+                }
+                "tab" => {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+                _ => {}
+            },
+        )
+        .child(title(name))
+        .when(!tabs.is_empty(), |panel| panel.child(navigation))
+        .child(scroll_panel("session-tool-content", content))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .when(refresh, |footer| {
+                    footer.child(control(
+                        "Refresh Session state",
+                        None,
+                        enabled,
+                        Event::Refresh,
+                        action.clone(),
+                    ))
+                })
+                .child(control("Close", None, true, Event::Close, action)),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn terminal_screen_keys_require_user_control(cx: &mut gpui::TestAppContext) {
+        struct Screen {
+            focus: FocusHandle,
+            scroll: ScrollHandle,
+            control: bool,
+            sent: Rc<RefCell<Vec<TerminalCommand>>>,
+        }
+        impl Render for Screen {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let sent = self.sent.clone();
+                terminal_screen(
+                    &self.focus,
+                    &self.scroll,
+                    "Synthetic replay".into(),
+                    self.control,
+                    move |command| sent.borrow_mut().push(command),
+                )
+            }
+        }
+        for control in [false, true] {
+            let sent = Rc::new(RefCell::new(Vec::new()));
+            let output = sent.clone();
+            let (_, cx) = cx.add_window_view(move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Screen {
+                    focus,
+                    scroll: ScrollHandle::new(),
+                    control,
+                    sent: output,
+                }
+            });
+            cx.simulate_keystrokes("x enter");
+            let trace = sent.borrow();
+            let keys: Vec<&str> = trace
+                .iter()
+                .filter_map(|command| match command {
+                    TerminalCommand::Key { key, .. } => Some(key.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                keys,
+                if control {
+                    &["x", "enter"][..]
+                } else {
+                    &[][..]
+                }
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn session_tool_dialog_keys_select_tools_and_cancel(cx: &mut gpui::TestAppContext) {
+        struct Dialog {
+            focus: FocusHandle,
+            selected: Rc<RefCell<Vec<Tab>>>,
+            cancelled: Rc<RefCell<bool>>,
+        }
+        impl Render for Dialog {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let selected = self.selected.clone();
+                let cancelled = self.cancelled.clone();
+                tool_panel(
+                    &self.focus,
+                    &[
+                        Tab::Shell,
+                        Tab::Editor,
+                        Tab::SideChat,
+                        Tab::Parent,
+                        Tab::Assist,
+                        Tab::Terminals,
+                    ],
+                    Tab::Assist,
+                    true,
+                    true,
+                    div().into_any_element(),
+                    Rc::new(move |event| match event {
+                        Event::Tab(tab) => selected.borrow_mut().push(tab),
+                        Event::Close => *cancelled.borrow_mut() = true,
+                        _ => panic!("Unexpected action"),
+                    }),
+                )
+            }
+        }
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let cancelled = Rc::new(RefCell::new(false));
+        let (tabs, close) = (selected.clone(), cancelled.clone());
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Dialog {
+                focus,
+                selected: tabs,
+                cancelled: close,
+            }
+        });
+        cx.simulate_keystrokes(
+            "tab enter tab space tab enter tab space tab enter tab space escape",
+        );
+        assert_eq!(
+            &*selected.borrow(),
+            &[
+                Tab::Shell,
+                Tab::Editor,
+                Tab::SideChat,
+                Tab::Parent,
+                Tab::Assist,
+                Tab::Terminals
+            ]
+        );
+        assert!(*cancelled.borrow());
+    }
+}

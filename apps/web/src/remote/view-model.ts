@@ -8,7 +8,7 @@
  */
 
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
-import { toolDisplayName } from "../../../../packages/client/src/tool-display"
+import { toolDisplayName } from "./presentation/tool-display"
 import { approvalModeWord, autonomyTone, type AutonomyMode } from "./autonomy"
 import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
@@ -40,11 +40,19 @@ export function providerProfileRefreshVisible(input: { readonly phase: ProviderA
 }
 
 export function providerProfileView(profile: ProviderAuthInfo["profiles"][number]) {
+  const message = profile.message?.trim() || undefined
   return {
     kind: profile.kind === "oauth" ? "OAuth" : "API key",
-    state: profile.status === "connected" ? "Connected" : profile.status === "expired" ? "Expired" : profile.message ? `Refresh failed: ${profile.message}` : "Refresh failed",
-    tone: profile.status === "connected" ? "ok" : profile.status === "expired" ? "warning" : "danger",
+    state: profile.status === "connected"
+      ? message ? `Connected: ${message}` : "Connected"
+      : profile.status === "expired"
+        ? message ? `Expired: ${message}` : "Expired"
+        : message ? `Refresh failed: ${message}` : "Refresh failed",
+    tone: profile.status === "connected"
+      ? message ? "warning" : "ok"
+      : profile.status === "expired" ? "warning" : "danger",
     canRefresh: profile.kind === "oauth",
+    ...(profile.status === "connected" && message ? { message } : {}),
   } as const
 }
 
@@ -61,6 +69,7 @@ export function dotsConnectionView(input: { readonly status?: RemoteDotsStatus; 
     configuration: status ? status.configuration.ready ? "Ready" : "Not ready" : "Unreported",
     configurationMessage: status && !status.configuration.ready ? status.configuration.message ?? "Configure dots.enabled and dots.profile on this machine, then Refresh." : status?.configuration.message,
     access: status ? status.access.enabled ? "On" : "Off" : "Unreported",
+    accessScope: "Dot threads can read and write local files and run commands with host-user access, without per-operation YCoding approvals. Direct YCoding Session tools keep their own target policy. Access covers every existing and future eligible Session on this backend. You are responsible for these actions. Turn access Off to revoke it without interrupting admitted work.",
     transport: status ? { unavailable: "Unavailable", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[status.connection.state] : "Unreported",
     connectionMessage: status?.connection.message,
     action: status?.access.enabled ? "Disconnect" : "Connect",
@@ -182,7 +191,7 @@ export function formInputState(form: FormView, draft: FormDraft) {
     if (field.type !== "external" && field.when !== undefined && !field.when.every((when) => {
       const value = state.answer[when.key]
       if (value === undefined) return false
-      const equal = Array.isArray(value) ? value.includes(when.value) : value === when.value
+      const equal = Array.isArray(value) ? typeof when.value === "string" && value.includes(when.value) : value === when.value
       return when.op === "eq" ? equal : !equal
     })) return state
     const value = Object.hasOwn(draft, field.key) ? draft[field.key] : field.type === "external" ? undefined : field.default
@@ -1085,4 +1094,8 @@ export function pendingTrayItems(messages: readonly RemoteMessageView[], unadmit
 export function reasoningSummary(input: { readonly started?: number; readonly completed?: number; readonly open: boolean }) {
   const done = input.started !== undefined && input.completed !== undefined
   return { label: done ? `Thought · ${formatPartDuration(input.completed - input.started)}` : "Thinking", hint: input.open ? "Hide details" : "Show details", done }
+}
+
+export function childQuestionBlocked(view: SessionView | undefined, sessionID: string | undefined): boolean {
+  return sessionID === undefined || view?.id !== sessionID || view.requests.length > 0
 }

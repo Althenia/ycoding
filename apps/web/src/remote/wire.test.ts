@@ -10,8 +10,21 @@ import {
   session_list_ResultSchema,
   session_snapshot_ResultSchema,
   PublicEventSchema,
+  parseClientMessage,
+  serializeRequest,
 } from "@ycoding-ai/remote"
 import { readWireMessage, writeWireMessage, prepareRemoteRequest } from "./wire"
+
+test("staged prompt text passes relay validation and v5 request encoding", () => {
+  const textUpload = "ycoding-upload://00000000-0000-4000-8000-000000000000"
+  const frame = { type: "request" as const, id: "req_1", operation: "session.prompt" as const, sessionID: "ses_browser", input: { id: "msg_1", text: "", textUpload } }
+  expect(parseClientMessage(serializeRequest(frame)).ok).toBe(true)
+  const prepared = prepareRemoteRequest(frame.operation, { sessionID: frame.sessionID, input: frame.input })
+  expect(readWireMessage(prepared.codec.request.schema, prepared.codec.request.decode(prepared.payload))).toMatchObject({ payload: frame.input })
+  for (const invalid of ["", "ycoding-upload://not-a-uuid", "ycoding-upload://00000000-0000-1000-8000-000000000000", "data:text/plain;base64,WA==", 1]) {
+    expect(parseClientMessage(serializeRequest({ ...frame, input: { ...frame.input, textUpload: invalid } })).ok).toBe(false)
+  }
+})
 
 test("global Dots and the Usage dashboard use machine-scoped v5 requests", () => {
   for (const [operation, input] of [
@@ -126,7 +139,7 @@ test("autonomy state and per-category controls cross the wire without retired co
     guardrails: "manual",
     answers: "auto",
     inherited: { permissions: "ses_parent" },
-    asleep: true,
+    deferred: true,
     guardrailsEnabled: true,
   }
   const state = {
@@ -134,7 +147,7 @@ test("autonomy state and per-category controls cross the wire without retired co
     permissions: "manual",
     guardrails: "auto",
     answers: "yolo",
-    sleep: {},
+    defer: {},
     effective,
   }
   expect(readWireMessage(codec, writeWireMessage(codec, { data: state }))).toEqual({ data: state })
@@ -164,6 +177,7 @@ test("the canonical snapshot wrapper and lossless strings reach the presentation
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         time: { created: 1, updated: 1 },
         location: { directory: "/work" },
+        scope: "bound",
       },
       messages: [],
       watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },
@@ -335,6 +349,7 @@ test("snapshot generation-speed history carries the estimated flag, its model an
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           time: { created: 1, updated: 1 },
           location: { directory: "/work" },
+          scope: "bound",
         },
         messages: [],
         watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },

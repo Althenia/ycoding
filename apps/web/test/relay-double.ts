@@ -1,4 +1,5 @@
 import {
+  MOQ_SUBPROTOCOL,
   RemoteWebSocketPath,
   remotePayloadCodecs,
   PublicEventSchema,
@@ -82,10 +83,11 @@ export type RelayDouble = {
   readonly connections: number
   readonly closeEvents: readonly { readonly code: number; readonly reason: string }[]
   readonly rejectedFrames: readonly string[]
-  readonly createSocket: (url: string) => WebSocket
+  readonly createSocket: (url: string, protocol?: string) => WebSocket
   readonly readHttp: (url: string) => Response
   readonly diagnostics: () => Promise<Readonly<Record<string, unknown>>>
   setMe: (value: unknown, status?: number) => void
+  endEvents: (sessionID: string) => void
   pushEvent: (sessionID: string, event: unknown) => void
   /** Resolves once every event pushed so far has been flushed to its socket. */
   delivered: () => Promise<void>
@@ -408,13 +410,6 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
             sessionID: request.sessionID,
             type: "user",
             delivery: request.input?.delivery ?? "steer",
-            data: {
-              text:
-                request.operation === "session.command"
-                  ? `/${request.input?.command}${request.input?.arguments ? ` ${request.input.arguments}` : ""}`
-                  : request.input?.text,
-              ...(request.input?.metadata === undefined ? {} : { metadata: request.input.metadata }),
-            },
           },
         },
       }
@@ -469,7 +464,10 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
       record({ kind: "http", path: url.pathname })
       if (url.pathname === RemoteWebSocketPath.client) {
         const deviceID = url.searchParams.get("device") ?? ""
-        const accepted = self.upgrade(request, { data: { deviceID } })
+        const offered = request.headers.get("sec-websocket-protocol")?.split(",").map((token) => token.trim()) ?? []
+        const accepted =
+          offered.includes(MOQ_SUBPROTOCOL) &&
+          self.upgrade(request, { data: { deviceID }, headers: { "Sec-WebSocket-Protocol": MOQ_SUBPROTOCOL } })
         record({ kind: "upgrade", accepted })
         if (accepted) return undefined
         return new Response("upgrade failed", { status: 400 })
@@ -569,6 +567,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
           if (socket.readyState === 1) socket.send(data)
         }
         peer.close = (code, reason) => {
+          if (socket.readyState === 1) peer.transmit(peer.carrier.close(code ?? 1000, reason ?? ""))
           BinarySocket.prototype.close.call(peer, code, reason)
           socket.close(code ?? 1000, reason ?? "")
         }
@@ -579,12 +578,13 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
       message(socket, raw) {
         const peer = socket.data.peer!
         const before = peer.sent.length
-        peer.receive(typeof raw === "string" ? raw : Uint8Array.from(raw).buffer)
+        peer.accept(typeof raw === "string" ? raw : Uint8Array.from(raw).buffer)
         pongs += peer.sent
           .slice(before)
           .filter((frame) => frame.body.case === "control" && frame.body.value.kind.case === "pong").length
         if (peer.connection.state === "closed") {
           rejectedFrames.push("Invalid binary frame")
+          peer.transmit(peer.carrier.close(1002, "MALFORMED"))
           socket.close(1002, "MALFORMED")
         }
       },
@@ -624,8 +624,8 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     requests,
     noticeRequests,
     diagnostics,
-    createSocket: (url) => {
-      const socket = new WebSocket(url)
+    createSocket: (url, protocol = MOQ_SUBPROTOCOL) => {
+      const socket = new WebSocket(url, protocol)
       socket.addEventListener("error", (event) => {
         if (connections > 0 || startupProbe !== undefined) return
         const error = {
@@ -660,6 +660,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
       me = value
       meStatus = status
     },
+    endEvents: (sessionID) => { for (const socket of sockets) socket.endEvents(sessionID) },
     pushEvent: (sessionID, event) => {
       const value = typeof event === "object" && event !== null ? (event as Record<string, unknown>) : {}
       const data = typeof value.data === "object" && value.data !== null ? (value.data as Record<string, unknown>) : {}
@@ -799,18 +800,20 @@ export function fixtureResult(operation: string, value: unknown, sessionID?: str
       typeof record?.data === "object" && record.data !== null ? (record.data as Record<string, unknown>) : {}
     return {
       data: {
-        timeCreated: 1,
         sessionID,
         type: "user",
-        delivery: "steer",
-        ...pending,
-        data: pending.data ?? { text: pending.text ?? "" },
+        id: pending.id,
+        admittedSeq: pending.admittedSeq ?? 1,
+        timeCreated: pending.timeCreated ?? 1,
+        delivery: pending.delivery ?? "steer",
       },
     }
   }
   if (operation === "session.team.shell.list") return { truncated: false, ...record }
   if (operation === "shell.output")
     return { location: { directory: "/work", project: { id: "prj_fixture", directory: "/work" } }, ...record }
+  if (operation === "session.permission.list" && Array.isArray(record?.data))
+    return { data: record.data.map((request) => ({ sessionID, ...request })) }
   if (operation === "session.guardrail.request.list")
     return {
       data: Array.isArray(record?.data)
@@ -872,7 +875,7 @@ function respond(peer: BinarySocket, dispatch: Extract<Decision, { type: "dispat
         ? "UnauthorizedError"
         : result.code === "not_found" || result.code === "session_not_allowed"
           ? "SessionNotFoundError"
-          : result.code === "invalid_message"
+          : result.code === "invalid_message" || (result.code === "internal_error" && !errors.has("ycoding.v5.UnknownError") && errors.has("ycoding.v5.InvalidRequestError"))
             ? "InvalidRequestError"
             : "UnknownError"
     if (!errors.has(`ycoding.v5.${tag}`)) {
@@ -883,7 +886,7 @@ function respond(peer: BinarySocket, dispatch: Extract<Decision, { type: "dispat
       _tag: tag,
       message: result.message,
       sessionID: dispatch.request.scope?.target.case === "session" ? dispatch.request.scope.target.value : undefined,
-      kind: "payload",
+      kind: result.code === "internal_error" ? "unavailable" : "payload",
       ref: "fixture",
     })
     return

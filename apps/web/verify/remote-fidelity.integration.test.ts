@@ -364,7 +364,7 @@ describe("remote responsive state behavior", () => {
   test("uses available desktop width for the session list without losing rows or targets", async () => {
     const page = await scenario("session-list", 1440, "Async Auth Token Revocation Migration")
     await selectSessionWorkspace(page, "db-pruner", "Postgres Partition Pruning Worker")
-    for (const width of [1280, 1440, 1599, 1600, 2048] as const) {
+    for (const width of [1280, 1440, 1599, 1600, 2048, 2560] as const) {
       await page.setViewport(width, 900)
       const state = await page.evaluate(`(() => {
         const table = document.querySelector('.sessions-results')
@@ -375,8 +375,10 @@ describe("remote responsive state behavior", () => {
         return {
           available: document.querySelector('.workspace__scroll').clientWidth,
           width: layout.width,
-          center: layout.left + layout.width / 2,
-          contentCenter: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth / 2 })(),
+          startGap: layout.left - document.querySelector('.workspace__scroll').getBoundingClientRect().left,
+          endGap: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth - layout.right })(),
+          gutter: parseFloat(getComputedStyle(document.querySelector('.workspace__scroll')).paddingInlineStart),
+          headerEndGap: layout.right - Math.max(...[...document.querySelectorAll('.app-header__end button')].filter(button => button.getClientRects().length).map(button => button.getBoundingClientRect().right)),
           tableWidth: table.getBoundingClientRect().width,
           contentWidth: document.querySelector('.sessions-page__content').getBoundingClientRect().width,
           viewport: innerWidth,
@@ -385,14 +387,14 @@ describe("remote responsive state behavior", () => {
           minTargetHeight: Math.min(...targets.map(target => target.getBoundingClientRect().height)),
           overflowing: document.documentElement.scrollWidth > innerWidth,
         }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, available: (decodeNumber)(record["available"]), width: (decodeNumber)(record["width"]), center: (decodeNumber)(record["center"]), contentCenter: (decodeNumber)(record["contentCenter"]), viewport: (decodeNumber)(record["viewport"]), rows: (decodeNumber)(record["rows"]), columns: (decodeNumber)(record["columns"]), minTargetHeight: (decodeNumber)(record["minTargetHeight"]), overflowing: (decodeBoolean)(record["overflowing"]), tableWidth: (decodeNumber)(record["tableWidth"]), contentWidth: (decodeNumber)(record["contentWidth"]) } })
-      const maximum = width >= 1600 ? 1600 : 1200
-      expect(state.width, JSON.stringify(state)).toBeLessThanOrEqual(maximum)
-      expect(state.width, JSON.stringify(state)).toBeGreaterThanOrEqual(Math.min(maximum, state.available - (width >= 1600 ? 96 : 80)))
-      expect(Math.abs(state.center - state.contentCenter)).toBeLessThanOrEqual(2)
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, available: (decodeNumber)(record["available"]), width: (decodeNumber)(record["width"]), startGap: (decodeNumber)(record["startGap"]), endGap: (decodeNumber)(record["endGap"]), gutter: (decodeNumber)(record["gutter"]), headerEndGap: (decodeNumber)(record["headerEndGap"]), viewport: (decodeNumber)(record["viewport"]), rows: (decodeNumber)(record["rows"]), columns: (decodeNumber)(record["columns"]), minTargetHeight: (decodeNumber)(record["minTargetHeight"]), overflowing: (decodeBoolean)(record["overflowing"]), tableWidth: (decodeNumber)(record["tableWidth"]), contentWidth: (decodeNumber)(record["contentWidth"]) } })
+      expect(Math.abs(state.width - (state.available - 2 * state.gutter)), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.startGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.endGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.headerEndGap), JSON.stringify(state)).toBeLessThanOrEqual(1)
       expect(state.tableWidth).toBeGreaterThanOrEqual(state.contentWidth - 2)
       expect(state.rows).toBe(1)
-      expect(state.columns).toBe(3)
+      expect(state.columns).toBe(4)
       expect(state.minTargetHeight).toBeGreaterThanOrEqual(44)
       expect(state.overflowing).toBe(false)
     }
@@ -421,7 +423,7 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("keeps session list compact Session status beside its title without losing metadata", async () => {
+  test("keeps session list compact Session status under its title and pin on the title row without losing metadata", async () => {
     for (const width of [390, 768] as const) {
       for (const theme of ["light", "dark"] as const) {
         const page = await scenario("session-list", width, "Async Auth Token Revocation Migration", theme)
@@ -441,8 +443,8 @@ describe("remote responsive state behavior", () => {
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), statusOffset: (decodeNumber)(record["statusOffset"]), title: (decodeString)(record["title"]), project: (decodeString)(record["project"]), updated: (decodeString)(record["updated"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
-        expect(state.statusOffset).toBeGreaterThanOrEqual(-2)
-        expect(state.statusOffset).toBeLessThanOrEqual(8)
+        expect(state.statusOffset).toBeGreaterThanOrEqual(44)
+        expect(state.statusOffset).toBeLessThanOrEqual(64)
         expect(state.rowHeight).toBeLessThanOrEqual(width === 390 ? 164 : 150)
         expect(state.title).toBe("Async Auth Token Revocation Migration")
         expect(state.project).toBe("auth-gate")

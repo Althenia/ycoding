@@ -1,0 +1,1803 @@
+use crate::{
+    dialog::{self, PANEL, Panel, SUBDUED, TEXT, style},
+    keymap::DIALOG_PROMPT_SUBMIT,
+    palette::Command,
+    session::App,
+    terminal::{self, Editor, Frame, Key},
+    wire,
+};
+use crossterm::style::{Color, ContentStyle};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
+use ycoding_client::{Client, Error, Scope};
+
+const OVERLAY: Color = Color::Rgb {
+    r: 37,
+    g: 42,
+    b: 51,
+};
+const FORMFIELD: Color = Color::Rgb {
+    r: 111,
+    g: 120,
+    b: 133,
+};
+const TOAST_WIDTH: usize = 60;
+const TOAST_TOP: usize = 3;
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub prompt: Option<Prompt>,
+    pub toast: Option<Toast>,
+    pub fork: Option<crate::fork::Picker>,
+    pub carry: Option<(String, Option<String>)>,
+    pub undo_paging: bool,
+    pub landing_goal: Option<String>,
+    submitted_goal: Option<(String, u64, String)>,
+    pub goal_after: Option<(Option<String>, String)>,
+    pub models: Option<crate::cycle::Preference>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    Rename,
+    Goal,
+}
+
+pub(crate) struct Prompt {
+    pub form: Form,
+    pub input: Editor,
+    leader: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Variant {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+pub(crate) struct Toast {
+    pub variant: Variant,
+    pub title: Option<String>,
+    pub message: String,
+    pub until: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Op {
+    Rename(String),
+    Compact,
+    Undo(String, String),
+    Redo,
+    Mode(Value),
+    Goal(String),
+    GoalCommand(Value, &'static str, String),
+    Defer(bool),
+    Fork(Option<String>, Option<String>),
+}
+
+pub(crate) enum Next {
+    None,
+    Act(Op),
+    Autonomy,
+    Older,
+    Create,
+}
+
+impl Variant {
+    fn color(self) -> Color {
+        let (r, g, b) = match self {
+            Self::Info => (121, 184, 255),
+            Self::Success => (103, 215, 164),
+            Self::Warning => (240, 190, 98),
+            Self::Error => (239, 125, 132),
+        };
+        Color::Rgb { r, g, b }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Info => "⋯ Info",
+            Self::Success => "✓ Success",
+            Self::Warning => "! Warning",
+            Self::Error => "✗ Error",
+        }
+    }
+}
+
+impl Form {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Rename => "Rename session",
+            Self::Goal => "Set autonomous goal",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Rename => "Session title",
+            Self::Goal => "Describe the outcome YCoding should achieve",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Rename => " save · Esc cancel",
+            Self::Goal => " confirm",
+        }
+    }
+}
+
+pub(crate) fn toast(
+    app: &mut App,
+    variant: Variant,
+    title: Option<&str>,
+    message: impl Into<String>,
+    millis: u64,
+) {
+    app.actions.toast = Some(Toast {
+        variant,
+        title: title.map(str::to_owned),
+        message: message.into(),
+        until: Instant::now() + Duration::from_millis(millis),
+    });
+}
+
+pub(crate) fn clipboard_feedback(
+    result: std::io::Result<()>,
+    success: Option<&str>,
+    failure: Option<&str>,
+) -> Toast {
+    let (variant, message) = match result {
+        Ok(()) => (
+            Variant::Info,
+            success.unwrap_or("Copied to clipboard").into(),
+        ),
+        Err(error) => (
+            Variant::Error,
+            failure.map_or_else(|| error.to_string(), str::to_owned),
+        ),
+    };
+    Toast {
+        variant,
+        message,
+        title: None,
+        until: Instant::now() + Duration::from_secs(5),
+    }
+}
+
+pub(crate) fn open(app: &mut App, form: Form, value: &str) {
+    let mut input = Editor::default();
+    input.insert(value);
+    app.actions.prompt = Some(Prompt {
+        form,
+        input,
+        leader: None,
+    });
+}
+
+pub(crate) fn reverted(app: &App) -> bool {
+    wire::field(&app.transcript.info["revert"], "messageID").is_some()
+}
+
+fn goal_active(autonomy: &Value) -> bool {
+    autonomy["goal"]["status"] == "active"
+}
+
+pub(crate) fn title(app: &App, command: Command) -> Option<String> {
+    (command == Command::GoalToggle).then(|| {
+        if app.autonomy.is_null() {
+            "Goal: unknown"
+        } else if goal_active(&app.autonomy)
+            || matches!(
+                app.autonomy["goalRequest"]["status"].as_str(),
+                Some("accepted" | "generating")
+            )
+        {
+            "Goal: on (toggle off)"
+        } else {
+            "Goal: off (toggle on)"
+        }
+        .into()
+    })
+}
+
+pub(crate) fn mode_label(view: &Value) -> String {
+    let modes = ["manual", "auto", "yolo"];
+    let effective = &view["effective"];
+    let deferred = effective["deferred"] == true;
+    let rows = ["permissions", "guardrails", "answers"].map(|category| {
+        let mode = effective[category]
+            .as_str()
+            .filter(|mode| modes.contains(mode));
+        (
+            category,
+            mode,
+            wire::field(&effective["inherited"], category).is_some(),
+        )
+    });
+    let mut parts = Vec::new();
+    if view.is_null() || rows.iter().any(|(_, mode, _)| mode.is_none()) {
+        parts.push("unknown".to_owned());
+    } else {
+        let automated = rows
+            .iter()
+            .filter(|(_, mode, _)| *mode != Some("manual"))
+            .map(|(category, mode, inherited)| {
+                format!(
+                    "{category} {}{}",
+                    mode.unwrap_or_default(),
+                    if *inherited { " (inherited)" } else { "" }
+                )
+            })
+            .collect::<Vec<_>>();
+        if automated.is_empty() {
+            parts.push("manual".into());
+        } else {
+            parts.extend(automated);
+        }
+        if let Some(status @ ("accepted" | "generating" | "failed")) =
+            view["goalRequest"]["status"].as_str()
+        {
+            parts.push(format!("goal {status}"));
+        }
+        if goal_active(view) {
+            parts.push("goal".into());
+        }
+    }
+    if deferred {
+        parts.push("deferred".into());
+    }
+    parts.join(" · ")
+}
+
+fn previous_user(app: &App) -> Option<(String, String)> {
+    let boundary = wire::field(&app.transcript.info["revert"], "messageID");
+    app.transcript.messages.iter().rev().find_map(|message| {
+        let id = wire::field(message, "id")?;
+        let text = message["text"].as_str()?;
+        (wire::field(message, "type") == Some("user")
+            && !text.trim().is_empty()
+            && boundary.is_none_or(|boundary| id < boundary))
+        .then(|| (id.to_owned(), text.to_owned()))
+    })
+}
+
+pub(crate) fn run(app: &mut App, command: Command) -> Next {
+    match command {
+        Command::Share => {
+            toast(
+                app,
+                Variant::Error,
+                None,
+                "Sharing is not implemented for sessions yet",
+                5000,
+            );
+            Next::None
+        }
+        Command::Rename => {
+            let title = wire::field(&app.transcript.info, "title")
+                .unwrap_or_default()
+                .to_owned();
+            open(app, Form::Rename, &title);
+            Next::None
+        }
+        Command::GoalToggle => {
+            if app.autonomy.is_null() {
+                toast(
+                    app,
+                    Variant::Info,
+                    None,
+                    "Goal state unknown; reloading",
+                    3000,
+                );
+                return Next::Autonomy;
+            }
+            if goal_active(&app.autonomy)
+                || matches!(
+                    app.autonomy["goalRequest"]["status"].as_str(),
+                    Some("accepted" | "generating")
+                )
+            {
+                return Next::Act(Op::Mode(Value::Null));
+            }
+            match app.autonomy["goal"]["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                Some(_) => Next::Act(Op::Mode(json!(true))),
+                None => {
+                    open(app, Form::Goal, "");
+                    Next::None
+                }
+            }
+        }
+        Command::GoalSet => goal_command(app, None),
+        Command::Compact => Next::Act(Op::Compact),
+        Command::ModelCycle | Command::ModelCycleReverse => {
+            crate::cycle::cycle(app, command == Command::ModelCycle);
+            Next::None
+        }
+        Command::FavoriteCycle | Command::FavoriteCycleReverse => {
+            crate::cycle::favorite(app, command == Command::FavoriteCycle);
+            Next::None
+        }
+        Command::VariantCycle => {
+            crate::cycle::variant(app);
+            Next::None
+        }
+        Command::Fork => {
+            app.actions.fork = Some(crate::fork::Picker::Choosing(
+                Box::default(),
+                crate::fork::Choice::Latest,
+            ));
+            Next::None
+        }
+        Command::Undo => match previous_user(app) {
+            Some((id, text)) => Next::Act(Op::Undo(id, text)),
+            None if app.transcript.before.is_some() => {
+                app.actions.undo_paging = true;
+                Next::Older
+            }
+            None => {
+                toast(app, Variant::Error, None, "Nothing to undo", 3000);
+                Next::None
+            }
+        },
+        Command::Redo => Next::Act(Op::Redo),
+        Command::Defer => {
+            if app.id.is_none() {
+                toast(
+                    app,
+                    Variant::Warning,
+                    None,
+                    "Open a session to defer reviews",
+                    3000,
+                );
+                return Next::None;
+            }
+            match app.autonomy["effective"]["deferred"].as_bool() {
+                Some(deferred) => Next::Act(Op::Defer(!deferred)),
+                None => {
+                    toast(
+                        app,
+                        Variant::Warning,
+                        None,
+                        "Deferred state unavailable",
+                        3000,
+                    );
+                    Next::None
+                }
+            }
+        }
+        _ => Next::None,
+    }
+}
+
+pub(crate) fn paged(app: &mut App, loaded: bool) -> Next {
+    if !std::mem::take(&mut app.actions.undo_paging) || !loaded {
+        return Next::None;
+    }
+    run(app, Command::Undo)
+}
+
+fn landing_goal(app: &mut App, candidate: Option<String>) -> Next {
+    match candidate {
+        Some(text) => {
+            if app.models.is_empty() {
+                toast(
+                    app,
+                    Variant::Warning,
+                    None,
+                    "Connect a provider and select a model before setting a goal",
+                    3000,
+                );
+                return Next::None;
+            }
+            app.actions.goal_after = Some((None, text.clone()));
+            app.actions.landing_goal = Some(text);
+            app.draft.clear();
+            Next::Create
+        }
+        None if app.actions.landing_goal.take().is_some() => {
+            app.draft.clear();
+            toast(
+                app,
+                Variant::Success,
+                None,
+                "Goal deactivated (landing)",
+                2000,
+            );
+            Next::None
+        }
+        None => Next::None,
+    }
+}
+
+pub(crate) fn created(app: &mut App, id: &str) {
+    if let Some((owner @ None, _)) = app.actions.goal_after.as_mut() {
+        *owner = Some(id.to_owned());
+    }
+}
+
+pub(crate) fn due(app: &mut App) -> Option<Op> {
+    let (Some(owner), _) = app.actions.goal_after.as_ref()? else {
+        return None;
+    };
+    if app.id.as_ref() != Some(owner) {
+        return None;
+    }
+    let (_, goal) = app.actions.goal_after.take()?;
+    Some(Op::GoalCommand(json!(goal), "Goal accepted", String::new()))
+}
+
+pub(crate) fn destination(app: &App) -> Option<String> {
+    let (id, _) = app.actions.carry.as_ref()?;
+    (app.id.as_ref() != Some(id)).then(|| id.clone())
+}
+
+pub(crate) fn arrive(app: &mut App) {
+    if let Some((id, text)) = app.actions.carry.take()
+        && app.id.as_ref() == Some(&id)
+        && let Some(text) = text
+    {
+        app.draft.clear();
+        app.draft.insert(&text);
+    }
+}
+
+fn goal_command(app: &mut App, candidate: Option<String>) -> Next {
+    let draft = app.draft.text().clone();
+    if app.id.is_none() {
+        return landing_goal(app, candidate);
+    }
+    if let Some(text) = candidate {
+        return Next::Act(Op::GoalCommand(json!(text), "Goal accepted", draft));
+    }
+    if goal_active(&app.autonomy)
+        || matches!(
+            app.autonomy["goalRequest"]["status"].as_str(),
+            Some("accepted" | "generating")
+        )
+    {
+        return Next::Act(Op::GoalCommand(Value::Null, "Goal deactivated", draft));
+    }
+    if app.autonomy["goal"]["text"]
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        return Next::Act(Op::GoalCommand(json!(true), "Goal resumed", draft));
+    }
+    app.draft.clear();
+    open(app, Form::Goal, "");
+    Next::None
+}
+
+pub(crate) fn submit(app: &mut App) -> Option<Next> {
+    let draft_text = app.draft.text();
+    let text = draft_text.trim();
+    let rest = text.strip_prefix("/goal")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let goal = rest.trim();
+    let candidate = (!goal.is_empty()).then(|| goal.to_owned());
+    Some(goal_command(app, candidate))
+}
+
+pub(crate) fn engaged(app: &App) -> bool {
+    app.actions.prompt.is_some() || app.actions.fork.is_some()
+}
+
+pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    if app.actions.fork.is_some() {
+        return crate::fork::key(app, key, size);
+    }
+    let Some(prompt) = app.actions.prompt.as_mut() else {
+        return Next::None;
+    };
+    if matches!(prompt.form, Form::Goal)
+        && key != Key::Escape
+        && app.keymap.uses_leader(DIALOG_PROMPT_SUBMIT)
+        && app.keymap.leader(&key)
+    {
+        prompt.leader = Some(Instant::now());
+        return Next::None;
+    }
+    let prefixed = prompt
+        .leader
+        .take()
+        .is_some_and(|started| started.elapsed() <= app.settings.leader_timeout());
+    match key {
+        Key::Escape => app.actions.prompt = None,
+        key if match prompt.form {
+            Form::Rename => key == Key::Enter,
+            Form::Goal => app
+                .keymap
+                .commands(prefixed, &key)
+                .contains(&DIALOG_PROMPT_SUBMIT),
+        } =>
+        {
+            let value = prompt.input.text().trim().to_owned();
+            if value.is_empty() {
+                return Next::None;
+            }
+            return Next::Act(match prompt.form {
+                Form::Rename => Op::Rename(value),
+                Form::Goal => Op::Goal(value),
+            });
+        }
+        _ if prefixed => {}
+        Key::Enter | Key::Newline | Key::Tab | Key::Wheel { .. } | Key::Click { .. } => {}
+        key => prompt.input.edit(key),
+    }
+    Next::None
+}
+
+pub(crate) fn failure(error: Error) -> String {
+    match error {
+        Error::Server { type_name, payload } => wire::decode(payload)
+            .ok()
+            .and_then(|value| wire::field(&value, "message").map(str::to_owned))
+            .unwrap_or(type_name),
+        error => error.to_string(),
+    }
+}
+
+async fn call(
+    client: &Client,
+    operation: &'static str,
+    id: &str,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    let mut request = json!({"params":{"sessionID":id}});
+    if let Some(payload) = payload {
+        request["payload"] = payload;
+    }
+    let result = timeout(
+        Duration::from_secs(10),
+        client.call(operation, Scope::Session(id.into()), wire::encode(request)),
+    )
+    .await
+    .map_err(|_| format!("Request {operation} may not have completed: the connection changed after it was sent. Check the current state before repeating it."))?
+    .map_err(failure)?;
+    wire::decode(result).map_err(|error| error.to_string())
+}
+
+#[derive(Default)]
+pub(crate) struct GoalVersion {
+    generation: Option<u64>,
+    expected_revision: Option<u64>,
+}
+
+pub(crate) fn goal_version(app: &mut App, op: &Op) -> GoalVersion {
+    if matches!(op, Op::Mode(goal) | Op::GoalCommand(goal, ..) if !goal.is_string()) {
+        return GoalVersion {
+            generation: None,
+            expected_revision: app.autonomy["revision"].as_u64(),
+        };
+    }
+    GoalVersion {
+        generation: goal_generation(app, op),
+        expected_revision: None,
+    }
+}
+
+fn goal_generation(app: &mut App, op: &Op) -> Option<u64> {
+    let text = match op {
+        Op::Goal(text) => text.as_str(),
+        Op::GoalCommand(goal, ..) | Op::Mode(goal) => goal.as_str()?,
+        _ => return None,
+    };
+    let request = &app.autonomy["goalRequest"];
+    let current = request["generation"].as_u64().unwrap_or(0);
+    let same = request["text"].as_str() == Some(text)
+        && (matches!(request["status"].as_str(), Some("accepted" | "generating"))
+            || request["status"] == "active" && goal_active(&app.autonomy));
+    let generation = if same { current } else { current + 1 };
+    app.actions.submitted_goal = Some((app.id.clone()?, generation, text.to_owned()));
+    toast(app, Variant::Info, None, "Submitting goal", 3000);
+    Some(generation)
+}
+
+pub(crate) fn apply_autonomy(current: &mut Value, incoming: Value) {
+    if incoming["revision"].as_u64() >= current["revision"].as_u64() {
+        *current = incoming;
+    }
+}
+
+pub(crate) fn reconcile_goal_draft(app: &mut App) {
+    let Some((owner, generation, text)) = &app.actions.submitted_goal else {
+        return;
+    };
+    let request = &app.autonomy["goalRequest"];
+    if app.id.as_ref() != Some(owner) || request["generation"].as_u64() < Some(*generation) {
+        return;
+    }
+    if request["generation"].as_u64() == Some(*generation) && request["text"].as_str() == Some(text)
+    {
+        if matches!(request["status"].as_str(), Some("accepted" | "generating")) {
+            return;
+        }
+        if request["status"] == "failed"
+            && request["failure"] != "superseded"
+            && app.draft.text().is_empty()
+        {
+            app.draft.insert(&format!("/goal {text}"));
+        }
+    }
+    app.actions.submitted_goal = None;
+}
+
+pub(crate) async fn perform(
+    client: &Client,
+    id: &str,
+    op: &Op,
+    version: GoalVersion,
+) -> Result<Value, String> {
+    match op {
+        Op::Rename(title) => call(client, "session.rename", id, Some(json!({"title":title}))).await,
+        Op::Compact => call(client, "session.compact", id, Some(json!({}))).await,
+        Op::Undo(message, _) => {
+            call(
+                client,
+                "session.revert.stage",
+                id,
+                Some(json!({"messageID":message})),
+            )
+            .await
+        }
+        Op::Redo => call(client, "session.revert.clear", id, None).await,
+        Op::Mode(_) | Op::GoalCommand(..) | Op::Goal(_) => {
+            let goal = match op {
+                Op::Mode(value) | Op::GoalCommand(value, ..) => value.clone(),
+                Op::Goal(text) => json!(text),
+                _ => unreachable!(),
+            };
+            let mut payload = json!({"goal": goal});
+            if let Some(number) = version.generation {
+                payload["generation"] = json!(number);
+            }
+            if let Some(revision) = version.expected_revision {
+                payload["expectedRevision"] = json!(revision);
+            }
+            call(client, "session.autonomy.set", id, Some(payload)).await
+        }
+        Op::Defer(defer) => {
+            call(
+                client,
+                "session.autonomy.set",
+                id,
+                Some(json!({"defer":defer})),
+            )
+            .await
+        }
+        Op::Fork(message, _) => {
+            let payload = message
+                .as_ref()
+                .map_or_else(|| json!({}), |message| json!({"messageID":message}));
+            call(client, "session.fork", id, Some(payload)).await
+        }
+    }
+}
+
+pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, String>) -> bool {
+    let current = app.id.as_deref() == Some(id);
+    match (op, result) {
+        (Op::Rename(_), Ok(_)) => {
+            if current {
+                app.actions.prompt = None;
+            }
+        }
+        (Op::Rename(_), Err(error)) => {
+            toast(
+                app,
+                Variant::Error,
+                None,
+                format!("Failed to rename session: {error}"),
+                5000,
+            );
+        }
+        (Op::Undo(_, text), Ok(_)) => {
+            if current {
+                app.draft.clear();
+                app.draft.insert(&text);
+            }
+        }
+        (Op::Compact | Op::Undo(..) | Op::Redo, Err(error)) => {
+            toast(app, Variant::Error, None, error, 5000);
+        }
+        (Op::Compact | Op::Redo, Ok(_)) => {}
+        (Op::Mode(_), Ok(mut state)) => {
+            if current {
+                apply_autonomy(&mut app.autonomy, state["data"].take());
+                let label = mode_label(&app.autonomy);
+                toast(
+                    app,
+                    Variant::Success,
+                    None,
+                    format!("{label} mode activated"),
+                    3000,
+                );
+            }
+        }
+        (Op::Mode(_), Err(error)) => {
+            toast(
+                app,
+                Variant::Error,
+                None,
+                format!("Failed to change session mode: {error}"),
+                5000,
+            );
+        }
+        (Op::Goal(_), Ok(mut state)) => {
+            if current {
+                apply_autonomy(&mut app.autonomy, state["data"].take());
+            }
+            if current {
+                app.actions.prompt = None;
+                reconcile_goal_draft(app);
+                toast(app, Variant::Success, None, "Goal accepted", 3000);
+            }
+        }
+        (Op::Goal(_), Err(error)) => {
+            toast(
+                app,
+                Variant::Error,
+                None,
+                format!("Failed to set goal: {error}"),
+                5000,
+            );
+        }
+        (Op::GoalCommand(_, message, draft), Ok(mut state)) => {
+            if current {
+                let receipt = state["data"].take();
+                let request = &app.autonomy["goalRequest"];
+                let failed = request["generation"].as_u64().is_some()
+                    && request["generation"] == receipt["goalRequest"]["generation"]
+                    && request["status"] == "failed"
+                    && request["failure"] != "superseded";
+                apply_autonomy(&mut app.autonomy, receipt);
+                if !failed && app.draft.text() == draft {
+                    app.draft.clear();
+                }
+                reconcile_goal_draft(app);
+                toast(app, Variant::Success, None, message, 3000);
+            }
+        }
+        (Op::GoalCommand(..), Err(error)) => {
+            toast(app, Variant::Error, Some("Failed to set goal"), error, 5000);
+        }
+        (Op::Defer(defer), Ok(mut state)) => {
+            if current {
+                apply_autonomy(&mut app.autonomy, state["data"].take());
+            }
+            let message = if defer {
+                "Reviews deferred"
+            } else {
+                "Review deferral off"
+            };
+            toast(app, Variant::Success, None, message, 3000);
+        }
+        (Op::Fork(_, text), Ok(result)) => {
+            app.actions.fork = None;
+            match wire::field(&result["data"], "id") {
+                Some(forked) => {
+                    app.actions.carry = Some((forked.to_owned(), text));
+                    toast(app, Variant::Success, None, "Forked session", 4000);
+                }
+                None => toast(
+                    app,
+                    Variant::Error,
+                    None,
+                    "Fork result did not name a session",
+                    5000,
+                ),
+            }
+        }
+        (Op::Fork(..), Err(error)) => {
+            app.actions.fork = None;
+            toast(app, Variant::Error, None, error, 5000);
+        }
+        (Op::Defer(_), Err(error)) => {
+            toast(
+                app,
+                Variant::Error,
+                Some("Failed to change review deferral"),
+                error,
+                5000,
+            );
+        }
+    }
+    current
+}
+
+fn prompt_panel(prompt: &Prompt, submit: String, size: (usize, usize)) -> Panel {
+    let panel = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
+    let blank = || dialog::row(panel, Vec::new());
+    let content = panel.saturating_sub(1);
+    let room = panel.saturating_sub(10);
+    let input = if prompt.input.text().is_empty() {
+        (
+            6,
+            prompt.form.placeholder().to_owned(),
+            style(SUBDUED, PANEL, false),
+        )
+    } else {
+        let text = terminal::trim_cells(&terminal::safe(&prompt.input.text()), room);
+        (6, text, style(FORMFIELD, PANEL, false))
+    };
+    let lines = vec![
+        blank(),
+        blank(),
+        dialog::row(
+            panel,
+            vec![
+                (3, prompt.form.title().into(), style(TEXT, PANEL, true)),
+                (
+                    content.saturating_sub(6),
+                    "esc".into(),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ],
+        ),
+        blank(),
+        blank(),
+        dialog::row(
+            panel,
+            vec![
+                (
+                    6,
+                    "S".into(),
+                    style(dialog::FOCUSED_TEXT, dialog::FOCUSED, false),
+                ),
+                (7, "earch".into(), style(SUBDUED, PANEL, false)),
+            ],
+        ),
+        blank(),
+        dialog::row(panel, vec![input]),
+        blank(),
+        blank(),
+        dialog::row(
+            panel,
+            if submit.is_empty() {
+                Vec::new()
+            } else {
+                let hint_at = 6 + terminal::cell_width(&submit);
+                vec![
+                    (6, submit, style(TEXT, PANEL, false)),
+                    (
+                        hint_at,
+                        prompt.form.hint().into(),
+                        style(SUBDUED, PANEL, false),
+                    ),
+                ]
+            },
+        ),
+        blank(),
+    ];
+    let (x, y) = dialog::centered_origin(size, panel, lines.len());
+    Panel {
+        x,
+        y,
+        width: panel,
+        lines,
+        cursor: (panel > 6 && y + 7 < size.1)
+            .then(|| (x + 6 + prompt.input.cursor_cells().min(room), y + 7)),
+    }
+}
+
+fn paste(frame: &mut Frame, x: usize, y: usize, rows: Vec<Vec<(ContentStyle, String)>>) {
+    let width = frame.width;
+    for (offset, row) in rows.into_iter().enumerate() {
+        let Some(line) = frame.lines.get_mut(y + offset) else {
+            break;
+        };
+        let mut cells = terminal::cells(line, width);
+        let mut at = x;
+        for (style, text) in row {
+            for part in unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true) {
+                if let Some(slot) = cells.get_mut(at) {
+                    *slot = (style, part.to_owned());
+                }
+                at += terminal::cell_width(part).max(1);
+            }
+        }
+        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+        for (style, text) in cells {
+            match spans.last_mut() {
+                Some((last, value)) if *last == style => value.push_str(&text),
+                _ => spans.push((style, text)),
+            }
+        }
+        line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+        line.spans = spans;
+        line.hit = None;
+    }
+}
+
+fn toast_rows(
+    variant: Variant,
+    title: Option<&str>,
+    message: &str,
+    width: usize,
+) -> Vec<Vec<(ContentStyle, String)>> {
+    let accent = variant.color();
+    let border = style(accent, OVERLAY, false);
+    let inner = width.saturating_sub(2);
+    let room = inner.saturating_sub(4);
+    let fill = |text: String, style: ContentStyle| {
+        let pad = room.saturating_sub(terminal::cell_width(&text));
+        vec![
+            (border, "│".to_owned()),
+            (style, "  ".into()),
+            (style, text),
+            (style, " ".repeat(pad + 2)),
+            (border, "│".into()),
+        ]
+    };
+    let empty = || fill(String::new(), style(TEXT, OVERLAY, false));
+    let mut heading = variant.label().to_owned();
+    if let Some(title) = title {
+        heading.push_str(" · ");
+        heading.push_str(title);
+    }
+    let mut rows = vec![empty(), empty()];
+    rows.push(fill(
+        terminal::trim_cells(&heading, room),
+        style(accent, OVERLAY, true),
+    ));
+    rows.push(empty());
+    for line in message
+        .split('\n')
+        .flat_map(|paragraph| crate::projects::wrap(paragraph, room))
+    {
+        rows.push(fill(line, style(TEXT, OVERLAY, false)));
+    }
+    rows.push(empty());
+    rows.push(empty());
+    rows
+}
+
+pub(crate) fn overlay_toast(
+    frame: &mut Frame,
+    size: (usize, usize),
+    variant: Variant,
+    title: Option<&str>,
+    message: &str,
+) {
+    if size.0 == 0 {
+        return;
+    }
+    let right = 2.min(size.0.saturating_sub(1));
+    let width = TOAST_WIDTH.min(size.0 - right);
+    let x = size.0 - right - width;
+    paste(
+        frame,
+        x,
+        TOAST_TOP,
+        toast_rows(variant, title, message, width),
+    );
+}
+
+pub(crate) fn present_toast(toast: Option<&Toast>, frame: &mut Frame, size: (usize, usize)) {
+    if let Some(toast) = toast.filter(|toast| toast.until > Instant::now()) {
+        overlay_toast(
+            frame,
+            size,
+            toast.variant,
+            toast.title.as_deref(),
+            &toast.message,
+        );
+    }
+}
+
+pub(crate) fn overlay(app: &App, frame: &mut Frame, size: (usize, usize)) {
+    if let Some(prompt) = &app.actions.prompt {
+        let submit = match prompt.form {
+            Form::Rename => "Enter".into(),
+            Form::Goal => app
+                .keymap
+                .display(DIALOG_PROMPT_SUBMIT)
+                .replace("enter", "Enter"),
+        };
+        dialog::overlay(frame, prompt_panel(prompt, submit, size));
+    }
+    if let Some(picker) = &app.actions.fork {
+        dialog::overlay(
+            frame,
+            crate::fork::panel(app, picker, size, crate::fork::local_offset),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        launch::Selection,
+        testing::{compare, encode, fixture},
+        view,
+    };
+    use ycoding_client::Location;
+
+    fn app(autonomy: Value) -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/palette-keyboard".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_palette_keyboard".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.info = json!({
+            "id": "ses_palette_keyboard",
+            "title": "Palette keyboard",
+            "agent": "build",
+            "model": {"providerID": "test", "id": "test-model"},
+            "cost": 0,
+        });
+        app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
+        app.agents =
+            vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
+        app.branch = Some("main".into());
+        app.autonomy = autonomy;
+        app
+    }
+
+    fn manual(deferred: bool) -> Value {
+        json!({
+            "mode": "normal",
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual",
+            "effective": {
+                "permissions": "manual",
+                "guardrails": "manual",
+                "answers": "manual",
+                "inherited": {},
+                "deferred": deferred,
+                "guardrailsEnabled": true,
+            },
+        })
+    }
+
+    fn render(app: &App, size: (usize, usize)) -> String {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        overlay(app, &mut frame, size);
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
+        encode(&frame, (0, 0, size.0, size.1))
+    }
+
+    fn check(name: &str, app: &App, size: (usize, usize)) -> Option<String> {
+        let name = format!("actions-{name}-{}x{}", size.0, size.1);
+        compare(
+            &name,
+            &fixture(&format!("{name}.panel")),
+            &render(app, size),
+        )
+    }
+
+    fn typed(app: &mut App, text: &str, size: (usize, usize)) -> Option<Op> {
+        for ch in text.chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size)
+    }
+
+    #[test]
+    fn goal_receipts_and_replayed_views_preserve_the_latest_revision() {
+        let mut state = json!({"revision": 7, "goalRequest": {"status": "active"}});
+        apply_autonomy(
+            &mut state,
+            json!({"revision": 6, "goalRequest": {"status": "accepted"}}),
+        );
+        assert_eq!(state["goalRequest"]["status"], "active");
+        apply_autonomy(
+            &mut state,
+            json!({"revision": 9, "goalRequest": {"status":"generating"}}),
+        );
+        assert_eq!(state["goalRequest"]["status"], "generating");
+    }
+
+    #[test]
+    fn action_prompt_centers_its_painted_rows_and_cursor() {
+        let mut app = self::app(manual(false));
+        open(&mut app, Form::Goal, "");
+        let prompt = app.actions.prompt.as_ref().unwrap();
+        let panel = prompt_panel(prompt, "Enter".into(), (80, 24));
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.lines.len()),
+            (1, 6, 78, 12)
+        );
+        assert_eq!(panel.cursor, Some((7, 13)));
+    }
+
+    #[test]
+    fn goal_dialog_uses_the_configured_prompt_submit_without_remapping_rename() {
+        let size = (80, 24);
+        let mut app = self::app(manual(false));
+        open(&mut app, Form::Goal, "Keep this goal");
+        assert!(
+            matches!(key(&mut app, Key::Enter, size), Next::Act(Op::Goal(value)) if value == "Keep this goal")
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit": "f8"}));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("f8 confirm"))
+        );
+        let submit = Key::Function(8, false);
+        assert!(
+            matches!(key(&mut app, submit.clone(), size), Next::Act(Op::Goal(value)) if value == "Keep this goal")
+        );
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit":"none"}));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(
+            !view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Enter confirm"))
+        );
+        open(&mut app, Form::Rename, "New title");
+        assert!(matches!(key(&mut app, submit, size), Next::None));
+        assert!(
+            matches!(key(&mut app, Key::Enter, size), Next::Act(Op::Rename(value)) if value == "New title")
+        );
+    }
+
+    #[test]
+    fn goal_dialog_uses_leader_submit_without_remapping_rename() {
+        let size = (80, 24);
+        let mut app = self::app(manual(false));
+        app.keymap = crate::keymap::Keymap::new(&json!({"dialog.prompt.submit": "<leader>g"}));
+        for ch in "/goal".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        assert!(app.press(Key::Enter, size).is_none());
+        assert!(engaged(&app));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|line| line.text.contains("⌃x g confirm"))
+        );
+        assert!(
+            app.press(Key::Paste("Keep this goal".into()), size)
+                .is_none()
+        );
+        for stroke in [Key::Enter, Key::Ctrl('x'), Key::Char('p'), Key::Ctrl('x')] {
+            assert!(app.press(stroke, size).is_none());
+        }
+        assert!(matches!(
+            app.press(Key::Char('g'), size),
+            Some(Op::Goal(text)) if text == "Keep this goal"
+        ));
+
+        open(&mut app, Form::Rename, "New title");
+        assert!(app.press(Key::Ctrl('x'), size).is_none());
+        assert!(app.press(Key::Char('g'), size).is_none());
+        assert!(
+            matches!(app.press(Key::Enter, size), Some(Op::Rename(text)) if text == "New titleg")
+        );
+    }
+
+    #[test]
+    fn rename_dialog_centers_and_keeps_editing_and_settlement() {
+        for size in [(110, 50), (80, 24)] {
+            let mut app = self::app(manual(false));
+            assert_eq!(app.press(Key::Ctrl('r'), size), None);
+            let panel = prompt_panel(app.actions.prompt.as_ref().unwrap(), "Enter".into(), size);
+            assert_eq!(panel.x, if size.0 == 80 { 1 } else { 6 });
+            assert!(
+                panel
+                    .lines
+                    .iter()
+                    .any(|line| line.text.contains("Enter save · Esc cancel"))
+            );
+        }
+        let size = (110, 50);
+        let mut app = self::app(manual(false));
+        app.press(Key::Ctrl('r'), size);
+        for ch in " two".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        assert!(render(&app, size).contains("Palette keyboard two"));
+        let op = app.press(Key::Enter, size);
+        assert_eq!(op, Some(Op::Rename("Palette keyboard two".into())));
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op.unwrap(),
+            Err("UnexpectedStatus".into()),
+        );
+        let screen = render(&app, size);
+        assert!(screen.contains("Failed to rename session: UnexpectedStatus"));
+        assert!(screen.contains("Palette keyboard two"));
+    }
+
+    #[test]
+    fn rename_success_closes_and_escape_cancels() {
+        let size = (110, 50);
+        let mut app = self::app(manual(false));
+        app.press(Key::Ctrl('r'), size);
+        app.press(Key::Escape, size);
+        assert!(app.actions.prompt.is_none());
+        app.press(Key::Ctrl('r'), size);
+        for _ in 0.."Palette keyboard".len() {
+            app.press(Key::Backspace, size);
+        }
+        assert_eq!(app.press(Key::Enter, size), None);
+        app.press(Key::Char('x'), size);
+        let op = app.press(Key::Enter, size).unwrap();
+        settle(&mut app, "ses_palette_keyboard", op, Ok(json!({})));
+        assert!(app.actions.prompt.is_none());
+        assert!(app.actions.toast.is_none());
+        app.fresh = false;
+        app.press(Key::Ctrl('r'), size);
+        assert!(app.actions.prompt.is_none());
+    }
+
+    #[test]
+    fn toasts_match_the_bun_oracle() {
+        let mut failures = Vec::new();
+        for size in [(110, 50), (80, 24)] {
+            let mut app = self::app(manual(false));
+            app.press(Key::Ctrl('x'), size);
+            assert_eq!(app.press(Key::Char('u'), size), None);
+            failures.extend(check("undo-empty", &app, size));
+        }
+        let size = (110, 50);
+        let mut app = self::app(manual(false));
+        assert_eq!(typed(&mut app, "/share", size), None);
+        failures.extend(check("share", &app, size));
+        let mut app = self::app(manual(false));
+        let op = typed(&mut app, "/defer", size);
+        assert_eq!(op, Some(Op::Defer(true)));
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op.unwrap(),
+            Ok(json!({"data": manual(true)})),
+        );
+        failures.extend(check("defer", &app, size));
+        let mut app = self::app(manual(false));
+        let op = typed(&mut app, "/defer", size).unwrap();
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Err("Autonomy locked".into()),
+        );
+        failures.extend(check("defer-failed", &app, size));
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn centered_goal_dialog_dispatches_and_settles() {
+        let size = (110, 50);
+        let mut app = self::app(manual(false));
+        assert_eq!(typed(&mut app, "/goal", size), None);
+        assert!(app.draft.text().is_empty());
+        assert!(render(&app, size).contains("Describe the outcome YCoding should achieve"));
+        for ch in "ship it".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        let op = app.press(Key::Enter, size).unwrap();
+        assert_eq!(op, Op::Goal("ship it".into()));
+        let mut active = manual(false);
+        active["goal"] = json!({"text": "ship it", "status": "active"});
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Ok(json!({"data": active})),
+        );
+        assert!(app.actions.prompt.is_none());
+        assert_eq!(app.actions.toast.as_ref().unwrap().message, "Goal accepted");
+        assert_eq!(
+            title(&app, Command::GoalToggle).unwrap(),
+            "Goal: on (toggle off)"
+        );
+    }
+
+    #[test]
+    fn goal_toggle_and_command_follow_the_bun_actions() {
+        let size = (110, 50);
+        let mut app = self::app(Value::Null);
+        assert_eq!(title(&app, Command::GoalToggle).unwrap(), "Goal: unknown");
+        assert!(matches!(run(&mut app, Command::GoalToggle), Next::Autonomy));
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Goal state unknown; reloading"
+        );
+        let mut paused = manual(false);
+        paused["goal"] = json!({"text": " ship ", "status": "paused"});
+        app.autonomy = paused;
+        assert_eq!(
+            title(&app, Command::GoalToggle).unwrap(),
+            "Goal: off (toggle on)"
+        );
+        let Next::Act(op) = run(&mut app, Command::GoalToggle) else {
+            panic!()
+        };
+        assert_eq!(op, Op::Mode(json!(true)));
+        let mut active = manual(false);
+        active["permissions"] = json!("auto");
+        active["effective"]["permissions"] = json!("auto");
+        active["effective"]["inherited"] = json!({"permissions": "project"});
+        active["goal"] = json!({"text": "ship", "status": "active"});
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Ok(json!({"data": active})),
+        );
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "permissions auto (inherited) · goal mode activated"
+        );
+        assert_eq!(
+            typed(&mut app, "/goal", size),
+            Some(Op::GoalCommand(
+                Value::Null,
+                "Goal deactivated",
+                String::new()
+            ))
+        );
+        app.draft.clear();
+        let op = typed(&mut app, "/goal  land the rail ", size).unwrap();
+        assert_eq!(
+            op,
+            Op::GoalCommand(
+                json!("land the rail"),
+                "Goal accepted",
+                "/goal  land the rail ".into()
+            )
+        );
+        settle(&mut app, "ses_palette_keyboard", op, Err("busy".into()));
+        assert_eq!(app.draft.text(), "/goal  land the rail ");
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().title.as_deref(),
+            Some("Failed to set goal")
+        );
+    }
+
+    #[test]
+    fn undo_compact_and_redo_send_the_session_operations() {
+        let size = (110, 50);
+        let mut app = self::app(manual(false));
+        app.transcript.messages = vec![
+            json!({"id": "msg_1", "type": "user", "text": "first"}),
+            json!({"id": "msg_2", "type": "assistant"}),
+            json!({"id": "msg_3", "type": "user", "text": "  "}),
+            json!({"id": "msg_4", "type": "user", "text": "second"}),
+        ];
+        app.press(Key::Ctrl('x'), size);
+        let op = app.press(Key::Char('u'), size).unwrap();
+        assert_eq!(op, Op::Undo("msg_4".into(), "second".into()));
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Ok(json!({"data": {}})),
+        );
+        assert_eq!(app.draft.text(), "second");
+        app.draft.clear();
+        app.transcript.info["revert"] = json!({"messageID": "msg_4"});
+        app.press(Key::Ctrl('x'), size);
+        assert_eq!(
+            app.press(Key::Char('u'), size),
+            Some(Op::Undo("msg_1".into(), "first".into()))
+        );
+        app.press(Key::Ctrl('x'), size);
+        assert_eq!(app.press(Key::Char('r'), size), Some(Op::Redo));
+        app.press(Key::Ctrl('x'), size);
+        assert_eq!(app.press(Key::Char('c'), size), Some(Op::Compact));
+        assert_eq!(typed(&mut app, "/summarize", size), Some(Op::Compact));
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            Op::Compact,
+            Err("Compaction busy".into()),
+        );
+        assert_eq!(app.actions.toast.as_ref().unwrap().variant, Variant::Error);
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Compaction busy"
+        );
+    }
+
+    #[test]
+    fn defer_guards_unknown_state() {
+        let size = (110, 50);
+        let mut app = self::app(Value::Null);
+        assert_eq!(typed(&mut app, "/defer", size), None);
+        let toast = app.actions.toast.as_ref().unwrap();
+        assert_eq!(
+            (toast.variant, toast.message.as_str()),
+            (Variant::Warning, "Deferred state unavailable")
+        );
+        let op = Op::Defer(false);
+        app.autonomy = manual(true);
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Ok(json!({"data": manual(false)})),
+        );
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Review deferral off"
+        );
+        assert_eq!(app.autonomy["effective"]["deferred"], false);
+    }
+
+    #[test]
+    fn palette_rows_follow_the_bun_catalog() {
+        let bun = fixture("palette-catalog-session.tsv")
+            .lines()
+            .map(|line| {
+                let cells = line.split('\t').collect::<Vec<_>>();
+                (
+                    cells[1].to_owned(),
+                    cells[3].to_owned(),
+                    cells[4].to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let app = self::app(manual(false));
+        let (options, _, _) = crate::palette::options(&app, 110);
+        let view = crate::dialog::View::new(&options, "", &[]);
+        let rows = view
+            .order
+            .iter()
+            .map(|&index| &options[index])
+            .filter_map(|option| {
+                bun.iter()
+                    .position(|(title, ..)| *title == option.title)
+                    .map(|at| (at, option))
+            })
+            .collect::<Vec<_>>();
+        for title in [
+            "Share session",
+            "Rename session",
+            "Goal: off (toggle on)",
+            "Compact session",
+            "Undo previous message",
+            "Set autonomous goal",
+            "Toggle deferred reviews",
+            "Fork session",
+            "Model cycle",
+            "Model cycle reverse",
+            "Favorite cycle",
+            "Favorite cycle reverse",
+            "Variant cycle",
+        ] {
+            let (at, option) = rows
+                .iter()
+                .find(|(_, option)| option.title == title)
+                .unwrap();
+            assert_eq!(
+                bun[*at],
+                (
+                    option.title.clone(),
+                    option.footer.clone(),
+                    option.keywords.clone()
+                )
+            );
+        }
+        assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let mut reverted = self::app(manual(false));
+        reverted.transcript.info["revert"] = json!({"messageID": "msg_1"});
+        let (options, _, _) = crate::palette::options(&reverted, 110);
+        let titles = options
+            .iter()
+            .map(|option| option.title.as_str())
+            .collect::<Vec<_>>();
+        let undo = titles
+            .iter()
+            .position(|title| *title == "Undo previous message")
+            .unwrap();
+        assert_eq!(titles[undo + 1], "Redo");
+        assert!(
+            !crate::palette::options(&app, 110)
+                .0
+                .iter()
+                .any(|option| option.title == "Redo")
+        );
+    }
+
+    fn fork_app() -> App {
+        let mut app = self::app(manual(false));
+        app.transcript.messages = vec![
+            json!({"id": "msg_user_1", "type": "user", "text": "Plan the rail\nwith sections", "time": {"created": 1_700_000_000_000_i64, "consumed": 1_700_000_000_001_i64}}),
+            json!({"id": "msg_asst_1", "type": "assistant", "agent": "build", "model": {"providerID": "test", "id": "test-model"}, "content": [{"type": "text", "text": "Done"}], "time": {"created": 1_700_000_001_000_i64, "completed": 1_700_000_002_000_i64}}),
+            json!({"id": "msg_user_2", "type": "user", "text": "Now ship it", "time": {"created": 1_700_003_600_000_i64, "consumed": 1_700_003_600_001_i64}}),
+        ];
+        app
+    }
+
+    fn fork_render(app: &App, size: (usize, usize)) -> String {
+        let hints = [("⌃x ⇧u", "usage"), ("⌃p", "commands")];
+        let mut frame = view::session_frame(app, size, "local", None, &hints, 0);
+        let picker = app.actions.fork.as_ref().unwrap();
+        dialog::overlay(&mut frame, crate::fork::panel(app, picker, size, |_| 0));
+        encode(&frame, (0, 0, size.0, size.1))
+    }
+
+    #[test]
+    fn fork_dialog_centers_with_working_wide_and_narrow_selection() {
+        for size in [(110, 50), (80, 24)] {
+            let mut app = fork_app();
+            assert_eq!(typed(&mut app, "/fork", size), None);
+            let panel = crate::fork::panel(&app, app.actions.fork.as_ref().unwrap(), size, |_| 0);
+            assert_eq!(panel.x, if size.0 == 80 { 1 } else { 6 });
+            assert_eq!(panel.y, (size.1 - panel.lines.len()).div_ceil(2));
+            let before = fork_highlight(&app, size).unwrap();
+            app.press(Key::Down, size);
+            assert_ne!(fork_highlight(&app, size).as_deref(), Some(before.as_str()));
+            assert!(fork_render(&app, size).contains("Fork session"));
+        }
+    }
+
+    #[test]
+    fn fork_sends_the_boundary_and_carries_the_prompt_to_the_new_session() {
+        let size = (110, 50);
+        let mut app = fork_app();
+        typed(&mut app, "/fork", size);
+        let op = app.press(Key::Enter, size).unwrap();
+        assert_eq!(op, Op::Fork(None, None));
+        app.press(Key::Escape, size);
+        typed(&mut app, "/fork", size);
+        app.press(Key::Down, size);
+        app.press(Key::Down, size);
+        let op = app.press(Key::Enter, size).unwrap();
+        assert_eq!(
+            op,
+            Op::Fork(
+                Some("msg_user_1".into()),
+                Some("Plan the rail\nwith sections".into())
+            )
+        );
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Ok(json!({"data": {"id": "ses_forked"}})),
+        );
+        assert!(app.actions.fork.is_none());
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Forked session"
+        );
+        assert_eq!(destination(&app).as_deref(), Some("ses_forked"));
+        app.id = Some("ses_forked".into());
+        arrive(&mut app);
+        assert_eq!(app.draft.text(), "Plan the rail\nwith sections");
+        assert!(destination(&app).is_none());
+        app.draft.clear();
+        typed(&mut app, "/fork", size);
+        app.press(Key::Escape, size);
+        assert!(app.actions.fork.is_none());
+        app.transcript.before = Some("cursor".into());
+        typed(&mut app, "/fork", size);
+        let (options, _) = crate::fork::choices(&app, |_| 0);
+        assert_eq!(options.last().unwrap().title, "Load older history");
+        app.press(Key::Up, size);
+        assert!(app.press(Key::Enter, size).is_none());
+        assert!(app.actions.fork.is_some());
+        let op = Op::Fork(None, None);
+        settle(&mut app, "ses_forked", op, Err("Fork refused".into()));
+        assert!(app.actions.fork.is_none());
+        assert_eq!(app.actions.toast.as_ref().unwrap().message, "Fork refused");
+    }
+
+    fn fork_highlight(app: &App, size: (usize, usize)) -> Option<String> {
+        let render = fork_render(app, size);
+        let lines = render.lines().collect::<Vec<_>>();
+        lines
+            .windows(2)
+            .find(|pair| pair[1].contains("0f1115/79b8ffb"))
+            .map(|pair| pair[0].trim_start_matches('|').trim().to_owned())
+    }
+
+    fn fork_input(app: &mut App, kind: &str, seq: u64, id: &str) {
+        app.transcript.event(
+            "ses_palette_keyboard",
+            "epoch_a",
+            &json!({"type": kind, "created": 1_700_007_200_000_i64, "sourceEpoch": "epoch_a",
+                "durable": {"aggregateID": "ses_palette_keyboard", "seq": seq},
+                "data": {"inputID": id, "input": {"type": "user", "delivery": "steer", "data": {"text": "Brand new prompt"}}}}),
+        );
+    }
+
+    #[test]
+    fn fork_selection_follows_the_message_when_new_prompts_arrive() {
+        let size = (110, 50);
+        let mut app = fork_app();
+        typed(&mut app, "/fork", size);
+        app.press(Key::Down, size);
+        app.press(Key::Down, size);
+        assert!(
+            fork_highlight(&app, size)
+                .unwrap()
+                .starts_with("Plan the rail with sections")
+        );
+        fork_input(&mut app, "session.input.admitted", 1, "msg_user_3");
+        fork_input(&mut app, "session.input.promoted", 2, "msg_user_3");
+        let (_, choices) = crate::fork::choices(&app, |_| 0);
+        assert_eq!(
+            choices[1],
+            crate::fork::Choice::Message("msg_user_3".into(), "Brand new prompt".into())
+        );
+        assert!(
+            fork_highlight(&app, size)
+                .unwrap()
+                .starts_with("Plan the rail with sections")
+        );
+        assert_eq!(
+            app.press(Key::Enter, size),
+            Some(Op::Fork(
+                Some("msg_user_1".into()),
+                Some("Plan the rail\nwith sections".into())
+            ))
+        );
+        app.press(Key::Escape, size);
+        typed(&mut app, "/fork", size);
+        for _ in 0..3 {
+            app.press(Key::Down, size);
+        }
+        fork_input(&mut app, "session.input.deleted", 3, "msg_user_1");
+        assert!(
+            fork_highlight(&app, size)
+                .unwrap()
+                .starts_with("Now ship it")
+        );
+        assert_eq!(
+            app.press(Key::Enter, size),
+            Some(Op::Fork(
+                Some("msg_user_2".into()),
+                Some("Now ship it".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn fork_submits_once_and_shows_the_pending_view_until_settled() {
+        let size = (110, 50);
+        let mut app = fork_app();
+        app.transcript.clock = Some(0);
+        typed(&mut app, "/fork", size);
+        let op = app.press(Key::Enter, size).unwrap();
+        assert_eq!(op, Op::Fork(None, None));
+        assert_eq!(app.press(Key::Enter, size), None);
+        assert_eq!(app.press(Key::Down, size), None);
+        assert_eq!(app.press(Key::Enter, size), None);
+        assert!(render(&app, size).contains("Forking session..."));
+        settle(
+            &mut app,
+            "ses_palette_keyboard",
+            op,
+            Err("Fork refused".into()),
+        );
+        assert!(app.actions.fork.is_none());
+        let toast = app.actions.toast.as_ref().unwrap();
+        assert_eq!(
+            (toast.variant, toast.message.as_str()),
+            (Variant::Error, "Fork refused")
+        );
+        typed(&mut app, "/fork", size);
+        assert_eq!(app.press(Key::Enter, size), Some(Op::Fork(None, None)));
+        app.press(Key::Escape, size);
+        assert!(app.actions.fork.is_none());
+    }
+
+    #[test]
+    fn fork_clock_matches_the_short_locale_time() {
+        assert_eq!(crate::fork::clock(1_700_000_000_000, 0), "10:13 PM");
+        assert_eq!(crate::fork::clock(1_700_003_600_000, 0), "11:13 PM");
+        assert_eq!(crate::fork::clock(0, 0), "12:00 AM");
+        assert_eq!(crate::fork::clock(43_200_000, 3600), "1:00 PM");
+    }
+
+    #[test]
+    fn undo_pages_older_history_until_a_prompt_is_found() {
+        let size = (110, 50);
+        let mut app = self::app(manual(false));
+        app.transcript.before = Some("cursor".into());
+        app.press(Key::Ctrl('x'), size);
+        assert_eq!(app.press(Key::Char('u'), size), None);
+        assert!(app.actions.undo_paging);
+        assert!(app.actions.toast.is_none());
+        assert!(matches!(paged(&mut app, true), Next::Older));
+        assert!(app.actions.undo_paging);
+        app.transcript.messages = vec![json!({"id": "msg_0", "type": "user", "text": "older"})];
+        let Next::Act(op) = paged(&mut app, true) else {
+            panic!()
+        };
+        assert_eq!(op, Op::Undo("msg_0".into(), "older".into()));
+        assert!(!app.actions.undo_paging);
+        assert!(matches!(paged(&mut app, true), Next::None));
+        app.transcript.messages.clear();
+        app.transcript.before = None;
+        app.press(Key::Ctrl('x'), size);
+        app.press(Key::Char('u'), size);
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Nothing to undo"
+        );
+    }
+
+    #[test]
+    fn landing_goal_creates_a_session_then_sets_the_goal() {
+        let size = (110, 50);
+        let mut app = App::new(
+            Location {
+                directory: "/landing".into(),
+                workspace_id: None,
+            },
+            Selection::Exact(String::new()),
+        );
+        app.id = None;
+        app.online = true;
+        app.fresh = true;
+        for ch in "/goal ship the rail".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().variant,
+            Variant::Warning
+        );
+        assert!(app.actions.goal_after.is_none());
+        app.models = vec![json!({"providerID": "test", "id": "test-model"})];
+        app.press(Key::Enter, size);
+        assert!(app.draft.text().is_empty());
+        assert_eq!(app.actions.landing_goal.as_deref(), Some("ship the rail"));
+        assert!(due(&mut app).is_none());
+        created(&mut app, "ses_new");
+        assert!(due(&mut app).is_none());
+        app.id = Some("ses_new".into());
+        assert_eq!(
+            due(&mut app),
+            Some(Op::GoalCommand(
+                json!("ship the rail"),
+                "Goal accepted",
+                String::new()
+            ))
+        );
+        assert!(due(&mut app).is_none());
+        app.id = None;
+        typed(&mut app, "/goal", size);
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Goal deactivated (landing)"
+        );
+        assert!(app.actions.landing_goal.is_none());
+        app.actions.toast = None;
+        typed(&mut app, "/goal", size);
+        assert!(app.actions.toast.is_none());
+    }
+
+    #[test]
+    fn toast_wraps_words_within_the_panel() {
+        assert_eq!(
+            crate::projects::wrap(
+                "session.autonomy.set: Error: Missing required domain field",
+                54
+            ),
+            [
+                "session.autonomy.set: Error: Missing required domain",
+                "field"
+            ]
+        );
+    }
+}

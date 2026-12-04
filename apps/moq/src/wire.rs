@@ -1,0 +1,413 @@
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use web_transport_trait::RecvStream;
+
+pub(crate) const CLIENT_SETUP: u64 = 0x20;
+pub(crate) const SERVER_SETUP: u64 = 0x21;
+pub(crate) const REQUEST_UPDATE: u64 = 0x02;
+pub(crate) const SUBSCRIBE: u64 = 0x03;
+pub(crate) const SUBSCRIBE_OK: u64 = 0x04;
+pub(crate) const REQUEST_ERROR: u64 = 0x05;
+pub(crate) const PUBLISH_NAMESPACE: u64 = 0x06;
+pub(crate) const REQUEST_OK: u64 = 0x07;
+pub(crate) const NAMESPACE: u64 = 0x08;
+pub(crate) const PUBLISH_NAMESPACE_DONE: u64 = 0x09;
+pub(crate) const UNSUBSCRIBE: u64 = 0x0a;
+pub(crate) const PUBLISH_DONE: u64 = 0x0b;
+pub(crate) const PUBLISH_NAMESPACE_CANCEL: u64 = 0x0c;
+pub(crate) const TRACK_STATUS: u64 = 0x0d;
+pub(crate) const GOAWAY: u64 = 0x10;
+pub(crate) const SUBSCRIBE_NAMESPACE: u64 = 0x11;
+pub(crate) const UNSUBSCRIBE_NAMESPACE: u64 = 0x14;
+pub(crate) const MAX_REQUEST_ID: u64 = 0x15;
+pub(crate) const FETCH: u64 = 0x16;
+pub(crate) const FETCH_CANCEL: u64 = 0x17;
+pub(crate) const REQUESTS_BLOCKED: u64 = 0x1a;
+pub(crate) const PUBLISH: u64 = 0x1d;
+
+pub(crate) const NOT_SUPPORTED: u64 = 0x3;
+pub(crate) const DOES_NOT_EXIST: u64 = 0x10;
+
+pub(crate) const NAMESPACE_PARTS: [&str; 2] = ["ycoding", "v5"];
+pub(crate) const REQUEST_LIMIT: u64 = 64;
+pub(crate) const SUBGROUP_HEADER: u64 = 0x10;
+
+const PARAM_MAX_REQUEST_ID: u64 = 0x02;
+const PARAM_AUTHORIZATION_TOKEN: u64 = 0x03;
+const TOKEN_USE_VALUE: u64 = 0x03;
+const TOKEN_OUT_OF_BAND: u64 = 0x00;
+pub(crate) const PARAM_FORWARD: u64 = 0x10;
+pub(crate) const EXTENSION_BYTES: u64 = 64 * 1024;
+const CONTROL_BYTES: usize = 65_535;
+
+#[derive(Debug)]
+pub(crate) struct Malformed;
+
+pub(crate) fn varint(buffer: &mut BytesMut, value: u64) {
+    match value {
+        0..=0x3f => buffer.put_u8(value as u8),
+        0x40..=0x3fff => buffer.put_u16(0x4000 | value as u16),
+        0x4000..=0x3fff_ffff => buffer.put_u32(0x8000_0000 | value as u32),
+        _ => buffer.put_u64(0xc000_0000_0000_0000 | value),
+    }
+}
+
+fn sized(buffer: &mut BytesMut, bytes: &[u8]) {
+    varint(buffer, bytes.len() as u64);
+    buffer.put_slice(bytes);
+}
+
+fn namespace(buffer: &mut BytesMut, parts: &[&str]) {
+    varint(buffer, parts.len() as u64);
+    for part in parts {
+        sized(buffer, part.as_bytes());
+    }
+}
+
+fn message(kind: u64, body: BytesMut) -> Bytes {
+    let mut buffer = BytesMut::with_capacity(body.len() + 10);
+    varint(&mut buffer, kind);
+    buffer.put_u16(body.len() as u16);
+    buffer.put_slice(&body);
+    buffer.freeze()
+}
+
+pub(crate) fn client_setup(token: Option<&[u8]>) -> Bytes {
+    let mut body = BytesMut::new();
+    varint(&mut body, if token.is_some() { 2 } else { 1 });
+    varint(&mut body, PARAM_MAX_REQUEST_ID);
+    varint(&mut body, REQUEST_LIMIT);
+    if let Some(token) = token {
+        let mut value = BytesMut::new();
+        varint(&mut value, TOKEN_USE_VALUE);
+        varint(&mut value, TOKEN_OUT_OF_BAND);
+        value.put_slice(token);
+        varint(&mut body, PARAM_AUTHORIZATION_TOKEN - PARAM_MAX_REQUEST_ID);
+        sized(&mut body, &value);
+    }
+    message(CLIENT_SETUP, body)
+}
+
+pub(crate) fn server_setup() -> Bytes {
+    let mut body = BytesMut::new();
+    varint(&mut body, 1);
+    varint(&mut body, PARAM_MAX_REQUEST_ID);
+    varint(&mut body, REQUEST_LIMIT);
+    message(SERVER_SETUP, body)
+}
+
+pub(crate) fn subscribe(request: u64, track: &str) -> Bytes {
+    let mut body = BytesMut::new();
+    varint(&mut body, request);
+    namespace(&mut body, &NAMESPACE_PARTS);
+    sized(&mut body, track.as_bytes());
+    varint(&mut body, 1);
+    varint(&mut body, PARAM_FORWARD);
+    varint(&mut body, 1);
+    message(SUBSCRIBE, body)
+}
+
+pub(crate) fn subscribe_ok(request: u64, alias: u64) -> Bytes {
+    let mut body = BytesMut::new();
+    varint(&mut body, request);
+    varint(&mut body, alias);
+    varint(&mut body, 0);
+    message(SUBSCRIBE_OK, body)
+}
+
+pub(crate) fn request_error(request: u64, code: u64, reason: &str) -> Bytes {
+    let mut body = BytesMut::new();
+    varint(&mut body, request);
+    varint(&mut body, code);
+    varint(&mut body, 0);
+    sized(&mut body, reason.as_bytes());
+    message(REQUEST_ERROR, body)
+}
+
+pub(crate) fn request_ok(request: u64) -> Bytes {
+    let mut body = BytesMut::new();
+    varint(&mut body, request);
+    varint(&mut body, 0);
+    message(REQUEST_OK, body)
+}
+
+pub(crate) fn advertised(suffix: &[&str]) -> Bytes {
+    let mut body = BytesMut::new();
+    namespace(&mut body, suffix);
+    message(NAMESPACE, body)
+}
+
+pub(crate) fn subgroup_header(alias: u64) -> Bytes {
+    let mut buffer = BytesMut::new();
+    varint(&mut buffer, SUBGROUP_HEADER);
+    varint(&mut buffer, alias);
+    varint(&mut buffer, 0);
+    buffer.put_u8(0);
+    buffer.freeze()
+}
+
+pub(crate) fn object_header(buffer: &mut BytesMut, length: usize) {
+    varint(buffer, 0);
+    varint(buffer, length as u64);
+}
+
+pub(crate) struct Body(pub(crate) Bytes);
+
+pub(crate) enum Param {
+    Int(u64),
+    Bytes(Bytes),
+}
+
+impl Body {
+    pub(crate) fn varint(&mut self) -> Result<u64, Malformed> {
+        let first = *self.0.first().ok_or(Malformed)?;
+        let width = 1usize << (first >> 6);
+        if self.0.len() < width {
+            return Err(Malformed);
+        }
+        let mut value = u64::from(first & 0x3f);
+        for byte in &self.0[1..width] {
+            value = (value << 8) | u64::from(*byte);
+        }
+        self.0.advance(width);
+        Ok(value)
+    }
+
+    fn take(&mut self, length: u64) -> Result<Bytes, Malformed> {
+        let length = usize::try_from(length).map_err(|_| Malformed)?;
+        if self.0.len() < length {
+            return Err(Malformed);
+        }
+        Ok(self.0.split_to(length))
+    }
+
+    pub(crate) fn sized(&mut self) -> Result<Bytes, Malformed> {
+        let length = self.varint()?;
+        self.take(length)
+    }
+
+    pub(crate) fn namespace(&mut self) -> Result<Vec<Bytes>, Malformed> {
+        let count = self.varint()?;
+        if count > 32 {
+            return Err(Malformed);
+        }
+        (0..count).map(|_| self.sized()).collect()
+    }
+
+    pub(crate) fn params(&mut self) -> Result<Vec<(u64, Param)>, Malformed> {
+        let count = self.varint()?;
+        if count > 64 {
+            return Err(Malformed);
+        }
+        let mut key = 0u64;
+        (0..count)
+            .map(|_| {
+                key = key.checked_add(self.varint()?).ok_or(Malformed)?;
+                let value = if key % 2 == 1 {
+                    Param::Bytes(self.sized()?)
+                } else {
+                    Param::Int(self.varint()?)
+                };
+                Ok((key, value))
+            })
+            .collect()
+    }
+
+    pub(crate) fn end(&self) -> Result<(), Malformed> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+}
+
+pub(crate) struct Setup {
+    pub(crate) max_request: u64,
+    pub(crate) token: Option<Vec<u8>>,
+}
+
+pub(crate) fn parse_setup(body: Bytes) -> Result<Setup, Malformed> {
+    let mut body = Body(body);
+    let mut setup = Setup {
+        max_request: 0,
+        token: None,
+    };
+    for (key, value) in body.params()? {
+        match (key, value) {
+            (PARAM_MAX_REQUEST_ID, Param::Int(value)) => setup.max_request = value,
+            (PARAM_AUTHORIZATION_TOKEN, Param::Bytes(value)) => {
+                let mut token = Body(value);
+                if token.varint()? != TOKEN_USE_VALUE {
+                    return Err(Malformed);
+                }
+                token.varint()?;
+                setup.token = Some(token.0.to_vec());
+            }
+            _ => {}
+        }
+    }
+    body.end()?;
+    Ok(setup)
+}
+
+pub(crate) fn is_namespace(parts: &[Bytes]) -> bool {
+    parts.len() == NAMESPACE_PARTS.len()
+        && parts
+            .iter()
+            .zip(NAMESPACE_PARTS)
+            .all(|(part, expected)| part.as_ref() == expected.as_bytes())
+}
+
+pub(crate) fn namespace_prefix(parts: &[Bytes]) -> bool {
+    parts.len() <= NAMESPACE_PARTS.len()
+        && parts
+            .iter()
+            .zip(NAMESPACE_PARTS)
+            .all(|(part, expected)| part.as_ref() == expected.as_bytes())
+}
+
+pub(crate) struct Reader<R> {
+    stream: R,
+    buffer: BytesMut,
+}
+
+pub(crate) enum ReadError<E> {
+    Malformed,
+    Finished,
+    Transport(E),
+}
+
+impl<E> From<Malformed> for ReadError<E> {
+    fn from(_: Malformed) -> Self {
+        Self::Malformed
+    }
+}
+
+impl<R: RecvStream> Reader<R> {
+    pub(crate) fn new(stream: R) -> Self {
+        Self {
+            stream,
+            buffer: BytesMut::new(),
+        }
+    }
+
+    async fn fill(&mut self, length: usize) -> Result<(), ReadError<R::Error>> {
+        while self.buffer.len() < length {
+            match self
+                .stream
+                .read_chunk(length - self.buffer.len())
+                .await
+                .map_err(ReadError::Transport)?
+            {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => return Err(ReadError::Finished),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn varint(&mut self) -> Result<u64, ReadError<R::Error>> {
+        self.fill(1).await?;
+        let width = 1usize << (self.buffer[0] >> 6);
+        self.fill(width).await?;
+        Ok(Body(self.buffer.split_to(width).freeze()).varint()?)
+    }
+
+    pub(crate) async fn skip(&mut self, length: u64) -> Result<(), ReadError<R::Error>> {
+        let mut remaining = usize::try_from(length).map_err(|_| ReadError::Malformed)?;
+        while remaining > 0 {
+            let step = remaining.min(8 * 1024);
+            self.exact(step).await?;
+            remaining -= step;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn byte(&mut self) -> Result<u8, ReadError<R::Error>> {
+        self.fill(1).await?;
+        Ok(self.buffer.split_to(1)[0])
+    }
+
+    pub(crate) async fn exact(&mut self, length: usize) -> Result<Bytes, ReadError<R::Error>> {
+        if length > 0 && self.buffer.is_empty() {
+            let chunk = self
+                .stream
+                .read_chunk(length)
+                .await
+                .map_err(ReadError::Transport)?
+                .ok_or(ReadError::Finished)?;
+            if chunk.len() == length {
+                return Ok(chunk);
+            }
+            self.buffer.reserve(length);
+            self.buffer.extend_from_slice(&chunk);
+        }
+        self.fill(length).await?;
+        Ok(self.buffer.split_to(length).freeze())
+    }
+
+    pub(crate) async fn message(&mut self) -> Result<(u64, Bytes), ReadError<R::Error>> {
+        let kind = self.varint().await?;
+        let length = self.exact(2).await?;
+        let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
+        if length > CONTROL_BYTES {
+            return Err(ReadError::Malformed);
+        }
+        Ok((kind, self.exact(length).await?))
+    }
+
+    pub(crate) fn into_inner(self) -> R {
+        self.stream
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Body, BytesMut, client_setup, parse_setup, subscribe, varint};
+
+    #[test]
+    fn varints_use_the_quic_encoding_at_every_width() {
+        for (value, encoded) in [
+            (37u64, vec![0x25]),
+            (15_293, vec![0x7b, 0xbd]),
+            (494_878_333, vec![0x9d, 0x7f, 0x3e, 0x7d]),
+            (
+                151_288_809_941_952_652,
+                vec![0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c],
+            ),
+        ] {
+            let mut buffer = BytesMut::new();
+            varint(&mut buffer, value);
+            assert_eq!(buffer.as_ref(), encoded.as_slice());
+            assert_eq!(Body(buffer.freeze()).varint().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn client_setup_carries_the_authorization_token_by_value() {
+        let setup = client_setup(Some(b"Basic eWNvZGluZzpwdw=="));
+        assert_eq!(&setup[..3], &[0x20, 0x00, (setup.len() - 3) as u8]);
+        let parsed = parse_setup(setup.slice(3..)).unwrap();
+        assert_eq!(parsed.max_request, 64);
+        assert_eq!(parsed.token.unwrap(), b"Basic eWNvZGluZzpwdw==");
+        assert!(
+            parse_setup(client_setup(None).slice(3..))
+                .unwrap()
+                .token
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn subscribe_carries_only_forward() {
+        let message = subscribe(0, "responder");
+        let mut body = Body(message.slice(3..));
+        assert_eq!(body.varint().unwrap(), 0);
+        let namespace = body.namespace().unwrap();
+        assert!(super::is_namespace(&namespace));
+        assert_eq!(body.sized().unwrap().as_ref(), b"responder");
+        let params = body.params().unwrap();
+        assert!(matches!(params.as_slice(), [(0x10, super::Param::Int(1))]));
+        body.end().unwrap();
+    }
+}

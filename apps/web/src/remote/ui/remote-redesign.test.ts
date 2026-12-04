@@ -714,7 +714,7 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(declared(css, ".workspace__rail-head")).toMatchObject({ display: "flex", "align-items": "center", "justify-content": "space-between", "block-size": "var(--yc-header-public-h)", "padding-inline": "var(--yc-space-3)" })
     expect(declared(css, ".workspace__new-chat")).toMatchObject({ "min-block-size": "28px", "padding-inline": "10px", "border-radius": "var(--yc-radius-control)", border: "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-hover)" })
     expect(declared(css, ".session-search .input")).toMatchObject({ "block-size": "var(--yc-space-8)", background: "var(--yc-plane-canvas)", border: "1px solid var(--yc-line-subtle)", "border-radius": "var(--yc-radius-card)" })
-    expect(declared(css, ".session-panel .session-filters")["flex-wrap"]).toBe("nowrap")
+    expect(declared(css, ".session-panel .session-filters")["flex-wrap"]).toBe("wrap")
     expect(declared(css, ".session-panel .session-filters__option--active")).toMatchObject({ background: "var(--yc-plane-hover)", color: "var(--yc-ink)", "border-color": "var(--yc-line-field)" })
     expect(css.rules.some((rule) => rule.header.includes("workspace__rail-footer"))).toBe(false)
   })
@@ -853,10 +853,9 @@ describe("tonal Sessions status labels", () => {
 })
 
 describe("borderless remote component planes", () => {
-  test("keeps carousel cells, autonomy rows, notification rows and Office chrome free of spreadsheet rules", async () => {
+  test("keeps carousel cells, notification rows and Office chrome free of spreadsheet rules", async () => {
     for (const [file, selectors] of [
       ["running-sessions.css", [".running-sessions__list", ".running-sessions__list li", ".running-sessions__item"]],
-      ["autonomous-panel.css", [".autonomous__row", ".autonomous__failure"]],
       ["notifications.css", [".yc-notification", ".yc-notification-panel__head", ".yc-notification-panel__foot"]],
       ["dots-connection.css", [".dots-connection__facts > div"]],
       ["../office/office.css", [".office-roster", ".office-roster__list", ".office-roster__row", ".office-attention"]],

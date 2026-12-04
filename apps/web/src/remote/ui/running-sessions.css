@@ -1,6 +1,5 @@
 .running-sessions {
   display: grid;
-  grid-template-rows: auto auto 28px;
   gap: var(--yc-space-3);
   min-inline-size: 0;
 }
@@ -122,14 +121,12 @@
 .running-sessions__status--waiting { color: var(--yc-amber-ink); }
 .running-sessions__status--waiting .running-sessions__dot { background: var(--yc-amber-ink); }
 
-.running-sessions__pagination { display: flex; justify-content: center; }
-.running-sessions__pagination button { inline-size: 24px; block-size: 28px; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
-.running-sessions__pagination button::after { content: ""; inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--yc-line-field); }
-.running-sessions__pagination button[aria-current="true"]::after { inline-size: 8px; block-size: 8px; background: var(--yc-green-ink); }
+.running-sessions__pagination { display: flex; align-items: center; justify-content: center; gap: var(--yc-space-3); }
+.running-sessions__pagination--pending { block-size: var(--yc-control-h-dense); }
+.running-sessions__pagination button { display: grid; place-items: center; inline-size: var(--yc-control-h-dense); block-size: var(--yc-control-h-dense); padding: 0; border: 0; border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink-secondary); }
+.running-sessions__pagination button:disabled { opacity: .5; }
+@media (hover: hover) { .running-sessions__pagination button:hover:not(:disabled) { background: var(--yc-plane-hover); color: var(--yc-ink); } }
 .running-sessions__pagination button:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
+.running-sessions__position { color: var(--yc-ink-secondary); font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); font-variant-numeric: tabular-nums; }
 
 @media (max-width: 767px) { .running-sessions__list li { flex-basis: 85%; } }
-@media (pointer: coarse) {
-  .running-sessions { grid-template-rows: auto auto var(--yc-hit-min); }
-  .running-sessions__pagination button { inline-size: var(--yc-hit-min); block-size: var(--yc-hit-min); }
-}

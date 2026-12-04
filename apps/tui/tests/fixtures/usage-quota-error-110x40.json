@@ -1,0 +1,146 @@
+{
+ "now": 1800000000000,
+ "keys": [
+  "tab"
+ ],
+ "exchanges": [
+  {
+   "request": {},
+   "response": {
+    "data": {
+     "status": "ready",
+     "asOf": 1790000000000,
+     "revision": "rev-1",
+     "summary": {
+      "logical": 1234,
+      "physical": 1301,
+      "helpers": 9,
+      "continued": 4,
+      "fallback": 1,
+      "cacheReadReported": true,
+      "cost": 48.125,
+      "tokens": {
+       "input": 2345678,
+       "output": 123456,
+       "reasoning": 45678,
+       "cache": {
+        "read": 987654,
+        "write": 12345
+       }
+      },
+      "models": [
+       {
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "requests": 1000,
+        "tokens": {
+         "input": 2000000,
+         "output": 100000,
+         "reasoning": 40000,
+         "cache": {
+          "read": 900000,
+          "write": 12000
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 41.5,
+        "costProvenance": "recorded"
+       },
+       {
+        "model": {
+         "id": "gpt-5.6",
+         "providerID": "openai"
+        },
+        "requests": 200,
+        "tokens": {
+         "input": 300000,
+         "output": 20000,
+         "reasoning": 5678,
+         "cache": {
+          "read": 87654,
+          "write": 345
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 6.625,
+        "costProvenance": "current_catalog"
+       },
+       {
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "requests": 34,
+        "tokens": {
+         "input": 45678,
+         "output": 3456,
+         "reasoning": 0,
+         "cache": {
+          "read": 0,
+          "write": 0
+         }
+        }
+       }
+      ]
+     },
+     "quota": {
+      "status": "error",
+      "message": "Provider quota lookup failed"
+     },
+     "live": {
+      "asOf": 9,
+      "active": 2,
+      "streaming": 1,
+      "outputTokensPerSecond": 42.5,
+      "models": [
+       {
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "active": 2,
+        "streaming": 1,
+        "outputTokensPerSecond": 38.25
+       },
+       {
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "active": 0,
+        "streaming": 0
+       }
+      ],
+      "history": [
+       {
+        "at": 1,
+        "active": 1,
+        "outputTokensPerSecond": 10
+       },
+       {
+        "at": 2,
+        "active": 2,
+        "outputTokensPerSecond": 40
+       },
+       {
+        "at": 3,
+        "active": 2,
+        "outputTokensPerSecond": 25
+       },
+       {
+        "at": 4,
+        "active": 2
+       }
+      ]
+     }
+    }
+   }
+  }
+ ]
+}

@@ -82,7 +82,7 @@ async function harness(options: {
 }
 
 describe("windowed history", () => {
-  const message = (id: string) => ({ id, type: "user", text: id, time: { created: Number(id.slice(-1)) } })
+  const message = (id: string) => ({ id, type: "user", text: id, time: { created: Number(id.slice(-1)) || 1 } })
   const page = (sessionID: string, messages: readonly unknown[], before?: string, seq = 8) => ({
     sourceEpoch: "epoch_1", session: { id: sessionID, title: "Window" }, messages,
     watermark: { type: "log.synced", aggregateID: sessionID, seq },
@@ -227,7 +227,7 @@ describe("windowed history", () => {
       const selecting = test.store.selectSession("ses_a")
       await waitFor(() => test.relay.requests.some((request) => request.operation === "session.pending.list"))
       test.relay.pushEvent("ses_a", { type: "session.input.promoted", data: { sessionID: "ses_a", inputID: pending.id }, durable: { aggregateID: "ses_a", seq: 3, version: 1 } })
-      await test.flush()
+      await test.runUntil(() => test.store.state().view?.watermark === 3)
       gate.resolve()
       await selecting
       expect(test.store.state().view?.messages.some((entry) => entry.id === pending.id && entry.kind === "user" && entry.state === "pending")).toBe(false)
@@ -346,7 +346,8 @@ describe("windowed history", () => {
     const fresh = { id: "msg_fresh", type: "assistant", agent: "god", content: [{ type: "text", text: "Current answer" }], time: { created: 3 } }
     const test = await harness({ handler: (request) => request.operation === "session.snapshot"
       ? { ok: true, value: page("ses_a", request.input?.before === "older" ? [old] : compacted
-        ? [{ id: "cmp_1", type: "compaction", jobID: "job_1", status: "completed", boundary: { messageID: "msg_old", seq: 1 }, time: { created: 2 } }, fresh]
+        ? [{ id: "cmp_1", type: "compaction", jobID: "job_1", trigger: "manual", status: "completed", revision: 1,
+          boundary: { messageID: "msg_old", seq: 1 }, metrics: { excludedMessages: 1, excludedParts: 1, inputTokens: 10, retainedTokens: 4 }, time: { created: 2 } }, fresh]
         : [fresh], request.input?.before === "older" || compacted ? undefined : "older", compacted ? 9 : 5) }
       : "default" })
     try {
@@ -1109,10 +1110,12 @@ describe("snapshot synchronization", () => {
       await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.snapshot"))
       delta(0, "lo")
       delta(1, "Next")
-      await test.runUntil(() => textOf(test.store.state().view).includes("Next"))
-      expect(textOf(test.store.state().view)).toEqual(["lo", "Next"])
+      await test.relay.delivered()
+      // The binary subscription buffers these frames until snapshot hydration completes.
+      expect(textOf(test.store.state().view)).not.toContain("Next")
       reply.resolve()
       await selection
+      await test.runUntil(() => textOf(test.store.state().view).includes("Next"))
       expect(test.store.state().view?.watermark).toBe(11)
       expect(textOf(test.store.state().view)).toEqual(["Hello", "Next"])
       delta(0, " stale")

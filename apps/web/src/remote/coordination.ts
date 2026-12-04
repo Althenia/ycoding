@@ -4,7 +4,7 @@ import { isConversationRoot } from "./session-collection"
 import type { QueryClient } from "@tanstack/solid-query"
 import { remoteKeys, type QueryScope } from "./queries"
 import type { BlockedSubagent, SwarmExecutionView, SwarmFeedEntry, SwarmMember, SwarmState } from "./ui/team-model"
-import type { CoordinationBoard } from "../../../../packages/client/src/promise/generated/types"
+import type { CoordinationBoard } from "./presentation/contracts"
 
 export const delegatedCategories = ["question", "permission", "review"] as const
 export type DelegatedCategory = (typeof delegatedCategories)[number]

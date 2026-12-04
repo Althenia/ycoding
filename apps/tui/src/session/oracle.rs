@@ -1,0 +1,555 @@
+use super::*;
+use crate::testing::{compare, compare_relocated_dialog, encode, fixture, localize};
+
+const DIRECTORY: &str = "/tmp/ycoding/palette-keyboard";
+const SESSION: &str = "ses_palette_keyboard";
+
+fn oracle_app(selection: Selection) -> App {
+    let mut app = App::new(
+        Location {
+            directory: DIRECTORY.into(),
+            workspace_id: None,
+        },
+        selection,
+    );
+    app.online = true;
+    app.fresh = true;
+    app.branch = Some("main".into());
+    app.agents = vec![json!({"id":"build","name":"Build","mode":"primary","hidden":false})];
+    app.models = vec![json!({
+        "providerID":"test","id":"test-model","name":"Test Model","enabled":true,"variants":[]
+    })];
+    app.catalog.settle(true, None);
+    app
+}
+
+fn screen(app: &App, size: (usize, usize)) -> String {
+    let mut frame = view::frame(app, size);
+    localize(&mut frame);
+    encode(&frame, (0, 0, size.0, size.1))
+}
+
+fn rows(panel: &str, size: (usize, usize), range: std::ops::Range<usize>) -> String {
+    let lines = panel.lines().skip(1).collect::<Vec<_>>();
+    std::iter::once(format!(
+        "panel 0 {} {} {}",
+        range.start,
+        size.0,
+        range.len()
+    ))
+    .chain(
+        lines[range.start * 2..range.end * 2]
+            .iter()
+            .map(|line| (*line).to_owned()),
+    )
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n"
+}
+
+fn typed(app: &mut App, text: &str, size: (usize, usize)) {
+    for c in text.chars() {
+        app.edit(Key::Char(c), size);
+    }
+}
+
+#[test]
+fn landing_header_and_footer_rows_match_the_bun_oracle() {
+    let mut failures = Vec::new();
+    for size in [(110, 50), (80, 24), (140, 40)] {
+        let name = format!("home-slash-all-{}x{}", size.0, size.1);
+        let mut app = oracle_app(Selection::Home);
+        typed(&mut app, "/", size);
+        let expected = fixture(&format!("{name}.panel"));
+        let actual = screen(&app, size);
+        for range in [0..3, size.1 - 3..size.1] {
+            failures.extend(compare(
+                &name,
+                &rows(&expected, size, range.clone()),
+                &rows(&actual, size, range),
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn landing_autonomy_footers_match_the_bun_oracle() {
+    let mut failures = Vec::new();
+    for (name, size, command) in [
+        ("landing-auto-110x50", (110, 50), "/auto"),
+        ("landing-auto-140x40", (140, 40), "/auto"),
+        ("landing-yolo-110x50", (110, 50), "/yolo"),
+    ] {
+        let mut app = oracle_app(Selection::Home);
+        typed(&mut app, command, size);
+        app.edit(Key::Enter, size);
+        if matches!(app.modal, Modal::ConfirmYolo(..)) {
+            app.edit(Key::Enter, size);
+        }
+        assert!(matches!(app.modal, Modal::None), "{name}");
+        failures.extend(compare(
+            name,
+            &fixture(&format!("{name}.panel")),
+            &screen(&app, size),
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn landing_prompt_without_a_model_warns_and_keeps_the_draft() {
+    let size = (110, 50);
+    let mut app = oracle_app(Selection::Home);
+    app.models.clear();
+    typed(&mut app, "hello", size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert_eq!(app.draft.text(), "hello");
+    assert!(app.receipt.is_none());
+    let name = "landing-model-warning-110x50";
+    let failure = compare(
+        name,
+        &fixture(&format!("{name}.panel")),
+        &screen(&app, size),
+    );
+    assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+}
+
+#[test]
+fn landing_prompt_waits_for_the_catalog_and_creates_with_the_default_agent_and_model() {
+    let size = (110, 50);
+    let mut app = oracle_app(Selection::Home);
+    app.catalog = crate::target::Catalog::default();
+    typed(&mut app, "hello", size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert_eq!(app.draft.text(), "hello");
+    let toast = app.actions.toast.as_ref().unwrap();
+    assert_eq!(
+        toast.title.as_deref(),
+        Some("Model selection needs attention")
+    );
+    assert!(
+        toast
+            .message
+            .starts_with("The agent and model catalog is not available yet.")
+    );
+    app.catalog
+        .settle(true, Some(json!({"providerID":"test","id":"test-model"})));
+    app.actions.toast = None;
+    assert!(matches!(
+        app.edit(Key::Enter, size),
+        Action::Create(Some(_))
+    ));
+    assert_eq!(
+        crate::target::agent(&app).and_then(|agent| wire::field(agent, "id")),
+        Some("build")
+    );
+    assert_eq!(
+        crate::target::model(&app),
+        Some(json!({"providerID":"test","id":"test-model"}))
+    );
+    let frame = view::frame(&app, size);
+    assert!(
+        frame.lines[1]
+            .text
+            .contains("main · Build · test/Test Model")
+    );
+}
+
+#[test]
+fn session_prompt_with_an_unavailable_model_is_not_sent() {
+    let size = (110, 50);
+    let mut app = oracle_app(Selection::Exact(SESSION.into()));
+    app.transcript.info =
+        json!({"id":SESSION,"agent":"build","model":{"providerID":"gone","id":"retired"}});
+    typed(&mut app, "hello", size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert_eq!(app.draft.text(), "hello");
+    assert!(
+        app.actions
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .starts_with("The selected model or effort is unavailable")
+    );
+    app.transcript.info["model"] = json!({"providerID":"test","id":"test-model"});
+    assert!(matches!(app.edit(Key::Enter, size), Action::Send(_)));
+}
+
+fn listed(app: &mut App) {
+    // Match the historical fixture clock for both relative dates and activity frames.
+    let now = 1_800_000_000_000;
+    app.transcript.clock = Some(now);
+    let minute = 60_000;
+    app.list = [
+        (SESSION, "Palette keyboard", 5 * minute),
+        ("ses_list_review", "Review the rail layout", 180 * minute),
+        ("ses_list_yesterday", "Port the usage dashboard", 25 * 60 * minute),
+        (
+            "ses_list_old",
+            "Investigate flaky shell output test",
+            4 * 24 * 60 * minute,
+        ),
+    ]
+    .into_iter()
+    .map(|(id, title, age)| {
+        json!({"id":id,"title":title,"location":{"directory":DIRECTORY},"time":{"updated":now - age - 1000}})
+    })
+    .collect();
+}
+
+fn opened(listing: impl Fn(&mut App), size: (usize, usize)) -> App {
+    let mut app = oracle_app(Selection::Home);
+    listing(&mut app);
+    app.edit(Key::Ctrl('x'), size);
+    assert!(matches!(app.edit(Key::Char('l'), size), Action::List));
+    app
+}
+
+#[test]
+fn switch_session_dialog_actions_match_the_bun_oracle() {
+    let size = (110, 50);
+    let mut failures = Vec::new();
+    for (name, key) in [
+        ("sessions-dialog-delete-110x50", Key::Ctrl('d')),
+        ("sessions-dialog-archive-110x50", Key::Ctrl('a')),
+        ("sessions-dialog-rename-110x50", Key::Ctrl('r')),
+    ] {
+        let mut app = opened(listed, size);
+        app.edit(Key::Down, size);
+        assert!(matches!(app.edit(key, size), Action::None), "{name}");
+        failures.extend(compare_relocated_dialog(
+            name,
+            &rows(&fixture(&format!("{name}.panel")), size, 3..size.1),
+            &rows(&screen(&app, size), size, 3..size.1),
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn switch_session_dialog_actions_call_the_runtime_and_settle() {
+    let size = (110, 50);
+    let review = || "ses_list_review".to_owned();
+    let mut app = opened(listed, size);
+    app.edit(Key::Down, size);
+    app.edit(Key::Ctrl('d'), size);
+    assert!(
+        matches!(app.edit(Key::Ctrl('d'), size), Action::Manage(crate::switcher::Op::Delete(id)) if id == review())
+    );
+    assert!(crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Changed(
+            crate::switcher::Op::Delete(review()),
+            Err("gone".into())
+        )
+    ));
+    assert!(
+        app.actions
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.message == "Failed to delete session: gone")
+    );
+    app.edit(Key::Ctrl('d'), size);
+    app.edit(Key::Up, size);
+    let frame = view::frame(&app, size);
+    assert!(
+        !frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains("again to confirm"))
+    );
+    app.edit(Key::Down, size);
+    assert!(
+        matches!(app.edit(Key::Ctrl('f'), size), Action::Manage(crate::switcher::Op::Pin(id)) if id == review())
+    );
+    app.edit(Key::Ctrl('a'), size);
+    app.edit(Key::Left, size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert!(matches!(app.modal, Modal::Sessions(_)));
+    app.edit(Key::Ctrl('a'), size);
+    assert!(matches!(app.edit(Key::Escape, size), Action::None));
+    assert!(matches!(app.modal, Modal::Sessions(_)));
+    app.edit(Key::Ctrl('a'), size);
+    assert!(
+        matches!(app.edit(Key::Enter, size), Action::Manage(crate::switcher::Op::Archive(id)) if id == review())
+    );
+    app.list[1]["time"]["archived"] = json!(1);
+    let frame = view::frame(&app, size);
+    assert!(frame.lines.iter().any(|line| {
+        line.text
+            .contains("Review the rail layout Archived · 3 hr ago")
+    }));
+    assert!(
+        matches!(app.edit(Key::Ctrl('a'), size), Action::Manage(crate::switcher::Op::Unarchive(id)) if id == review())
+    );
+    app.edit(Key::Ctrl('r'), size);
+    typed(&mut app, " now", size);
+    assert!(matches!(
+        app.edit(Key::Enter, size),
+        Action::Manage(crate::switcher::Op::Rename(id, title)) if id == review() && title == "Review the rail layout now"
+    ));
+    assert!(crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Changed(
+            crate::switcher::Op::Rename(review(), "x".into()),
+            Ok(())
+        )
+    ));
+    assert!(app.actions.prompt.is_none());
+    assert!(matches!(app.modal, Modal::None));
+}
+
+#[test]
+fn switch_session_dialog_groups_match_the_bun_oracle() {
+    let size = (110, 50);
+    let mut app = opened(
+        |app| {
+            listed(app);
+            app.list[2]["time"]["pinned"] = json!(10);
+        },
+        size,
+    );
+    crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Activity(crate::switcher::Activity {
+            waiting: Some(["ses_list_review".to_owned()].into()),
+            running: Some(["ses_list_old".to_owned()].into()),
+            ..Default::default()
+        }),
+    );
+    let name = "sessions-dialog-groups-110x50";
+    let expected = fixture(&format!("{name}.panel"));
+    let actual = screen(&app, size);
+    let dialog_groups = |screen: &str| {
+        let text = crate::testing::relocated_dialog_text(screen);
+        // The original group fixture excluded the two-line Bun footer.
+        text.split(" ⌃f pin").next().unwrap_or_default().to_owned()
+    };
+    let failure = compare(name, &dialog_groups(&expected), &dialog_groups(&actual));
+    assert!(failure.is_none(), "{}", failure.unwrap_or_default());
+    assert!(matches!(
+        app.edit(Key::Enter, size),
+        Action::Switch(id) if id == "ses_list_yesterday"
+    ));
+}
+
+#[test]
+fn switch_session_search_uses_server_results() {
+    let size = (110, 50);
+    let mut app = opened(listed, size);
+    let mut last = Action::None;
+    for c in "flaky".chars() {
+        last = app.edit(Key::Char(c), size);
+    }
+    let Action::Manage(crate::switcher::Op::Search { query, serial }) = last else {
+        panic!("expected a Session search");
+    };
+    assert_eq!(query, "flaky");
+    let found = json!({"id":"ses_far","title":"Older flaky run","location":{"directory":DIRECTORY},"time":{"updated":epoch_millis()}});
+    crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Searched {
+            query,
+            serial,
+            result: Ok(vec![found]),
+        },
+    );
+    let frame = view::frame(&app, size);
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains("Older flaky run"))
+    );
+    assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_far"));
+    let Action::Manage(crate::switcher::Op::Search {
+        query,
+        serial: latest,
+    }) = app.edit(Key::Char('x'), size)
+    else {
+        panic!("expected the changed Session search");
+    };
+    crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Searched {
+            query: query.clone(),
+            serial: latest,
+            result: Err("offline".into()),
+        },
+    );
+    crate::switcher::apply(
+        &mut app,
+        crate::switcher::Outcome::Searched {
+            query: "flaky".into(),
+            serial,
+            result: Ok(vec![]),
+        },
+    );
+    let frame = view::frame(&app, size);
+    assert!(frame.lines.iter().any(|line| {
+        line.text
+            .contains("Could not search sessions. Change the search to try again.")
+    }));
+}
+
+#[test]
+fn landing_yolo_confirmation_keeps_scope_and_safe_controls_in_centered_panel() {
+    for size in [(110, 50), (54, 12)] {
+        let mut app = oracle_app(Selection::Home);
+        typed(&mut app, "/yolo", size);
+        app.edit(Key::Enter, size);
+        let frame = view::frame(&app, size);
+        assert_centered_heading(&frame, size, "Enable YOLO");
+        assert!(frame.lines.iter().any(|line| line.text.contains("Cancel")));
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Accept risk"))
+        );
+        app.edit(Key::Left, size);
+        assert!(matches!(&app.modal, Modal::ConfirmYolo(_, _, confirm) if !confirm.confirm));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+    }
+}
+
+fn assert_centered_heading(frame: &crate::terminal::Frame, size: (usize, usize), title: &str) {
+    let (row, heading) = frame
+        .lines
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.text.contains(title))
+        .expect("dialog heading is visible");
+    assert!((1..size.1 - 1).contains(&row));
+    let cells = crate::terminal::cells(heading, size.0);
+    let is_panel = |cell: &(crossterm::style::ContentStyle, String)| {
+        cell.0.background_color == Some(crate::dialog::PANEL)
+    };
+    let left = cells.iter().position(is_panel).unwrap();
+    let right = size.0 - cells.iter().rposition(is_panel).unwrap() - 1;
+    assert!(left > 0 && right > 0 && left.abs_diff(right) <= 1);
+    assert!(heading.text.find(title).unwrap() > left);
+}
+
+#[test]
+fn landing_prompt_without_an_agent_opens_the_integration_dialog() {
+    let size = (110, 50);
+    let mut app = oracle_app(Selection::Home);
+    app.agents.clear();
+    typed(&mut app, "hello", size);
+    assert!(matches!(app.edit(Key::Enter, size), Action::Integrations));
+    assert_eq!(app.draft.text(), "hello");
+    let openai = json!({"id":"openai","name":"OpenAI","methods":[{"type":"key"}],"connections":[]});
+    assert!(
+        app.integrations(Ok(json!({"data":[{"id":"x","connections":[{"id":"c"}]}]})))
+            .is_none()
+    );
+    assert!(matches!(app.modal, Modal::None));
+    assert!(
+        app.integrations(Ok(json!({"data":[openai.clone()]})))
+            .is_some()
+    );
+    crate::services::settle(
+        &mut app,
+        crate::services::Response::Connect(crate::connect::Response::Loaded(Ok((
+            vec![openai],
+            vec!["openai".into()],
+        )))),
+    );
+    let frame = view::frame(&app, size);
+    assert_centered_heading(&frame, size, "Connect a service");
+    assert!(frame.lines.iter().any(|line| line.text.contains("OpenAI")));
+    assert_eq!(app.draft.text(), "hello");
+}
+
+#[test]
+fn switch_session_dialog_matches_the_bun_oracle() {
+    let size = (110, 50);
+    let mut failures = Vec::new();
+    for (name, selection) in [
+        ("sessions-dialog-110x50", Selection::Exact(SESSION.into())),
+        ("sessions-dialog-home-110x50", Selection::Home),
+        ("sessions-dialog-empty-110x50", Selection::Home),
+    ] {
+        let mut app = oracle_app(selection);
+        if app.id.is_some() {
+            app.transcript.info = json!({
+                "id":SESSION,"title":"Palette keyboard","agent":"build",
+                "model":{"providerID":"test","id":"test-model"}
+            });
+            app.autonomy = json!({
+                "mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual",
+                "effective":{"permissions":"manual","guardrails":"manual","answers":"manual","inherited":{},"deferred":false,"guardrailsEnabled":true}
+            });
+        }
+        if !name.contains("empty") {
+            listed(&mut app);
+        }
+        app.edit(Key::Ctrl('x'), size);
+        assert!(matches!(app.edit(Key::Char('l'), size), Action::List));
+        failures.extend(compare_relocated_dialog(
+            name,
+            &fixture(&format!("{name}.panel")),
+            &screen(&app, size),
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn switch_session_dialog_filters_and_opens_the_chosen_session() {
+    let size = (110, 50);
+    let mut app = oracle_app(Selection::Exact(SESSION.into()));
+    listed(&mut app);
+    app.edit(Key::Ctrl('x'), size);
+    app.edit(Key::Char('l'), size);
+    let Modal::Sessions(select) = &app.modal else {
+        panic!("expected the session dialog");
+    };
+    assert_eq!(select.selected, 0);
+    typed(&mut app, "usage", size);
+    let frame = view::frame(&app, size);
+    assert!(
+        frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains("Port the usage dashboard yesterday"))
+    );
+    assert!(
+        !frame
+            .lines
+            .iter()
+            .any(|line| line.text.contains("Review the rail layout"))
+    );
+    assert!(matches!(app.edit(Key::Enter, size), Action::Switch(id) if id == "ses_list_yesterday"));
+    app.modal = Modal::None;
+    app.edit(Key::Ctrl('x'), size);
+    app.edit(Key::Char('l'), size);
+    let row = view::frame(&app, size)
+        .lines
+        .iter()
+        .position(|line| line.text.contains("Review the rail layout"))
+        .unwrap();
+    assert!(
+        matches!(app.edit(Key::Click { row, col: 20 }, size), Action::Switch(id) if id == "ses_list_review")
+    );
+}
+
+#[test]
+fn landing_header_keeps_failed_operation_notices_visible() {
+    let mut app = oracle_app(Selection::Home);
+    app.status("Session creation is uncertain", true);
+    let frame = view::frame(&app, (110, 50));
+    assert!(
+        frame.lines[1]
+            .text
+            .trim_end()
+            .ends_with("Session creation is uncertain")
+    );
+    app.status("Model selected for next prompt", false);
+    let frame = view::frame(&app, (110, 50));
+    assert!(frame.lines[1].text.trim_end().ends_with("ready"));
+}
