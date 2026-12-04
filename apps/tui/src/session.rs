@@ -508,6 +508,42 @@ impl Submission {
         &self.prompt.skills
     }
 
+    fn matches_user_message(&self, message: &Value) -> bool {
+        message["type"] == "user"
+            && self
+                .admitted
+                .as_ref()
+                .and_then(|value| value["data"]["text"].as_str())
+                .or_else(|| {
+                    (self.prompt.command.is_none() && self.prompt.skill.is_none())
+                        .then_some(self.prompt.text.as_str())
+                })
+                .map_or(self.admitted.is_some(), |expected| {
+                    message["text"].as_str() == Some(expected)
+                })
+            && self.matches_files(message)
+    }
+
+    fn accept_promoted(&mut self, message: &Value) -> bool {
+        if !self.matches_user_message(message) {
+            return false;
+        }
+        let Some(text) = message["text"].as_str() else {
+            return false;
+        };
+        let mut data = json!({"text": text});
+        if let Some(files) = message.get("files")
+            && !files.is_null()
+        {
+            data["files"] = files.clone();
+        }
+        if let Some(admitted) = self.admitted.as_mut() {
+            admitted["data"] = data;
+        }
+        self.state = SendState::Sent;
+        true
+    }
+
     fn matches_files(&self, data: &Value) -> bool {
         if self.prompt.command.is_some() {
             if let Some(admitted) = &self.admitted
@@ -6001,20 +6037,7 @@ impl App {
         }
         if let Some(receipt) = &mut self.receipt {
             if self.transcript.find(&receipt.id).is_some_and(|message| {
-                message["type"] == "user"
-                    && message["time"]["consumed"].is_number()
-                    && receipt
-                        .admitted
-                        .as_ref()
-                        .and_then(|value| value["data"]["text"].as_str())
-                        .or_else(|| {
-                            (receipt.prompt.command.is_none() && receipt.prompt.skill.is_none())
-                                .then_some(receipt.prompt.text.as_str())
-                        })
-                        .map_or(receipt.admitted.is_some(), |expected| {
-                            message["text"].as_str() == Some(expected)
-                        })
-                    && receipt.matches_files(message)
+                message["time"]["consumed"].is_number() && receipt.matches_user_message(message)
             }) {
                 self.receipt = None;
                 self.send_error = None;
@@ -6032,6 +6055,19 @@ impl App {
             {
                 receipt.epoch = self.epoch.clone();
                 self.send_error = None;
+            } else if authoritative
+                && receipt.state == SendState::NeedWake
+                && receipt
+                    .admitted
+                    .as_ref()
+                    .is_some_and(|admitted| admitted["data"].is_null())
+                && self.transcript.pending(&receipt.id).is_none()
+                && let Some(message) = self.transcript.find(&receipt.id)
+                && message["time"]["consumed"].is_null()
+                && receipt.accept_promoted(message)
+            {
+                receipt.epoch = self.epoch.clone();
+                self.send_error = None;
             } else if receipt.state == SendState::NeedWake && receipt.epoch != self.epoch {
                 receipt.state = SendState::Uncertain;
             }
@@ -6045,6 +6081,9 @@ impl App {
                             && pending["type"] == "user"
                             && pending["delivery"] == admitted["delivery"]
                             && pending["data"] == admitted["data"]
+                    }) || self.transcript.find(&receipt.id).is_some_and(|message| {
+                        message["time"]["consumed"].is_null()
+                            && receipt.matches_user_message(message)
                     })
                 } else {
                     self.transcript.pending(&receipt.id).is_none()
@@ -6087,6 +6126,9 @@ impl App {
                                 && pending["type"] == "user"
                                 && pending["delivery"] == admitted["delivery"]
                                 && pending["data"] == admitted["data"]
+                        }) || self.transcript.find(&receipt.id).is_some_and(|message| {
+                            message["time"]["consumed"].is_null()
+                                && receipt.matches_user_message(message)
                         })
                     } else {
                         self.transcript.pending(&receipt.id).is_none()
@@ -7356,7 +7398,8 @@ async fn connected(
                     Reply::Act(id, op, result)
                 });
             } else if let Some((epoch, session, prompt)) = app.auto_prompt.as_ref()
-                && app.decisions.is_empty()
+                && app.live_decisions().next().is_none()
+                && crate::composer::review_count(app) == 0
             {
                 let current = epoch == &app.epoch && app.id.as_ref() == Some(session);
                 let prompt = prompt.clone();
@@ -8289,6 +8332,49 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
         && (result != Event::Ignored || was_running != app.transcript.running)
     {
         app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
+    }
+    let current_session = event["sourceEpoch"].as_str() == Some(app.epoch.as_str())
+        && (wire::field(&event["data"], "sessionID") == Some(id)
+            || wire::field(&event["durable"], "aggregateID") == Some(id));
+    if current_session
+        && matches!(
+            kind,
+            "session.execution.failed" | "session.execution.started"
+        )
+        && let Some(receipt) = app.receipt.as_mut()
+        && receipt.admitted.is_some()
+    {
+        let after_admit = match (
+            event["durable"]["seq"].as_u64(),
+            receipt
+                .admitted
+                .as_ref()
+                .and_then(|value| value["admittedSeq"].as_u64()),
+        ) {
+            (Some(seq), Some(admitted)) => seq > admitted,
+            _ => true,
+        };
+        let unconsumed = !app.transcript.find(&receipt.id).is_some_and(|message| {
+            message["type"] == "user" && message["time"]["consumed"].is_number()
+        });
+        if after_admit && unconsumed {
+            if kind == "session.execution.failed"
+                && matches!(
+                    receipt.state,
+                    SendState::Sent | SendState::Waking | SendState::Rejected
+                )
+            {
+                receipt.state = SendState::Rejected;
+                app.send_error = Some(
+                    wire::field(&event["data"]["error"], "message")
+                        .unwrap_or("Session turn failed to start")
+                        .to_owned(),
+                );
+            } else if kind == "session.execution.started" && receipt.state == SendState::Rejected {
+                receipt.state = SendState::Sent;
+                app.send_error = None;
+            }
+        }
     }
     if result != Event::Ignored || kind == "form.created" {
         app.recall.event(event);
@@ -16582,5 +16668,233 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn turn_startup_failure_surfaces_error_and_retry_instead_of_stalling_at_ready() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({
+            "id": "ses_test",
+            "agent": "build",
+            "model": {"providerID": "anthropic", "id": "claude-haiku"}
+        });
+        app.draft.insert("ping");
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        let submission = Submission {
+            id: "msg_ping".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        assert!(app.settle_prompt(
+            false,
+            Ok(json!({"data":{"id":"msg_ping","sessionID":"ses_test","type":"user","delivery":"steer","admittedSeq":5,"timeCreated":100}})),
+        ));
+        app.transcript.pending = vec![json!({
+            "id": "msg_ping",
+            "sessionID": "ses_test",
+            "type": "user",
+            "delivery": "steer",
+            "admittedSeq": 5,
+            "timeCreated": 100,
+            "data": {"text": "ping"}
+        })];
+        app.reconcile_receipt(true);
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::NeedWake);
+        assert!(app.settle_prompt(
+            true,
+            Ok(json!({"data":{"id":"msg_ping","sessionID":"ses_test","type":"user","delivery":"steer","admittedSeq":5,"timeCreated":100}})),
+        ));
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Sent);
+
+        app.transcript
+            .latest(
+                "ses_test",
+                "epoch",
+                json!({
+                    "sourceEpoch": "epoch",
+                    "session": app.transcript.info,
+                    "watermark": {"aggregateID": "ses_test", "seq": 7},
+                    "messages": []
+                }),
+            )
+            .unwrap();
+        let mut needs_sync = false;
+        assert!(apply_event(
+            &mut app,
+            &json!({
+                "type": "session.execution.failed",
+                "sourceEpoch": "epoch",
+                "created": 110,
+                "durable": {"aggregateID": "ses_test", "seq": 7},
+                "data": {
+                    "sessionID": "ses_test",
+                    "error": {"type": "model.unavailable", "message": "Selected model is unavailable"}
+                }
+            }),
+            &mut needs_sync,
+        ));
+        app.fresh = true;
+
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Rejected);
+        assert_eq!(
+            app.send_error.as_deref(),
+            Some("Selected model is unavailable")
+        );
+        assert!(app.can_retry_send());
+        let (_, _, commands) = crate::palette::options(&app, 110);
+        assert!(commands.contains(&Command::RetrySend));
+        let receipt = crate::message::receipt(
+            &app,
+            &json!({"id":"msg_ping","type":"user","text":"ping","time":{"created":100}}),
+        );
+        assert_eq!(receipt.label, "Selected model is unavailable");
+        assert!(receipt.retry);
+        let status = view::session_status(&app, 100, 0);
+        assert_ne!(status.label, "ready");
+        assert_eq!(status.label, "send error");
+
+        assert!(app.retry_receipt().is_none());
+        let retry = app.receipt.as_ref().unwrap();
+        assert_eq!(retry.state, SendState::NeedWake);
+        let wake = retry.wake("ses_test", "epoch").unwrap();
+        assert_eq!(wake.operation, "session.prompt");
+        assert_eq!(wake.request["payload"]["id"], "msg_ping");
+        assert_eq!(wake.request["payload"]["resume"], true);
+
+        assert!(apply_event(
+            &mut app,
+            &json!({
+                "type": "session.input.promoted",
+                "sourceEpoch": "epoch",
+                "created": 120,
+                "durable": {"aggregateID": "ses_test", "seq": 8},
+                "data": {"sessionID": "ses_test", "inputID": "msg_ping"}
+            }),
+            &mut needs_sync,
+        ));
+        assert!(apply_event(
+            &mut app,
+            &json!({
+                "type": "session.input.consumed",
+                "sourceEpoch": "epoch",
+                "created": 130,
+                "durable": {"aggregateID": "ses_test", "seq": 9},
+                "data": {"sessionID": "ses_test", "inputIDs": ["msg_ping"]}
+            }),
+            &mut needs_sync,
+        ));
+        app.fresh = true;
+        assert!(app.receipt.is_none());
+        let consumed = crate::message::receipt(&app, app.transcript.find("msg_ping").unwrap());
+        assert_eq!(consumed.label, "✓✓");
+        assert!(!consumed.retry);
+        assert_eq!(view::session_status(&app, 100, 0).label, "ready");
+    }
+
+    #[test]
+    fn wake_failure_leaves_ready_status_and_offers_retry_send() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({"id": "ses_test"});
+        app.draft.insert("ping");
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        let submission = Submission {
+            id: "msg_wake_fail".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        assert!(app.settle_prompt(
+            false,
+            Ok(json!({"data":{"id":"msg_wake_fail","sessionID":"ses_test","type":"user","delivery":"steer","admittedSeq":1,"timeCreated":10}})),
+        ));
+        app.transcript.pending = vec![json!({
+            "id": "msg_wake_fail",
+            "sessionID": "ses_test",
+            "type": "user",
+            "delivery": "steer",
+            "admittedSeq": 1,
+            "timeCreated": 10,
+            "data": {"text": "ping"}
+        })];
+        app.reconcile_receipt(true);
+        assert!(app.settle_prompt(true, Err(Settlement::Unknown)));
+        app.fresh = true;
+        app.reconcile_receipt(true);
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
+        assert!(app.can_retry_send());
+        assert_eq!(view::session_status(&app, 100, 0).label, "send error");
+        let receipt = crate::message::receipt(
+            &app,
+            &json!({"id":"msg_wake_fail","type":"user","text":"ping","time":{"created":10}}),
+        );
+        assert!(receipt.retry);
+        assert_ne!(receipt.label, "✓");
+    }
+
+    #[test]
+    fn promoted_before_sync_does_not_wedge_need_wake_receipt() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({"id": "ses_test"});
+        app.draft.insert("ping");
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        let submission = Submission {
+            id: "msg_promoted".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        assert!(app.settle_prompt(
+            false,
+            Ok(json!({"data":{"id":"msg_promoted","sessionID":"ses_test","type":"user","delivery":"steer","admittedSeq":2,"timeCreated":20}})),
+        ));
+        app.transcript.messages = vec![json!({
+            "id": "msg_promoted",
+            "type": "user",
+            "text": "ping",
+            "time": {"created": 21}
+        })];
+        app.reconcile_receipt(true);
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Sent);
+        assert_eq!(
+            app.receipt.as_ref().unwrap().admitted.as_ref().unwrap()["data"]["text"],
+            "ping"
+        );
     }
 }

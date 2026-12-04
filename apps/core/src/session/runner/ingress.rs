@@ -824,6 +824,13 @@ impl Local {
         ));
         let _guard = lock.lock().await;
         let current = self.require_session(&input.request.session_id)?;
+        if self.0.services.store.pending(&input.request.id)?.is_some()
+            || self.0.services.store.message(&input.request.id)?.is_some()
+        {
+            return Ok(execution
+                .prompt_with_origin(input.request, input.resume, origin)
+                .await?);
+        }
         if let Some(receipt) =
             self.0
                 .services
@@ -831,13 +838,6 @@ impl Local {
                 .admission(&input.request.session_id, &input.request.id, "user")?
         {
             return Ok(receipt);
-        }
-        if self.0.services.store.pending(&input.request.id)?.is_some()
-            || self.0.services.store.message(&input.request.id)?.is_some()
-        {
-            return Ok(execution
-                .prompt_with_origin(input.request, input.resume, origin)
-                .await?);
         }
         let command = commands.get(input.name);
         let agent = command

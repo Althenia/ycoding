@@ -179,6 +179,21 @@ impl Execution {
             .insert(id.clone());
         self.coordinator.wake(id)
     }
+    async fn wake_unconsumed(&self, id: &session::Id) -> Outcome {
+        self.require(id)?;
+        match recovery_gate(&self.store, id) {
+            Err(Error::Runner(error)) if error.r#type.as_str() == Some("recovery_required") => {
+                return Ok(());
+            }
+            result => result?,
+        }
+        self.successors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .woken
+            .insert(id.clone());
+        self.coordinator.request_resume(id).await
+    }
     pub async fn resume(&self, id: &session::Id) -> Outcome {
         self.require(id)?;
         recovery_gate(&self.store, id)?;
@@ -449,14 +464,23 @@ impl Execution {
             session_pending::Message::User(_) => "user",
             session_pending::Message::Synthetic(_) => "synthetic",
         };
-        if let Some(receipt) = self
-            .store
-            .admission(&request.session_id, &request.id, kind)?
+        let existing_pending = self.store.pending(&request.id)?;
+        let existing_message = self.store.message(&request.id)?;
+        let prior = existing_pending.is_some() || existing_message.is_some();
+        if !prior
+            && !matches!(
+                &admission,
+                Some(super::pending::CheckedAdmission::AppTurn { .. })
+            )
+            && let Some(receipt) = self
+                .store
+                .admission(&request.session_id, &request.id, kind)?
         {
+            if let Some(super::pending::CheckedAdmission::Native(native)) = &admission {
+                native.validate(&self.store, Some(&request.session_id))?;
+            }
             return Ok(receipt);
         }
-        let prior = self.store.pending(&request.id)?.is_some()
-            || self.store.message(&request.id)?.is_some();
         if !prior && let session_pending::Message::User(user) = &mut request.input {
             // Only orchestration's internal snapshot composer can establish this
             // provenance. Strip caller claims before skill preparation; admission
@@ -536,16 +560,26 @@ impl Execution {
                     message: "Session not found",
                 }),
             })?;
-        if resume != Some(false)
-            && admitted.wake
-            && let Err(error) = self.wake(&id)
-        {
-            let reason = match error {
-                Error::Closed => "coordinator_closed",
-                Error::Store(_) => "store_unavailable",
-                _ => "execution_unavailable",
+        if resume != Some(false) && admitted.wake {
+            let wake = if !admitted.fresh
+                && existing_pending.is_none()
+                && matches!(
+                    &existing_message,
+                    Some((_, session_message::Info::User(user))) if user.time.consumed.is_none()
+                ) {
+                self.wake_unconsumed(&id).await
+            } else {
+                self.wake(&id)
             };
-            tracing::warn!(parent: None, reason, "Failed to wake Session after prompt admission");
+            if let Err(error) = wake {
+                let reason = match error {
+                    Error::Closed => "coordinator_closed",
+                    Error::Store(_) => "store_unavailable",
+                    _ => "execution_unavailable",
+                };
+                tracing::warn!(parent: None, reason, "Failed to wake Session after prompt admission");
+                return Err(error);
+            }
         }
         self.store
             .admission(&id, &input_id, kind)?

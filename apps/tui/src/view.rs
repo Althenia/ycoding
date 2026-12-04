@@ -2586,6 +2586,21 @@ pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::St
         )
     } else if app.id.is_some() && !app.fresh {
         ("Synchronizing session…", SUBDUED, None)
+    } else if app.receipt.as_ref().is_some_and(|receipt| {
+        matches!(
+            receipt.state,
+            crate::session::SendState::Rejected | crate::session::SendState::Uncertain
+        )
+    }) {
+        (
+            "send error",
+            Color::Rgb {
+                r: 239,
+                g: 125,
+                b: 132,
+            },
+            None,
+        )
     } else {
         ("ready", SUBDUED, None)
     };
