@@ -3,11 +3,9 @@ if [ "$3" = models ]; then
   printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'
   exit 0
 fi
-[ "$1" = --settings ] &&
-  [ "$3" = acp ] && [ "$4" = --sandbox ] && [ "$5" = --disable-telemetry ] &&
-  [ "$6" = --include-default-customizations=false ] || exit 9
+[ "$1" = --settings ] && [ "$3" = acp ] && [ "$4" = --disable-telemetry ] || exit 9
 case "$2" in
-*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+*'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
 *) exit 9 ;;
 esac
 marker_dir=$(dirname "$0")

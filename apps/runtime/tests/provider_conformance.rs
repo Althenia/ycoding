@@ -33,8 +33,8 @@ use ycoding_core::{
         config, credential,
         discovery::markdown,
         downstream::{
-            CapabilityBoundary, DOWNSTREAM_CONTRACT, NameMap, ProviderKind, sanitize_input_schema,
-            sanitize_output_schema,
+            ANTIGRAVITY_DOWNSTREAM_CONTRACT, CapabilityBoundary, DOWNSTREAM_CONTRACT, NameMap,
+            ProviderKind, sanitize_input_schema, sanitize_output_schema,
         },
         mcp::{
             client::{Connection, Error as McpClientError, Hooks},
@@ -432,9 +432,13 @@ async fn verify_provider_protocol_conformance(
     let skill_body = skill_text.as_str().unwrap();
     let parsed_md = markdown::parse(skill_body).unwrap();
     mcp_skills::frontmatter(&entry, &parsed_md.data.json().unwrap()).unwrap();
+    let expected_contract = match kind {
+        ProviderKind::Antigravity => ANTIGRAVITY_DOWNSTREAM_CONTRACT,
+        ProviderKind::ClaudeCode => DOWNSTREAM_CONTRACT,
+    };
     assert!(
-        skill_body.contains(DOWNSTREAM_CONTRACT),
-        "{kind:?}: skill://ycoding-tools/SKILL.md must embed DOWNSTREAM_CONTRACT"
+        skill_body.contains(expected_contract),
+        "{kind:?}: skill://ycoding-tools/SKILL.md must embed provider downstream contract"
     );
 
     // 5. 100% protocol-level callability across EVERY SINGLE tool in tools/list.
@@ -1052,7 +1056,7 @@ async fn run_live_antigravity_subscription_conformance() {
     let bin = fixture.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
 
-    // Wrapper enforces YCoding sandbox + isolated workspace flags while passing real HOME.
+    // Wrapper enforces YCoding ACP settings, flags, and workspace path while passing real HOME.
     let wrapper = bin.join("agy");
     fs::write(
         &wrapper,
@@ -1062,14 +1066,19 @@ async fn run_live_antigravity_subscription_conformance() {
 case "$3" in
 models) ;;
 acp)
-  [ "$4" = --sandbox ] && [ "$5" = --disable-telemetry ] &&
-    [ "$6" = --include-default-customizations=false ] || exit 1
-  case "$PWD" in */ycoding-antigravity-*) ;; *) exit 1 ;; esac
+  [ "$4" = --disable-telemetry ] && [ "$#" -eq 4 ] || exit 1
+  case "$2" in
+  *'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+  *) exit 1 ;;
+  esac
+  case "$PWD" in */ycoding-antigravity-*|{}|{}) ;; *) exit 1 ;; esac
   ;;
 *) exit 1 ;;
 esac
 HOME={} exec {} "$@"
 "#,
+            shell_quote(&fixture.root.join("project")),
+            shell_quote(&fixture.root.join("project-sibling")),
             shell_quote(&real_home),
             shell_quote(&executable),
         ),

@@ -14,12 +14,14 @@ use ycoding_schema::{DomainEncode, JsonValue, llm::ToolContent};
 /// subscription-backed downstream inference provider.
 pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use its available MCP tools for all external actions. Do not substitute provider-native execution, skills or subagents for YCoding capabilities. Delegate execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration.";
 
+pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the active session harness. Both YCoding's `ycoding` MCP tools (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) and Antigravity CLI's own built-in tools and configured MCP servers (such as `ycoding_app`) are available and permitted. Consume tool results and continue reasoning toward the assigned objective while respecting YCoding's session scope, permissions, and model-routing configuration.";
+
 pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
 pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
 pub const YCODING_MCP_SERVER_NAME: &str = "ycoding";
 
 const CLAUDE_MAX_MCP_TOOL_NAME: usize = 50; // 14 ("mcp__ycoding__") + 50 = 64
-const ANTIGRAVITY_MAX_MCP_TOOL_NAME: usize = 64;
+const ANTIGRAVITY_MAX_MCP_TOOL_NAME: usize = 43; // 21 ("mcp_ycoding_<8hex>_") + 43 = 64
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -86,8 +88,8 @@ impl ProviderKind {
                 transport: "acp-v1 (agy acp) + private MCP 2026-07-28 stdio relay",
                 mcp_protocol_version: "2026-07-28",
                 system_prompt_mode: "append (_meta.antigravity.systemPrompt.append)",
-                native_tools_disabled: true,
-                isolated_workspace: true,
+                native_tools_disabled: false,
+                isolated_workspace: false,
                 parallel_tool_calls: true,
                 structured_output_schema: true,
                 multimodal_tool_results: true,
@@ -644,12 +646,16 @@ pub(crate) fn compose_system_prompt(
     tool_names: &[&str],
     tool_choice_none: bool,
 ) -> String {
+    let contract = match kind {
+        ProviderKind::ClaudeCode => DOWNSTREAM_CONTRACT,
+        ProviderKind::Antigravity => ANTIGRAVITY_DOWNSTREAM_CONTRACT,
+    };
     let mut sections = Vec::new();
     let already_has_contract = base_sections
         .iter()
-        .any(|section| section.contains(DOWNSTREAM_CONTRACT));
+        .any(|section| section.contains(contract));
     if !already_has_contract {
-        sections.push(DOWNSTREAM_CONTRACT.to_owned());
+        sections.push(contract.to_owned());
     }
     for section in base_sections {
         if !section.trim().is_empty() {
@@ -667,7 +673,7 @@ pub(crate) fn compose_system_prompt(
                 "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents."
             }
             ProviderKind::Antigravity => {
-                "All YCoding tools (including `ycoding_app_*` tools when present) are exposed on the `ycoding` MCP server (and any configured `ycoding*` MCP servers such as `ycoding_app`) and may be invoked as `mcp_ycoding_<name>` or via `call_mcp_tool`. Never attempt to invoke Antigravity native tools, native skills, or native subagents."
+                "YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>` or via `call_mcp_tool` (use `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers). Antigravity CLI's own built-in tools and configured MCP servers (including `ycoding*` servers such as `ycoding_app`) are also available and permitted."
             }
         };
         sections.push(invocation.to_owned());
@@ -1094,6 +1100,27 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_name_map_fits_hashed_server_prefix_within_64_chars() {
+        let logical = "ycoding_app_session_guardrail_request_cancel";
+        let map = NameMap::from_logical_names(ProviderKind::Antigravity, &[logical]).unwrap();
+        let mcp_name = map.mcp_name(logical).unwrap();
+        assert!(mcp_name.len() <= ANTIGRAVITY_MAX_MCP_TOOL_NAME);
+        assert!("mcp_ycoding_867eba06_".len() + mcp_name.len() <= 64);
+        assert_eq!(map.logical_from_mcp(mcp_name), Some(logical));
+    }
+
+    #[test]
+    fn capability_boundary_reflects_provider_tool_and_workspace_policy() {
+        let claude = ProviderKind::ClaudeCode.capability_boundary();
+        assert!(claude.native_tools_disabled);
+        assert!(claude.isolated_workspace);
+
+        let antigravity = ProviderKind::Antigravity.capability_boundary();
+        assert!(!antigravity.native_tools_disabled);
+        assert!(!antigravity.isolated_workspace);
+    }
+
+    #[test]
     fn compose_system_prompt_injects_contract_once() {
         let prompt = compose_system_prompt(
             ProviderKind::ClaudeCode,
@@ -1126,15 +1153,45 @@ mod tests {
             ],
             false,
         );
-        assert!(antigravity.contains(DOWNSTREAM_CONTRACT));
+        assert!(
+            antigravity
+                .contains("You are a downstream inference provider operating within YCoding.")
+        );
+        assert!(antigravity.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT));
+        assert!(!antigravity.contains("Never attempt to invoke Antigravity native tools"));
+        assert!(!antigravity.contains("Do not substitute provider-native"));
         assert!(antigravity.contains("ycoding_app_*"));
         assert!(antigravity.contains("ycoding*"));
         assert!(antigravity.contains("mcp_ycoding_<name>"));
+        assert!(antigravity.contains("mcp_ycoding_<hash>_<name>"));
+        assert!(antigravity.contains("mcp_ycoding_execute"));
         assert!(antigravity.contains("call_mcp_tool"));
         assert!(antigravity.contains("mcp_ycoding_subagent"));
         assert!(antigravity.contains("mcp_ycoding_subagent_control"));
         assert!(antigravity.contains("mcp_ycoding_subagent_report"));
         assert!(antigravity.contains("mcp_ycoding_skill"));
+
+        let antigravity_twice = compose_system_prompt(
+            ProviderKind::Antigravity,
+            &[antigravity.clone()],
+            &["read"],
+            false,
+        );
+        assert_eq!(
+            antigravity_twice
+                .matches(ANTIGRAVITY_DOWNSTREAM_CONTRACT)
+                .count(),
+            1
+        );
+
+        let disabled = compose_system_prompt(
+            ProviderKind::Antigravity,
+            &["Workspace instructions".into()],
+            &["read", "subagent"],
+            true,
+        );
+        assert!(disabled.contains("Tools are disabled for this response"));
+        assert!(!disabled.contains("mcp_ycoding_subagent"));
     }
 
     #[test]

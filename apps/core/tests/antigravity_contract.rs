@@ -13,8 +13,7 @@ use ycoding_schema::{DomainDecode, model, parse_json};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-const OLD_SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"allow"'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"mcp(*)"'*) ;;"#;
-const STRICT_SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;"#;
+const SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;"#;
 
 struct Fixture(PathBuf);
 
@@ -29,12 +28,10 @@ impl Fixture {
         let executable = path.join("agy");
         fs::write(
             &executable,
-            script
-                .replace(OLD_SETTINGS_PATTERN, STRICT_SETTINGS_PATTERN)
-                .replace(
-                    "while IFS= read -r line; do\n",
-                    "while IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$marker_dir/requests\"\n",
-                ),
+            script.replace(
+                "while IFS= read -r line; do\n",
+                "while IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> \"$marker_dir/requests\"\n",
+            ),
         )
         .unwrap();
         fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -85,7 +82,9 @@ async fn other_acp_errors_remain_protocol_failures() {
 
 #[tokio::test]
 async fn selected_connection_observes_only_confirmed_catalog_options() {
-    let fixture = Fixture::new(include_str!("fixtures/antigravity/acp.sh"));
+    let script = include_str!("fixtures/antigravity/acp.sh");
+    assert!(script.contains(SETTINGS_PATTERN));
+    let fixture = Fixture::new(script);
     let selected = model::Ref::decode(
         &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
             .unwrap(),

@@ -1,10 +1,9 @@
 #![cfg(unix)]
 
-const OLD_SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"allow"'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"mcp(*)"'*) ;;"#;
-const STRICT_SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;"#;
+const SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;"#;
 
 mod runner {
-    use super::{OLD_SETTINGS_PATTERN, STRICT_SETTINGS_PATTERN};
+    use super::SETTINGS_PATTERN;
     include!("session_runner_integration.rs");
 
     #[tokio::test]
@@ -24,7 +23,6 @@ mod runner {
 
         let fixture = delegation_filesystem_fixture::Fixture::new();
         let script = include_str!("fixtures/antigravity/acp.sh")
-            .replace(OLD_SETTINGS_PATTERN, STRICT_SETTINGS_PATTERN)
             .replace(
                 "    *'Normal runner fixture instruction'*) printf '%s\\n' assembled >> \"$marker_dir/instructions\" ;;",
                 "    *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\\n' assembled >> \"$marker_dir/instructions\" ;;",
@@ -62,6 +60,7 @@ mod runner {
     esac
     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"%s}}\n' "$id" "$usage" ;;"#,
             );
+        assert!(script.contains(SETTINGS_PATTERN));
         assert!(script.contains("$marker_dir/prompts"));
         let executable = fixture.write("agy", &script);
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -343,7 +342,6 @@ mod runner {
 
         let fixture = delegation_filesystem_fixture::Fixture::new();
         let script = include_str!("fixtures/antigravity/acp.sh")
-            .replace(OLD_SETTINGS_PATTERN, STRICT_SETTINGS_PATTERN)
             .replace(
                 r#"  *'"method":"session/new"'*)
     case "$line" in
@@ -394,6 +392,7 @@ mod runner {
       fi
     fi ;;"#,
             );
+        assert!(script.contains(SETTINGS_PATTERN));
         assert!(script.contains("recovery-session"));
         let executable = fixture.write("agy", &script);
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();

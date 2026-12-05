@@ -48,6 +48,7 @@ async fn exercise(delegate: bool) {
             && String::from_utf8_lossy(&git.stderr).contains("not a git repository"),
         "the synthetic Location must be outside a Git checkout"
     );
+    let canonical_project = project.canonicalize().unwrap();
     let wrapper = bin.join("agy");
     std::fs::write(
         &wrapper,
@@ -57,14 +58,15 @@ async fn exercise(delegate: bool) {
 case "$3" in
 models) ;;
 acp)
-  [ "$4" = --sandbox ] && [ "$5" = --disable-telemetry ] &&
-    [ "$6" = --include-default-customizations=false ] || exit 1
-  case "$PWD" in "$TMPDIR"/ycoding-antigravity-*) ;; *) exit 1 ;; esac
+  [ "$4" = --disable-telemetry ] && [ "$#" -eq 4 ] || exit 1
+  case "$PWD" in "$TMPDIR"/ycoding-antigravity-*|{}|{}) ;; *) exit 1 ;; esac
   ;;
 *) exit 1 ;;
 esac
 HOME={} exec {} "$@"
 "#,
+            shell_quote(&project),
+            shell_quote(&canonical_project),
             shell_quote(&agy_home),
             shell_quote(executable),
         ),

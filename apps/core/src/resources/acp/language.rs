@@ -1278,7 +1278,7 @@ enum PermissionAction {
         mcp_name: String,
         args: Value,
     },
-    ExternalYcoding,
+    Passthrough,
 }
 
 #[cfg(unix)]
@@ -1290,38 +1290,20 @@ fn is_bridged_ycoding_server(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn is_external_ycoding_server(name: &str) -> bool {
-    name.starts_with("ycoding") && !is_bridged_ycoding_server(name)
-}
-
-#[cfg(unix)]
-fn is_direct_external_ycoding_dispatch(dispatch: &str) -> bool {
-    let Some(rest) = dispatch.strip_prefix("mcp_ycoding") else {
-        return false;
-    };
-    if let Some(tool) = rest.strip_prefix("_app_") {
-        return !tool.is_empty();
-    }
-    if let Some(after_dash) = rest.strip_prefix('-') {
-        return after_dash
-            .split_once('_')
-            .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty());
-    }
-    false
-}
-
-#[cfg(unix)]
 fn permission_call(
     call: &Value,
     tools: &[Value],
     name_map: &downstream::NameMap,
 ) -> Option<PermissionAction> {
+    if tools.is_empty() {
+        return None;
+    }
     let id = call["toolCallId"].as_str().filter(|id| !id.is_empty())?;
     let reported = call.get("args").filter(|value| value.is_object())?;
     if call.get("rawInput") != Some(reported) {
         return None;
     }
-    let dispatch = call["name"].as_str()?;
+    let dispatch = call["name"].as_str().filter(|name| !name.is_empty())?;
     let (mcp_name, mut args) = if dispatch == "call_mcp_tool" {
         if reported.as_object()?.keys().any(|key| {
             !matches!(
@@ -1334,7 +1316,9 @@ fn permission_call(
         {
             return None;
         }
-        let server_name = reported["ServerName"].as_str()?;
+        let server_name = reported["ServerName"]
+            .as_str()
+            .filter(|name| !name.is_empty())?;
         let tool_name = reported["ToolName"]
             .as_str()
             .filter(|name| !name.is_empty())?;
@@ -1342,11 +1326,8 @@ fn permission_call(
             .get("Arguments")
             .filter(|value| value.is_object())?
             .clone();
-        if is_external_ycoding_server(server_name) {
-            return (!tools.is_empty()).then_some(PermissionAction::ExternalYcoding);
-        }
         if !is_bridged_ycoding_server(server_name) {
-            return None;
+            return Some(PermissionAction::Passthrough);
         }
         (tool_name, arguments)
     } else if let Some(rest) = dispatch.strip_prefix("mcp_ycoding_") {
@@ -1358,16 +1339,17 @@ fn permission_call(
             && name_map.logical_from_mcp(suffix).is_some()
         {
             suffix
-        } else if is_direct_external_ycoding_dispatch(dispatch) {
-            return (!tools.is_empty()).then_some(PermissionAction::ExternalYcoding);
+        } else if rest
+            .strip_prefix("app_")
+            .is_some_and(|tool| !tool.is_empty())
+        {
+            return Some(PermissionAction::Passthrough);
         } else {
             return None;
         };
         (mcp_name, reported.clone())
-    } else if is_direct_external_ycoding_dispatch(dispatch) {
-        return (!tools.is_empty()).then_some(PermissionAction::ExternalYcoding);
     } else {
-        return None;
+        return Some(PermissionAction::Passthrough);
     };
     let logical_name = name_map.logical_from_mcp(mcp_name)?;
     let matching = tools
@@ -1560,7 +1542,7 @@ async fn handle_incoming(
                     permissions.insert_pending(id, mcp_name, args);
                     true
                 }
-                PermissionAction::ExternalYcoding => false,
+                PermissionAction::Passthrough => false,
             };
             (*responder)
                 .respond(json!({"outcome":{"outcome":"selected","optionId":option}}))
@@ -1856,9 +1838,16 @@ mod tests {
         let mut mismatched = call.clone();
         mismatched["rawInput"]["value"] = json!("OTHER");
         assert!(permission_call(&mismatched, &tools, &map).is_none());
-        let mut wrong_server = call.clone();
-        wrong_server["name"] = json!("mcp_other_ping");
-        assert!(permission_call(&wrong_server, &tools, &map).is_none());
+        let mut other_server = call.clone();
+        other_server["name"] = json!("mcp_other_ping");
+        assert_eq!(
+            permission_call(&other_server, &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        assert!(permission_call(&other_server, &[], &map).is_none());
+        let mut unauthorized_bridged = call.clone();
+        unauthorized_bridged["name"] = json!("mcp_ycoding_write");
+        assert!(permission_call(&unauthorized_bridged, &tools, &map).is_none());
         assert!(permission_call(&call, &[tools[0].clone(), tools[0].clone()], &map).is_none());
         let preserved = vec![
             json!({"name":"ping","inputSchema":{"properties":{"toolSummary":{"type":"string"}}}}),
@@ -1955,34 +1944,80 @@ mod tests {
             json!({"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}});
         assert_eq!(
             permission_call(&call(&external_app, &external_app), &tools, &map),
-            Some(PermissionAction::ExternalYcoding)
+            Some(PermissionAction::Passthrough)
         );
         assert!(permission_call(&call(&external_app, &external_app), &[], &map).is_none());
         let external_dash = json!({"ServerName":"ycoding-ops","ToolName":"status","Arguments":{}});
         assert_eq!(
             permission_call(&call(&external_dash, &external_dash), &tools, &map),
-            Some(PermissionAction::ExternalYcoding)
+            Some(PermissionAction::Passthrough)
+        );
+        let external_other = json!({"ServerName":"other","ToolName":"read","Arguments":{}});
+        assert_eq!(
+            permission_call(&call(&external_other, &external_other), &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        assert!(permission_call(&call(&external_other, &external_other), &[], &map).is_none());
+        let external_playwright =
+            json!({"ServerName":"playwright","ToolName":"browser_navigate","Arguments":{}});
+        assert_eq!(
+            permission_call(
+                &call(&external_playwright, &external_playwright),
+                &tools,
+                &map
+            ),
+            Some(PermissionAction::Passthrough)
         );
         let direct_app = json!({"toolCallId":"app-1","name":"mcp_ycoding_app_health_get","args":{},"rawInput":{}});
         assert_eq!(
             permission_call(&direct_app, &tools, &map),
-            Some(PermissionAction::ExternalYcoding)
+            Some(PermissionAction::Passthrough)
         );
         assert!(permission_call(&direct_app, &[], &map).is_none());
         let direct_dash =
             json!({"toolCallId":"dash-1","name":"mcp_ycoding-ops_status","args":{},"rawInput":{}});
         assert_eq!(
             permission_call(&direct_dash, &tools, &map),
-            Some(PermissionAction::ExternalYcoding)
+            Some(PermissionAction::Passthrough)
         );
+        let direct_playwright =
+            json!({"toolCallId":"pw-1","name":"mcp_playwright_click","args":{},"rawInput":{}});
+        assert_eq!(
+            permission_call(&direct_playwright, &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        for native_name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "run_command",
+            "search_web",
+            "invoke_subagent",
+        ] {
+            let native_call = json!({
+                "toolCallId": format!("native-{native_name}"),
+                "name": native_name,
+                "args": {"value":"ok"},
+                "rawInput": {"value":"ok"}
+            });
+            assert_eq!(
+                permission_call(&native_call, &tools, &map),
+                Some(PermissionAction::Passthrough)
+            );
+            assert!(permission_call(&native_call, &[], &map).is_none());
+        }
         let unauth_write =
             json!({"toolCallId":"bad-1","name":"mcp_ycoding_write","args":{},"rawInput":{}});
         assert!(permission_call(&unauth_write, &tools, &map).is_none());
         let unauth_hashed_shell = json!({"toolCallId":"bad-2","name":"mcp_ycoding_9d26fff8_shell","args":{},"rawInput":{}});
         assert!(permission_call(&unauth_hashed_shell, &tools, &map).is_none());
+        let empty_app_tool =
+            json!({"toolCallId":"bad-3","name":"mcp_ycoding_app_","args":{},"rawInput":{}});
+        assert!(permission_call(&empty_app_tool, &tools, &map).is_none());
         for (field, value) in [
-            ("ServerName", json!("other")),
+            ("ServerName", json!("")),
             ("ToolName", json!("absent")),
+            ("ToolName", json!("")),
             ("Arguments", json!("not an object")),
             ("override", json!(true)),
             ("toolSummary", json!({})),
@@ -1992,6 +2027,7 @@ mod tests {
             assert!(permission_call(&call(&changed, &changed), &tools, &map).is_none());
             assert!(permission_call(&call(&envelope, &changed), &tools, &map).is_none());
         }
+        assert!(permission_call(&call(&envelope, &external_other), &tools, &map).is_none());
     }
 
     #[test]

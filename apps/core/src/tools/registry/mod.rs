@@ -19,6 +19,8 @@ pub type Handler = dyn Fn(JsonValue, Context) -> ToolFuture<'static> + Send + Sy
 pub type Conversion = dyn Fn(JsonValue) -> Result<JsonValue, String> + Send + Sync;
 pub type Projection = dyn Fn(&JsonValue, &JsonValue) -> Result<ToolOutput, String> + Send + Sync;
 
+const MAX_EXPOSED_DIRECT_TOOLS: usize = 96;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExternalSupport {
     Unsupported,
@@ -491,11 +493,49 @@ impl Registry {
             codemode.retain(|_, entry| entry.tool.external_support() == ExternalSupport::Session);
         }
         if expose_code_tools {
-            direct.extend(
-                codemode
+            let codemode_only_count = codemode
+                .keys()
+                .filter(|name| !direct.contains_key(*name))
+                .count();
+            let execute_slot = usize::from(execute_allowed && !codemode.is_empty());
+            let remaining = MAX_EXPOSED_DIRECT_TOOLS.saturating_sub(direct.len() + execute_slot);
+            if codemode_only_count <= remaining {
+                direct.extend(
+                    codemode
+                        .iter()
+                        .map(|(name, entry)| (name.clone(), entry.clone())),
+                );
+            } else if execute_allowed {
+                let non_app_count = codemode
+                    .keys()
+                    .filter(|name| !direct.contains_key(*name))
+                    .filter(|name| !name.starts_with("ycoding_app_"))
+                    .count();
+                if non_app_count <= remaining {
+                    let extras: Vec<(String, Entry)> = codemode
+                        .iter()
+                        .filter(|(name, _)| !direct.contains_key(*name))
+                        .filter(|(name, _)| !name.starts_with("ycoding_app_"))
+                        .map(|(name, entry)| (name.clone(), entry.clone()))
+                        .collect();
+                    direct.extend(extras);
+                }
+            } else {
+                let extras: Vec<(String, Entry)> = codemode
                     .iter()
-                    .map(|(name, entry)| (name.clone(), entry.clone())),
-            );
+                    .filter(|(name, _)| !direct.contains_key(*name))
+                    .filter(|(name, _)| !name.starts_with("ycoding_app_"))
+                    .chain(
+                        codemode
+                            .iter()
+                            .filter(|(name, _)| !direct.contains_key(*name))
+                            .filter(|(name, _)| name.starts_with("ycoding_app_")),
+                    )
+                    .take(remaining)
+                    .map(|(name, entry)| (name.clone(), entry.clone()))
+                    .collect();
+                direct.extend(extras);
+            }
         }
         if execute_allowed && !codemode.is_empty() {
             direct.insert(
@@ -751,5 +791,169 @@ mod tests {
         assert!(filtered_names.contains(&"read"));
         assert!(!filtered_names.contains(&"ycoding_app_health_get"));
         assert!(!filtered_names.contains(&"execute"));
+    }
+
+    #[test]
+    fn expose_code_tools_bounds_large_codemode_catalog_and_flattens_small_sets() {
+        let large = test_registry();
+        let _direct = large
+            .register(
+                vec![
+                    ("read".into(), stub_tool()),
+                    ("subagent".into(), stub_tool()),
+                    ("shell".into(), stub_tool()),
+                ],
+                Options::direct(),
+            )
+            .unwrap();
+        let app_tools: Vec<_> = (0..250)
+            .map(|index| {
+                (
+                    format!("op_{index:03}"),
+                    stub_tool() as Arc<dyn super::Tool>,
+                )
+            })
+            .collect();
+        let _app = large
+            .register(
+                app_tools,
+                Options {
+                    namespace: Some("ycoding_app".into()),
+                    codemode: true,
+                },
+            )
+            .unwrap();
+        let ext_tools: Vec<_> = (0..50)
+            .map(|index| {
+                (
+                    format!("tool_{index:03}"),
+                    stub_tool() as Arc<dyn super::Tool>,
+                )
+            })
+            .collect();
+        let _ext = large
+            .register(
+                ext_tools,
+                Options {
+                    namespace: Some("ext".into()),
+                    codemode: true,
+                },
+            )
+            .unwrap();
+
+        let provider = large.materialize_for_provider(&[], true);
+        let provider_names: Vec<&str> = provider
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert!(provider.definitions.len() <= super::MAX_EXPOSED_DIRECT_TOOLS);
+        assert_eq!(provider_names.len(), 3 + 50 + 1);
+        assert!(provider_names.contains(&"read"));
+        assert!(provider_names.contains(&"shell"));
+        assert!(provider_names.contains(&"subagent"));
+        assert!(provider_names.contains(&"ext_tool_000"));
+        assert!(provider_names.contains(&"execute"));
+        assert!(!provider.direct.contains_key("ycoding_app_op_000"));
+        assert!(provider.direct.contains_key("ext_tool_000"));
+        assert!(provider.direct.contains_key("execute"));
+        let (_, codemode_entries, execute_allowed) = large.select_entries(&[]);
+        assert!(execute_allowed);
+        assert_eq!(codemode_entries.len(), 303);
+        assert!(codemode_entries.contains_key("ycoding_app_op_000"));
+        assert!(codemode_entries.contains_key("ext_tool_000"));
+        assert_eq!(large.available(&[]).len(), 303);
+
+        let extra_ext: Vec<_> = (50..150)
+            .map(|index| {
+                (
+                    format!("tool_{index:03}"),
+                    stub_tool() as Arc<dyn super::Tool>,
+                )
+            })
+            .collect();
+        let _extra_ext_handle = large
+            .register(
+                extra_ext,
+                Options {
+                    namespace: Some("ext".into()),
+                    codemode: true,
+                },
+            )
+            .unwrap();
+        let huge_provider = large.materialize_for_provider(&[], true);
+        let huge_names: Vec<&str> = huge_provider
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert!(huge_provider.definitions.len() <= super::MAX_EXPOSED_DIRECT_TOOLS);
+        assert_eq!(huge_names, vec!["read", "shell", "subagent", "execute"]);
+        assert!(!huge_provider.direct.contains_key("ycoding_app_op_000"));
+        assert!(!huge_provider.direct.contains_key("ext_tool_000"));
+        drop(_extra_ext_handle);
+
+        let deny_execute = [deny_rule("execute")];
+        let without_execute = large.materialize_for_provider(&deny_execute, true);
+        let without_execute_names: Vec<&str> = without_execute
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert_eq!(
+            without_execute.definitions.len(),
+            super::MAX_EXPOSED_DIRECT_TOOLS
+        );
+        assert!(without_execute_names.contains(&"read"));
+        assert!(without_execute_names.contains(&"subagent"));
+        assert!(without_execute_names.contains(&"shell"));
+        assert!(!without_execute_names.contains(&"execute"));
+        let ext_count = without_execute_names
+            .iter()
+            .filter(|name| name.starts_with("ext_"))
+            .count();
+        let app_count = without_execute_names
+            .iter()
+            .filter(|name| name.starts_with("ycoding_app_"))
+            .count();
+        assert_eq!(ext_count, 50);
+        assert_eq!(app_count, super::MAX_EXPOSED_DIRECT_TOOLS - 3 - 50);
+
+        let small = test_registry();
+        let _small_direct = small
+            .register(
+                vec![
+                    ("read".into(), stub_tool()),
+                    ("subagent".into(), stub_tool()),
+                    ("shell".into(), stub_tool()),
+                ],
+                Options::direct(),
+            )
+            .unwrap();
+        let _small_codemode = small
+            .register(
+                vec![
+                    ("inspect".into(), stub_tool()),
+                    ("health".into(), stub_tool()),
+                ],
+                Options {
+                    namespace: Some("fixture".into()),
+                    codemode: true,
+                },
+            )
+            .unwrap();
+        let small_provider = small.materialize_for_provider(&[], true);
+        let small_names: Vec<&str> = small_provider
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert_eq!(small_names.len(), 6);
+        assert!(small_names.contains(&"read"));
+        assert!(small_names.contains(&"subagent"));
+        assert!(small_names.contains(&"shell"));
+        assert!(small_names.contains(&"fixture_inspect"));
+        assert!(small_names.contains(&"fixture_health"));
+        assert!(small_names.contains(&"execute"));
     }
 }

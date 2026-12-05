@@ -13,7 +13,7 @@ use std::{
 use ycoding_ai::llm;
 use ycoding_schema::model;
 
-const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)"],"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]}}"#;
+const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"permissions":{"allow":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"],"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]}}"#;
 
 #[derive(Clone)]
 pub(crate) struct Host {
@@ -28,6 +28,7 @@ struct Bound {
     agent: ycoding_schema::agent::Id,
     selection: model::Ref,
     slug: String,
+    cwd: Option<PathBuf>,
     spawn: acp::Spawn,
     conversation: acp::Conversation,
 }
@@ -80,6 +81,7 @@ impl Host {
                 && bound.agent == context.agent
                 && &bound.selection == selection
                 && bound.slug == slug
+                && bound.cwd.as_deref() == cwd
         }) {
             let spawn = spawn(&self.executable, cwd)?;
             run.cancel().await;
@@ -89,6 +91,7 @@ impl Host {
                 agent: context.agent.clone(),
                 selection: selection.clone(),
                 slug: slug.to_owned(),
+                cwd: cwd.map(Path::to_path_buf),
                 spawn,
                 conversation: acp::Conversation::default(),
             });
@@ -161,28 +164,23 @@ async fn inspect(
     Ok((tier, inspection.capacity))
 }
 
-fn spawn(executable: &Path, _cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
-    // Always isolate the Antigravity ACP child process inside an empty
-    // mode-0700 workspace so provider-native capabilities cannot operate
-    // directly inside the user's project directory.
-    let scratch = Arc::new(
-        crate::resources::downstream::IsolatedWorkspace::new("ycoding-antigravity-")
-            .map_err(|_| Error::ConfinementUnavailable)?,
-    );
-    let cwd = scratch.path().to_owned();
-    let lifetime: Option<Arc<dyn Send + Sync>> = Some(scratch);
+fn spawn(executable: &Path, cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
+    let (cwd, lifetime): (PathBuf, Option<Arc<dyn Send + Sync>>) =
+        if let Some(dir) = cwd.filter(|dir| dir.is_absolute() && dir.is_dir()) {
+            (dir.to_owned(), None)
+        } else {
+            let scratch = Arc::new(
+                crate::resources::downstream::IsolatedWorkspace::new("ycoding-antigravity-")
+                    .map_err(|_| Error::ConfinementUnavailable)?,
+            );
+            let dir = scratch.path().to_owned();
+            (dir, Some(scratch))
+        };
     Ok(acp::Spawn {
         executable: executable.to_owned(),
-        args: [
-            "--settings",
-            SESSION_SETTINGS,
-            "acp",
-            "--sandbox",
-            "--disable-telemetry",
-            "--include-default-customizations=false",
-        ]
-        .map(str::to_owned)
-        .into(),
+        args: ["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
+            .map(str::to_owned)
+            .into(),
         cwd,
         environment: environment().collect(),
         lifetime,
@@ -344,5 +342,45 @@ mod real_metadata_test {
             Ok(size) => println!("phase=capacity model=gemini-4-neon variant=low capacity={size}"),
             Err(phase) => panic!("phase={phase} model=gemini-4-neon variant=low"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_uses_session_directory_and_enables_all_tools() {
+        let workspace =
+            crate::resources::downstream::IsolatedWorkspace::new("ycoding-antigravity-test-")
+                .unwrap();
+        let executable = Path::new("/usr/local/bin/agy");
+        let launched = spawn(executable, Some(workspace.path())).unwrap();
+        assert_eq!(launched.cwd, workspace.path());
+        assert!(launched.lifetime.is_none());
+        assert_eq!(
+            launched.args,
+            vec!["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
+        );
+        assert!(!launched.args.iter().any(|arg| arg == "--sandbox"));
+        assert!(
+            !launched
+                .args
+                .iter()
+                .any(|arg| arg == "--include-default-customizations=false")
+        );
+    }
+
+    #[test]
+    fn spawn_falls_back_to_isolated_workspace_when_cwd_is_none() {
+        let executable = Path::new("/usr/local/bin/agy");
+        let launched = spawn(executable, None).unwrap();
+        assert!(launched.cwd.is_absolute());
+        assert!(launched.cwd.is_dir());
+        assert!(launched.lifetime.is_some());
+        assert_eq!(
+            launched.args,
+            vec!["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
+        );
     }
 }

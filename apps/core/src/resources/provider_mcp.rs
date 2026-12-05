@@ -965,7 +965,9 @@ fn provider_relay_requires_unix_sockets() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::resources::downstream::{DOWNSTREAM_CONTRACT, MediaBlock};
+    use crate::resources::downstream::{
+        ANTIGRAVITY_DOWNSTREAM_CONTRACT, DOWNSTREAM_CONTRACT, MediaBlock,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use ycoding_ai::llm::ToolDefinition;
     use ycoding_schema::parse_json;
@@ -1566,7 +1568,7 @@ mod tests {
                 let parsed = crate::resources::discovery::markdown::parse(text).unwrap();
                 let frontmatter = parsed.data.json().unwrap();
                 crate::resources::mcp::skills::frontmatter(&entry, &frontmatter).unwrap();
-                assert!(text.contains(DOWNSTREAM_CONTRACT));
+                assert!(text.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT));
                 assert!(text.contains("mcp_ycoding_read"));
                 assert!(text.contains("mcp_ycoding_execute"));
                 assert!(text.contains("mcp_ycoding_subagent"));

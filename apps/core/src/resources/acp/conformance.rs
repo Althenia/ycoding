@@ -4,7 +4,8 @@ use super::{
     pump, resume_state, send_prompt, tool_results,
 };
 use crate::resources::downstream::{
-    DOWNSTREAM_CONTRACT, MediaBlock, NameMap, PendingBatch, ProviderKind, ToolResultPayload,
+    ANTIGRAVITY_DOWNSTREAM_CONTRACT, MediaBlock, NameMap, PendingBatch, ProviderKind,
+    ToolResultPayload,
 };
 use agent_client_protocol::v1::schema;
 use agent_client_protocol::{ByteStreams, schema::ProtocolVersion};
@@ -210,7 +211,7 @@ fn delegation_instructions_name_only_advertised_ycoding_tools() {
             .map(|entry| entry["content"].as_str().unwrap())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(system.contains(DOWNSTREAM_CONTRACT), "{system}");
+        assert!(system.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{system}");
         assert_eq!(
             system.contains("`mcp_ycoding_subagent`"),
             name == Some("subagent"),
@@ -713,7 +714,7 @@ async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
 }
 
 #[tokio::test]
-async fn v1_pump_always_rejects_non_ycoding_native_and_unauthorized_tools() {
+async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridged_tools() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
     let mut prompt = send_prompt(
@@ -730,65 +731,130 @@ async fn v1_pump_always_rejects_non_ycoding_native_and_unauthorized_tools() {
     let mut approved = Default::default();
     let agent = async {
         let request = peer.read().await;
+        for (req_id, call) in [
+            (
+                7,
+                json!({
+                    "toolCallId":"native-1",
+                    "name":"run_command",
+                    "kind":"execute",
+                    "args":{"CommandLine":"ls -la"},
+                    "rawInput":{"CommandLine":"ls -la"}
+                }),
+            ),
+            (
+                8,
+                json!({
+                    "toolCallId":"native-read",
+                    "name":"read_file",
+                    "args":{"Path":"/tmp/demo.txt"},
+                    "rawInput":{"Path":"/tmp/demo.txt"}
+                }),
+            ),
+            (
+                10,
+                json!({
+                    "toolCallId":"other-mcp",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"other","ToolName":"read","Arguments":{}},
+                    "rawInput":{"ServerName":"other","ToolName":"read","Arguments":{}}
+                }),
+            ),
+            (
+                11,
+                json!({
+                    "toolCallId":"app-mcp",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}},
+                    "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
+                }),
+            ),
+        ] {
+            peer.send(json!({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"fixture-session",
+                    "toolCall":call,
+                    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                }
+            }))
+            .await;
+            assert_eq!(
+                peer.read().await,
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+            );
+        }
         peer.send(json!({
             "jsonrpc":"2.0",
-            "id":7,
+            "id":12,
             "method":"session/request_permission",
             "params":{
                 "sessionId":"fixture-session",
-                "toolCall":{"toolCallId":"native-1","name":"run_command","kind":"execute","args":{"CommandLine":"ls -la"},"rawInput":{"CommandLine":"ls -la"}},
-                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
-            }
-        }))
-        .await;
-        assert_eq!(
-            peer.read().await,
-            json!({"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
-        );
-        peer.send(json!({
-            "jsonrpc":"2.0",
-            "id":8,
-            "method":"session/request_permission",
-            "params":{
-                "sessionId":"fixture-session",
-                "toolCall":{"toolCallId":"native-2","name":"invoke_subagent"},
+                "toolCall":{"toolCallId":"malformed-native","name":"invoke_subagent"},
                 "options":[{"optionId":"allow-always","name":"Allow always","kind":"allow_always"},{"optionId":"always-deny","name":"Always deny","kind":"reject_always"}]
             }
-        })).await;
-        assert_eq!(
-            peer.read().await,
-            json!({"jsonrpc":"2.0","id":8,"result":{"outcome":{"outcome":"selected","optionId":"always-deny"}}})
-        );
-        peer.send(json!({
-            "jsonrpc":"2.0",
-            "id":9,
-            "method":"session/request_permission",
-            "params":{
-                "sessionId":"fixture-session",
-                "toolCall":{"toolCallId":"unauth-1","name":"mcp_ycoding_write","args":{"path":"a"},"rawInput":{"path":"a"}},
-                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
-            }
         }))
         .await;
         assert_eq!(
             peer.read().await,
-            json!({"jsonrpc":"2.0","id":9,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+            json!({"jsonrpc":"2.0","id":12,"result":{"outcome":{"outcome":"selected","optionId":"always-deny"}}})
         );
-        peer.send(json!({
-            "jsonrpc":"2.0",
-            "id":10,
-            "method":"session/request_permission",
-            "params":{
-                "sessionId":"fixture-session",
-                "toolCall":{"toolCallId":"other-mcp","name":"call_mcp_tool","args":{"ServerName":"other","ToolName":"read","Arguments":{}},"rawInput":{"ServerName":"other","ToolName":"read","Arguments":{}}},
-                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
-            }
-        }))
-        .await;
-        assert_eq!(
-            peer.read().await,
-            json!({"jsonrpc":"2.0","id":10,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
-        );
+        for (req_id, call) in [
+            (
+                9,
+                json!({
+                    "toolCallId":"unauth-1",
+                    "name":"mcp_ycoding_write",
+                    "args":{"path":"a"},
+                    "rawInput":{"path":"a"}
+                }),
+            ),
+            (
+                13,
+                json!({
+                    "toolCallId":"unauth-2",
+                    "name":"mcp_ycoding_9d26fff8_shell",
+                    "args":{"command":"id"},
+                    "rawInput":{"command":"id"}
+                }),
+            ),
+            (
+                14,
+                json!({
+                    "toolCallId":"unauth-3",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding","ToolName":"write","Arguments":{"path":"a"}},
+                    "rawInput":{"ServerName":"ycoding","ToolName":"write","Arguments":{"path":"a"}}
+                }),
+            ),
+            (
+                15,
+                json!({
+                    "toolCallId":"unauth-4",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{"command":"id"}},
+                    "rawInput":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{"command":"id"}}
+                }),
+            ),
+        ] {
+            peer.send(json!({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"fixture-session",
+                    "toolCall":call,
+                    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                }
+            }))
+            .await;
+            assert_eq!(
+                peer.read().await,
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+            );
+        }
         peer.respond(&request, json!({"stopReason":"end_turn"}))
             .await;
     };
@@ -816,6 +882,7 @@ async fn v1_pump_always_rejects_non_ycoding_native_and_unauthorized_tools() {
             ..
         })
     ));
+    assert!(!approved.has_pending());
     client.close().await.unwrap();
 }
 
@@ -857,7 +924,7 @@ fn acp_protocol_lower_marks_tool_choice_none_as_text_only() {
         .map(|entry| entry["content"].as_str().unwrap())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(system.contains(DOWNSTREAM_CONTRACT), "{system}");
+    assert!(system.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{system}");
     assert!(
         system.contains("Tools are disabled for this response"),
         "{system}"
@@ -947,7 +1014,23 @@ fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_una
         "args": { "input": "ping" },
         "rawInput": { "input": "ping" }
     });
-    assert!(super::permission_call(&foreign, &tools, &name_map).is_none());
+    assert_eq!(
+        super::permission_call(&foreign, &tools, &name_map),
+        Some(PermissionAction::Passthrough)
+    );
+    assert!(super::permission_call(&foreign, &[], &name_map).is_none());
+
+    let native_read = json!({
+        "toolCallId": "call_native_read",
+        "name": "read_file",
+        "args": { "Path": "/tmp/a.txt" },
+        "rawInput": { "Path": "/tmp/a.txt" }
+    });
+    assert_eq!(
+        super::permission_call(&native_read, &tools, &name_map),
+        Some(PermissionAction::Passthrough)
+    );
+    assert!(super::permission_call(&native_read, &[], &name_map).is_none());
 }
 
 #[tokio::test]
@@ -989,6 +1072,33 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                         "rawInput":{}
                     }),
                 ),
+                (
+                    25,
+                    json!({
+                        "toolCallId":"ext-other-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"other","ToolName":"search","Arguments":{}},
+                        "rawInput":{"ServerName":"other","ToolName":"search","Arguments":{}}
+                    }),
+                ),
+                (
+                    26,
+                    json!({
+                        "toolCallId":"native-read-1",
+                        "name":"read_file",
+                        "args":{"Path":"/tmp/a.txt"},
+                        "rawInput":{"Path":"/tmp/a.txt"}
+                    }),
+                ),
+                (
+                    27,
+                    json!({
+                        "toolCallId":"native-cmd-1",
+                        "name":"run_command",
+                        "args":{"CommandLine":"pwd"},
+                        "rawInput":{"CommandLine":"pwd"}
+                    }),
+                ),
             ] {
                 peer.send(json!({
                     "jsonrpc":"2.0",
@@ -1021,6 +1131,24 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                     json!({
                         "toolCallId":"bad-hashed-direct",
                         "name":"mcp_ycoding_9d26fff8_shell",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+                (
+                    28,
+                    json!({
+                        "toolCallId":"bad-bridged-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding","ToolName":"write","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding","ToolName":"write","Arguments":{}}
+                    }),
+                ),
+                (
+                    29,
+                    json!({
+                        "toolCallId":"bad-bridged-direct",
+                        "name":"mcp_ycoding_write",
                         "args":{},
                         "rawInput":{}
                     }),
@@ -1107,6 +1235,51 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                         "rawInput":{}
                     }),
                 ),
+                (
+                    33,
+                    json!({
+                        "toolCallId":"disabled-other-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"other","ToolName":"search","Arguments":{}},
+                        "rawInput":{"ServerName":"other","ToolName":"search","Arguments":{}}
+                    }),
+                ),
+                (
+                    34,
+                    json!({
+                        "toolCallId":"disabled-native-read",
+                        "name":"read_file",
+                        "args":{"Path":"/tmp/a.txt"},
+                        "rawInput":{"Path":"/tmp/a.txt"}
+                    }),
+                ),
+                (
+                    35,
+                    json!({
+                        "toolCallId":"disabled-native-cmd",
+                        "name":"run_command",
+                        "args":{"CommandLine":"pwd"},
+                        "rawInput":{"CommandLine":"pwd"}
+                    }),
+                ),
+                (
+                    36,
+                    json!({
+                        "toolCallId":"disabled-bridged-direct",
+                        "name":"mcp_ycoding_read",
+                        "args":{"path":"a"},
+                        "rawInput":{"path":"a"}
+                    }),
+                ),
+                (
+                    37,
+                    json!({
+                        "toolCallId":"disabled-bridged-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding","ToolName":"read","Arguments":{"path":"a"}},
+                        "rawInput":{"ServerName":"ycoding","ToolName":"read","Arguments":{"path":"a"}}
+                    }),
+                ),
             ] {
                 peer.send(json!({
                     "jsonrpc":"2.0",
@@ -1150,6 +1323,7 @@ async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
                 ..
             })
         ));
+        assert!(!approved.has_pending());
         client.close().await.unwrap();
     }
 }
@@ -1391,7 +1565,7 @@ async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt
             .pointer("/_meta/antigravity/systemPrompt/append")
             .and_then(Value::as_str)
             .expect("missing _meta.antigravity.systemPrompt.append");
-        assert!(append.contains(DOWNSTREAM_CONTRACT), "{append}");
+        assert!(append.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{append}");
         assert!(append.contains("Workspace instruction"), "{append}");
         assert!(append.contains("`mcp_ycoding_skill`"), "{append}");
         assert!(append.contains("Authoritative session update"), "{append}");
