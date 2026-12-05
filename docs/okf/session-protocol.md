@@ -1,60 +1,79 @@
 ---
 type: Interface
-title: Session Protocol and Durable Events
-description: Session contracts define prompt admission, execution boundaries, instructions,
-  tools, restart continuity, and public event-stream semantics across Schema, Protocol,
-  and Core.
+title: Session Operations and Durable Events
+description: YCoding clients drive Sessions through named v5 operations and observe
+  them through durable events, live-only items, snapshots with watermarks and paged
+  event logs.
 tags:
-- protocol
-- events
-- session
-- contracts
+- v5-operations
+- durable-events
+- snapshot-watermark
+- event-feed
+- review-box
 sources:
 - id: spec-session
   resource: repo:///specs/session.md
-- id: spec-stream
-  resource: repo:///specs/event-stream-architecture.md
 - id: spec-restart
   resource: repo:///specs/session-restart-continuation.md
-- id: spec-tools
-  resource: repo:///specs/tools.md
 - id: spec-instructions
   resource: repo:///specs/instruction-sync-proposal.md
+- id: arch-doc
+  resource: repo:///docs/architecture.md
+- id: harness-doc
+  resource: repo:///docs/harness.md
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
+## Operations
 
+A YCoding client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`.[^arch-doc] Every YCoding operation other than the runtime's eight HTTP routes is a v5 operation whose descriptor lists the peer roles that may call it.[^arch-doc]
 
-## Prompt Admission and Model Fit
+## Admission, Promotion and Consumption
 
-Session.prompt records one durable admitted fact and one pending row before advisory execution; promotion publishes promotion, projects the visible message, and consumes the pending row atomically, while manual compaction uses its own idempotent compact endpoint rather than the pending store.[^spec-session]
+YCoding admission appends `session.input.admitted`, promotion appends `session.input.promoted.1`, and `session.input.consumed` is recorded after the first provider stream event.[^arch-doc]
 
-Model switching checks rolling context against the target window minus the configured safety margin; an unfitting switch returns 409 without changing durable state and never starts compaction or rewrites transcript rows.[^spec-session]
+## Durable and Live-Only Events
 
-## Execution, Tools, and Instructions
+YCoding durable outcomes such as `session.tool.called`, `session.tool.success`, `session.tool.failed`, `session.text.ended`, `session.step.ended` and `session.step.failed` are stored in a Session's ordered event log.[^arch-doc] YCoding streaming items such as `session.text.delta`, `session.reasoning.delta`, `session.tool.input.delta` and `session.tool.progress` are live-only and never stored.[^arch-doc] YCoding request-state items such as `permission.asked`, `guardrail.asked` and `question.asked` are also live-only.[^arch-doc] Recall and cue receipts are durable, as `session.recall.recorded` and `session.cue.detected`, and the public Harness² stage events `session.harness.evaluated`, `session.harness.proposed`, `session.harness.probed`, `session.harness.composed`, `session.harness.adopted`, `session.harness.rolled-back` and `session.harness.reflected` are durable and appear in the public log.[^arch-doc][^harness-doc]
 
-SessionExecution is process-global and keyed only by Session ID, with Location-scoped runners at drain start and local rules for resume joining, wake coalescing, concurrent sessions, and no-op interruption of unknown or unowned sessions.[^spec-session]
+## Subscriptions
 
-Every started step publishes exactly one terminal ended or failed event; complete local tool calls are durable before side effects, settlement publication remains serialized, and bounded silence or post-output recovery rules prevent unbounded third steps.[^spec-session]
+YCoding event routing has two scopes, `Global` and one Session, and `event.subscribe` starts at the current feed position and replays nothing.[^arch-doc] The YCoding event feed keeps the last 4,096 items in a ring, and every subscriber has a queue of 4,096 items.[^arch-doc] An `event.subscribe` queue is strict: when it is full the feed clears it, marks it overflowed and ends that stream with a `StreamEnd` frame, the connection and every other subscription stay open, and the client must resynchronize.[^arch-doc]
 
-Instruction state uses value deltas plus derived rendering with Session-owned history selection, blob storage, rebuildable fold state, and epoch movement on compaction, movement, or committed revert.[^spec-instructions]
+## Snapshots and Logs
 
-Tool construction, registration, execution, and settlement follow explicit tool laws with validated permission, cancellation, and cleanup boundaries.[^spec-tools]
+A YCoding `session.snapshot` returns the newest 100 projected messages when no limit is given, at most 200, with a `before` cursor that requires a `limit`, a watermark equal to the latest event sequence, and the runtime's `sourceEpoch`.[^arch-doc] YCoding `session.log` reads durable events from the store in pages of 64 locally and 128 through the connector, ends after a `log.synced` record that carries the watermark unless `follow` is set, and the core read ceiling is 512 events per page.[^arch-doc] The YCoding runtime omits `session.profile.bound`, `session.tool.progress`, `session.guardrail.approved`, `session.question.settled`, `session.usage.recorded`, `session.provider.request.recorded`, `session.harness.before`, `session.harness.after` and the five `session.compaction.admitted`, `started`, `ended`, `failed` and `replaced` types from `session.log`.[^arch-doc] YCoding allocates event sequences without gaps, and pruning can later delete stored events.[^arch-doc]
 
-## Events and Restart
+## Gaps and Reconnect
 
-Public events use one encoded feed with independent consumer queues; durable events record facts while projections derive display state and local execution ownership stays separate.[^spec-stream]
+A YCoding gap is a feed overflow, a runtime-reported delivery gap or changed source, a lost connection, or, in the Web client, a durable sequence above the watermark plus one, and after a gap the client opens a new subscription and reads a fresh snapshot because `event.subscribe` never replays missed items.[^arch-doc]
+A YCoding client applies a snapshot and then only the durable events whose sequence is above its watermark, and sequence numbers can skip legitimately after a fork or retention pruning.[^arch-doc]
 
-Graceful managed-service shutdown marks executing Sessions with private Session suspension, and startup never resumes them automatically; hard-crash recovery and exactly-once provider or tool execution remain out of scope.[^spec-restart]
+## Review Box
+
+YCoding review-box state folds from durable `session.review.deferred.1`, `session.review.decided.1`, `session.review.withdrawn.1` and `session.review.consumed.1` events on the owning Session, with no projection table.[^spec-session]
+
+## Restart
+
+When the managed YCoding server shuts down gracefully it records each Session it was executing in the `time_suspended` timestamp, and startup never resumes a suspended root Session.[^spec-restart]
+
+## Instructions
+
+YCoding stores each instruction hash body once in the machine-local `instruction_blob` table, and an instruction epoch is the span between completed compactions.[^spec-instructions]
 
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)
 - [Session Guardrails](./session-guardrails.md)
 - [Durable Background Subagents](./subagents.md)
-- [Provider Integration and Cache](./provider-integration.md)
+- [Component Architecture and Ownership](./architecture.md)
+- [Cue and Recall](./cue-recall.md)
 
+[^arch-doc]: repo:///docs/architecture.md
+[^harness-doc]: repo:///docs/harness.md
 [^spec-session]: repo:///specs/session.md
-[^spec-instructions]: repo:///specs/instruction-sync-proposal.md
-[^spec-tools]: repo:///specs/tools.md
-[^spec-stream]: repo:///specs/event-stream-architecture.md
 [^spec-restart]: repo:///specs/session-restart-continuation.md
+[^spec-instructions]: repo:///specs/instruction-sync-proposal.md

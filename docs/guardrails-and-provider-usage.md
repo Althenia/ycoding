@@ -57,7 +57,7 @@ The same fields can be configured in `ycoding.json` or `ycoding.jsonc`:
 
 A child Session also inherits deny rules from its parent permission ceiling. Child configuration cannot widen a parent denial.
 
-Child model requests materialize the same Location-registered tool catalog as primary requests, filtered by the child's ordered permissions and inherited ceiling. Subagents always receive final deny rules for `subagent` and `subagent_control`, so permissive child rules can enable shell and other registered tools without enabling nested orchestration.
+Child model requests materialize the same Location-registered tool catalog as primary requests, filtered by the child's ordered permissions and inherited ceiling. An agent whose mode is `subagent` also receives final deny rules for `subagent` and `subagent_control` (`apps/core/src/session/instruction_assembly.rs:113-121`), so permissive rules for such an agent can enable shell and other registered tools without enabling nested orchestration. Other agents launched as children keep their own `subagent` rules, and nesting is bounded by the subagent depth limit.
 
 ## Session guardrails
 
@@ -65,7 +65,7 @@ Permissions decide whether an agent may attempt an action. Guardrails apply inde
 
 Because a pending review blocks the family, the terminal surfaces the review prompt and transcript row in every Session view that the review can block, including a subagent chat and an autonomous Session. An autonomous Session cannot silently absorb its own review.
 
-Each category is independent: `manual` waits for a typed decision without a helper call; `auto` applies deterministic rules only; `yolo` removes every blocker in that category. Permissions YOLO immediately allows ask, explicit-decision, deny and ceiling requests with `via: yolo` and `reply: once`, while preserving Project coordinator separation. Guardrails YOLO reserves the action and emits an allow decision immediately, including hard, catastrophic, destructive, custom deny/review, invalid configuration, disabled guardrail configuration and prior rejections; no evaluator or human review can stop it. Answers YOLO settles option, multi-select, free-text, open, explicit-decision, Form and child questions with valid evaluator output or a deterministic valid fallback. Physical external OAuth redirects remain external when no synthetic answer is valid. Auto remains deterministic and model-free: permissions approve asking requests without overriding explicit denies, ceilings or explicit-decision requirements; guardrails approve ordinary standard reviews only while defer is off, never hard or custom-rule reviews; answers use a valid explicit default or exactly one Recommended option. Manual requests wait for a typed decision or, while defer is active, move to the review box. Goals add no permission or guardrail authority.
+Each category is independent: `manual` waits for a typed decision without a helper call; `auto` applies deterministic rules only; `yolo` settles that category's waits without asking. Permissions YOLO immediately allows ask and explicit-decision requests, including a request a human rejected earlier, with `via: yolo` and `reply: once`. It never overrides a deny: Project coordinator denies, agent and configured denies, and permission-ceiling denies are evaluated before the YOLO allow and still refuse the request (`apps/core/src/tools/policy/permissions.rs:769-795`). Guardrails YOLO reserves the action and emits an allow decision immediately, including hard, catastrophic, destructive, custom deny/review, invalid configuration, disabled guardrail configuration and prior rejections; no evaluator or human review can stop it. Answers YOLO settles option, multi-select, free-text, open, explicit-decision, Form and child questions with valid evaluator output or a deterministic valid fallback. Physical external OAuth redirects remain external when no synthetic answer is valid. Auto remains deterministic and model-free: permissions approve asking requests without overriding explicit denies, ceilings or explicit-decision requirements; guardrails approve ordinary standard reviews only while defer is off, never hard or custom-rule reviews; answers use a valid explicit default or exactly one Recommended option. Manual requests wait for a typed decision or, while defer is active, move to the review box. Goals add no permission or guardrail authority.
 
 Outside guardrails YOLO, unresolved reviews await typed decisions or defer to the review box. Deferred actions are not replayed; approval covers one identical re-issued request. Historical graded outcomes retain their recorded provenance. Human **Session guardrail review** offers:
 
@@ -274,21 +274,21 @@ The client performs the app-server sequence `initialize`, `initialized`, then `a
 
 ## Public API
 
-Session guardrails:
+Session guardrails use these v5 operations:
 
 ```text
-GET  /api/session/:sessionID/guardrail
-GET  /api/session/:sessionID/guardrail/request
-POST /api/session/:sessionID/guardrail/request/:requestID/reply
+session.guardrail.status          sessionID
+session.guardrail.request.list    sessionID
+session.guardrail.request.reply   sessionID, requestID, payload { reply }
 ```
 
 The reply body uses the public union `once | always | reject`; `always` records the reviewed request's outside directories for the root Session family.
 
-Provider usage:
+Provider usage uses these v5 operations:
 
 ```text
-GET /api/provider/usage
-GET /api/provider/:providerID/usage
+providerUsage.list
+providerUsage.get                 providerID
 ```
 
-Provider usage endpoints accept `refresh=true`. The list enumerates the current Location's available configured providers independently of Session/model selection, respecting disabled providers and provider policy. Provider refreshes run independently with concurrency bounded to four. Endpoints return normalized snapshots; provider authentication or refresh failures are represented by each snapshot's status rather than discarding other providers or failing coding Sessions.
+Both operations accept the query field `refresh: true` and an optional Location (`protocol/ycoding/v5/resources.proto:2539-2594`). The list enumerates the current Location's available configured providers independently of Session/model selection, respecting disabled providers and provider policy. Provider refreshes run independently with concurrency bounded to four. The operations return normalized snapshots; provider authentication or refresh failures are represented by each snapshot's status rather than discarding other providers or failing coding Sessions.

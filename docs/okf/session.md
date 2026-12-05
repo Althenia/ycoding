@@ -1,13 +1,15 @@
 ---
 type: Workflow
 title: Session Execution and Autonomy
-description: Sessions provide durable prompt admission, process-local execution, explicit
-  autonomy modes, and prompt delivery vocabulary for the coding-agent runtime.
+description: A YCoding Session admits prompts durably before execution, drains one
+  at a time in the runtime process, and applies independent autonomy modes to permissions,
+  guardrails and answers.
 tags:
-- session
-- execution
-- autonomy
-- orchestration
+- prompt-admission
+- execution-ownership
+- autonomy-modes
+- goal
+- restart-recovery
 sources:
 - id: runtime-doc
   resource: repo:///docs/runtime.md
@@ -19,70 +21,60 @@ sources:
   resource: repo:///specs/session.md
 - id: agents
   resource: repo:///AGENTS.md
-- id: decision-core
-  resource: repo:///packages/core/src/tool/decision.ts
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
 ## Durable Admission
 
-A prompt is durably admitted before execution is scheduled; the pending row represents unconsumed work only and promotion into the visible transcript happens at a safe execution boundary.[^runtime-doc]
-
-Reusing a Session ID adopts the existing session; reusing a prompt message ID returns the first admitted durable record and wakes execution. Reuse across Sessions or input kinds is rejected, but sending a prompt never fails solely on ID reuse.[^runtime-doc]
-
-Attachments admitted as URIs are normalized into managed content-addressed references; durable attachment records carry digest, byte count, and managed path, never base64 payloads or source URIs.[^runtime-doc]
-
-Archive and unarchive are reversible Session states that preserve history and leave the last-activity timestamp unchanged; automatic retention deletion is deferred pending cross-process coordination.[^runtime-doc]
+YCoding admits a prompt in one store transaction that appends the durable event `session.input.admitted`, inserts the `session_pending` row and inserts a `session_admission_receipt` row before any model work starts.[^arch-doc] Reusing an input ID returns the first admission, and reuse across YCoding Sessions or input kinds is a conflict.[^arch-doc] A YCoding request that sets `resume: false` admits the input without waking execution.[^arch-doc]
 
 ## Execution Ownership
 
-SessionExecution is process-global and keyed by Session ID; a process-local coordinator serializes drains for the same session, joins explicit same-session resumes, coalesces advisory wakes, and allows different sessions to run concurrently.[^runtime-doc]
+`Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
 
-A drain discovers the session Location when execution starts; there is no clustered execution ownership yet and managed-server restart uses private suspension without replaying provider work.[^runtime-doc]
+## Prompt Delivery and Promotion
 
-## Steps and Provider Attempts
+YCoding prompts steer by default, and a `queue` input stays pending until its Session would go idle.[^arch-doc] At a Step boundary the YCoding runner promotes every `steer` input plus at most one `queue` input, and promotion inserts the message row and deletes the pending row in the same write.[^arch-doc] YCoding records `session.input.consumed` as a separate fact after the first provider stream event.[^arch-doc]
 
-One step is one logical LLM request; retryable pre-output failures reuse the same logical request ID while each transport start increments its physical-attempt count, and a tool-result continuation is a new logical request.[^runtime-doc]
+## Steps
 
-Every started logical step closes with exactly one durable terminal event; a settled silent response, or an unsettled response without a completed local tool call, may receive one bounded text-only recovery step per promoted input with tools disabled and the unfinished assistant tail omitted, while post-output transport failures close durably and may start one distinct recovery step from reloaded history. A response that stays answerless or unsettled after recovery closes its step as `provider.invalid-output` without failing the Session (an explicit empty `stop` response is a silent reply), and delegated children and Project members report that error message instead of partial text.[^runtime-doc]
+One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
 
-The durable provider-request ledger stores identifiers, model and route identity, stable prompt and cache digests, attempt counts, normalized tokens, cost, continuation mode, and invalidation reason, and never stores prompt, message, tool-result, or response text.[^runtime-doc]
+## Autonomy
 
-Shell commands have a finite timeout and optional sampled memory limit with a distinct memory-limit terminal status; a foreground command still running after 300 seconds moves to the background without being stopped.[^runtime-doc]
+YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual`, `auto` or `yolo`, plus `defer` and an optional Goal.[^arch-doc] Permissions YOLO in YCoding immediately allows ask and explicit-decision requests and never overrides a Project coordinator deny, a configured deny or a permission-ceiling deny, which are evaluated before the YOLO allow.[^runtime-doc][^spec-v2] Guardrails YOLO admits an action before classification, and answers YOLO settles questions with evaluator output or a deterministic fallback.[^arch-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
 
-## Prompt Delivery
+`/goal` sets a durable YCoding Goal with states `active`, `completed`, `stopped` and `exhausted`, three reports of no progress exhaust it by default, and continuation runs when an execution drain settles and waits while a child, an open family review or a shell is active.[^arch-doc]
 
-Steer inputs promote at the next safe step boundary and require the active drain to continue, while queue inputs remain pending until the session would otherwise become idle.[^spec-v2]
+## Restart
 
-Promoting new user input resets the selected agent step allowance; a batch of steers resets it once.[^spec-v2]
+After a restart the YCoding runtime records an interrupted root execution as failed and does not resume it, and it has no startup step that wakes a Session because its Goal is active.[^arch-doc] YCoding startup wakes a Project member that has eligible admitted input, and other admitted inputs wait for the next wake.[^arch-doc]
 
-## Explicit Decision Judgments
+## Current Behavior and Proposals
 
-Agent-invoked decision judgments use provider: "agent", self-contained authorized evidence, and bounded typed questions; they grant no permission, user answer, completion evidence, or objective-changing authority. Runtime category evaluators apply only under their effective YOLO mode, with separate validation and safety gates. Refusal, errors, and low or close uncalibrated confidence preserve human review.[^runtime-doc][^decision-core]
-
-## Autonomy Modes
-
-The Autonomous dialog controls three durable categories: permissions, guardrails, and answers, each Manual by default, YOLO for its hidden evaluator, or Auto for deterministic rules without a model fallback. Manual leaves unresolved requests to humans. Auto answers use only valid explicit defaults or exactly one Recommended option; only YOLO generates validated free text. Effective modes identify inherited authority. Explicit denies and permission ceilings remain enforced, hard and custom-rule review approvals are human-only, and an active goal grants no decision authority.[^runtime-doc]
-
-Goal mode terminates explicitly as completed, stopped, or exhausted; reports are reserved for unresolved blockers after reasonable self-resolution and each accepted report consumes one no-progress attempt.[^runtime-doc]
-
-TUI subagent indicators rehydrate from durable state after reconnect or restart rather than requiring the user to open each child session.[^agents]
+YCoding has no shell sandbox backend, so `shell_sandbox: "required"` rejects execution and `optional` runs unsandboxed with a warning.[^arch-doc]
+YCoding has no Session-scoped command-prefix approvals, and approval reuse is a saved permission rule from an `always` reply and a directory-scoped guardrail Always approval.[^arch-doc]
+YCoding has no configuration-only guardrail system, because the standard and hard rules are code and custom rules are Markdown files layered on top.[^arch-doc]
+YCoding does not recover an active Goal after a restart: startup has no step that resumes a Goal, and a Goal continues only when an execution drain settles.[^arch-doc]
+Unmerged branches, working-tree changes, plans and backlog files are not current behavior.[^arch-doc]
 
 ## Compaction and Transcript
 
-Selective compaction is runtime-owned with advisory consider and advised thresholds, a mandatory hard-limit gate, immutable context revisions, and content-addressed manifests; new compaction never deletes canonical history.[^runtime-doc]
-
-Opening a Session fetches its complete current projected transcript in canonical ascending order; completed compaction releases covered resident rows without changing durable history.[^runtime-doc]
-
-Runtime observations for session-state, team-view, and step-limit sources are append-only durable messages rendered as compact summaries.[^runtime-doc]
+YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents]
 
 ## Related Concepts
 
-- [Package Architecture](./architecture.md)
+- [Component Architecture and Ownership](./architecture.md)
 - [Session Guardrails](./session-guardrails.md)
 - [Durable Background Subagents](./subagents.md)
+- [Session Operations and Durable Events](./session-protocol.md)
 - [Provider Integration and Cache](./provider-integration.md)
+- [Cue and Recall](./cue-recall.md)
 
+[^arch-doc]: repo:///docs/architecture.md
+[^agents]: repo:///AGENTS.md
 [^runtime-doc]: repo:///docs/runtime.md
 [^spec-v2]: repo:///specs/session.md
-[^decision-core]: repo:///packages/core/src/tool/decision.ts
-[^agents]: repo:///AGENTS.md

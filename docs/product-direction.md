@@ -25,7 +25,7 @@ A local [app-server](./executor-bridge.md#local-app-server) exposes Sessions to 
 | Agent and subagent         | Configured behavior and durable background delegation with inherited limits.                                            | [Repository resources](./repository-resources.md)    |
 | Autonomy                   | Explicit control over automatic answers, approvals, and goal continuation.                                              | [Runtime](./runtime.md)                              |
 | Permission and guardrail   | Tool authority and family-wide review of high-impact actions.                                                           | [Operator guide](./guardrails-and-provider-usage.md) |
-| Interaction                 | One locally approved Chrome tab or macOS window per Session grant, with independent Stop. Browser and IsolatedBrowser HTTP and SDK operations stay separate. | [Runtime](./runtime.md#session-interaction)         |
+| Interaction                 | One locally approved Chrome tab or macOS window per Session grant, with independent Stop. The `browser.*`, `isolatedBrowser.*` and `session.interaction.*` operations stay separate. | [Runtime](./runtime.md#session-interaction)         |
 | Skill                      | Loadable guidance for agents.                                                                                           | [Repository resources](./repository-resources.md)    |
 | Workspace memory           | Explicit linked knowledge, separate from transcripts and prompt caches.                                                 | [Memory](./memory.md)                                |
 | Provider cache and quota   | Provider-owned reuse telemetry and read-only usage reporting.                                                           | [Provider efficiency](./provider-efficiency.md)      |
@@ -33,7 +33,7 @@ A local [app-server](./executor-bridge.md#local-app-server) exposes Sessions to 
 
 ### 1. Terminal-first delivery
 
-The terminal application is the primary product and release surface. Its native CLI can start, stop, restart and inspect the managed local runtime independently of a terminal session.
+The terminal application is the primary product and release surface. `ycoding service <start|stop|restart|status>` starts, stops, restarts and inspects the managed local runtime independently of a terminal session.
 
 Next-message prediction runs on request with `/suggest [hint]` in the TUI and web composer and uses bounded recent conversation text, the optional hint, and only the project or global memory scopes chosen in its dialog. TUI and web acceptance fills the composer without sending.
 
@@ -47,7 +47,7 @@ Direct YCoding tools use a separate, private MCP interface carried by that authe
 
 Changes that affect sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.
 
-Supported presentation surfaces are the terminal application and the SolidJS remote web client. A macOS Electrobun desktop window, published as the Apple silicon release asset `YCoding-Desktop-v<version>-darwin-arm64.zip`, signed with a self-signed certificate and not notarized, and buildable from source with `bun run build:desktop`, connects directly to a private bundled backend or an existing shared local backend and lists, reads, starts and continues that backend's native Sessions. The public site and remote client share `ycoding.althenia.app`. The public site publishes its documentation both as pages and as Markdown for AI agents (`/llms.txt`, `/llms-full.txt`, `/docs/<slug>.md`). Opening the remote client while signed out shows only an OAuth sign-in screen; Google is the supported provider. The browser and relay own no repository, shell, tool, model, or Session execution authority. There is no hosted-agent runtime, Electron shell, or native office client in the current product.
+Supported presentation surfaces are the terminal application and the SolidJS remote web client. The macOS Desktop app (`apps/desktop`, a Rust GPUI application) is published as the Apple silicon release asset `YCoding-Desktop-v<version>-darwin-arm64.zip` (`script/release-archive.ts:64-66`). The release workflow builds its executable with `cargo build --locked -p ycoding-desktop --bin ycoding-desktop`, and `script/build-desktop-release.sh` assembles `YCoding Desktop.app` and signs it with the pinned `YCoding Code Signing` identity; the workflow has no notarization step. The executable starts only from `Contents/MacOS/ycoding-desktop` inside an application bundle (`apps/desktop/src/main.rs:30-58`). Desktop connects directly to a private bundled backend or an existing shared local backend and lists, reads, starts and continues that backend's native Sessions. The public site and remote client share `ycoding.althenia.app`. The public site publishes its documentation both as pages and as Markdown for AI agents (`/llms.txt`, `/llms-full.txt`, `/docs/<slug>.md`). Opening the remote client while signed out shows only an OAuth sign-in screen; Google is the supported provider. The browser and relay own no repository, shell, tool, model, or Session execution authority. There is no hosted-agent runtime, Electron shell, or native office client in the current product.
 
 ### 2. Current runtime architecture
 
@@ -63,7 +63,7 @@ Durable state owns prompt admission, session history, instructions, compaction r
 
 ### 4. Explicit autonomy
 
-Autonomy state is `{ mode: "normal", permissions, guardrails, answers, goal?, defer? }`; categories default to Manual. Each category is independent: `manual` waits for a typed decision without a helper call; `auto` applies deterministic rules only; `yolo` removes every blocker in that category. Permissions YOLO immediately allows ask, explicit-decision, deny and ceiling requests with `via: yolo` and `reply: once`, while preserving Project coordinator separation. Guardrails YOLO reserves the action and emits an allow decision immediately, including hard, catastrophic, destructive, custom deny/review, invalid configuration, disabled guardrail configuration and prior rejections; no evaluator or human review can stop it. Answers YOLO settles option, multi-select, free-text, open, explicit-decision, Form and child questions with valid evaluator output or a deterministic valid fallback. Physical external OAuth redirects remain external when no synthetic answer is valid.
+Autonomy state is `{ mode: "normal", permissions, guardrails, answers, goal?, defer? }`; categories default to Manual. Each category is independent: `manual` waits for a typed decision without a helper call; `auto` applies deterministic rules only; `yolo` settles that category's waits without asking, within the limits stated for each category. Permissions YOLO immediately allows ask and explicit-decision requests with `via: yolo` and `reply: once`. A Project coordinator deny, a configured deny and a permission-ceiling deny are evaluated first and still refuse the request (`apps/core/src/tools/policy/permissions.rs:769-800`). Guardrails YOLO reserves the action and emits an allow decision immediately, including hard, catastrophic, destructive, custom deny/review, invalid configuration, disabled guardrail configuration and prior rejections; no evaluator or human review can stop it. Answers YOLO settles option, multi-select, free-text, open, explicit-decision, Form and child questions with valid evaluator output or a deterministic valid fallback. Physical external OAuth redirects remain external when no synthetic answer is valid.
 
 - `manual`: unresolved decisions wait for typed input, or defer to the review box while defer is active; no helper model runs at ask time.
 - `yolo`: every blocker in that category is removed; question answers use the hidden answer evaluator or a valid deterministic fallback.
@@ -76,7 +76,7 @@ The TUI, Desktop, and Web require explicit in-dialog risk acceptance before enab
 
 `/defer` toggles the persistent root-family `defer: {}` presence marker without changing category modes or the goal. User prompts, steers, slash commands, shell input and skill input do not disable defer. Only an explicit toggle or `{ defer: false }` disables it. Enabling defer holds machine keep-awake and moves unresolved manual requests into the review box; disabling it releases the family hold. Startup restores persisted holds before serving Sessions without resuming provider work. Trusted System observations describe defer state, keep-awake status, battery drain and closed-lid heat.
 
-Changing an effective category to YOLO immediately reconciles its pending requests once across affected family and managed-task descendants. Permission and guardrail waits are allowed once and stale category review items are withdrawn with reason `autonomy`, without replaying actions. Question, Form and child-question waits receive valid automatic answers; deferred answer delivery retains synthetic YOLO provenance rather than fabricating human input.
+Changing an effective category to YOLO immediately reconciles its pending requests once across affected family and managed-task descendants. Pending permission waits that no deny covers are allowed once, a wait that a configured, ceiling or coordinator deny covers is refused, and stale category review items are withdrawn with reason `autonomy`, without replaying actions. Pending guardrail waits are allowed once. Question, Form and child-question waits receive valid automatic answers; deferred answer delivery retains synthetic YOLO provenance rather than fabricating human input.
 
 ### 5. Durable background orchestration
 
@@ -84,7 +84,7 @@ Subagents are durable child sessions and run in the background. Parent sessions 
 
 Orchestration preserves explicit agent selection, bounded nesting, permission ceilings, and parent-child ownership. An in-memory task list is not a substitute for durable orchestration.
 
-Coordination groups organize existing independent root Sessions across directories without reparenting them or merging their goals. Runtime-enforced coordinator, worker, and observer roles, fenced one-writer claims, dependency waits, and dispatch receipts preserve responsibility and evidence. Each assignment selects its execution agent and advertised reasoning variant, with a one-line reason retained in its receipts. The TUI and web provide full-screen Projects controls; CLI exposes the same backend operations. Web and phone notification filters affect external delivery only. Stopping coordination leaves workers running, and restarting the backend requires human re-arm. An uncapped coordination policy never removes hard runtime or resource limits.
+Projects organize existing independent root Sessions across directories without reparenting them or merging their goals. Each Project has one Master. A member's recorded owner is the Master or one of the Master's subagents acting as Supervisor, and member Sessions do the work. Recorded ownership, dependency waits and task receipts (`recorded`, `dispatched`, `admitted`, `settled`) preserve responsibility and evidence; there are no lease controls. The TUI and web provide full-screen Projects controls, and the `coordination.*` operations (for example `ycoding api coordination.list`) expose the same backend operations. Web and phone notification filters affect external delivery only. Interrupting the Master pauses the Project, and that pause persists across a backend restart until the next user message in the Master chat. A Project's concurrency policy never removes hard runtime or resource limits. See [Projects](./architecture.md#projects).
 
 ### 6. Repository-native customization
 
@@ -93,11 +93,11 @@ Customization is a product capability. Supported domains include:
 - agents and subagents;
 - commands;
 - skills and instruction sources;
-- hooks and plugins;
+- process extensions and built-in plugin selection;
 - TUI slots;
 - MCP servers and tools;
 - model providers;
-- opt-in local meeting capture and intelligence through `ycoding meeting`, its page-owned consent-led audio capture, and its runtime and TUI plugins;
+- opt-in local meeting capture and intelligence, started with `ycoding-runtime serve --meeting` (the runtime then starts the Meeting runtime for each Location it composes), with page-owned consent-led audio capture and runtime and TUI plugins;
 - Session guardrails and provider-usage sources.
 
 ### 7. Provider efficiency and correctness
@@ -112,7 +112,7 @@ The hidden decision agent serves explicit agent judgments and the runtime evalua
 
 ### 8. Documentation and distribution
 
-YCoding packages the CLI and Desktop app for Apple Silicon (`darwin-arm64`). Historical releases through v0.13.1 have platform-specific archives; a verified v0.13.0 replacement publishes only the Apple Silicon pair. GitHub Releases also provides source archives. A `v<version>` tag runs all seven source suites, builds the CLI archive and Desktop zip, finalizes `ycoding-<version>-checksums.txt` over both archives and the separate `LICENSE` and `NOTICE` assets, publishes the release with `docs/releases/v<version>.md` and a comparison link, then deploys the verified Web build using the `CLOUDFLARE_API_TOKEN` GitHub Actions secret. Replacing an existing combined release uploads staged assets, swaps their public names with checksums last, and retains replaced assets as `prior-<run>-<name>`. A `desktop-v<version>` tag runs all source suites except Web, builds Desktop without the CLI archive, finalizes `ycoding-desktop-<version>-checksums.txt` over the Desktop zip and license texts, and publishes `docs/releases/desktop/v<version>.md` as a new non-Latest GitHub release without overwriting an existing release. A `web-v<version>` tag runs the types and Web suites and deploys the verified Web build after a provenance check; its notes are in `docs/releases/web/v<version>.md`, and it creates no GitHub release or Desktop artifacts. Manual runs select a target and resolve their version from shared notes without publishing or deploying. Native-layout Desktop checks the 20 most recent releases for stable, non-draft `v<semver>` and `desktop-v<semver>` tags, picks the newest with combined releases winning ties, and downloads that release's zip and matching checksums. Bun-era Desktop uses `releases/latest`; the CLI updater and installer consider only `v*` releases.
+YCoding packages the CLI and Desktop app for Apple Silicon (`darwin-arm64`). Historical releases through v0.13.1 have platform-specific archives; a verified v0.13.0 replacement publishes only the Apple Silicon pair. GitHub Releases also provides source archives. A `v<version>` tag runs the `types`, `web`, `cli`, `tui-project` and `tui-runtime` source suites, builds the CLI archive and Desktop zip, finalizes `ycoding-<version>-checksums.txt` over both archives and the separate `LICENSE` and `NOTICE` assets, publishes the release with `docs/releases/v<version>.md` and a comparison link, then deploys the verified Web build using the `CLOUDFLARE_API_TOKEN` GitHub Actions secret. Replacing an existing combined release uploads staged assets, swaps their public names with checksums last, and retains replaced assets as `prior-<run>-<name>`. A `desktop-v<version>` tag runs the `types`, `cli`, `tui-project` and `tui-runtime` suites, builds Desktop without the CLI archive, finalizes `ycoding-desktop-<version>-checksums.txt` over the Desktop zip and license texts, and publishes `docs/releases/desktop/v<version>.md` as a new non-Latest GitHub release without overwriting an existing release. A `web-v<version>` tag runs the types and Web suites and deploys the verified Web build after a provenance check; its notes are in `docs/releases/web/v<version>.md`, and it creates no GitHub release or Desktop artifacts. Manual runs select a target and resolve their version from shared notes without publishing or deploying. Native-layout Desktop (`apps/desktop/src/updates.rs`) checks the 20 most recent releases for stable, non-draft `v<semver>` and `desktop-v<semver>` tags, picks the newest with combined releases winning ties, and downloads that release's zip and matching checksums. Bun-era Desktop uses `releases/latest`; `script/install.sh` considers only `v*` releases.
 
 The public web build publishes a landing page, curated user documentation, a changelog, the generated configuration JSON Schema, an example `ycoding.jsonc`, and the shell installer. Public content contains usage, configuration, and troubleshooting guidance, not engineering architecture, internal infrastructure, database schemas, or implementation plans.
 
@@ -120,11 +120,11 @@ The public web build publishes a landing page, curated user documentation, a cha
 
 Remote access preserves the local runtime as the only execution authority. The Cloudflare Worker and its per-device Durable Object coordinate an outbound local-agent connection with authenticated browser clients. D1 stores authentication and device metadata, never conversation history, model reasoning, streamed output, or tool events.
 
-Remote control requires an authenticated user, an authenticated enrolled device, and ownership of that device. Running `ycoding remote connect` grants that owner access to all existing and future Sessions on the connected local backend. The backend determines each Session's working directory; the browser cannot choose an arbitrary local Location. The operation set is closed; clients cannot proxy arbitrary local requests. Uncertain mutation outcomes must not trigger automatic replay. Reconnection preserves Session identity and reconciles against the existing local durable history.
+Remote control requires an authenticated user, an authenticated enrolled device, and ownership of that device. Turning on the remote connection grants that owner access to all existing and future Sessions on the connected local backend. The TUI command palette's **Remote connection** toggle and `ycoding api remote.set` (payload `{ "enabled": <boolean> }`) change it; the `ycoding` executable has no `remote` subcommand ([Remote access](./configuration.md#remote-access)). The backend determines each Session's working directory; the browser cannot choose an arbitrary local Location. The operation set is closed; clients cannot proxy arbitrary local requests. Uncertain mutation outcomes must not trigger automatic replay. Reconnection preserves Session identity and reconciles against the existing local durable history.
 
 The browser relay exposes only the closed remote operation set, including sessionless `dots.get/set` for global access and status administration `dots.attach` for attaching this computer to the account's Dot, `dots.detach` for detaching it, and `dots.remove` for deleting it from the account. Built-in clients attach without replacing other attached computers; an explicit API request may still choose replacement with `replaceOthers: true`. Native Dots Channels are private to the server process. The relay serves no incoming MCP/OAuth tool gateway, webhook Events, local-app registration tools, or artifact demo tools. Configured external MCP integrations and the separate [Task MCP gateway](./task-mcp.md) retain their own contracts.
 
-The generic Preview wire boundary and isolated preview Worker remain separate from browser operations and native Dots. They require an authenticated advertising agent, exact configured origins, and digest-bound leases. The current CLI has no preview registration or lease producer, and the checked-in deployment has no preview origins; deploying the Worker alone does not make local services available. See [Preview wire boundary](../specs/local-http-apps.md).
+The generic Preview wire boundary and isolated preview Worker remain separate from browser operations and native Dots. They require an authenticated advertising agent, exact configured origins, and digest-bound leases. The native runtime has no preview registration or lease producer, and the checked-in deployment has no preview origins; deploying the Worker alone does not make local services available. See [Preview wire boundary](../specs/local-http-apps.md).
 
 The owner can create a Session from the connected machine's available, previously opened repositories, optionally choosing its agent and model; omitted choices use the machine's local defaults. The machine derives those choices from its recorded project directories and Session Locations, validates the selected directory, and creates an idle root Session. The new-session composer then opens that Session and submits its first prompt or command, if one was written; opening an existing Session goes to Session without submitting anything. A creation with an unknown outcome retains its Session ID for an explicit check or retry instead of creating another Session automatically.
 
@@ -157,8 +157,8 @@ The web palette's provider/model action opens the current composer's existing pr
 ## Compatibility policy
 
 - **Durable data:** preserve current data or provide an explicit tested migration.
-- **Protocol and client:** generated Client output must match the assembled public `HttpApi`.
-- **Plugins:** current contracts only; breaking changes require Schema, API, tests, and documentation updates.
+- **Protocol and client:** the contract is the v5 operation catalog in `protocol/ycoding/v5`. `apps/protocol/build.rs` generates the Rust bindings, and the checked-in TypeScript bindings in `apps/shared/src/protocol/generated` must match it.
+- **Plugins:** current contracts only; breaking changes require Schema, protocol, tests, and documentation updates.
 - **Configuration:** current Schema is authoritative; rejected keys are not accepted through hidden fallback paths.
 - **External providers:** preserve provider-owned IDs, URLs, credentials, and names required for interoperability.
 
@@ -168,12 +168,12 @@ A product change is complete only when:
 
 - the real runtime path is implemented;
 - targeted regression tests pass;
-- affected packages typecheck;
-- generated output is regenerated through its owning command;
+- the affected crates build and pass their named tests, and affected web, shared and Worker workspaces pass their lint, typecheck and named tests;
+- generated output is regenerated through its owning command (`apps/protocol/build.rs` for Rust protocol bindings, `bun run generate:cloudflare-types` for Worker types);
 - TUI-visible behavior is verified in the terminal path;
 - documentation matches the final behavior;
 - no placeholder, mock-only path, stale product reference, or invented external endpoint is presented as production behavior.
 
 ## Task MCP surface
 
-An opt-in single-owner MCP gateway exposes bounded task start, status, result, list, and cancellation operations over the existing local runtime. Each task uses a separate Git worktree and durable Session. The gateway requires externally issued OAuth tokens and preserves local permission and review decisions. See [Task MCP](./task-mcp.md).
+The runtime serves a local MCP endpoint at `POST /mcp`, and `ycoding mcp [--server <url> | --standalone]` bridges a stdio MCP client to it. This workspace has no OAuth-protected task gateway and the executable has no `mcp serve` command. See [Task MCP](./task-mcp.md).

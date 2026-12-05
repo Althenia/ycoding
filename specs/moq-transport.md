@@ -9,13 +9,13 @@ All peers speak MoQ Transport draft-16 (ALPN token `moqt-16`). No other MoQ vers
 | Leg | Initiator → responder | Carrier | Path |
 | --- | --- | --- | --- |
 | Native local | TUI, Desktop (`ycoding-client`) → runtime | WebTransport over HTTP/3 (QUIC, UDP) | `https://<host>:<moq.port>/moq/v5/local` |
-| Script local | Bun CLI and TypeScript clients → runtime | QMux over WebSocket, subprotocol `qmux-01.moqt-16` | `ws(s)://<host>:<port>/moq/v5/local` |
+| Script local | TypeScript clients (the `apps/runtime/tests/support/events-ts-client.ts` test client) → runtime | QMux over WebSocket, subprotocol `qmux-01.moqt-16` | `ws(s)://<host>:<port>/moq/v5/local` |
 | Remote agent | runtime connector → relay Worker | QMux over WebSocket, subprotocol `qmux-01.moqt-16` | `wss://<relay>/moq/v5/agent` |
 | Remote client | browser → relay Worker | QMux over WebSocket, subprotocol `qmux-01.moqt-16` | `wss://<relay>/moq/v5/client` |
 
 Cloudflare Workers cannot terminate QUIC, so both relay legs use QMux over WebSocket. The relay terminates MoQ on each leg, applies its existing v5 authorization and forwarding, and re-encodes onto the other leg. It never forwards MoQ objects opaquely.
 
-A WebSocket upgrade must offer exactly `qmux-01.moqt-16` and the `101` response must select exactly that token; otherwise the peer closes without sending a Frame. The raw-protobuf v5 WebSocket routes `/ws/v5/local`, `/ws/v5/agent` and `/ws/v5/client` do not exist. The v4 JSON relay sockets and the attachment reader are separate contracts and are unchanged.
+A WebSocket upgrade must offer exactly `qmux-01.moqt-16` and the `101` response must select exactly that token; otherwise the peer closes without sending a Frame. The raw-protobuf v5 WebSocket routes `/ws/v5/local`, `/ws/v5/agent` and `/ws/v5/client` do not exist. The v4 JSON relay sockets (`/ws/v4/client`, `/ws/v4/agent`) and the attachment reader are separate contracts.
 
 ## Session mapping
 
@@ -33,9 +33,9 @@ A WebSocket upgrade must offer exactly `qmux-01.moqt-16` and the `101` response 
 
 ## Establishment and authentication
 
-- Script and remote carriers authenticate on the HTTP upgrade exactly as before: local Basic `Authorization` and CORS `Origin` checks; relay agent bearer device credential; relay browser same-origin session cookie and `Origin`. A refused upgrade returns `401`/`403` and no MoQ session starts.
+- Script and remote carriers authenticate on the HTTP upgrade: local Basic `Authorization` and CORS `Origin` checks; relay agent bearer device credential; relay browser same-origin session cookie and `Origin`. A refused upgrade returns `401`/`403` and no MoQ session starts.
 - Native WebTransport carries the same `Authorization` header value (`Basic …`) as the MoQ draft-16 SETUP `AUTHORIZATION TOKEN` parameter (type `USE_VALUE`). The runtime rejects a missing or invalid token by closing the session with v5 close code `4401` before any track is served.
-- After MoQ SETUP completes and both subscriptions are accepted, the v5 initiator calls `start(now)`. The responder starts its machine when the session is accepted. Hello/Ready semantics are unchanged.
+- After MoQ SETUP completes and both subscriptions are accepted, the v5 initiator calls `start(now)`. The responder starts its machine when the session is accepted. The v5 Hello and Ready exchange runs as specified by the protocol.
 
 ## Native local endpoint discovery
 
@@ -47,7 +47,7 @@ Authenticated `/api/health` (and `/health`) responses add:
 { "moq": { "port": 49152, "certificateSha256": ["<64 lowercase hex>"] } }
 ```
 
-`port` is the UDP port; `certificateSha256` lists the SHA-256 digests of the DER certificates the runtime serves. `ycoding-client` connects to `https://<health host>:<moq.port>/moq/v5/local` and verifies the server certificate only by those digests (WebTransport `serverCertificateHashes` semantics). An absent or malformed `moq` object is `InvalidHealth`. The registration file is unchanged; discovery remains health-first.
+`port` is the UDP port; `certificateSha256` lists the SHA-256 digests of the DER certificates the runtime serves. `ycoding-client` connects to `https://<health host>:<moq.port>/moq/v5/local` and verifies the server certificate only by those digests (WebTransport `serverCertificateHashes` semantics). An absent or malformed `moq` object is `InvalidHealth`. Discovery is health-first; the registration file carries no MoQ fields.
 
 ## Close
 

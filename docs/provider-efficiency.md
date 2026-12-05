@@ -15,7 +15,7 @@ YCoding reduces provider usage without changing the logical agent result by:
 
 Adaptive Anthropic TTL is chosen from the request source alone and needs no runtime or durable state. Stored Responses continuation and opaque stateless replay state are durable but are never authoritative Session transcript content.
 
-For requests on the same model and instruction epoch, the runner preserves the ordered logical input prefix across tool results, promoted input, instruction updates, and text-only recovery. Stateless Responses sends the full input. Stored Responses continuation sends only the delta tied to the previous response ID; the logical input includes the prior request and response. Anthropic cache breakpoints roll across content blocks, so compare message content without `cache_control` metadata. Native Anthropic text-only requests retain tool definitions and set `tool_choice` to `none`; changing that choice causes the provider to re-process the messages tier. Bedrock Converse text-only requests omit tool definitions because its tool choice has no `none` value. The focused wire checks run with `cargo test --offline --locked -p ycoding-core --test prompt_prefix_stability` from `rust/`.
+For requests on the same model and instruction epoch, the runner preserves the ordered logical input prefix across tool results, promoted input, instruction updates, and text-only recovery. Stateless Responses sends the full input. Stored Responses continuation sends only the delta tied to the previous response ID; the logical input includes the prior request and response. Anthropic cache breakpoints roll across content blocks, so compare message content without `cache_control` metadata. Native Anthropic text-only requests retain tool definitions and set `tool_choice` to `none`; changing that choice causes the provider to re-process the messages tier. Bedrock Converse text-only requests omit tool definitions because its tool choice has no `none` value. The focused wire checks run with `cargo test --locked -p ycoding-core --test prompt_prefix_stability` from the repository root.
 
 Recovery for answerless and unfinished endings is a bounded correctness path, not an efficiency retry. A valid settled silent response, or an unsettled response without a completed local tool call, may create one additional text-only logical `step` request per promoted input. That request omits trailing assistant messages that carry no tool call and either failed or have no non-whitespace text, so partial output is not resent as an assistant turn, and an ending that stays answerless after it adds no further request. A text-only recovery request sends canonical durable history as a full request with tool execution disabled and no stored Responses continuation. Routes that retain disabled tool definitions send the same Session-decorated definitions as ordinary steps; other routes omit them. Changes in history or provider state can still invalidate the cache. It never counts as a physical retry or `fallback`.
 
@@ -104,7 +104,7 @@ For text-only models, the image-analysis fallback reuses each successful descrip
 
 ## Provider capability matrix
 
-Claude Code account requests use the native Anthropic Messages route and report provider cache counters per request. Antigravity sends stateless full-history Google Interactions requests on the selected plan profile. Google controls prefix reuse and quota accounting; absent cache fields remain unreported.
+Claude Code account requests on the Claude Code Messages route use the native Anthropic Messages placement and report provider cache counters per request. The table rows for Claude Code OAuth and Antigravity Google Interactions describe only those routes. On the two ACP routes (`claude-agent-acp`, and `agy acp`, the default Antigravity route) the downstream agent builds its own inference requests, so YCoding places no cache controls and sees only the usage the agent reports. Antigravity with `providers.antigravity.route: "oauth"` sends stateless full-history Google Interactions requests on the selected plan profile. Google controls prefix reuse and quota accounting; absent cache fields remain unreported.
 
 | Provider route                         | Placement and identity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Retention behavior                                                                                                                                                                            | Usage diagnostics                                                                                         |
 | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
@@ -259,7 +259,7 @@ The following are durable because they are required for bounded diagnostics:
 - continuation/full/fallback classification;
 - cache invalidation reason.
 
-The following remain internal and are not exposed by the public Session log or diagnostics endpoint:
+The following remain internal and are not exposed by the public Session log or the `session.diagnostics` operation:
 
 - prompt content;
 - complete prompt-cache keys;
@@ -272,51 +272,26 @@ The public diagnostics response exposes only an eight-character namespace prefix
 
 ## Reproducible measurement
 
-Run the offline compiled-request and identity checks:
+Run the offline compiled-request and identity checks from the repository root:
 
 ```bash
-bun test --cwd packages/core test/session-cache-efficiency.test.ts test/session-runner-cache.test.ts
+cargo test --locked -p ycoding-core --test prompt_cache
+cargo test --locked -p ycoding-core --test prompt_prefix_stability
+cargo test --locked -p ycoding-ai --test cache_and_request
 ```
 
-These fixtures compare selected-context and flattened requests, count shared marked boundaries and UTF-8 prefix bytes, enforce identity partitions and marker limits, and check Codex, Anthropic, OpenRouter and Gemini controls. They use synthetic inputs without provider traffic. Live cache reads, writes, latency and cost remain unreported.
-
-Run the deterministic runtime benchmark against a freshly built TUI artifact:
-
-```bash
-bun run build:tui
-bun run smoke:runtime
-```
-
-The benchmark uses local fake providers and a local stdio MCP server. Prediction runs only on explicit request, so the fixture's pinned request counts, costs, and cache-prefix assertions contain no prediction traffic. It performs:
-
-1. two ordinary requests with a provider-reported cache write followed by a cache read;
-2. one Session containing two real `read` tool continuations, producing three logical and three physical provider requests;
-3. another Session with the same provider-visible prefix;
-4. an MCP CodeMode catalog replacement and reconnection;
-5. a third equivalent Session whose namespace must remain unchanged;
-6. a native OpenAI Responses tool turn with `store: true`;
-7. one rejected `previous_response_id` attempt and one full-history fallback under the same logical request.
-
-The current fixture pins these accounting results:
-
-```text
-Tool loop:       logical 3, physical 3, input 1500, cache read 1900, cache write 100, output 15, reasoning 15, cost $0.001875
-OpenAI fallback: logical 2, physical 3, fallback 1, input 1200, cache read 900, cache write 100, output 10, reasoning 10, cost $0.001455
-```
-
-The smoke command fails if the namespace changes after the MCP catalog reload, if continued input resends represented history, if the fallback omits canonical history, or if request/token/cost accounting changes.
-
-When the OpenAI scenario lacks the expected fallback diagnostics, the smoke command reports a durable Session execution error when present before reporting missing request accounting.
+`prompt_cache` covers namespace and family-key identity partitions, selected-context markers, canonical tool definitions and usage reporting by route. `prompt_prefix_stability` drives Sessions through tool rounds, recovery, queued input, instruction updates, compaction, move and revert, and checks the compiled Responses and Anthropic request prefixes. `cache_and_request` covers marker placement, budgets, TTL conflicts and model profiles. They use synthetic inputs without provider traffic. Live cache reads, writes, latency and cost remain unreported.
 
 For provider-backed measurements, compare runs only when provider, model, variant, system, permissions, tools, prompt sequence, and timing window are identical. Record raw read/write/input categories separately; do not infer a cache miss from telemetry the provider did not report.
 
 ## Source ownership
 
-- Cache placement and model profiles: `packages/ai/src/cache-policy.ts`, `packages/ai/src/cache-profile.ts`.
-- Configured Codex HTTP connection isolation: `packages/ai/src/route/client.ts`, `packages/ai/src/route/executor.ts`.
-- Provider lowering: `packages/ai/src/protocols`.
-- Session retry and logical transport recovery: `packages/core/src/session/runner/llm.ts`, `packages/core/src/session/runner/retry.ts`.
-- Namespace, adaptive TTL, continuation, and request ledger: `packages/core/src/session`.
-- Public diagnostics contracts: `packages/schema/src/session-cache-diagnostics.ts` and `packages/protocol/src/groups/session.ts`.
-- Provider Usage presentation: `packages/tui/src/routes/session/provider-usage.tsx`.
-- Deterministic benchmark: `packages/cli/script/runtime-smoke.ts`.
+- Cache placement, model profiles and the cache policy revision: `apps/ai/src/cache.rs`, `apps/ai/src/anthropic.rs`.
+- OpenAI Responses option lowering and cache breakpoints: `apps/ai/src/openai_options.rs`, `apps/ai/src/openai_responses.rs`; ChatGPT Codex: `apps/ai/src/openai_codex.rs`.
+- Provider error classification and retry delay: `apps/ai/src/provider_error.rs`.
+- Session retry and logical transport recovery: `apps/core/src/session/runner/mod.rs`, `apps/core/src/session/runner/unfinished_ending.rs`.
+- Namespace, adaptive TTL and canonical tool digests: `apps/core/src/session/prompt_cache.rs`.
+- Stored Responses continuation and provider state: `apps/core/src/session/continuation.rs`, `apps/core/src/session/provider_state.rs`.
+- Request ledger and invalidation labels: `apps/core/src/session/provider_request.rs`; cache and speed diagnostics: `apps/core/src/session/cache_diagnostics.rs`, `apps/core/src/session/diagnostics.rs`.
+- Public diagnostics contract: `apps/schema/src/session_cache_diagnostics.rs` and the `session.diagnostics`, `session.usage` and `session.usageReport` operations in `protocol/ycoding/v5/session.proto`.
+- Provider Usage presentation: `apps/tui/src/usage.rs`.

@@ -157,9 +157,9 @@ TUI, web-system notifications, and phone Web Push use the same Master selection 
 
 ## Verification
 
-- `packages/core/test/coordination-assignment.test.ts` and `coordination-runtime.test.ts` enforce ownership, transfer ordering, stale-owner refusal, native delivery, deduplication, and restart recovery.
-- `packages/core/test/coordination-member-autonomy.test.ts` enforces the member's mode inheritance from the Master at join time.
-- `packages/core/test/coordination-runtime.test.ts` and `coordination-decisions-native.test.ts` enforce routing, listing, inspection, settlement, and escalation of requests raised by member descendants, and the exclusion of requests outside the member's family.
-- `packages/core/test/coordination-model-request.test.ts`, `coordination-hierarchy-prompt.test.ts`, and the native decision suites enforce role/tool consistency, ordinary-Session behavior, and permission, question, and review boundaries.
-- `packages/core/test/database-migration.test.ts` and `packages/core/script/migration.test.ts` enforce populated upgrades, null ownership, deletion actions, and identical fresh/upgraded constraints and indexes. The migration generator's `--check` validates generated schema and registry consistency.
-- `packages/schema/test/coordination.test.ts` and `event-manifest.test.ts` enforce wire shapes and event inventory. TUI Projects-tab, flow, and picker render tests enforce the displayed owner context and keyboard paths.
+- `apps/core/tests/coordination_owner_chain.rs`, `coordination_receipt.rs`, `coordination_admission.rs` and `coordination_scheduling.rs` enforce ownership, transfer ordering, stale-owner refusal, native delivery, deduplication, task dispatch and restart recovery.
+- `apps/core/tests/coordination_member_autonomy.rs` enforces the member's mode inheritance from the Master at join time.
+- `apps/core/tests/coordination_member_family.rs` and `coordination_decisions.rs` enforce routing, listing, inspection, settlement, and escalation of requests raised by member descendants, and the exclusion of requests outside the member's family.
+- `apps/core/tests/coordination_supervising.rs` and `coordination_parity_edges.rs` enforce supervising owners and managed-task notices. `apps/core/tests/config_coordination.rs` enforces the notification-filter settings.
+- `apps/store/tests/coordination.rs` enforces populated upgrades, null ownership, deletion actions, and storage constraints.
+- `apps/schema/tests/coordination.rs`, `apps/runtime/tests/coordination_wire.rs` and `coordination_binding.rs` enforce wire shapes, event inventory and operation binding. TUI Projects-tab, flow, and picker render tests enforce the displayed owner context and keyboard paths.

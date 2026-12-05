@@ -65,7 +65,7 @@ Open `transient` for session-scoped live updates such as text deltas, command pr
 
 `native-executor` implements the Codex app-server wire protocol for a local YCoding workspace. It exchanges newline-delimited JSON-RPC messages without a `jsonrpc` header. The client sends `initialize`, reads its response, then sends `initialized`. The server identifies itself as YCoding. It does not run Codex, start a second backend, or use a model to translate commands.
 
-Run it against the registration for the matching YCoding runtime build:
+The release archives contain `ycoding-native`, `ycoding-runtime`, the Chrome extension and the Interaction app, and no `native-executor` binary (`.github/workflows/release.yml:470`, `script/release-archive.ts:60`), so the app-server runs from a source build. It reads `--registration`, `--workspace` and `--listen` only (`apps/native-executor/src/main.rs:8`). Run it against the registration for the matching YCoding runtime build:
 
 ```sh
 cargo run --offline --locked -p native-executor -- \

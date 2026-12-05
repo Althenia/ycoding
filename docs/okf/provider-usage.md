@@ -1,14 +1,14 @@
 ---
 type: Interface
 title: Provider Usage Snapshots
-description: Provider usage is a read-only best-effort Location-scoped service that
-  normalizes quota and usage snapshots for protocol clients and the terminal usage
-  dialog.
+description: Provider usage is a read-only, best-effort Location-scoped service that
+  normalizes quota and usage snapshots for clients that call the v5 operations providerUsage.list
+  and providerUsage.get.
 tags:
 - provider-usage
-- quota
-- snapshots
-- diagnostics
+- quota-snapshots
+- usage-diagnostics
+- provider-quota
 sources:
 - id: guardrail-ops
   resource: repo:///docs/guardrails-and-provider-usage.md
@@ -16,43 +16,74 @@ sources:
   resource: repo:///specs/provider-usage.md
 - id: runtime-doc
   resource: repo:///docs/runtime.md
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
+## Operations
 
+Provider usage is a read-only Location-scoped service that normalizes quota, credit, and usage information from several provider-owned sources.[^spec-v2]
+
+Clients read provider usage through the v5 operations `providerUsage.list` and `providerUsage.get`, which take the provider ID for a single read.[^guardrail-ops]
+
+Both operations accept the query field `refresh: true` and an optional Location, and they return normalized snapshots only.[^guardrail-ops]
+
+A provider authentication or refresh failure appears in that provider's snapshot status instead of discarding other providers or failing coding Sessions.[^guardrail-ops]
 
 ## Snapshot Contract
 
-A snapshot carries provider ID and safe display label, availability status, source and stability classification, update time, named windows, and an optional safe diagnostic message; it also carries the stored credential profile name only when the provider has more than one stored profile.[^spec-v2]
+A YCoding snapshot carries a provider ID and safe display label, availability status, source and stability classification, update time, zero or more named windows, and an optional safe diagnostic message.[^spec-v2]
 
-Status values are available, stale, unsupported, unauthorized, and error; a refresh failure never blocks Session startup or model execution, and a later failure retains the previous valid snapshot as stale.[^guardrail-ops]
+A snapshot bound to a named credential profile carries that safe profile name, including a provider with a single stored profile, and email-shaped labels are withheld.[^spec-v2]
 
-Unknown values are omitted from snapshots and render as Not reported in the terminal, never as zero.[^spec-v2]
+Status values are available, stale, unsupported, unauthorized, and error.[^spec-v2]
+
+A failed refresh retains the last valid snapshot as stale, and a provider usage failure never blocks Session startup or model execution.[^runtime-doc]
+
+Unknown window values are omitted from a snapshot, and consumers render them as Not reported instead of zero.[^spec-v2]
 
 ## Listing and Profiles
 
-The list returns one snapshot per stored credential profile for a provider with a quota adapter and several profiles, and one snapshot for any other provider; providers without a quota adapter or usable credential return explicit unsupported snapshots, and results are ordered by provider ID, then profile name.[^spec-v2]
+`providerUsage.list` enumerates each available configured provider in the current Location's catalog, including connected providers that no Session selected, and it honors disabled providers and provider policy.[^spec-v2]
 
-Observed response data applies only to the provider's active profile, and a newer observation takes precedence over that profile's older API snapshot.[^spec-v2]
+A provider with a quota adapter and several stored credential profiles returns one snapshot per profile, and any other provider returns one snapshot for its active profile.[^spec-v2]
+
+A provider without a supported quota path or usable credential returns an explicit unsupported snapshot, and results are ordered by provider ID, then profile name.[^spec-v2]
+
+Provider refreshes run independently with concurrency bounded to four, so one failed provider does not discard successful snapshots.[^guardrail-ops]
+
+`providerUsage.get` returns the active profile's snapshot, not the profile bound to a Session.[^guardrail-ops]
 
 ## Sources and Stability
 
-Supported source and stability pairs include stable provider APIs, official local client contracts, observed response headers, best-effort provider-internal APIs, and source-dependent local Session evidence.[^spec-v2]
+The source and stability pairs are `provider_api` as stable, `local_client_rpc` as client contract, `response_headers` and `response_stream` as observed, `provider_internal_api` as best effort, and `local_session` as source-dependent.[^spec-v2]
 
-Provider results cache by provider and credential identity; credentials, account emails, key fragments, OAuth tokens, and raw provider response bodies are not returned through Protocol or rendered in the usage dialog.[^guardrail-ops]
+A newer response observation takes precedence over overlapping API windows, and only recognized quota fields are observed.[^spec-v2]
+
+Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret.[^spec-v2]
+
+Credentials, credential IDs, account emails, key fragments, OAuth tokens, and raw provider response bodies are not returned through Protocol or rendered in the Usage screen.[^guardrail-ops]
 
 ## Terminal Presentation
 
-The Usage view renders one section per available configured provider in the current Location, or one section per stored profile named by that profile for a multi-profile provider; account-level percentages are never combined.[^guardrail-ops]
+The Usage screen renders one section per available configured provider, with one section per stored profile for a multi-profile provider, and it never combines account-level percentages.[^guardrail-ops]
 
-Percentage windows use stable ten-character ASCII bars with warning styling at 70 to 89 percent and error styling at or above 90 percent; providers without a supported quota path or usable credential are hidden, while unauthorized and failed providers remain visible.[^guardrail-ops]
+The footer usage action of a YCoding Session and `<leader>Shift+U` open the Usage screen.[^guardrail-ops]
 
-Unreported steps, reasoning, cache reads, token totals, and report costs render as `-`.[^spec-v2]
+Percentage windows render ten-cell progress bars with warning styling from 70 to 89 percent and error styling at 90 percent or above.[^guardrail-ops]
+
+The quota view hides unsupported snapshots, while unauthorized and failed providers remain visible with their status and safe message.[^guardrail-ops]
+
+Displayed report costs are estimates and not provider bills.[^spec-v2]
 
 ## Related Concepts
 
 - [Provider Integration and Cache](./provider-integration.md)
 - [Session Execution and Autonomy](./session.md)
-- [Package Architecture](./architecture.md)
+- [Component Architecture and Ownership](./architecture.md)
 
 [^spec-v2]: repo:///specs/provider-usage.md
 [^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md
+[^runtime-doc]: repo:///docs/runtime.md

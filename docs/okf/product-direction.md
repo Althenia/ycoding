@@ -1,13 +1,15 @@
 ---
 type: Decision
 title: Terminal-First Product Direction
-description: YCoding is a standalone terminal-first coding agent with durable execution,
-  explicit autonomy, background orchestration, and provider-efficient model usage.
+description: 'YCoding is a standalone terminal-first coding agent: one authoritative
+  local runtime serves the terminal, Desktop, and web clients with durable execution,
+  explicit autonomy, and background orchestration.'
 tags:
-- product
-- terminal-first
-- scope
-- compatibility
+- product-direction
+- local-runtime
+- presentation-clients
+- autonomy-limits
+- release-surfaces
 sources:
 - id: product-dir
   resource: repo:///docs/product-direction.md
@@ -15,35 +17,80 @@ sources:
   resource: repo:///README.md
 - id: migration
   resource: repo:///docs/ycoding-migration.md
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
 ## Product Identity
 
-YCoding is a standalone coding agent; the terminal application is the primary product and release surface.[^product-dir] Electron, browser-product, console, website, hosted-application, and legacy SDK products must not be restored.[^product-dir]
+YCoding is a standalone coding agent, and the terminal application is its primary supported surface.[^product-dir]
+
+The responsive remote web client controls the same local runtime.[^product-dir]
+
+One local YCoding runtime owns Sessions, repository access, tools, and every model request, and the terminal, the macOS app, and the browser are clients of that runtime.[^readme]
+
+YCoding owns its runtime, terminal experience, package names, configuration, storage, protocol, client, plugin API, and release artifact.[^product-dir]
+
+The canonical executable and process name is `ycoding`, and no compatibility alias for a legacy identifier is currently approved.[^migration]
 
 The product goal is a dependable, highly customizable coding-agent runtime with durable execution state, explicit orchestration, and provider-efficient model usage.[^product-dir]
 
-## Priorities
+## Architecture Principles
 
-Sessions preserve user intent and execution state across ordinary process lifecycle boundaries; process-local coordinators may optimize execution but cannot own user-visible state.[^product-dir]
+Five rules hold YCoding together: one authoritative runtime, event-driven clients, durable evidence with explicit recovery, least authority, and four separate records.[^readme]
 
-Autonomous exposes independent permissions, guardrails, and answers modes: Manual for human decisions, YOLO for category-specific evaluators, and Auto for deterministic rules. Permission ceilings and explicit denies remain enforced, hard and custom-rule review approvals require a human, goals grant no approval authority, and completion claims require verification evidence.[^product-dir]
+Clients and the relay hold no canonical state and execute nothing, and a client sends an operation and renders what the event feed of the runtime returns.[^readme]
 
-Subagents are durable background child sessions with explicit agent selection, bounded nesting, permission ceilings, and parent-child ownership.[^product-dir]
+After a restart the YCoding runtime settles interrupted work as failed and never replays a provider request or a tool call.[^readme]
 
-Customization covers agents, commands, skills, hooks, plugins, TUI slots, MCP servers and tools, providers, guardrails, and provider-usage sources.[^product-dir]
+Guidance, recalled text, and prompt wording grant no authority; only permission rules, guardrail decisions, and explicit replies do.[^readme]
 
-## Compatibility and Completeness
+The four records are Session history, OKF memory, Recall, and Harness² guidance, and each has its own owner and storage while none writes into another.[^readme] [Repository Memory and OKF](./memory.md), [Cue and Recall](./cue-recall.md) and [Harness² Guidance Revisions](./harness.md) describe the last three.
 
-Durable data is preserved or explicitly migrated, generated Client output matches the assembled public HttpApi, plugins use current contracts, configuration uses the current Schema without hidden fallbacks, and external provider identities are preserved where required for interoperability.[^product-dir]
+## Surfaces
 
-A product change is complete only with the real runtime path, targeted regression tests, affected typechecks, regenerated output, terminal-path verification, matching documentation, and no placeholder or mock-only behavior presented as production.[^product-dir]
+The macOS Desktop app is a Rust GPUI application published as an Apple silicon release asset.[^product-dir]
+
+A YCoding release packages the CLI and Desktop app for Apple Silicon.[^product-dir]
+
+A change that affects Sessions, prompts, tools, permissions, subagents, skills, cache diagnostics, or transcript history must be proven through the CLI/TUI path.[^product-dir]
+
+The `ycoding` executable has no `remote` subcommand, and the TUI command palette toggle or `ycoding api remote.set` changes the remote connection.[^product-dir]
+
+Opt-in local meeting capture starts with `ycoding-runtime serve --meeting`.[^product-dir] The `ycoding` executable has no `mcp serve` command, and `ycoding mcp` bridges a stdio MCP client to the runtime's local MCP endpoint.[^product-dir]
+
+## Autonomy and Orchestration
+
+YCoding keeps permissions, guardrails, and answers as independent categories, each `manual`, `auto`, or `yolo`, and each defaults to Manual.[^product-dir]
+
+Permissions YOLO allows ask and explicit-decision requests, but a Project coordinator deny, a configured deny, and a permission-ceiling deny still refuse the request.[^product-dir]
+
+A configured permission deny wins in every permission mode.[^readme]
+
+A goal grants no permission or review authority.[^product-dir]
+
+Subagents are durable background child Sessions that preserve explicit agent selection, bounded nesting, permission ceilings, and parent-child ownership.[^product-dir]
+
+A YCoding Project has one Master, and each member Session is owned by the Master or by one of its subagents acting as a Supervisor.[^product-dir]
+
+Project ownership uses recorded ownership, dependency waits, and task receipts, and there are no lease controls.[^product-dir]
+
+## Compatibility and Provider Efficiency
+
+YCoding supports only its current paths for sessions, configuration, plugins, clients, events, and the TUI, and changing stored data requires an explicit, tested migration.[^product-dir]
+
+Provider integration optimizes cost and cache reuse without changing semantic behavior, and a cache optimization is incomplete if it lowers correctness or hides provider errors.[^product-dir]
 
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)
+- [Session Guardrails](./session-guardrails.md)
 - [Durable Background Subagents](./subagents.md)
 - [Provider Usage Snapshots](./provider-usage.md)
-- [Package Architecture](./architecture.md)
+- [Component Architecture and Ownership](./architecture.md)
 
 [^product-dir]: repo:///docs/product-direction.md
+[^readme]: repo:///README.md
+[^migration]: repo:///docs/ycoding-migration.md
