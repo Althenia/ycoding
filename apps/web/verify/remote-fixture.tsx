@@ -72,6 +72,10 @@ const ledgerTyping = accountParams.get("typing") !== "0"
 const ledgerDirectory = "/Users/alex/ycoding"
 let telemetryConsentEnabled = accountParams.get("telemetryConsent") !== "undecided"
 const requestLatencyMs = Number(accountParams.get("latency") ?? 0)
+const formListFault = { remaining: Number(accountParams.get("formListFaults") ?? 0), kind: accountParams.get("formListFault") ?? "request-limit" }
+const questionHidden = { value: accountParams.get("questionHidden") === "1" }
+Object.assign(window, { remoteRevealQuestion: () => { questionHidden.value = false } })
+Object.assign(window, { remoteFormListFault: (remaining: number, kind = "request-limit") => Object.assign(formListFault, { remaining, kind }) })
 const fixtureGrades = [
   { choice: "approve_all", confidence: 0.934567, evidence: "All targets were checked; <img src=x onerror=alert(1)> is literal evidence." },
   { choice: "approve", confidence: 0.81, evidence: "This action has bounded scope." },
@@ -573,6 +577,7 @@ const form = {
     },
   ],
 }
+if (accountParams.get("questionFreeText") === "1") Object.assign(form, { fields: [{ key: "q0", type: "string", title: "Notes", description: "What should be preserved?", options: [], custom: false, required: true }] })
 if (accountParams.get("masterInput") === "1") messages = [...messages,
   { id: "msg_typed", type: "user", text: "Please review the auth change before lunch.", time: { created: ago(4), consumed: ago(3) } },
   { id: "msg_master", type: "user", text: "I need the flaky suite fixed before we ship, so please take it.", metadata: { inputOrigin: "coordination", coordination: { coordinatorSessionID: "ses_master", groupID: "cgrp_release", dispatchID: "cdsp_9", generation: 1 } }, time: { created: ago(2), consumed: ago(1) } },
@@ -1497,6 +1502,7 @@ function createFixtureStore(): Fixture {
     } } }
     if (ledger && requestMode !== "form" && operation === "session.form.list") return { status: "ok", value: [] }
     if (operation === "session.form.list" && readingDecision && targetSessionID === sessionID) return { status: "ok", value: [readingForm] }
+    if (operation === "session.form.list" && questionHidden.value) return { status: "ok", value: [] }
     if (operation === "session.form.list") return {
       status: "ok",
       value: targetSessionID !== sessionID || accountParams.get("team") === "two" ? [] : remoteScenarioData === undefined
@@ -1607,6 +1613,10 @@ function createFixtureStore(): Fixture {
 
   const emitEvent = (sessionID: string, event: unknown) => handlers?.onEvents?.(sessionID, [event])
   Object.assign(window, {
+    remoteCancelQuestion: () => {
+      answered.add(form.id)
+      emitEvent(sessionID, { type: "form.cancelled", data: { id: form.id, sessionID } })
+    },
     remoteBoardUpdate: (streamSessionID: string, masterSessionID?: string) => {
       if (!subscribedSessions.has(streamSessionID)) return false
       boardPulse++
@@ -1697,6 +1707,13 @@ function createFixtureStore(): Fixture {
       if (!open) return { status: "unavailable", reason: "not-connected" }
       if (requestLatencyMs > 0) await new Promise((resolve) => setTimeout(resolve, requestLatencyMs))
       requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: operation.startsWith("provider.auth.") ? Object.fromEntries(Object.entries(request.input).filter(([key]) => key !== "key" && key !== "code" && key !== "inputs")) : request.input }) })
+      if (operation === "session.form.list" && formListFault.remaining > 0) {
+        formListFault.remaining -= 1
+        if (formListFault.kind === "failed") return { status: "failed", error: { code: "internal_error", message: "Synthetic Form list failure" } }
+        if (formListFault.kind === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Synthetic Form list is not supported" } }
+        if (formListFault.kind === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic Form list outcome unknown" } }
+        return { status: "unavailable", reason: formListFault.kind === "in-flight-limit" ? "in-flight-limit" : "request-limit" }
+      }
       return outcome(operation, request?.input, request?.sessionID, request?.workspaceID)
     },
   }

@@ -211,13 +211,13 @@ function validFormValue(field: FormFieldView, value: FormAnswerView[string] | un
     && (field.type !== "integer" || Number.isInteger(value))
     && (field.minimum === undefined || value >= field.minimum) && (field.maximum === undefined || value <= field.maximum)
   if (field.type === "multiselect") return Array.isArray(value)
-    && value.every(item => typeof item === "string" && (field.custom || field.options.some(option => option.value === item)))
+    && value.every(item => typeof item === "string" && (field.custom || field.options.length === 0 || field.options.some(option => option.value === item)))
     && (!field.required || value.length > 0)
     && (field.minItems === undefined || value.length >= field.minItems) && (field.maxItems === undefined || value.length <= field.maxItems)
   if (typeof value !== "string" || (field.required && value.length === 0)) return false
   if (field.minLength !== undefined && value.length < field.minLength) return false
   if (field.maxLength !== undefined && value.length > field.maxLength) return false
-  if (field.options && !field.custom && !field.options.some(option => option.value === value)) return false
+  if (field.options && field.options.length > 0 && !field.custom && !field.options.some(option => option.value === value)) return false
   if (field.pattern !== undefined) {
     try {
       if (!new RegExp(field.pattern).test(value)) return false

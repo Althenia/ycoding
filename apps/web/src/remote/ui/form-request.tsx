@@ -97,8 +97,8 @@ function FormFieldInput(props: {
           <OptionGrade grade={() => props.assessment()?.grades?.find((grade) => grade.choice === option.value)} />
         </span>
       </label>}</For>
-      <Show when={field.custom}><label class="question__custom">
-        <span>Additional answers (one per line)</span>
+      <Show when={field.custom || field.options.length === 0}><label class="question__custom">
+        <span>{field.options.length === 0 ? field.title ?? field.key : "Additional answers (one per line)"}</span>
         <textarea value={values().filter(value => !declared(value)).join("\n")}
           onInput={event => props.update([...values().filter(declared), ...event.currentTarget.value.split("\n").filter(value => value.length > 0)])} />
       </label></Show>
@@ -108,6 +108,7 @@ function FormFieldInput(props: {
     </>
   }
   const selectedOption = () => field.options?.some(option => option.value === props.value()) === true
+  const freeForm = () => field.options === undefined || field.options.length === 0
   return <>
     <For each={field.options ?? []}>{option => <label class="question__option">
       <input type="radio" name={props.name} checked={props.value() === option.value} onChange={() => props.update(option.value)} />
@@ -115,8 +116,8 @@ function FormFieldInput(props: {
         <OptionGrade grade={() => props.assessment()?.grades?.find((grade) => grade.choice === option.value)} />
       </span>
     </label>}</For>
-    <Show when={field.options === undefined || field.custom}><label class="question__custom">
-      <span>{field.options === undefined ? field.title ?? field.key : "Custom answer"}</span>
+    <Show when={freeForm() || field.custom}><label class="question__custom">
+      <span>{freeForm() ? field.title ?? field.key : "Custom answer"}</span>
       <input type={field.format === "email" ? "email" : field.format === "date" ? "date" : "text"}
         value={selectedOption() ? "" : text()} placeholder={field.placeholder}
         minLength={field.minLength} maxLength={field.maxLength} pattern={field.pattern}

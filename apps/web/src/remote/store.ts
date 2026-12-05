@@ -397,6 +397,8 @@ const carouselLimit = 10
 const sessionsFrameWindowMs = 750
 const retainedSessionPages = 3
 const maxStatusReadRetries = 5
+const maxFormReadRetries = 5
+const permanentFormReadFailures: ReadonlySet<string> = new Set(["unknown_operation", "invalid_message", "session_not_allowed", "not_found", "unauthorized", "forbidden"])
 const historyPageSize = 100
 const noticeTitleReads = 8
 const noticeUnavailableMessage = "Some notifications could not be saved. Stored unread notifications remain available."
@@ -561,6 +563,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let statusReadOwner: RemoteTransport | undefined
   let statusReadPending = false
   let statusReadAttempts = 0
+  let cancelFormRead: (() => void) | undefined
   let catalogGeneration = 0
   let recoveries = 0
   const recoveryWaiters = new Set<{ readonly scope: QueryScope; readonly settle: (recovered: boolean) => void }>()
@@ -1567,6 +1570,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
     if (status.kind === "closed") {
+      stopFormRead()
       ownedSubscriptions.delete(owner)
       subscribedSessionID = undefined
       reviewRead = undefined
@@ -1902,6 +1906,46 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     } finally { if (pendingRead === read) pendingRead = undefined }
   }
 
+  const stopFormRead = () => {
+    cancelFormRead?.()
+    cancelFormRead = undefined
+  }
+
+  const retryableFormRead = (outcome: RemoteRequestOutcome) => outcome.status !== "ok" && !(outcome.status === "failed" && permanentFormReadFailures.has(outcome.error.code))
+
+  /** A pending Form is announced once, so a list read that did not settle is read again with backoff until it does. */
+  const scheduleFormRead = (owner: RemoteTransport, sessionID: string, token: number, attempt: number, notice: string | undefined) => {
+    stopFormRead()
+    if (attempt >= maxFormReadRetries) return
+    cancelFormRead = schedule(() => {
+      cancelFormRead = undefined
+      void reloadForms(owner, sessionID, token, attempt, notice)
+    }, 500 * 2 ** attempt)
+  }
+
+  const reloadForms = async (owner: RemoteTransport, sessionID: string, token: number, attempt: number, notice: string | undefined) => {
+    const owns = () => token === selectionToken && isCurrentConnection(owner) && container.state.activeSessionID === sessionID && container.state.view?.id === sessionID
+    if (!owns()) return
+    const read = { sessionID, live: [] as { readonly event: unknown; readonly at: number }[] }
+    requestReads.add(read)
+    try {
+      const outcome = await owner.request("session.form.list", { sessionID })
+      const view = container.state.view
+      if (!owns() || view === undefined) return
+      if (outcome.status !== "ok") {
+        if (retryableFormRead(outcome)) scheduleFormRead(owner, sessionID, token, attempt + 1, notice)
+        return
+      }
+      const listed = readFormRequests(outcome.value, now()).filter((request) => request.form.sessionID === sessionID)
+      const formEvents = read.live.filter((item) => typeof item.event === "object" && item.event !== null && String(Reflect.get(item.event, "type")).startsWith("form."))
+      const requests = formEvents.reduce<readonly PendingRequestView[]>(
+        (current, item) => applySessionEvent({ ...view, requests: current }, item.event, item.at).requests,
+        [...view.requests.filter((request) => request.kind !== "form"), ...listed],
+      )
+      setState({ view: replaceRequests(view, requests), ...(notice !== undefined && container.state.notice === notice ? { notice: undefined } : {}) })
+    } finally { requestReads.delete(read) }
+  }
+
   /** `admitted` holds the results until the selection's subscription is confirmed; they are dropped if it is refused. */
   const loadSessionReads = async (sessionID: string, token: number, notice?: string, admitted?: Promise<boolean>) => {
     const active = transport
@@ -1948,6 +1992,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           : { notice }),
       })
       reconcileGoalDraft(sessionID, container.state.view?.autonomy?.goalRequest)
+      if (forms.status === "ok") stopFormRead()
+      else if (retryableFormRead(forms)) scheduleFormRead(active, sessionID, token, 0, failure === forms ? describeOutcome(forms, "Session state") : undefined)
     } finally {
       requestReads.delete(requestsDuringRead)
     }
@@ -2618,6 +2664,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const selectSession = async (sessionID: string, verified?: SessionInfoView) => {
     resetCapturedRefresh()
+    stopFormRead()
     if (container.state.activeSessionID !== sessionID) clearImageSources()
     oversizedReads.forEach((controller) => controller.abort())
     oversizedReads.clear()
@@ -4498,6 +4545,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       cancelSessionsFrameWindow = undefined
       sessionsFrameQueued = false
       resetCapturedRefresh()
+      stopFormRead()
       resetTaskCosts()
       clearPendingLatency()
       latency.dispose()
