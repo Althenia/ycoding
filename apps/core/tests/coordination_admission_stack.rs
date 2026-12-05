@@ -4,6 +4,18 @@ use ycoding_core::{coordination::runtime::TaskOptions, event_feed::Scope};
 mod support;
 use support::{fixture, id, message, quiesce, send, send_to, trace};
 
+#[test]
+fn project_settlement_completes_on_a_small_stack() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "processing_project_settlement_dispatches_a_dependent_task_on_a_small_stack",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "small-stack settlement failed: {status}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn processing_project_settlement_dispatches_a_dependent_task_on_a_small_stack() {
     let fixture = fixture(["ses_alpha", "ses_next"]).await;

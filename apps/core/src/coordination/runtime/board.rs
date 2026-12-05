@@ -369,7 +369,14 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) async fn advance_tasks(&self, group_id: &c::GroupId) -> Result<bool, Error> {
+    pub(super) fn advance_tasks<'a>(
+        &'a self,
+        group_id: &'a c::GroupId,
+    ) -> impl std::future::Future<Output = Result<bool, Error>> + Send + 'a {
+        Box::pin(self.advance_tasks_inner(group_id))
+    }
+
+    async fn advance_tasks_inner(&self, group_id: &c::GroupId) -> Result<bool, Error> {
         let group = self.0.coordination.get(group_id)?;
         let snapshot = self.0.coordination.client().snapshot()?;
         let mut journal = journal(&snapshot, group_id)?;

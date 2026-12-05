@@ -16,6 +16,8 @@ const RECOVERY: &str =
     r#"{"type":"recovery","tools":[{"messageID":"msg_tool","callID":"call_read","name":"read"}]}"#;
 const GRADES: &str = r#"[{"choice":"approve_all","confidence":0.9,"evidence":"Scoped directory"},{"choice":"reject","confidence":0.1,"evidence":"No contrary evidence"}]"#;
 const SOURCE: &str = r#"{"messageID":"msg_guardrail","callID":"call_guardrail"}"#;
+const TOOL_SOURCE: &str =
+    r#"{"type":"tool","messageID":"msg_guardrail","callID":"call_guardrail"}"#;
 const ESCALATION: &str = r#"{"reasons":[{"sessionID":"ses_member","reason":"Owner unavailable"}]}"#;
 const MODEL: &str = r#"{"providerID":"openai","id":"gpt"}"#;
 const FALLBACK: &str = r#"{"providerID":"anthropic","id":"claude"}"#;
@@ -568,16 +570,24 @@ fn guardrail_provenance_decodes_old_rows_and_preserves_grades_rule_ids_and_tool_
             r#"{}{choice},"grades":{GRADES},"ruleIDs":["standard.review.outside-repo"],"source":{SOURCE}}}"#,
             open(old)
         );
+        let canonical = current.replace(SOURCE, TOOL_SOURCE);
         assert!(
-            same(&durable(kind, &current).unwrap(), &json(&current)),
+            same(&durable(kind, &current).unwrap(), &json(&canonical)),
             "{kind}: current row"
         );
         let wide = format!("{}{leaked}}}", open(&current));
         assert!(
-            same(&durable(kind, &wide).unwrap(), &json(&current)),
+            same(&durable(kind, &wide).unwrap(), &json(&canonical)),
             "{kind}: fields beyond provenance are dropped"
         );
         assert!(public(kind, &current).is_ok(), "{kind}: public decoding");
+        for source in [
+            TOOL_SOURCE,
+            r#"{"type":"external","invocationID":"inv_external"}"#,
+        ] {
+            let row = current.replace(SOURCE, source);
+            assert!(same(&durable(kind, &row).unwrap(), &json(&row)));
+        }
     }
     let decided = r#"{"sessionID":"ses_root","reviewSessionID":"ses_root","requestID":"grq_always","reply":"always","choice":"approve_all","confidence":0.9}"#;
     assert!(durable("session.guardrail.decided", decided).is_ok());
@@ -648,8 +658,18 @@ fn standard_match_dismissals_keep_their_bounds_and_gain_an_optional_tool_source(
     let sourced = format!(r#"{},"source":{SOURCE}}}"#, open(base));
     assert!(same(
         &durable("session.guardrail.dismissed", &sourced).unwrap(),
-        &json(&sourced)
+        &json(&sourced.replace(SOURCE, TOOL_SOURCE))
     ));
+    for source in [
+        TOOL_SOURCE,
+        r#"{"type":"external","invocationID":"inv_external"}"#,
+    ] {
+        let row = sourced.replace(SOURCE, source);
+        assert!(same(
+            &durable("session.guardrail.dismissed", &row).unwrap(),
+            &json(&row)
+        ));
+    }
     for invalid in [
         base.replace("standard.review.force-push", "custom.review.force-push"),
         base.replace("standard.review.force-push", "standard.reviewer.force-push"),
