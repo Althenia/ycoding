@@ -386,25 +386,43 @@ impl DotEventRouter {
 
     pub async fn thread_name(&self, thread_id: &str) -> Option<String> {
         let messenger = self.0.messenger.as_ref()?;
-        let listed = messenger
+        if let Ok(listed) = messenger
             .call(
                 conversation::Operation::Threads,
                 ObjectEncoder::new().finish(),
             )
             .await
+            && let Some(JsonValue::Array(threads)) = get(&listed, "threads")
+            && let Some(name) = threads.iter().find_map(|thread| {
+                if text(get(thread, "threadID")) != Some(thread_id) {
+                    return None;
+                }
+                text(get(thread, "name"))
+                    .or_else(|| text(get(thread, "title")))
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        {
+            return Some(name);
+        }
+        let read = messenger
+            .call(
+                conversation::Operation::Read,
+                ObjectEncoder::new()
+                    .field(
+                        "params",
+                        &ObjectEncoder::new().field("threadID", thread_id).finish(),
+                    )
+                    .field("query", &ObjectEncoder::new().field("limit", &1.0).finish())
+                    .finish(),
+            )
+            .await
             .ok()?;
-        let JsonValue::Array(threads) = get(&listed, "threads")? else {
-            return None;
-        };
-        threads.iter().find_map(|thread| {
-            if text(get(thread, "threadID")) != Some(thread_id) {
-                return None;
-            }
-            text(get(thread, "name"))
-                .or_else(|| text(get(thread, "title")))
-                .filter(|name| !name.trim().is_empty())
-                .map(str::to_owned)
-        })
+        let thread = get(&read, "thread")?;
+        text(get(thread, "name"))
+            .or_else(|| text(get(thread, "title")))
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
     }
 
     async fn handle_item(&self, item: &Item) {
@@ -855,24 +873,43 @@ impl DotEventRouter {
             _ => BTreeSet::new(),
         };
         let desired = match target {
-            "current" => match context.thread_id.as_deref() {
-                Some(thread_id) => thread_id.to_owned(),
-                None => root_thread.ok_or((
-                    "tool.unavailable",
-                    "No active Dot root thread is available for event delivery",
+            "current" => context
+                .thread_id
+                .as_deref()
+                .map(str::to_owned)
+                .ok_or((
+                    "tool.invalid_arguments",
+                    "current threadID was not provided by the host; pass an explicit threadID or use target: \"dot\" for the root thread",
                 ))?,
-            },
             "dot" => root_thread.ok_or((
                 "tool.unavailable",
                 "No active Dot root thread is available for event delivery",
             ))?,
             literal => literal.to_owned(),
         };
-        if !thread_ids.is_empty() && !thread_ids.contains(&desired) {
-            return Err((
-                "tool.invalid_arguments",
-                "target threadID is not an active Dot thread",
-            ));
+        if thread_ids.contains(&desired) {
+            return Ok(desired);
+        }
+        if !thread_ids.is_empty() {
+            let probe = ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", desired.as_str())
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().field("limit", &1.0).finish())
+                .finish();
+            if messenger
+                .call(conversation::Operation::Read, probe)
+                .await
+                .is_err()
+            {
+                return Err((
+                    "tool.invalid_arguments",
+                    "target threadID is not an active Dot thread",
+                ));
+            }
         }
         Ok(desired)
     }
@@ -1771,6 +1808,7 @@ mod tests {
     struct MockMessenger {
         sent: Mutex<Vec<JsonValue>>,
         threads_response: Mutex<JsonValue>,
+        readable_threads: Mutex<BTreeMap<String, JsonValue>>,
     }
 
     impl MockMessenger {
@@ -1799,7 +1837,26 @@ mod tests {
                         .field("tasks", &Vec::<JsonValue>::new())
                         .finish(),
                 ),
+                readable_threads: Mutex::new(BTreeMap::new()),
             })
+        }
+
+        fn allow_subagent(&self, thread_id: &str, name: &str, parent_id: &str) {
+            self.readable_threads.lock().unwrap().insert(
+                thread_id.to_owned(),
+                ObjectEncoder::new()
+                    .field(
+                        "thread",
+                        &ObjectEncoder::new()
+                            .field("threadID", thread_id)
+                            .field("kind", "subagent")
+                            .field("name", name)
+                            .field("parentThreadID", parent_id)
+                            .finish(),
+                    )
+                    .field("turns", &Vec::<JsonValue>::new())
+                    .finish(),
+            );
         }
 
         fn sent(&self) -> Vec<JsonValue> {
@@ -1817,6 +1874,17 @@ mod tests {
                 match operation {
                     conversation::Operation::Threads => {
                         Ok(self.threads_response.lock().unwrap().clone())
+                    }
+                    conversation::Operation::Read => {
+                        let thread_id = get(&input, "params")
+                            .and_then(|params| text(get(params, "threadID")))
+                            .unwrap_or_default();
+                        self.readable_threads
+                            .lock()
+                            .unwrap()
+                            .get(thread_id)
+                            .cloned()
+                            .ok_or_else(|| "This thread does not belong to your Dot.".into())
                     }
                     conversation::Operation::Send => {
                         self.sent.lock().unwrap().push(input);
@@ -2387,6 +2455,157 @@ mod tests {
         assert_eq!(
             get(&timed_out, "events"),
             Some(&JsonValue::Array(Vec::new()))
+        );
+
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subagent_thread_owns_event_subscription_and_current_without_host_id_fails_closed() {
+        let production = crate::production::tests::fixture("{}", "{}");
+        let client = production.client();
+        let sessions = production.sessions();
+        let locations = production.locations();
+        let (root, _) = production.root_location(&locations);
+        let feed = Feed::attach(&client);
+        let messenger = MockMessenger::new();
+        messenger.allow_subagent("thr_subagent_1", "Approval research worker", "thr_task_1");
+        let host = HostFixture::new().await;
+        let router = DotEventRouter::with_messenger(
+            feed.clone(),
+            sessions.clone(),
+            Some(messenger.clone()),
+            Some(host.host.clone()),
+        );
+        create_session(
+            &sessions,
+            &root.project_id,
+            &root.location,
+            "ses_sub_1",
+            None,
+        )
+        .await;
+
+        let subagent_ctx = StdioContext {
+            thread_id: Some("thr_subagent_1".into()),
+            cwd: Some("/tmp".into()),
+        };
+        let (sub_payload, sub_err) = router
+            .call(
+                "events_subscribe",
+                &ObjectEncoder::new()
+                    .field("requestID", "req-subagent-current")
+                    .field("sessionID", "ses_sub_1")
+                    .field("target", "current")
+                    .finish(),
+                &subagent_ctx,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            get(&sub_payload, "isError"),
+            Some(&JsonValue::Bool(true)),
+            "subagent target=current should succeed: {sub_payload:?}"
+        );
+        let sub_data = structured((sub_payload, sub_err));
+        assert_eq!(
+            text(get(&sub_data, "resolvedThreadID")),
+            Some("thr_subagent_1")
+        );
+
+        let now = crate::ids::now_millis();
+        sessions
+            .publish(NewEvent {
+                id: "evt_sub_done".into(),
+                aggregate_id: "ses_sub_1".into(),
+                created: now,
+                type_: "session.execution.succeeded.1".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", "ses_sub_1")
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        wait_for_sent(&messenger, 1).await;
+        let sent = messenger.sent().pop().unwrap();
+        assert_eq!(
+            text(get(&sent, "params").and_then(|p| get(p, "threadID"))),
+            Some("thr_subagent_1")
+        );
+
+        let empty_ctx = StdioContext::default();
+        let (explicit_payload, explicit_err) = router
+            .call(
+                "events_subscribe",
+                &ObjectEncoder::new()
+                    .field("requestID", "req-subagent-explicit")
+                    .field("sessionID", "ses_sub_1")
+                    .field("target", "thr_subagent_1")
+                    .finish(),
+                &empty_ctx,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            get(&explicit_payload, "isError"),
+            Some(&JsonValue::Bool(true)),
+            "explicit subagent threadID should succeed: {explicit_payload:?}"
+        );
+        assert_eq!(
+            text(get(
+                &structured((explicit_payload, explicit_err)),
+                "resolvedThreadID"
+            )),
+            Some("thr_subagent_1")
+        );
+
+        let (missing_current, _) = router
+            .call(
+                "events_subscribe",
+                &ObjectEncoder::new()
+                    .field("requestID", "req-missing-current")
+                    .field("sessionID", "ses_sub_1")
+                    .field("target", "current")
+                    .finish(),
+                &empty_ctx,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&missing_current, "isError"),
+            Some(&JsonValue::Bool(true)),
+            "target=current without host threadID must not silently fall back to root: {missing_current:?}"
+        );
+
+        let (foreign_payload, _) = router
+            .call(
+                "events_subscribe",
+                &ObjectEncoder::new()
+                    .field("requestID", "req-foreign-thread")
+                    .field("sessionID", "ses_sub_1")
+                    .field("target", "thr_foreign_99")
+                    .finish(),
+                &empty_ctx,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&foreign_payload, "isError"),
+            Some(&JsonValue::Bool(true)),
+            "foreign threadID must be rejected: {foreign_payload:?}"
+        );
+
+        assert_eq!(
+            router.thread_name("thr_subagent_1").await.as_deref(),
+            Some("Approval research worker")
         );
 
         router.shutdown().await;

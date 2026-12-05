@@ -87,6 +87,18 @@ fn cursor(value: &JsonValue, key: &str) -> Result<Option<String>, Error> {
         _ => Err(malformed()),
     }
 }
+fn parent_thread_id(summary: &JsonValue) -> Option<&str> {
+    string(summary, "parentThreadId")
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            string(
+                field(field(field(summary, "source"), "subAgent"), "thread_spawn"),
+                "parent_thread_id",
+            )
+            .filter(|value| !value.is_empty())
+        })
+}
+
 fn outcome(key: &str, value: &str) -> JsonValue {
     ObjectEncoder::new().field(key, value).finish()
 }
@@ -282,16 +294,28 @@ impl Work {
     async fn member(&self, thread: &str) -> Result<rest::Context, Error> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let owner = self.context().await?;
-            if !self
-                .rest
-                .members(&owner)
-                .await?
-                .iter()
-                .any(|id| id == thread)
-            {
-                return Err(Error::new(Problem::ThreadUnavailable));
+            let members = self.rest.members(&owner).await?;
+            if members.iter().any(|id| id == thread) {
+                return Ok(owner);
             }
-            Ok(owner)
+            let mut visited = BTreeSet::from([thread.to_owned()]);
+            let mut current = thread.to_owned();
+            for _ in 0..8 {
+                let Some(summary) = self.rest.thread_summary(&owner, &current).await? else {
+                    return Err(Error::new(Problem::ThreadUnavailable));
+                };
+                let Some(parent) = parent_thread_id(&summary) else {
+                    return Err(Error::new(Problem::ThreadUnavailable));
+                };
+                if members.iter().any(|id| id == parent) {
+                    return Ok(owner);
+                }
+                if !visited.insert(parent.to_owned()) {
+                    return Err(Error::new(Problem::ThreadUnavailable));
+                }
+                current = parent.to_owned();
+            }
+            Err(Error::new(Problem::ThreadUnavailable))
         })
         .await
         .map_err(|_| Error::new(Problem::Connection))?
@@ -471,20 +495,22 @@ impl Work {
                     .rev()
                     .map(projection::turn)
                     .collect::<Result<Vec<_>, _>>()?;
+                let parent = parent_thread_id(summary).map(LosslessString::from);
+                let kind = if owner.root.as_ref() == Some(&thread) {
+                    "root"
+                } else if parent.is_some() {
+                    "subagent"
+                } else {
+                    "task"
+                };
                 self.durable.observe(expected, &thread);
                 Ok(ObjectEncoder::new()
                     .field(
                         "thread",
                         &projection::details(summary)
                             .field("threadID", thread.as_str())
-                            .field(
-                                "kind",
-                                if owner.root.as_ref() == Some(&thread) {
-                                    "root"
-                                } else {
-                                    "task"
-                                },
-                            )
+                            .field("kind", kind)
+                            .optional("parentThreadID", &parent)
                             .finish(),
                     )
                     .field("turns", &turns)

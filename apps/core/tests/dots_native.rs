@@ -2614,3 +2614,297 @@ async fn signed_dots_can_answer_an_informational_sibling_but_cannot_acquire_the_
     assert_eq!(f.receipts().len(), 1);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_foreign_threads_rejected()
+ {
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use ycoding_core::dots::{
+        access::ConversationErrorCode,
+        conversation::{Connect, Operation, RestDriver, Service},
+    };
+    use ycoding_schema::stringify_json;
+
+    let fixture = NativeFixture::new().await;
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+    struct SubagentTestSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        replies: tokio::sync::mpsc::UnboundedSender<Message>,
+        started: Arc<tokio::sync::Notify>,
+        sent_methods: Arc<std::sync::Mutex<Vec<(String, JsonValue)>>>,
+        initialized: bool,
+    }
+    impl ycoding_core::dots::conversation::Socket for SubagentTestSocket {
+        fn ready(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Result<(), ycoding_core::dots::conversation::SocketError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn start_send(
+            &mut self,
+            message: Message,
+        ) -> Result<(), ycoding_core::dots::conversation::SocketError> {
+            let Ok(text) = message.to_text() else {
+                return Ok(());
+            };
+            let Ok(JsonValue::Object(map)) = parse_json(text) else {
+                return Ok(());
+            };
+            let method = map
+                .get(&LosslessString::from("method"))
+                .and_then(|value| match value {
+                    JsonValue::String(text) => text.as_str(),
+                    _ => None,
+                });
+            let Some(method) = method else {
+                return Ok(());
+            };
+            if method == "initialized" {
+                self.initialized = true;
+                return Ok(());
+            }
+            let Some(id) = map.get(&LosslessString::from("id")).cloned() else {
+                return Ok(());
+            };
+            let params = map
+                .get(&LosslessString::from("params"))
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            self.sent_methods
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params));
+            let result = match method {
+                "turn/addUserMessage" => ObjectEncoder::new()
+                    .field("admissionOutcome", "started")
+                    .field(
+                        "turn",
+                        &ObjectEncoder::new().field("id", "turn_sub_1").finish(),
+                    )
+                    .finish(),
+                _ => ObjectEncoder::new().finish(),
+            };
+            let _ = self.replies.send(Message::Text(
+                stringify_json(
+                    &ObjectEncoder::new()
+                        .field("id", &id)
+                        .field("result", &result)
+                        .finish(),
+                )
+                .into(),
+            ));
+            Ok(())
+        }
+        fn flush(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Result<(), ycoding_core::dots::conversation::SocketError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn next(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
+        > {
+            if self.initialized {
+                self.started.notify_one();
+            }
+            Box::pin(async { self.incoming.recv().await.map(Ok) })
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let sent_methods = Arc::new(std::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
+    let connect: Connect = {
+        let started = started.clone();
+        let sent_methods = sent_methods.clone();
+        Arc::new(move |_| {
+            let socket = SubagentTestSocket {
+                incoming: socket.lock().unwrap().take().unwrap(),
+                replies: sender.clone(),
+                started: started.clone(),
+                sent_methods: sent_methods.clone(),
+                initialized: false,
+            };
+            Box::pin(async move {
+                Ok(Box::new(socket) as Box<dyn ycoding_core::dots::conversation::Socket>)
+            })
+        })
+    };
+    let rest: RestDriver = Arc::new(|_, request| {
+        Box::pin(async move {
+            let (status, body) = match request.url().path() {
+                "/backend-api/tbo" => (
+                    200,
+                    r#"{"items":[{"status":"active","id":"dot_test"}],"cursor":null}"#,
+                ),
+                "/backend-api/tbo/dot_test/root-thread" => {
+                    (200, r#"{"root_thread_id":"thr_root"}"#)
+                }
+                "/backend-api/tbo/dot_test/threads" => (
+                    200,
+                    r#"{"items":[{"thread_id":"thr_member"}],"cursor":null}"#,
+                ),
+                "/v1/threads/thr_sub_direct" => (
+                    200,
+                    r#"{"thread":{"id":"thr_sub_direct","name":"Worker A","parentThreadId":"thr_member","status":{"type":"idle"}}}"#,
+                ),
+                "/v2/threads/thr_sub_direct/turns" => (200, r#"{"data":[],"nextCursor":null}"#),
+                "/v1/threads/thr_sub_nested" => (
+                    200,
+                    r#"{"thread":{"id":"thr_sub_nested","name":"Worker B","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"thr_sub_direct","agent_nickname":"Worker B"}}},"status":{"type":"idle"}}}"#,
+                ),
+                "/v2/threads/thr_sub_nested/turns" => (200, r#"{"data":[],"nextCursor":null}"#),
+                "/v1/threads/thr_foreign" => (
+                    200,
+                    r#"{"thread":{"id":"thr_foreign","name":"Other","parentThreadId":null,"status":{"type":"idle"}}}"#,
+                ),
+                "/v1/threads/thr_missing" => (404, r#"{"detail":"not found"}"#),
+                path => panic!("unexpected REST path {path}"),
+            };
+            Ok(axum::http::Response::builder()
+                .status(status)
+                .body(body.to_owned())
+                .unwrap()
+                .into())
+        })
+    });
+    let service = Service::start(
+        fixture.host.clone(),
+        &attachment,
+        connect,
+        rest,
+        tokio::sync::watch::channel(None).1,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    let direct = service
+        .call(
+            Operation::Read,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_sub_direct")
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().finish())
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        direct,
+        parse_json(
+            r#"{"thread":{"name":"Worker A","status":"idle","threadID":"thr_sub_direct","kind":"subagent","parentThreadID":"thr_member"},"turns":[]}"#
+        )
+        .unwrap()
+    );
+
+    let nested = service
+        .call(
+            Operation::Read,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_sub_nested")
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().finish())
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        nested,
+        parse_json(
+            r#"{"thread":{"name":"Worker B","status":"idle","threadID":"thr_sub_nested","kind":"subagent","parentThreadID":"thr_sub_direct"},"turns":[]}"#
+        )
+        .unwrap()
+    );
+
+    let sent = service
+        .call(
+            Operation::Send,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_sub_direct")
+                        .finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new()
+                        .field("text", "Session completed")
+                        .field("clientMessageID", "msg_sub_1")
+                        .field("mode", "send")
+                        .finish(),
+                )
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sent,
+        parse_json(r#"{"admission":"started","turnID":"turn_sub_1"}"#).unwrap()
+    );
+    assert!(sent_methods.lock().unwrap().iter().any(|(method, params)| {
+        method == "turn/addUserMessage"
+            && matches!(params, JsonValue::Object(map) if map.get(&LosslessString::from("threadId")) == Some(&JsonValue::String("thr_sub_direct".into())))
+    }));
+
+    let foreign = service
+        .call(
+            Operation::Read,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_foreign")
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().finish())
+                .finish(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(foreign.code, ConversationErrorCode::Unavailable);
+    assert_eq!(foreign.message, "This thread does not belong to your Dot.");
+
+    let missing = service
+        .call(
+            Operation::Read,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_missing")
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().finish())
+                .finish(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ConversationErrorCode::Unavailable);
+    assert_eq!(missing.message, "This thread does not belong to your Dot.");
+
+    service.close().await.unwrap();
+}

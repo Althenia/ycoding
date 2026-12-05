@@ -256,6 +256,44 @@ impl Rest {
             .ok_or_else(malformed)
     }
 
+    pub async fn thread_summary(
+        &self,
+        owner: &Context,
+        thread: &str,
+    ) -> Result<Option<JsonValue>, Error> {
+        let path = format!("/v1/threads/{}", segment(thread));
+        let (status, body, _) = self
+            .authenticated(
+                owner,
+                Request {
+                    path: &path,
+                    query: &[],
+                    history: true,
+                    body: None,
+                    post: false,
+                    deadline: owner.deadline,
+                },
+            )
+            .await?;
+        if status == 401 {
+            return Err(Error::new(Problem::Authentication));
+        }
+        if status == 403 || status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::new(Problem::Connection));
+        }
+        let Some(body) = body.filter(|value| matches!(value, JsonValue::Object(_))) else {
+            return Ok(None);
+        };
+        let summary = field(&body, "thread");
+        if string(summary, "id") != Some(thread) {
+            return Ok(None);
+        }
+        Ok(Some(summary.clone()))
+    }
+
     pub async fn post(
         &self,
         owner: &Context,
