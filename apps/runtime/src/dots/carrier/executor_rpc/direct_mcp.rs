@@ -597,7 +597,12 @@ impl DirectTools for ScopedEndpoint<'_> {
                 .iter()
                 .map(|tool| tool.name.clone())
                 .collect::<BTreeSet<_>>();
-            let extra = extra_definitions();
+            let has_dot_delivery = self
+                .endpoint
+                .dot_events
+                .as_ref()
+                .is_some_and(DotEventRouter::has_dot_delivery);
+            let extra = extra_definitions(has_dot_delivery);
             if extra.iter().any(|tool| !names.insert(tool.name.clone())) {
                 return Err(());
             }
@@ -740,7 +745,7 @@ impl LocalDirectTools {
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<BTreeSet<_>>();
-        let extra = extra_definitions();
+        let extra = extra_definitions(false);
         for tool in extra {
             if names.insert(tool.name.clone()) {
                 tools.push(tool);
@@ -1315,9 +1320,9 @@ impl DirectMcpEndpoint for Endpoint {
     }
 }
 
-fn extra_definitions() -> Vec<ToolDefinition> {
+fn extra_definitions(has_dot_delivery: bool) -> Vec<ToolDefinition> {
     let mut definitions = wrapper_definitions();
-    definitions.extend(dot_events::definitions());
+    definitions.extend(dot_events::definitions_for(has_dot_delivery));
     definitions.extend(dot_projects::definitions());
     definitions
 }

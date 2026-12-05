@@ -13,7 +13,7 @@ const CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const NAME: &str = "ycoding-remote";
 const STDIO_NAME: &str = "ycoding_app";
-const STDIO_INSTRUCTIONS: &str = "Native YCoding Session controls. Use these tools to discover projects and Sessions, create and operate YCoding Sessions, invoke Session tools, and settle authorized pending reviews under YCoding policy gates.";
+const STDIO_INSTRUCTIONS: &str = "Native YCoding Session controls. Subscribe once with events_subscribe for push event delivery, admit work with session_prompt, and end your turn to act on fired events instead of polling.";
 const STDIO_VERSIONS: [&str; 5] = [
     "2026-07-28",
     "2025-11-25",

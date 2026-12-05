@@ -28,6 +28,9 @@ use ycoding_core::{
 
 const NON_APPROVAL_DISCLAIMER: &str =
     "Event delivery informs the Dot; it approves nothing and answers no decision.";
+const SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active. End your turn now and do not poll; YCoding will wake this thread with a [YCoding Event] message when matching events fire.";
+const WAKE_END_TURN_GUIDANCE: &str = "Act on this event; if the Session continues running, end your turn and wait for the next pushed event without polling.";
+const DEFAULT_RETRY_DELAYS_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
 pub const FEED_TYPES: &[&str] = &[
     "question.asked",
@@ -222,6 +225,8 @@ impl SubscriptionEntry {
                 "resolvedThreadID",
                 self.fingerprint.resolved_thread_id.as_str(),
             )
+            .field("deliveryMode", "dot_thread")
+            .field("instructions", SUBSCRIPTION_INSTRUCTIONS)
             .field("createdAt", &(self.created_at as f64))
             .field("deliveredCount", &(self.delivered_count as f64))
             .optional(
@@ -248,6 +253,7 @@ struct RouterInner {
     feed: Feed,
     sessions: store::Service,
     messenger: Option<Arc<dyn DotMessenger>>,
+    retry_delays: Vec<Duration>,
     state: Mutex<RouterState>,
     next_id: AtomicU64,
     next_seq: AtomicU64,
@@ -284,11 +290,31 @@ impl DotEventRouter {
         messenger: Option<Arc<dyn DotMessenger>>,
         host: Option<native::Host>,
     ) -> Self {
+        Self::with_messenger_and_retries(
+            feed,
+            sessions,
+            messenger,
+            host,
+            DEFAULT_RETRY_DELAYS_MS
+                .into_iter()
+                .map(Duration::from_millis)
+                .collect(),
+        )
+    }
+
+    pub fn with_messenger_and_retries(
+        feed: Feed,
+        sessions: store::Service,
+        messenger: Option<Arc<dyn DotMessenger>>,
+        host: Option<native::Host>,
+        retry_delays: Vec<Duration>,
+    ) -> Self {
         let (stop, mut stopped) = watch::channel(false);
         let router = Self(Arc::new(RouterInner {
             feed: feed.clone(),
             sessions,
             messenger,
+            retry_delays,
             state: Mutex::new(RouterState::default()),
             next_id: AtomicU64::new(1),
             next_seq: AtomicU64::new(1),
@@ -372,6 +398,10 @@ impl DotEventRouter {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+    }
+
+    pub fn has_dot_delivery(&self) -> bool {
+        self.0.messenger.is_some()
     }
 
     pub fn retire_all(&self) {
@@ -462,7 +492,7 @@ impl DotEventRouter {
             }
             deliveries
         };
-        let Some(messenger) = self.0.messenger.as_ref() else {
+        let Some(messenger) = self.0.messenger.clone() else {
             return;
         };
         for (subscription_id, thread_id, sub_seq) in matches {
@@ -484,25 +514,70 @@ impl DotEventRouter {
                         .finish(),
                 )
                 .finish();
-            let outcome = messenger.call(conversation::Operation::Send, payload).await;
-            let now = crate::ids::now_millis();
-            let mut state = self
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                match outcome {
-                    Ok(_) => {
-                        sub.delivered_count += 1;
-                        sub.last_delivered_at = Some(now);
-                        sub.last_error = None;
+            let weak = Arc::downgrade(&self.0);
+            let messenger = messenger.clone();
+            let mut stopped = self.0.stop.subscribe();
+            let retry_delays = self.0.retry_delays.clone();
+            tokio::spawn(async move {
+                let mut attempt = 0usize;
+                loop {
+                    if *stopped.borrow() {
+                        break;
                     }
-                    Err(error) => {
-                        sub.last_error = Some(error);
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let active = inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .subscriptions
+                        .contains_key(&subscription_id);
+                    if !active {
+                        break;
+                    }
+                    let outcome = messenger
+                        .call(conversation::Operation::Send, payload.clone())
+                        .await;
+                    let now = crate::ids::now_millis();
+                    let finished = {
+                        let mut state = inner
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        match outcome {
+                            Ok(_) => {
+                                if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
+                                    sub.delivered_count += 1;
+                                    sub.last_delivered_at = Some(now);
+                                    sub.last_error = None;
+                                }
+                                true
+                            }
+                            Err(error) => {
+                                if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
+                                    sub.last_error = Some(error);
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                        }
+                    };
+                    if finished {
+                        break;
+                    }
+                    let Some(&delay) = retry_delays.get(attempt) else {
+                        break;
+                    };
+                    attempt += 1;
+                    tokio::select! {
+                        biased;
+                        _ = stopped.changed() => break,
+                        _ = tokio::time::sleep(delay) => {}
                     }
                 }
-            }
+            });
         }
     }
 
@@ -541,10 +616,14 @@ impl DotEventRouter {
                     .finish()
             })
             .collect::<Vec<_>>();
-        let delivery_modes = ["dot_thread", "wait", "webhook"]
-            .into_iter()
-            .map(|mode| JsonValue::String(mode.into()))
-            .collect::<Vec<_>>();
+        let delivery_modes = if self.0.messenger.is_some() {
+            vec![
+                JsonValue::String("dot_thread".into()),
+                JsonValue::String("webhook".into()),
+            ]
+        } else {
+            vec![JsonValue::String("wait".into())]
+        };
         let subscriptions = self.list_subscriptions();
         let (root_thread_id, threads) = match self.0.messenger.as_ref() {
             Some(messenger) => match messenger
@@ -1039,6 +1118,11 @@ impl DotEventRouter {
         arguments: &JsonValue,
         cancellation: Cancellation,
     ) -> external::Outcome {
+        if self.0.messenger.is_some() {
+            return invalid(
+                "events_wait is unavailable when push event delivery is active; subscribe once with events_subscribe and end your turn to act on fired events without polling.",
+            );
+        }
         if let Err(message) = check_object_keys(
             arguments,
             &[
@@ -1162,7 +1246,7 @@ pub fn matches_tool(name: &str) -> bool {
     )
 }
 
-pub fn definitions() -> Vec<ToolDefinition> {
+pub fn definitions_for(has_dot_delivery: bool) -> Vec<ToolDefinition> {
     let event_enum = SUPPORTED_EVENTS
         .iter()
         .map(|(name, _)| JsonValue::String((*name).into()))
@@ -1227,7 +1311,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         .field("additionalProperties", &false)
         .finish();
 
-    vec![
+    let mut tools = vec![
         ToolDefinition {
             name: "events_list".into(),
             description: "List supported YCoding event names, delivery modes, current calling Dot threadID, and active event subscriptions.".into(),
@@ -1239,7 +1323,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "events_subscribe".into(),
-            description: "Subscribe to YCoding Session or machine-wide events with push wake delivery to a Dot thread (or webhook delivery). Event delivery informs the Dot; it approves nothing and answers no decision.".into(),
+            description: "Subscribe once to YCoding Session or machine-wide events with push delivery (to the calling thread, a target threadID, or a webhook). After subscribing and prompting a Session, end your turn without polling and act when YCoding fires an event. Event delivery is informational; it approves nothing and answers no decision.".into(),
             input_schema: record(
                 [
                     ("requestID", text_schema(256)),
@@ -1290,9 +1374,13 @@ pub fn definitions() -> Vec<ToolDefinition> {
             metadata: None,
             native: None,
         },
-        ToolDefinition {
+    ];
+    if !has_dot_delivery {
+        tools.push(ToolDefinition {
             name: "events_wait".into(),
-            description: "Event-driven wait for one or more matching YCoding events on the live Feed without polling.".into(),
+            description:
+                "Blocking live wait on the runtime Feed for clients without push event delivery."
+                    .into(),
             input_schema: record(
                 [
                     ("sessionID", session_schema()),
@@ -1307,8 +1395,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
             cache: None,
             metadata: None,
             native: None,
-        },
-    ]
+        });
+    }
+    tools
 }
 
 fn map_item(item: &Item, sessions: &store::Service, seq: u64) -> Option<MappedEvent> {
@@ -1623,8 +1712,17 @@ fn format_wake_message(event: &MappedEvent, seq: u64) -> String {
         "Follow-up tools: {}",
         follow_up_tools(event.name).join(", ")
     ));
+    lines.push(WAKE_END_TURN_GUIDANCE.to_owned());
     lines.push(NON_APPROVAL_DISCLAIMER.to_owned());
     lines.join("\n")
+}
+
+fn default_subscribe_events() -> Vec<String> {
+    SUPPORTED_EVENTS
+        .iter()
+        .filter(|(name, _)| *name != "session.progress")
+        .map(|(name, _)| (*name).to_owned())
+        .collect()
 }
 
 fn parse_events_filter(arguments: &JsonValue) -> Result<Vec<String>, &'static str> {
@@ -1633,14 +1731,8 @@ fn parse_events_filter(arguments: &JsonValue) -> Result<Vec<String>, &'static st
         .map(|(name, _)| *name)
         .collect::<BTreeSet<_>>();
     match get(arguments, "events") {
-        None | Some(JsonValue::Null) => Ok(SUPPORTED_EVENTS
-            .iter()
-            .map(|(name, _)| (*name).to_owned())
-            .collect()),
-        Some(JsonValue::Array(items)) if items.is_empty() => Ok(SUPPORTED_EVENTS
-            .iter()
-            .map(|(name, _)| (*name).to_owned())
-            .collect()),
+        None | Some(JsonValue::Null) => Ok(default_subscribe_events()),
+        Some(JsonValue::Array(items)) if items.is_empty() => Ok(default_subscribe_events()),
         Some(JsonValue::Array(items)) => {
             let mut result = BTreeSet::new();
             for item in items {
@@ -1807,6 +1899,8 @@ mod tests {
 
     struct MockMessenger {
         sent: Mutex<Vec<JsonValue>>,
+        attempts: Mutex<Vec<JsonValue>>,
+        fail_next_sends: Mutex<usize>,
         threads_response: Mutex<JsonValue>,
         readable_threads: Mutex<BTreeMap<String, JsonValue>>,
     }
@@ -1815,6 +1909,8 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 sent: Mutex::new(Vec::new()),
+                attempts: Mutex::new(Vec::new()),
+                fail_next_sends: Mutex::new(0),
                 threads_response: Mutex::new(
                     ObjectEncoder::new()
                         .field("dotID", "dot_1")
@@ -1839,6 +1935,14 @@ mod tests {
                 ),
                 readable_threads: Mutex::new(BTreeMap::new()),
             })
+        }
+
+        fn fail_sends(&self, count: usize) {
+            *self.fail_next_sends.lock().unwrap() = count;
+        }
+
+        fn attempts(&self) -> Vec<JsonValue> {
+            self.attempts.lock().unwrap().clone()
         }
 
         fn allow_subagent(&self, thread_id: &str, name: &str, parent_id: &str) {
@@ -1887,6 +1991,13 @@ mod tests {
                             .ok_or_else(|| "This thread does not belong to your Dot.".into())
                     }
                     conversation::Operation::Send => {
+                        self.attempts.lock().unwrap().push(input.clone());
+                        let mut remaining = self.fail_next_sends.lock().unwrap();
+                        if *remaining > 0 {
+                            *remaining -= 1;
+                            return Err("durable stream reconnecting".into());
+                        }
+                        drop(remaining);
                         self.sent.lock().unwrap().push(input);
                         Ok(ObjectEncoder::new().field("admission", "started").finish())
                     }
@@ -2607,6 +2718,199 @@ mod tests {
             router.thread_name("thr_subagent_1").await.as_deref(),
             Some("Approval research worker")
         );
+
+        router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dot_mode_disables_events_wait_and_retries_transient_push_deliveries() {
+        let dot_defs = definitions_for(true);
+        assert!(
+            !dot_defs
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("events_wait"))
+        );
+        assert!(
+            dot_defs
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("events_subscribe"))
+        );
+        let local_defs = definitions_for(false);
+        assert!(
+            local_defs
+                .iter()
+                .any(|tool| tool.name.as_str() == Some("events_wait"))
+        );
+
+        let production = crate::production::tests::fixture("{}", "{}");
+        let client = production.client();
+        let sessions = production.sessions();
+        let locations = production.locations();
+        let (root, _) = production.root_location(&locations);
+        let feed = Feed::attach(&client);
+        let messenger = MockMessenger::new();
+        messenger.allow_subagent("thr_sub_retry", "Connection lane", "thr_task_1");
+        let host = HostFixture::new().await;
+        let router = DotEventRouter::with_messenger_and_retries(
+            feed.clone(),
+            sessions.clone(),
+            Some(messenger.clone()),
+            Some(host.host.clone()),
+            vec![Duration::from_millis(10), Duration::from_millis(10)],
+        );
+        create_session(
+            &sessions,
+            &root.project_id,
+            &root.location,
+            "ses_retry_1",
+            None,
+        )
+        .await;
+
+        let ctx = StdioContext {
+            thread_id: Some("thr_sub_retry".into()),
+            cwd: Some("/tmp".into()),
+        };
+
+        let listed = structured(
+            router
+                .call(
+                    "events_list",
+                    &ObjectEncoder::new().finish(),
+                    &ctx,
+                    None,
+                    Cancellation::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            get(&listed, "deliveryModes"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::String("dot_thread".into()),
+                JsonValue::String("webhook".into()),
+            ]))
+        );
+
+        let (wait_payload, _) = router
+            .call(
+                "events_wait",
+                &ObjectEncoder::new()
+                    .field("sessionID", "ses_retry_1")
+                    .field("timeoutMs", &1_000.0)
+                    .finish(),
+                &ctx,
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&wait_payload, "isError"),
+            Some(&JsonValue::Bool(true)),
+            "events_wait must fail closed in Dot mode: {wait_payload:?}"
+        );
+
+        let sub = structured(
+            router
+                .call(
+                    "events_subscribe",
+                    &ObjectEncoder::new()
+                        .field("requestID", "req-sub-retry")
+                        .field("sessionID", "ses_retry_1")
+                        .field("target", "current")
+                        .finish(),
+                    &ctx,
+                    None,
+                    Cancellation::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(text(get(&sub, "deliveryMode")), Some("dot_thread"));
+        assert!(
+            text(get(&sub, "instructions"))
+                .unwrap_or_default()
+                .contains("End your turn")
+        );
+        let JsonValue::Array(default_events) = get(&sub, "events").unwrap() else {
+            panic!("expected default events array");
+        };
+        assert!(
+            !default_events.contains(&JsonValue::String("session.progress".into())),
+            "default subscription must not wake spuriously on session.progress"
+        );
+
+        let now = crate::ids::now_millis();
+        sessions
+            .publish(NewEvent {
+                id: "evt_started_noise".into(),
+                aggregate_id: "ses_retry_1".into(),
+                created: now,
+                type_: "session.execution.started.1".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", "ses_retry_1")
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            messenger.attempts().is_empty(),
+            "session.execution.started must not wake default subscribers"
+        );
+
+        messenger.fail_sends(2);
+        sessions
+            .publish(NewEvent {
+                id: "evt_retry_done".into(),
+                aggregate_id: "ses_retry_1".into(),
+                created: now,
+                type_: "session.execution.succeeded.1".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", "ses_retry_1")
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        wait_for_sent(&messenger, 1).await;
+
+        let attempts = messenger.attempts();
+        assert_eq!(attempts.len(), 3);
+        let ids = attempts
+            .iter()
+            .map(|entry| {
+                text(get(entry, "payload").and_then(|payload| get(payload, "clientMessageID")))
+                    .unwrap()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), 1, "retries must reuse identical clientMessageID");
+        let delivered = messenger.sent().pop().unwrap();
+        let wake_text =
+            text(get(&delivered, "payload").and_then(|payload| get(payload, "text"))).unwrap();
+        assert!(wake_text.contains("session.completed"));
+        assert!(wake_text.contains("without polling"));
+
+        let subs = structured(
+            router
+                .call(
+                    "events_subscriptions",
+                    &ObjectEncoder::new().finish(),
+                    &ctx,
+                    None,
+                    Cancellation::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        let JsonValue::Array(items) = get(&subs, "subscriptions").unwrap() else {
+            panic!("expected subscriptions array");
+        };
+        assert_eq!(
+            get(&items[0], "deliveredCount"),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(get(&items[0], "lastError"), None);
 
         router.shutdown().await;
     }

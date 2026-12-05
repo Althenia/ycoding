@@ -519,7 +519,7 @@ const DIRECT_ROWS: &[Row] = &[
     (
         "session_wait",
         Some("session.wait"),
-        "Wait until a Session finishes its current work and becomes idle.",
+        "Blocking wait until a Session becomes idle (use only when push event delivery via events_subscribe is unavailable).",
         &[],
     ),
     (
