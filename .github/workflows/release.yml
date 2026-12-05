@@ -181,6 +181,7 @@ jobs:
       - name: Verify native contract boundaries
         if: matrix.suite == 'tui-runtime'
         run: |
+          cargo test --locked -p ycoding-ai --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
           cargo test --locked --manifest-path Cargo.toml -p ycoding-schema --test autonomy_review
           cargo test --locked --manifest-path Cargo.toml -p ycoding-protocol --test wire_session
           cargo test --locked --manifest-path Cargo.toml -p ycoding-protocol --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing

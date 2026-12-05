@@ -432,6 +432,130 @@ async fn terra_fast_omits_agent_temperature_on_codex_and_api_key_routes() {
     store.shutdown().unwrap();
 }
 
+#[tokio::test]
+async fn codex_http_turn_state_follows_the_latest_typed_user_prompt() {
+    let root = Root::new("codex-turn-state");
+    let store = support::store();
+    let service = Service::new(store.client());
+    let credentials = credential::Service::new(store.client());
+    credentials
+        .create(
+            "synthetic-codex-id".into(),
+            "openai".into(),
+            Some("Codex".into()),
+            ycoding_store::resources::Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap()).unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    let completed = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp\",\"status\":\"completed\"}}\n\n";
+    let replay = Replay::start(vec![
+        Reply {
+            headers: "x-codex-turn-state: fixture-turn\r\n",
+            ..Reply::stream("/responses", completed)
+        },
+        Reply::stream("/responses", completed),
+        Reply::stream("/responses", completed),
+    ])
+    .await;
+    let source = parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","models":{"terra":{"id":"gpt-6.1-terra","name":"Terra","release_date":"2026-01-01","attachment":false,"reasoning":true,"tool_call":true,"temperature":false,"limit":{"context":100000,"output":8000}}}}}"#).unwrap();
+    let mut services = support::services(
+        &store,
+        Arc::new(model::Resolver::new(Catalog::new(
+            models_dev::normalize(&source).unwrap(),
+        ))),
+        "/project",
+        &root,
+        Arc::new(Executor::new(replay.client())),
+        Arc::new(ClockControl::default()),
+    );
+    let mut context = model::ProviderContext::new(Default::default(), "fixture").unwrap();
+    context
+        .endpoints
+        .insert("openai-codex-responses".into(), replay.base.clone());
+    services.auth = Some(ycoding_core::resources::auth::Preparation {
+        providers: Some(context),
+        ..Default::default()
+    });
+    let coordinator = Coordinator::new(Arc::new(ycoding_core::session::runner::Local::new(
+        services,
+    )));
+    service
+        .publish(ycoding_store::session::NewEvent {
+            id: "evt_selection_codex".into(),
+            aggregate_id: "ses_one".into(),
+            created: 10,
+            type_: "session.model.selected.1".into(),
+            data: ycoding_schema::ObjectEncoder::new()
+                .field("sessionID", "ses_one")
+                .field(
+                    "model",
+                    &model_schema::Ref {
+                        provider_id: ycoding_schema::provider::Id("openai".into()),
+                        id: "gpt-6.1-terra".into(),
+                        profile: Some(model_schema::ProfileName("Codex".into())),
+                        variant: None,
+                    }
+                    .encode(),
+                )
+                .finish(),
+        })
+        .await
+        .unwrap();
+    let id = session::Id::new("ses_one").unwrap();
+    support::admit(&service, "ses_one", 1, "First prompt").await;
+    coordinator.run(&id).await.unwrap();
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: ycoding_schema::session_message::Id::new("msg_observation").unwrap(),
+            session_id: id.clone(),
+            input: ycoding_schema::session_pending::Message::decode(
+                &parse_json(r#"{"type":"synthetic","data":{"text":"Child task finished"},"delivery":"steer"}"#).unwrap(),
+            ).unwrap(),
+            event_id: ycoding_schema::event::Id::new("evt_observation").unwrap(),
+            created: 22,
+        })
+        .await
+        .unwrap();
+    coordinator.run(&id).await.unwrap();
+    support::admit(&service, "ses_one", 2, "Next prompt").await;
+    coordinator.run(&id).await.unwrap();
+    let captured = replay.finish().await;
+    assert_eq!(captured.len(), 3);
+    assert!(!captured[0].headers.contains("x-codex-turn-state:"));
+    let bodies: Vec<serde_json::Value> = captured
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    for pair in bodies.windows(2) {
+        let previous = pair[0]["input"].as_array().unwrap();
+        let next = pair[1]["input"].as_array().unwrap();
+        assert!(next.len() > previous.len());
+        assert_eq!(&next[..previous.len()], previous);
+        for field in ["instructions", "tools", "prompt_cache_key"] {
+            assert_eq!(pair[0].get(field), pair[1].get(field), "changed {field}");
+        }
+    }
+    let second = &bodies[1];
+    assert!(
+        second["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["role"] == "user"
+                && item["content"][0]["text"] == "Child task finished")
+    );
+    assert!(
+        captured[1]
+            .headers
+            .contains("x-codex-turn-state: fixture-turn\r\n")
+    );
+    assert!(!captured[2].headers.contains("x-codex-turn-state:"));
+    coordinator.shutdown().await.unwrap();
+    credentials.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
 const NATIVE_SNAPSHOT_PROVIDERS: &[&str] = &[
     "amazon-bedrock:Bedrock",
     "azure:Azure",

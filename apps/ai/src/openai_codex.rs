@@ -2,7 +2,7 @@ use crate::{
     Error,
     auth::{Auth, Credential},
     json,
-    llm::{Defaults, Model, Request, Role},
+    llm::{Defaults, Model, Request},
     openai_responses::OpenAIResponses,
     route::{Protocol, Route, StreamParser},
 };
@@ -154,11 +154,9 @@ impl Codex {
     fn key(&self, request: &Request) -> Option<Key> {
         let cache = cache_key(request).filter(|key| !key.is_empty())?;
         let user = request
-            .messages
-            .iter()
-            .rev()
-            .filter(|message| message.role == Role::User)
-            .find_map(|message| message.id.as_ref().and_then(LosslessString::as_str))?;
+            .current_input_ids
+            .last()
+            .and_then(LosslessString::as_str)?;
         Some((cache.into(), user.into(), self.account.clone()))
     }
 }

@@ -2147,6 +2147,14 @@ impl Local {
                 .await?;
             }
             let snapshot = services.store.client.snapshot()?;
+            if prepared.model.route.id == ycoding_ai::openai_codex::ROUTE_ID
+                && let Some(session_message::Info::User(user)) =
+                    super::history::latest(&snapshot, &session.id, "user")?
+            {
+                prepared
+                    .current_input_ids
+                    .push(user.id.as_lossless().clone());
+            }
             let mut entries = super::model_history::select(&snapshot, &session.id)?;
             entries.extend(assembly.updates);
             entries.sort_by_key(|entry| entry.seq);

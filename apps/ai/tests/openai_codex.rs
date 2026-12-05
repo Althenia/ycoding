@@ -48,6 +48,7 @@ fn request(model: &Model, user: Option<&str>, cache: Option<&str>) -> Request {
     let mut message = Message::user("Hello");
     message.id = user.map(Into::into);
     request.messages.push(message);
+    request.current_input_ids = user.map(Into::into).into_iter().collect();
     if let Some(cache) = cache {
         request.provider_options = Some(parse_json(&serde_json::json!({"openai":{"promptCacheKey":cache,"promptCacheOptions":{"mode":"explicit","ttl":"30m"},"promptCacheRetention":"24h"}}).to_string()).unwrap());
     }
@@ -218,6 +219,86 @@ async fn codex_http_affinity_remembers_first_state_per_user_cache_and_account() 
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn codex_prefix_and_turn_state_follow_distinct_boundaries() {
+    use reqwest::header::HeaderMap;
+    use ycoding_ai::llm::{Part, ToolDefinition};
+    use ycoding_schema::{JsonValue, stringify_json};
+
+    let model = selected(None, false, Arc::default());
+    let mut request = request(&model, Some("prompt"), Some("affinity"));
+    request.system.push("Stable instructions".into());
+    request.tools.push(ToolDefinition {
+        name: "lookup".into(),
+        description: "Look up a file".into(),
+        input_schema: parse_json(r#"{"type":"object","properties":{"name":{"type":"string"}}}"#)
+            .unwrap(),
+        output_schema: None,
+        cache: None,
+        metadata: None,
+        native: None,
+    });
+    let wire = |request: &Request| {
+        let prepared = model.route.prepare(request).unwrap();
+        let JsonValue::Object(body) = parse_json(&prepared.encoded_body).unwrap() else {
+            panic!("expected a Responses object")
+        };
+        let Some(JsonValue::Array(items)) = body.get(&"input".into()) else {
+            panic!("missing input")
+        };
+        assert_eq!(prepared.headers["session-id"], "affinity");
+        assert_eq!(
+            body.get(&"prompt_cache_key".into()),
+            Some(&JsonValue::String("affinity".into()))
+        );
+        (
+            items.iter().map(stringify_json).collect::<Vec<_>>(),
+            stringify_json(body.get(&"tools".into()).unwrap()),
+            prepared.headers.get("x-codex-turn-state").cloned(),
+        )
+    };
+    let (mut previous, tools, has_state) = wire(&request);
+    assert!(has_state.is_none());
+    assert!(
+        previous
+            .iter()
+            .any(|item| item.contains("Stable instructions"))
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-turn-state", "fixture".parse().unwrap());
+    model.route.protocol.response_headers(&request, &headers);
+    request
+        .messages
+        .push(Message::assistant(vec![Part::Text("Working".into())]));
+    for (id, text, new_prompt) in [
+        ("team", "TeamView changed", false),
+        ("skill", "Skill activated", false),
+        ("next", "Next prompt", true),
+    ] {
+        let mut message = Message::user(text);
+        message.id = Some(id.into());
+        request.messages.push(message);
+        if new_prompt {
+            request.current_input_ids = vec![id.into()];
+        }
+        let (input, definitions, has_state) = wire(&request);
+        assert!(input.len() > previous.len());
+        assert_eq!(
+            &input[..previous.len()],
+            &previous,
+            "history changed at {id}"
+        );
+        assert!(input.last().unwrap().contains(text));
+        assert_eq!(definitions, tools, "tool definitions changed at {id}");
+        assert_eq!(
+            has_state.as_ref().map(|value| value.as_bytes()),
+            (!new_prompt).then_some(b"fixture".as_slice()),
+            "wrong turn boundary at {id}"
+        );
+        previous = input;
+    }
 }
 
 #[tokio::test]

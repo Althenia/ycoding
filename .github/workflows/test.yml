@@ -190,6 +190,13 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
         run: cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui
 
+      - name: Check provider prompt prefixes
+        if: needs.build-inputs.outputs.native != 'false'
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+        run: cargo test --locked --release -p ycoding-ai --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
+
       - name: Verify confined Rust plugin initialization
         if: needs.build-inputs.outputs.native != 'false' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/harness-delivery-v'
         timeout-minutes: 5

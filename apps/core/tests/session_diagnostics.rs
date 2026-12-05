@@ -352,7 +352,7 @@ fn reports_provider_cache_mechanism_hit_ratio_and_minimum() {
                 10,
                 None,
                 Some(
-                    r#"{"providerCache":{"mechanism":"provider-reported","readReported":false,"writeReported":true}}"#,
+                    r#"{"contextUsed":10,"providerCache":{"mechanism":"provider-reported","readReported":false,"writeReported":true}}"#,
                 ),
             ),
             "anthropic",
