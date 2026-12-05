@@ -4555,17 +4555,13 @@ fn bulk_cancel_releases_ownership_even_when_tiny_flow_has_no_room() {
 
 #[test]
 fn bulk_start_for_a_non_live_or_untransmitted_request_is_a_protocol_failure() {
-    for case in 0..3 {
+    for case in 0..2 {
         let (mut client, _) = pair();
         let id = if case == 0 {
             "future-request".into()
         } else {
             stop(&mut client, 4)
         };
-        if case == 2 {
-            send(client.poll(4));
-            client.machine.cancel_request(&id, 4).unwrap();
-        }
         let start = established_frame(stop_bulk_start(id, "transfer"), v5::LedgerClass::Normal, 1);
         let decisions = client.receive(start.clone(), start.encoded_len() as u64, 5);
         assert!(decisions.iter().all(|decision| !matches!(
@@ -5437,4 +5433,174 @@ fn request_bursts_wait_for_the_rate_window_instead_of_closing_the_connection() {
             .windows(cap + 1)
             .all(|span| span[cap] - span[0] >= window)
     );
+}
+
+#[test]
+fn late_bulk_start_after_cancelled_request_is_dropped_and_credited_without_closing() {
+    let (mut client, mut server) = pair();
+    let id = stop(&mut client, 4);
+    let request = send(client.poll(4));
+    server.receive(request.clone(), request.encoded_len() as u64, 4);
+    let data = v5::BrowserStopResult { data: v5::Empty {} }.encode_to_vec();
+    server
+        .queue_frame(stop_bulk_start(id.clone(), "transfer"), 5)
+        .unwrap();
+    server
+        .queue_frame(
+            v5::frame::Body::BulkPiece(v5::BulkPiece {
+                transfer_id: "transfer".into(),
+                index: 0,
+                offset: 0,
+                data,
+            }),
+            5,
+        )
+        .unwrap();
+    server
+        .queue_frame(
+            v5::frame::Body::BulkEnd(v5::BulkEnd {
+                transfer_id: "transfer".into(),
+                byte_count: 2,
+                outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+            }),
+            5,
+        )
+        .unwrap();
+    let start = send(server.poll(5));
+    let piece = send(server.poll(5));
+    let end = send(server.poll(5));
+    assert_eq!(
+        client.cancel_request(&id, 6).unwrap(),
+        vec![Decision::Settled {
+            request_id: id,
+            outcome: Outcome::Unknown,
+        }]
+    );
+    let cancel = send(client.poll(6));
+    assert!(matches!(
+        cancel.body,
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Cancel(_))
+        }))
+    ));
+    server.receive(cancel.clone(), cancel.encoded_len() as u64, 6);
+    let before = client.reservation().borrow().used();
+    for (index, frame) in [start, piece, end].into_iter().enumerate() {
+        let decisions = client.receive(frame.clone(), frame.encoded_len() as u64, 7);
+        assert!(
+            decisions.is_empty(),
+            "late bulk frame {index} must be dropped silently: {decisions:?}"
+        );
+        assert_eq!(client.stats().dropped_transfers, index as u64 + 1);
+        assert_eq!(client.stats().reassembly_reserved_bytes, 0);
+        assert_eq!(client.stats().pending_requests, 0);
+        assert_eq!(client.reservation().borrow().used(), before);
+    }
+    let mut credits = Vec::new();
+    loop {
+        let decisions = client.poll(32);
+        let Some(frame) = decisions.into_iter().find_map(|decision| match decision {
+            Decision::Send(frame) => Some(frame),
+            _ => None,
+        }) else {
+            break;
+        };
+        if let Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Credit(credit)),
+        })) = &frame.body
+        {
+            credits.push((credit.ledger, credit.consumed_through));
+        }
+        server.receive(frame.clone(), frame.encoded_len() as u64, 32);
+    }
+    assert!(credits.contains(&(v5::LedgerClass::Bulk as i32, 1)));
+    assert!(credits.contains(&(v5::LedgerClass::Normal as i32, 2)));
+    assert_eq!(server.stats().handed_bytes[0], 0);
+    assert_eq!(server.stats().handed_bytes[2], 0);
+    let next_id = stop(&mut client, 33);
+    let next_req = send(client.poll(33));
+    assert!(matches!(
+        server
+            .receive(next_req.clone(), next_req.encoded_len() as u64, 33)
+            .as_slice(),
+        [Decision::Request(_)]
+    ));
+    server.respond(result(&next_id), 34).unwrap();
+    let next_resp = send(server.poll(34));
+    assert!(matches!(
+        client
+            .receive(next_resp.clone(), next_resp.encoded_len() as u64, 34)
+            .as_slice(),
+        [Decision::Settled {
+            request_id,
+            outcome: Outcome::Success { .. },
+        }] if request_id == &next_id
+    ));
+}
+
+#[test]
+fn ping_arriving_without_tiny_room_emits_pong_once_room_frees() {
+    let (mut client, mut server) = pair();
+    let _ = stop(&mut client, 4);
+    let request = send(client.poll(4));
+    server.receive(request.clone(), request.encoded_len() as u64, 4);
+    for ordinal in 2..=33 {
+        let ping = established_frame(
+            v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Ping(v5::Ping { id: ordinal })),
+            }),
+            v5::LedgerClass::Tiny,
+            ordinal,
+        );
+        assert!(
+            client
+                .receive(ping.clone(), ping.encoded_len() as u64, 5)
+                .is_empty()
+        );
+    }
+    assert_eq!(client.stats().queued_bytes[3], 16384);
+    let first_pong = send(client.poll(5));
+    server.receive(first_pong.clone(), first_pong.encoded_len() as u64, 5);
+    for duplicate in 0..2 {
+        let ping = established_frame(
+            v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Ping(v5::Ping { id: 34 })),
+            }),
+            v5::LedgerClass::Tiny,
+            34 + duplicate,
+        );
+        assert!(
+            client
+                .receive(ping.clone(), ping.encoded_len() as u64, 6)
+                .is_empty()
+        );
+    }
+    for _ in 0..31 {
+        let pong = send(client.poll(7));
+        assert!(matches!(
+            pong.body,
+            Some(v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::Pong(_))
+            }))
+        ));
+        server.receive(pong.clone(), pong.encoded_len() as u64, 7);
+    }
+    let mut receipt = established_frame(
+        v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Status(v5::Status::default())),
+        }),
+        v5::LedgerClass::Normal,
+        1,
+    );
+    receipt.tiny_consumed_through = Some(33);
+    client.receive(receipt.clone(), receipt.encoded_len() as u64, 8);
+    assert_eq!(client.machine.next_deadline(), Some(8));
+    let delayed_pong = send(client.poll(8));
+    assert!(matches!(
+        delayed_pong.body,
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Pong(v5::Pong { id: 34 }))
+        }))
+    ));
+    assert!(client.poll(8).is_empty());
 }

@@ -2326,8 +2326,8 @@ describe("remote store integration", () => {
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
 
-      // Reconnecting replaces the socket, and the relay tracks subscriptions per socket.
-      test.store.connect("dev_1")
+      // Switching machines replaces the socket, and the relay tracks subscriptions per socket.
+      test.store.connect("dev_2")
       await test.runUntil(() => test.store.state().transport.kind === "open" && test.store.state().sessions.length > 0)
       // The replaced socket publishes its close after the new one is live.
       await test.flush()
@@ -2448,14 +2448,14 @@ describe("remote store integration", () => {
       expect(sockets).toHaveLength(1)
       expect(sockets[0]?.unsubscribes).toEqual([])
 
-      store.connect("dev_1")
+      store.connect("dev_2")
       await store.selectSession("ses_b")
       // The replacement never registered ses_a, so it must not release it.
       expect(sockets[1]?.unsubscribes).toEqual([])
 
       // The replaced socket's late close must not end the live connection's stream.
       sockets[0]?.publish({ kind: "closed", code: 1000, reason: "switching device", retryable: false })
-      expect(store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
+      expect(store.state().connection).toEqual({ kind: "connected", deviceName: "dev_2" })
       await store.selectSession("ses_a")
       expect(sockets[1]?.unsubscribes).toEqual(["ses_b"])
     } finally {
@@ -4615,6 +4615,160 @@ describe("prompt receipt after missed execution events", () => {
       await test.store.reloadMessages()
       expect(test.store.state().view?.status).toBe("interrupted")
       expect(receiptOf(test.store)).toBe("read")
+    } finally { await test.stop() }
+  })
+
+  test("holdMachineOffline, wakeOfflineMachine, and manual same-device connect never emit a blank frame and preserve session state", async () => {
+    let agent: "present" | "gone" = "present"
+    let snapshotReads = 0
+    const test = await harness({
+      handler: (request) => {
+        if (agent === "gone") return noAgent(5_000)
+        if (request.operation === "session.snapshot") {
+          snapshotReads += 1
+          return { ok: true, value: {
+            sourceEpoch: "epoch_1",
+            session: { id: "ses_a", title: "Alpha" },
+            before: "msg_older",
+            watermark: { type: "log.synced", aggregateID: "ses_a", seq: snapshotReads },
+            messages: [{ id: "msg_1", type: "user", text: "Hello", time: { created: 1 } }],
+          } }
+        }
+        if (request.operation === "session.todo.list") return { ok: true, value: { data: [{ content: "Keep todos", status: "pending", priority: "high" }] } }
+        if (request.operation === "session.subagent.list") return { ok: true, value: { data: [{ sessionID: "ses_child", parentID: "ses_a", description: "Worker", agent: "builder", model: { providerID: "openai", id: "gpt-5" }, background: true, state: "running", revision: 1, time: { created: 1, updated: 2 } }], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }
+        if (request.operation === "session.family.activity") return { ok: true, value: { data: [{ sessionID: "ses_a", executing: false }, { sessionID: "ses_child", executing: true }] } }
+        if (request.operation === "catalog.get") return { ok: true, value: { agents: [{ id: "build", name: "Build", mode: "primary", hidden: false }], models: [], commands: [], skills: [], references: [], resources: [] } }
+        return "default"
+      },
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2 && test.store.state().carouselStatus === "ready" && test.store.state().sessionStatus !== undefined)
+      test.store.watchTeam(true)
+      test.store.watchFamilyActivity(true)
+      await test.store.selectSession("ses_a")
+      await test.store.loadCatalog({ sessionID: "ses_a" })
+      await test.runUntil(() =>
+        test.store.state().todos?.length === 1 &&
+        test.store.state().team?.status === "ready" &&
+        test.store.state().familyActivity?.status === "ready" &&
+        test.store.state().history?.before === "msg_older" &&
+        test.store.state().catalogs["session:ses_a"]?.status === "ready",
+      )
+
+      const blankFrames: string[] = []
+      const record = (phase: string) => () => {
+        const current = test.store.state()
+        if (current.activeDeviceID !== "dev_1") blankFrames.push(`${phase}:activeDeviceID`)
+        if (current.activeSessionID !== "ses_a") blankFrames.push(`${phase}:activeSessionID`)
+        if (current.view === undefined) blankFrames.push(`${phase}:view`)
+        if (current.sessions.length === 0) blankFrames.push(`${phase}:sessions`)
+        if (current.todos === undefined || current.todos.length === 0) blankFrames.push(`${phase}:todos`)
+        if (current.team === undefined) blankFrames.push(`${phase}:team`)
+        if (current.familyActivity === undefined) blankFrames.push(`${phase}:familyActivity`)
+        if ((current.carouselSessions?.length ?? 0) === 0) blankFrames.push(`${phase}:carouselSessions`)
+        if (current.history === undefined) blankFrames.push(`${phase}:history`)
+        if (current.sessionStatus === undefined) blankFrames.push(`${phase}:sessionStatus`)
+        if (current.catalogs["session:ses_a"]?.status !== "ready") blankFrames.push(`${phase}:catalogs`)
+      }
+
+      const stopOffline = test.store.subscribe(record("offline"))
+      try {
+        agent = "gone"
+        test.relay.pushSessions(["ses_a", "ses_b"])
+        await test.runUntil(() => test.store.state().connection.kind === "offline")
+      } finally { stopOffline() }
+
+      const stopWake = test.store.subscribe(record("wake"))
+      try {
+        agent = "present"
+        await test.runUntil(() => test.probes.delays().length > 0)
+        await test.probes.fireNext()
+        await test.runUntil(() => test.store.state().connection.kind === "connected" && snapshotReads >= 2)
+      } finally { stopWake() }
+
+      const beforeManual = snapshotReads
+      const stopManual = test.store.subscribe(record("manual"))
+      try {
+        test.store.connect("dev_1")
+        await test.runUntil(() => test.store.state().transport.kind === "open" && snapshotReads > beforeManual)
+      } finally { stopManual() }
+
+      expect(blankFrames).toEqual([])
+      expect(test.store.state().view?.id).toBe("ses_a")
+      expect(test.store.state().todos?.[0]?.content).toBe("Keep todos")
+      expect(test.store.state().team?.status).toBe("ready")
+      expect(test.store.state().familyActivity?.status).toBe("ready")
+      expect(test.store.state().history?.before).toBe("msg_older")
+    } finally { await test.stop() }
+  })
+
+  test("preserves generationSpeed and contextWindow across a same-session snapshot that omits them", async () => {
+    const model = { providerID: "openai", id: "gpt-5" }
+    let reads = 0
+    const test = await harness({
+      handler: (request) => {
+        if (request.operation !== "session.snapshot") return "default"
+        reads += 1
+        if (reads === 1) {
+          const speed = { model, tokens: 120, durationNs: 2_000_000_000, tokensPerSecond: 60 }
+          return { ok: true, value: {
+            sourceEpoch: "epoch_1",
+            session: { id: "ses_a", model },
+            watermark: { type: "log.synced", aggregateID: "ses_a", seq: 1 },
+            generationSpeed: { latest: speed, recent: [speed] },
+            messages: [{ id: "msg_1", type: "assistant", model, agent: "build", tokens: { input: 500, output: 120, reasoning: 0, cache: { read: 0, write: 0 } }, diagnostics: { contextLimit: 1_000 }, time: { created: 1, completed: 2 }, content: [] }],
+          } }
+        }
+        return { ok: true, value: {
+          sourceEpoch: "epoch_1",
+          session: { id: "ses_a", model },
+          watermark: { type: "log.synced", aggregateID: "ses_a", seq: 2 },
+          messages: [{ id: "msg_2", type: "user", text: "Follow up", time: { created: 3 } }],
+        } }
+      },
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      expect(test.store.state().view?.generationSpeed?.latest?.tokensPerSecond).toBe(60)
+      expect(test.store.state().view?.contextWindow?.used).toBe(620)
+      await test.store.reloadMessages()
+      expect(reads).toBe(2)
+      expect(test.store.state().view?.generationSpeed?.latest?.tokensPerSecond).toBe(60)
+      expect(test.store.state().view?.contextWindow?.used).toBe(620)
+    } finally { await test.stop() }
+  })
+
+  test("preserves interaction view during transient reconnect and clears it when switching sessions", async () => {
+    const generation = "11111111-1111-4111-8111-111111111111"
+    const test = await harness({
+      handler: (request) => request.operation === "session.interaction.status"
+        ? { ok: true, value: { data: { state: "active", platform: "chrome", generation, label: "Docs tab" } } }
+        : "default",
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length > 0)
+      test.store.watchInteraction(true)
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => {
+        const status = test.store.state().interaction?.status
+        return typeof status === "object" && status.state === "active"
+      })
+      const observed: (string | undefined)[] = []
+      const unsubscribe = test.store.subscribe(() => {
+        const status = test.store.state().interaction?.status
+        observed.push(typeof status === "string" ? status : status?.state)
+      })
+      try {
+        test.relay.dropConnections(1006, "")
+        await test.runUntil(() => test.store.state().transport.kind === "open" && test.relay.requests.filter((request) => request.operation === "session.interaction.status").length >= 2)
+      } finally { unsubscribe() }
+      expect(observed.every((state) => state === "active")).toBe(true)
+      await test.store.selectSession("ses_b")
+      expect(test.store.state().activeSessionID).toBe("ses_b")
     } finally { await test.stop() }
   })
 })

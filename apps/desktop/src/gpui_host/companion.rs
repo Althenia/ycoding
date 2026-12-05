@@ -114,10 +114,17 @@ impl Panel {
 
 impl Desktop {
     fn companion_data(&self) -> Option<&Snapshot> {
-        self.state
-            .companion
-            .as_ref()
-            .filter(|data| self.companion.owner.as_ref() == Some(&data.owner))
+        let session_id = self.state.chat.session.as_ref().map(|row| row.id.as_str());
+        let preserving = matches!(
+            self.state.connection.phase,
+            ui::ConnectionPhase::Ready { .. } | ui::ConnectionPhase::Reconnecting
+        );
+        self.state.companion.as_ref().filter(|data| {
+            self.companion.owner.as_ref() == Some(&data.owner)
+                || (self.state.page == Page::Chat
+                    && preserving
+                    && session_id == Some(data.owner.session.as_str()))
+        })
     }
 
     fn companion_running(&self) -> bool {
@@ -258,7 +265,7 @@ impl Desktop {
                     .unwrap_or_default(),
             );
         }
-        view::visible(&self.state.chat.files, self.state.connection.revision()).map(Vec::as_slice)
+        view::displayable(&self.state.chat.files, &self.state.connection).map(Vec::as_slice)
     }
 
     fn selected_patch_index(&self, single: bool) -> Option<usize> {
@@ -283,24 +290,51 @@ impl Desktop {
         }
         let owner = Owner::current(&self.state);
         if self.companion.owner != owner {
+            let same_session = match (&self.companion.owner, &owner) {
+                (Some(prev), Some(next)) => prev.session == next.session,
+                (Some(prev), None)
+                    if matches!(
+                        self.state.connection.phase,
+                        ui::ConnectionPhase::Reconnecting
+                    ) =>
+                {
+                    self.state.page == Page::Chat
+                        && self
+                            .state
+                            .chat
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| session.id == prev.session)
+                }
+                (None, Some(next)) => self
+                    .state
+                    .companion
+                    .as_ref()
+                    .is_some_and(|data| data.owner.session == next.session),
+                _ => false,
+            };
             self.hide_companion_preview();
-            if self.companion.focus.contains_focused(window, cx) && self.state.page == Page::Chat {
-                window.focus(&self.companion.toggle, cx);
-            }
             self.companion.owner = owner;
-            self.companion.running_children = false;
-            self.companion.children.clear();
-            self.companion.shell = None;
-            self.companion.path = None;
-            self.companion.turn = None;
-            self.companion.full = false;
-            self.companion.patch_scroll = ScrollHandle::new();
-            self.companion.patch_layout = None;
-            self.companion.expanded.clear();
             self.reset_goal_draft();
             self.companion.autonomy_draft = None;
-            self.companion.guardrail_details.clear();
-            self.read_companion_tab(false);
+            if !same_session {
+                if self.companion.focus.contains_focused(window, cx)
+                    && self.state.page == Page::Chat
+                {
+                    window.focus(&self.companion.toggle, cx);
+                }
+                self.companion.running_children = false;
+                self.companion.children.clear();
+                self.companion.shell = None;
+                self.companion.path = None;
+                self.companion.turn = None;
+                self.companion.full = false;
+                self.companion.patch_scroll = ScrollHandle::new();
+                self.companion.patch_layout = None;
+                self.companion.expanded.clear();
+                self.companion.guardrail_details.clear();
+            }
+            self.read_companion_tab(same_session && self.companion.owner.is_some());
         }
         if let Some(Snapshot {
             activity: Read::Ready(activity),
@@ -630,7 +664,7 @@ impl Desktop {
         &self,
         palette: presentation::ShellPalette,
     ) -> gpui::Stateful<Div> {
-        let report = view::visible(&self.state.chat.context, self.state.connection.revision())
+        let report = view::displayable(&self.state.chat.context, &self.state.connection)
             .and_then(Option::as_ref)
             .filter(|report| report.stale.is_none())
             .and_then(|report| {
@@ -757,7 +791,7 @@ impl Desktop {
         let data = self.companion_data();
         let content = if self.state.chat.session.is_none() && self.opening_session.is_none() {
             column().child(tab.new_chat_text())
-        } else if self.companion.owner.is_none() {
+        } else if self.companion.owner.is_none() && data.is_none() {
             column().child(status(
                 "Session details are unavailable until the Session is connected.",
                 false,
@@ -1096,7 +1130,7 @@ impl Desktop {
         let Some(owner) = &self.companion.owner else {
             return body;
         };
-        let rows = view::visible(&self.state.sessions, Some(owner.revision));
+        let rows = view::displayable(&self.state.sessions, &self.state.connection);
         if let Some(rail) = rows {
             body = body.child(title("Child Sessions"));
             let mut count = 0;
@@ -1243,7 +1277,8 @@ impl Desktop {
             _ => body = body.child(status("Reading captured turns…", false)),
         }
         match &self.state.chat.files {
-            Read::Ready(rows) if Some(rows.revision) == self.state.connection.revision() => {}
+            Read::Ready(_)
+                if view::displayable(&self.state.chat.files, &self.state.connection).is_some() => {}
             Read::Failed(error) => {
                 body = body.child(status(error, true));
             }
@@ -1415,10 +1450,8 @@ impl Desktop {
         palette: presentation::ShellPalette,
         goal_field: Option<AnyElement>,
     ) -> Div {
-        let transcript = view::visible(
-            &self.state.chat.context_transcript,
-            self.state.connection.revision(),
-        );
+        let transcript =
+            view::displayable(&self.state.chat.context_transcript, &self.state.connection);
         let mut body = column()
             .gap_2()
             .child(title("Context"))
@@ -1429,8 +1462,11 @@ impl Desktop {
                 Action::Read(Query::Context),
             ));
         body = match &self.state.chat.context {
-            Read::Ready(report) if Some(report.revision) == self.state.connection.revision() => {
-                match &report.value {
+            Read::Ready(_)
+                if view::displayable(&self.state.chat.context, &self.state.connection)
+                    .is_some() =>
+            {
+                match view::displayable(&self.state.chat.context, &self.state.connection).unwrap() {
                     Some(report) if report.stale.is_none() => {
                         let active = column()
                             .gap_1()

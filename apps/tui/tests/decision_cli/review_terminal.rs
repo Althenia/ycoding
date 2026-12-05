@@ -389,6 +389,64 @@ async fn saved_antigravity_session_opens_in_its_recorded_directory() {
     );
 }
 
+pub(super) async fn in_place_switch(address: SocketAddr) -> std::process::Output {
+    let (mut pty, slave) = Pty::open();
+    pty.resize(140, 40);
+    let child = pty.spawn(
+        slave,
+        &[
+            format!("--server=http://{address}"),
+            format!("--session={CHILD}"),
+        ],
+    );
+    pty.until("Child subagent message").await;
+    pty.until("  ready").await;
+    assert!(!pty.screen.screen().contents().contains("Reconnecting"));
+
+    pty.key(b"\x1b[A");
+    pty.until("Root parent message").await;
+    pty.until("  ready").await;
+    assert!(!pty.screen.screen().contents().contains("Reconnecting"));
+
+    pty.key(b"\x18l");
+    pty.until("Other Session").await;
+    pty.key(b"\x1b[B\r");
+    pty.until("Other session message").await;
+    pty.until("  ready").await;
+    assert!(!pty.screen.screen().contents().contains("Reconnecting"));
+
+    pty.key(b"\x18n");
+    pty.until("Message YCoding").await;
+    assert!(!pty.screen.screen().contents().contains("Reconnecting"));
+
+    pty.shutdown(child).await
+}
+
+#[tokio::test]
+async fn in_place_session_switch_reuses_live_connection_and_skips_same_location_reloads() {
+    let (result, requests) = run(
+        &[],
+        Fixture {
+            in_place_switch: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
+    assert!(result.status.success());
+    let count = |operation: &str| {
+        requests
+            .iter()
+            .filter(|(name, _)| name == operation)
+            .count()
+    };
+    assert_eq!(count("event.subscribe"), 1, "{requests:?}");
+    assert_eq!(count("location.get"), 1, "{requests:?}");
+    assert_eq!(count("vcs.branch"), 1, "{requests:?}");
+    assert_eq!(count("model.list"), 1, "{requests:?}");
+    assert!(count("session.snapshot") >= 3, "{requests:?}");
+}
+
 #[tokio::test]
 async fn form_review_in_the_terminal_validates_resizes_and_sends_one_typed_reply() {
     let fixture = Fixture {

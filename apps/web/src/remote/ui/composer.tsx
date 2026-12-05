@@ -56,7 +56,7 @@ export function MiniComposer(props: {
   const [drafts, setDrafts] = createSignal<Record<string, { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }>>({})
   const emptyAttachments: readonly ComposerAttachment[] = []
   const emptyParts: readonly MentionPart[] = []
-  const draftKey = () => props.allowEmpty ? "landing" : modelKey()
+  const draftKey = () => props.allowEmpty ? "landing" : targetKey() === undefined ? undefined : JSON.stringify([targetKey(), remote.state().activeDeviceID ?? null])
   const draft = () => drafts()[draftKey() ?? ""]
   const updateDraft = (update: (current: { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => {
     const key = draftKey()
@@ -170,14 +170,19 @@ export function MiniComposer(props: {
     if (current()?.model) return current()?.model
     return catalog()?.defaultModel
   }
-  let observedModelScope = JSON.stringify([remote.state().activeDeviceID, remote.state().generation])
+  let observedDeviceID = remote.state().activeDeviceID
+  let observedModelScope = JSON.stringify([observedDeviceID, remote.state().generation])
   createEffect(() => {
-    const scope = JSON.stringify([remote.state().activeDeviceID, remote.state().generation])
+    const deviceID = remote.state().activeDeviceID
+    const scope = JSON.stringify([deviceID, remote.state().generation])
     if (scope === observedModelScope) return
     observedModelScope = scope
     setModelsByTarget({})
     setForcedModelSwitches({})
-    setDrafts({})
+    if (deviceID !== observedDeviceID) {
+      observedDeviceID = deviceID
+      setDrafts({})
+    }
   })
   createEffect(() => {
     const key = modelKey()
@@ -522,7 +527,7 @@ export function MiniComposer(props: {
     const submittedAttachments = attachments()
     const submittedAgent = agent()
     const submittedKey = draftKey()
-    const submittedScope = observedModelScope
+    const submittedDeviceID = observedDeviceID
     try {
       const accepted = requested.kind === "command"
         ? await props.onSubmit({ kind: "command", input: { ...requested.input, ...(files.length ? { files } : {}) } })
@@ -533,7 +538,7 @@ export function MiniComposer(props: {
         if (generation === attachmentGeneration && files.length && remote.state().transport.kind === "open" && remote.state().uploadError) setAttachmentError(remote.state().uploadError)
         return
       }
-      if (submittedKey && submittedScope === observedModelScope) setDrafts((current) => {
+      if (submittedKey && submittedDeviceID === observedDeviceID) setDrafts((current) => {
         const draft = current[submittedKey]
         if (!draft) return current
         return { ...current, [submittedKey]: { ...draft, parts: draft.parts === submittedParts ? emptyParts : draft.parts, attachments: draft.attachments === submittedAttachments ? emptyAttachments : draft.attachments, agent: draft.agent === submittedAgent ? undefined : draft.agent } }

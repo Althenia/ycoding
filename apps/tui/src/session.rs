@@ -799,25 +799,25 @@ impl Settlement {
 }
 
 enum Reply {
-    FrontendManifest(Location, Option<crate::frontend_extensions::Manifest>),
-    SyncSnapshot(io::Result<Value>),
-    SyncAutonomy(io::Result<Value>),
-    SyncControls(io::Result<SessionControls>),
-    Decisions(decision::Kind, io::Result<Vec<decision::Pending>>),
-    Forms(io::Result<Vec<decision::Pending>>),
-    Older(String, io::Result<Value>),
-    List(io::Result<Vec<Value>>),
-    Changes(io::Result<Vec<Value>>),
-    Autonomy(String, io::Result<Value>),
+    FrontendManifest(u64, Location, Option<crate::frontend_extensions::Manifest>),
+    SyncSnapshot(u64, io::Result<Value>),
+    SyncAutonomy(u64, io::Result<Value>),
+    SyncControls(u64, io::Result<SessionControls>),
+    Decisions(u64, decision::Kind, io::Result<Vec<decision::Pending>>),
+    Forms(u64, io::Result<Vec<decision::Pending>>),
+    Older(u64, String, io::Result<Value>),
+    List(u64, io::Result<Vec<Value>>),
+    Changes(u64, io::Result<Vec<Value>>),
+    Autonomy(u64, String, io::Result<Value>),
     AutonomyDefaults(u64, io::Result<Value>),
-    Models(io::Result<crate::model::ProviderCatalog>),
-    ProviderModels(u64, io::Result<crate::model::ProviderCatalog>),
-    Terminals(io::Result<Vec<Value>>),
+    Models(u64, io::Result<crate::model::ProviderCatalog>),
+    ProviderModels(u64, u64, io::Result<crate::model::ProviderCatalog>),
+    Terminals(u64, io::Result<Vec<Value>>),
     Shells(u64, io::Result<Vec<shell::Shell>>),
-    Output(u64, io::Result<shell::Output>),
-    VerifyKill(u64, shell::Shell, io::Result<Value>),
-    Write(Mutation, Result<Value, Settlement>),
-    Chrome(Chrome),
+    Output(u64, u64, io::Result<shell::Output>),
+    VerifyKill(u64, u64, shell::Shell, io::Result<Value>),
+    Write(u64, Mutation, Result<Value, Settlement>),
+    Chrome(u64, Chrome),
     Completion(
         Location,
         u64,
@@ -826,12 +826,12 @@ enum Reply {
             Vec<crate::completion::Entry>,
         ),
     ),
-    Accounting(String, u64, Option<Value>, Option<Value>),
+    Accounting(u64, String, u64, Option<Value>, Option<Value>),
     Projects(Result<crate::projects::Snapshot, String>),
     RailSwarm(u64, String, String, String, Result<Value, String>),
-    Recall(String, io::Result<crate::recall::Recall>),
+    Recall(u64, String, io::Result<crate::recall::Recall>),
     Editor(String, Result<Option<Value>, String>),
-    EditorSent(String, String, Value, Box<Prompt>, io::Result<Value>),
+    EditorSent(u64, String, String, Value, Box<Prompt>, io::Result<Value>),
     EditorSocketClosed,
     Attention(
         String,
@@ -856,27 +856,27 @@ enum Reply {
     ),
     Inventory(u64, bool, Result<InventoryPage, String>),
     Recent(u64, String, Result<Vec<String>, String>),
-    Act(String, crate::actions::Op, Result<Value, String>),
-    Composer(crate::composer::Outcome),
+    Act(u64, String, crate::actions::Op, Result<Value, String>),
+    Composer(u64, crate::composer::Outcome),
     Drafting(crate::drafting::Outcome),
     Usage(crate::usage::Response),
-    Mcp(Result<Vec<Value>, String>),
-    McpToggle(String, Result<(), String>),
+    Mcp(u64, Result<Vec<Value>, String>),
+    McpToggle(u64, String, Result<(), String>),
     Service(crate::services::Response),
     History(crate::history::Done),
-    Todos(String, io::Result<Value>),
+    Todos(u64, String, io::Result<Value>),
     WorkspaceWrite(
         crate::workspaces::Write,
         String,
         String,
         Result<(), crate::workspaces::WriteError>,
     ),
-    Navigate(crate::navigate::Outcome),
+    Navigate(u64, crate::navigate::Outcome),
     System(crate::system::Outcome),
-    Skills(crate::skills::Outcome),
-    Switcher(crate::switcher::Outcome),
+    Skills(u64, crate::skills::Outcome),
+    Switcher(u64, crate::switcher::Outcome),
     DotThread(crate::dot_thread::Outcome),
-    Integrations(io::Result<Value>),
+    Integrations(u64, io::Result<Value>),
     Attachment(String, String, u64, io::Result<Vec<u8>>),
     Clipboard(
         u64,
@@ -890,7 +890,7 @@ enum Reply {
 type InventoryPage = (Vec<crate::workspaces::Entry>, Option<String>);
 
 struct Chrome {
-    branch: Option<String>,
+    branch: Option<Option<String>>,
     agents: Option<Vec<Value>>,
     catalog: io::Result<crate::model::ProviderCatalog>,
     commands: Option<Vec<Value>>,
@@ -925,7 +925,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
         value.and_then(|mut value| value["data"].as_array_mut().map(std::mem::take))
     };
     Chrome {
-        branch: branch.and_then(|value| wire::field(&value["data"], "current").map(str::to_owned)),
+        branch: branch.map(|value| wire::field(&value["data"], "current").map(str::to_owned)),
         agents: items(agents),
         catalog,
         commands: items(commands),
@@ -934,7 +934,7 @@ async fn chrome(client: &Client, location: &Location) -> Chrome {
     }
 }
 
-async fn accounting(client: &Client, id: String, revision: u64) -> Reply {
+async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64) -> Reply {
     let read = |operation: &'static str| {
         let client = client.clone();
         let id = id.clone();
@@ -951,7 +951,13 @@ async fn accounting(client: &Client, id: String, revision: u64) -> Reply {
         }
     };
     let (diagnostics, usage) = tokio::join!(read("session.diagnostics"), read("session.usage"));
-    Reply::Accounting(id, revision, diagnostics, usage.filter(Value::is_object))
+    Reply::Accounting(
+        session_gen,
+        id,
+        revision,
+        diagnostics,
+        usage.filter(Value::is_object),
+    )
 }
 
 struct SessionControls {
@@ -1188,7 +1194,9 @@ impl App {
         {
             self.diagnostics = Some(diagnostics).filter(Value::is_object);
         }
-        self.usage = usage;
+        if let Some(usage) = usage.filter(Value::is_object) {
+            self.usage = Some(usage);
+        }
     }
 
     pub(crate) fn usage_summary(&self) -> Option<&Value> {
@@ -2653,6 +2661,7 @@ impl App {
         self.mcp.clear();
     }
 
+    #[cfg(test)]
     fn home(&mut self, directory: String) {
         self.bind_location(Location {
             directory,
@@ -2673,7 +2682,6 @@ impl App {
             self.saved_composers
                 .insert(previous, std::mem::take(&mut self.composer));
         }
-        self.mcp.clear();
         self.reset();
         self.selection = Selection::Home;
     }
@@ -2865,6 +2873,8 @@ impl App {
         }
         self.rail_swarm = None;
         self.inline_projects = None;
+        crate::browse::settle_owner(self, None);
+        self.recall = crate::recall::Recall::default();
         self.autonomy = Value::Null;
         self.todos.clear();
         self.terminals.clear();
@@ -2884,7 +2894,7 @@ impl App {
         self.usage = None;
         self.pending_target = None;
         self.modal = Modal::None;
-        self.decisions.clear();
+        self.decisions.retain(|request| request.location.is_some());
         self.fresh_decision_kinds.clear();
         self.decision_draft = None;
         self.automatic_decision = false;
@@ -6522,6 +6532,9 @@ impl App {
     fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
             self.dismissed_decisions.clear();
+            self.inline_projects = None;
+            crate::browse::settle_owner(self, None);
+            self.rail_swarm = None;
         }
         if self.location != location || self.epoch != epoch {
             self.review_drafts.clear();
@@ -6866,14 +6879,7 @@ pub(crate) async fn run(
             _ => client.shutdown().await,
         };
         match flow? {
-            Flow::Resume => {}
             Flow::Quit => return Ok(()),
-            Flow::Switch(id) => {
-                app.switch(id);
-                crate::actions::arrive(&mut app);
-            }
-            Flow::Home(directory) => app.home(directory),
-            Flow::Landing => app.landing(),
             Flow::Lost(_) => {
                 app.disconnected("Connection lost · retaining this view and draft");
                 if while_waiting(&mut terminal, &mut ticks, &mut app, sleep(RECONNECT))
@@ -6953,39 +6959,69 @@ fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::
     Ok(())
 }
 
-async fn open(
+fn connection_error(error: &Error) -> bool {
+    use ycoding_protocol::connection::ProtocolError;
+    matches!(
+        error,
+        Error::Transport(_)
+            | Error::StreamInterrupted
+            | Error::Unsent
+            | Error::Unknown
+            | Error::Protocol(ProtocolError::Closed | ProtocolError::Epoch)
+            | Error::RequestRejected(ProtocolError::Closed | ProtocolError::Epoch)
+    )
+}
+
+async fn read_classified(
     client: &Client,
-    location: Location,
-    mut id: Option<String>,
-    latest: bool,
-) -> io::Result<(Location, Option<String>, EventFeed)> {
-    let location = if let Some(id) = id.as_deref() {
-        let result = wire::read(
-            client,
-            "session.get",
-            Scope::Session(id.into()),
-            json!({"params":{"sessionID":id}}),
-        )
-        .await?;
-        let session = &result["data"];
-        if wire::field(session, "id") != Some(id) {
-            return Err(io::Error::other("the backend returned a different Session"));
-        }
-        let saved = &session["location"];
-        Location {
-            directory: wire::field(saved, "directory")
-                .ok_or_else(|| io::Error::other("Session Location did not resolve"))?
-                .to_owned(),
-            workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
-        }
-    } else {
-        location
-    };
+    operation: &str,
+    scope: Scope,
+    request: Value,
+) -> io::Result<Value> {
+    let result = timeout(
+        wire::READ_TIMEOUT,
+        client.call(operation, scope, wire::encode(request)),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{operation} timed out")))?
+    .map_err(|error| {
+        let kind = if connection_error(&error) {
+            io::ErrorKind::ConnectionAborted
+        } else {
+            io::ErrorKind::Other
+        };
+        io::Error::new(kind, format!("{operation} was not available"))
+    })?;
+    wire::decode(result)
+}
+
+async fn resolve_session_location(client: &Client, id: &str) -> io::Result<Location> {
+    let result = read_classified(
+        client,
+        "session.get",
+        Scope::Session(id.into()),
+        json!({"params":{"sessionID":id}}),
+    )
+    .await?;
+    let session = &result["data"];
+    if wire::field(session, "id") != Some(id) {
+        return Err(io::Error::other("the backend returned a different Session"));
+    }
+    let saved = &session["location"];
+    Ok(Location {
+        directory: wire::field(saved, "directory")
+            .ok_or_else(|| io::Error::other("Session Location did not resolve"))?
+            .to_owned(),
+        workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
+    })
+}
+
+async fn resolve_location(client: &Client, location: &Location) -> io::Result<Location> {
     let mut location_query = json!({"directory":location.directory});
     if let Some(workspace) = &location.workspace_id {
         location_query["workspace"] = json!(workspace);
     }
-    let result = wire::read(
+    let result = read_classified(
         client,
         "location.get",
         Scope::Location(location.clone()),
@@ -7005,6 +7041,29 @@ async fn open(
             "the backend returned a different workspace",
         ));
     }
+    Ok(backend)
+}
+
+async fn resolve_switch(client: &Client, id: &str, current: &Location) -> io::Result<Location> {
+    let target = resolve_session_location(client, id).await?;
+    if target == *current {
+        return Ok(target);
+    }
+    resolve_location(client, &target).await
+}
+
+async fn open(
+    client: &Client,
+    location: Location,
+    mut id: Option<String>,
+    latest: bool,
+) -> io::Result<(Location, Option<String>, EventFeed)> {
+    let location = if let Some(id) = id.as_deref() {
+        resolve_session_location(client, id).await?
+    } else {
+        location
+    };
+    let backend = resolve_location(client, &location).await?;
     if latest {
         id = sessions(client, &backend, None)
             .await?
@@ -7159,6 +7218,7 @@ fn begin_session_creation(
     app: &mut App,
     jobs: &mut JoinSet<Reply>,
     client: &Client,
+    session_gen: u64,
     prompt: Option<Prompt>,
 ) -> io::Result<()> {
     let identity = create_identity(&app.location);
@@ -7198,11 +7258,17 @@ fn begin_session_creation(
     app.auto_prompt = prompt.map(|prompt| (app.epoch.clone(), id, prompt));
     let mutation = Mutation::Create(identity);
     app.busy = Some(mutation.clone());
-    write(jobs, client, mutation, call);
+    write(jobs, client, session_gen, mutation, call);
     Ok(())
 }
 
-fn write(jobs: &mut JoinSet<Reply>, client: &Client, mutation: Mutation, call: Call) {
+fn write(
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    session_gen: u64,
+    mutation: Mutation,
+    call: Call,
+) {
     let client = client.clone();
     jobs.spawn(async move {
         let result = match timeout(
@@ -7236,7 +7302,7 @@ fn write(jobs: &mut JoinSet<Reply>, client: &Client, mutation: Mutation, call: C
             )) => Err(Settlement::Unsent),
             _ => Err(Settlement::Unknown),
         };
-        Reply::Write(mutation, result)
+        Reply::Write(session_gen, mutation, result)
     });
 }
 
@@ -7244,6 +7310,7 @@ fn admit_head(
     app: &mut App,
     jobs: &mut JoinSet<Reply>,
     client: &Client,
+    session_gen: u64,
     session: String,
 ) -> io::Result<()> {
     let Some(prompt) = app.receipt.as_ref().map(|receipt| receipt.prompt.clone()) else {
@@ -7257,7 +7324,7 @@ fn admit_head(
             let call = session_call("session.switchAgent", &session, json!({"agent":agent}));
             let mutation = Mutation::Control(identity, "Switch agent");
             app.busy = Some(mutation.clone());
-            write(jobs, client, mutation, call);
+            write(jobs, client, session_gen, mutation, call);
             return Ok(());
         }
         app.preferred_agents.remove(&app.id);
@@ -7270,7 +7337,7 @@ fn admit_head(
             let call = session_call("session.switchModel", &session, json!({"model":model}));
             let mutation = Mutation::Control(identity, "Switch model");
             app.busy = Some(mutation.clone());
-            write(jobs, client, mutation, call);
+            write(jobs, client, session_gen, mutation, call);
             return Ok(());
         }
         let model = model.clone();
@@ -7285,7 +7352,14 @@ fn admit_head(
         app.busy = Some(Mutation::EditorContext(selection.clone()));
         jobs.spawn(async move {
             let result = wire::read(&client, call.operation, call.scope, call.request).await;
-            Reply::EditorSent(target, epoch, selection, Box::new(prompt), result)
+            Reply::EditorSent(
+                session_gen,
+                target,
+                epoch,
+                selection,
+                Box::new(prompt),
+                result,
+            )
         });
         return Ok(());
     }
@@ -7294,7 +7368,7 @@ fn admit_head(
     };
     submission.state = SendState::Admitting;
     submission.epoch = app.epoch.clone();
-    launch_submission(app, jobs, client, session, submission, false);
+    launch_submission(app, jobs, client, session_gen, session, submission, false);
     Ok(())
 }
 
@@ -7302,6 +7376,7 @@ fn admit(
     app: &mut App,
     jobs: &mut JoinSet<Reply>,
     client: &Client,
+    session_gen: u64,
     prompt: Prompt,
 ) -> io::Result<()> {
     let Some(session) = app.id.clone() else {
@@ -7327,7 +7402,7 @@ fn admit(
             let mutation = Mutation::Control(identity, "Switch agent");
             app.busy = Some(mutation.clone());
             app.auto_prompt = Some((app.epoch.clone(), session.clone(), prompt));
-            write(jobs, client, mutation, call);
+            write(jobs, client, session_gen, mutation, call);
             return Ok(());
         }
         app.preferred_agents.remove(&app.id);
@@ -7345,7 +7420,7 @@ fn admit(
             let mutation = Mutation::Control(identity, "Switch model");
             app.busy = Some(mutation.clone());
             app.auto_prompt = Some((app.epoch.clone(), session.clone(), prompt));
-            write(jobs, client, mutation, call);
+            write(jobs, client, session_gen, mutation, call);
             return Ok(());
         }
         let model = model.clone();
@@ -7361,7 +7436,14 @@ fn admit(
             app.busy = Some(Mutation::EditorContext(selection.clone()));
             jobs.spawn(async move {
                 let result = wire::read(&client, call.operation, call.scope, call.request).await;
-                Reply::EditorSent(target, epoch, selection, Box::new(prompt), result)
+                Reply::EditorSent(
+                    session_gen,
+                    target,
+                    epoch,
+                    selection,
+                    Box::new(prompt),
+                    result,
+                )
             });
             return Ok(());
         }
@@ -7374,7 +7456,7 @@ fn admit(
         epoch: app.epoch.clone(),
         admitted: None,
     };
-    launch_submission(app, jobs, client, session, submission, true);
+    launch_submission(app, jobs, client, session_gen, session, submission, true);
     Ok(())
 }
 
@@ -7382,6 +7464,7 @@ fn launch_submission(
     app: &mut App,
     jobs: &mut tokio::task::JoinSet<Reply>,
     client: &Client,
+    session_gen: u64,
     session: String,
     submission: Submission,
     release_draft: bool,
@@ -7399,6 +7482,7 @@ fn launch_submission(
     write(
         jobs,
         client,
+        session_gen,
         Mutation::Admitted,
         receipt.admission(&session),
     );
@@ -7492,12 +7576,43 @@ fn editor_settled(
 }
 
 enum Flow {
-    Resume,
     Quit,
+    Lost(&'static str),
+}
+
+enum Transition {
     Switch(String),
     Home(String),
     Landing,
-    Lost(&'static str),
+    Resume { before_location: Option<Location> },
+}
+
+struct LiveState {
+    session_gen: u64,
+    location_gen: u64,
+    bound_location: Location,
+    frontend_specs: VecDeque<String>,
+    needs_sync: bool,
+    sync: Option<SessionSync>,
+    decision_reads: [(decision::Kind, DecisionRead); decision::Kind::ALL.len()],
+    buffered: Backlog,
+    listing: bool,
+    loading_shell: Option<u64>,
+    next_output: Instant,
+    reading_changes: bool,
+    changes_dirty: bool,
+    needs_forms: bool,
+    reading_forms: bool,
+    needs_chrome: bool,
+    reading_chrome: bool,
+    needs_accounting: bool,
+    reading_accounting: bool,
+    needs_mcp: bool,
+    reading_mcp: bool,
+    swarm_read: u64,
+    project_reads: u64,
+    project_read_active: bool,
+    project_read_due: bool,
 }
 
 async fn load_frontend_manifest(
@@ -7535,6 +7650,7 @@ async fn load_frontend_manifest(
 fn next_frontend_manifest(
     jobs: &mut JoinSet<Reply>,
     client: &Client,
+    location_gen: u64,
     location: &Location,
     cache: Option<&std::path::Path>,
     specs: &mut VecDeque<String>,
@@ -7545,8 +7661,223 @@ fn next_frontend_manifest(
     let (client, location, cache) = (client.clone(), location.clone(), cache.to_owned());
     jobs.spawn(async move {
         let manifest = load_frontend_manifest(&client, &location, &cache, &spec).await;
-        Reply::FrontendManifest(location, manifest)
+        Reply::FrontendManifest(location_gen, location, manifest)
     });
+}
+
+fn on_location_changed(
+    app: &mut App,
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    backend: Location,
+) {
+    if state.bound_location == backend && app.location == backend {
+        return;
+    }
+    app.location = state.bound_location.clone();
+    app.review_drafts.clear();
+    app.decisions.retain(|request| request.location.is_none());
+    if let Some(draft) = app.decision_draft.as_ref()
+        && draft.request.location.is_some()
+    {
+        let identity = draft.request.identity.clone();
+        app.decision_settled(&identity);
+    }
+    app.bind_location(backend.clone());
+    state.bound_location = backend;
+    crate::skills::reset(app);
+    app.frontend_route = None;
+    app.frontend_manifests.clear();
+    app.forms_fresh = false;
+    if crate::model::pending_provider(&app.modal).is_some()
+        || matches!(&app.modal, Modal::Service(dialog)
+            if matches!(dialog.as_ref(), crate::services::Dialog::Connect(connect) if connect.model_origin.is_some()))
+    {
+        app.modal = Modal::None;
+    }
+    app.model_dialog_source = None;
+    app.model_dialog_return = None;
+    state.location_gen = state.location_gen.wrapping_add(1);
+    state.needs_chrome = true;
+    state.reading_chrome = false;
+    state.needs_mcp = true;
+    state.reading_mcp = false;
+    state.needs_forms = true;
+    state.reading_forms = false;
+    state.listing = false;
+    state.frontend_specs = VecDeque::from(app.settings.frontend_manifest_specs());
+    next_frontend_manifest(
+        jobs,
+        client,
+        state.location_gen,
+        &app.location,
+        app.frontend_package_cache.as_deref(),
+        &mut state.frontend_specs,
+    );
+}
+
+fn on_session_switched(
+    app: &mut App,
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+) {
+    state.session_gen = state.session_gen.wrapping_add(1);
+    app.busy = None;
+    state.sync = None;
+    state.buffered = Backlog::default();
+    state.decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
+    state.loading_shell = None;
+    state.reading_changes = false;
+    state.changes_dirty = app.id.is_some();
+    state.reading_accounting = false;
+    state.needs_accounting = false;
+    state.needs_sync = app.id.is_some();
+    app.fresh = app.id.is_none();
+    app.status(
+        if app.fresh {
+            "Connected"
+        } else {
+            "Synchronizing Session"
+        },
+        false,
+    );
+    state.project_reads = state.project_reads.wrapping_add(1);
+    state.project_read_due = true;
+    if let Some(id) = app.id.clone() {
+        let client = client.clone();
+        let session_gen = state.session_gen;
+        jobs.spawn(async move {
+            let recall = crate::recall::load(&client, &id).await;
+            Reply::Recall(session_gen, id, recall)
+        });
+    }
+}
+
+async fn apply_transition(
+    terminal: &mut Terminal,
+    ticks: &mut Interval,
+    app: &mut App,
+    client: &Client,
+    jobs: &mut JoinSet<Reply>,
+    state: &mut LiveState,
+    transition: Transition,
+) -> io::Result<Option<Flow>> {
+    match transition {
+        Transition::Switch(id) => {
+            if app.id.as_ref() == Some(&id) {
+                app.dot_thread = None;
+                app.modal = Modal::None;
+                return Ok(None);
+            }
+            let Some(resolved) = while_waiting(
+                terminal,
+                ticks,
+                app,
+                resolve_switch(client, &id, &state.bound_location),
+            )
+            .await?
+            else {
+                return Ok(Some(Flow::Quit));
+            };
+            let target_location = match resolved {
+                Ok(location) => location,
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                    return Ok(Some(Flow::Lost("connection lost while switching Session")));
+                }
+                Err(error) => {
+                    app.status(error.to_string(), true);
+                    return Ok(None);
+                }
+            };
+            if target_location != state.bound_location {
+                on_location_changed(app, state, jobs, client, target_location);
+            }
+            app.switch(id);
+            crate::actions::arrive(app);
+            on_session_switched(app, state, jobs, client);
+            Ok(None)
+        }
+        Transition::Home(directory) => {
+            let requested = Location {
+                directory,
+                workspace_id: None,
+            };
+            if requested != state.bound_location {
+                let Some(resolved) =
+                    while_waiting(terminal, ticks, app, resolve_location(client, &requested))
+                        .await?
+                else {
+                    return Ok(Some(Flow::Quit));
+                };
+                match resolved {
+                    Ok(backend) => {
+                        if backend != state.bound_location {
+                            on_location_changed(app, state, jobs, client, backend);
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                        return Ok(Some(Flow::Lost("connection lost while changing Location")));
+                    }
+                    Err(error) => {
+                        app.status(error.to_string(), true);
+                        return Ok(None);
+                    }
+                }
+            }
+            app.landing();
+            on_session_switched(app, state, jobs, client);
+            Ok(None)
+        }
+        Transition::Landing => {
+            app.landing();
+            on_session_switched(app, state, jobs, client);
+            Ok(None)
+        }
+        Transition::Resume { before_location } => {
+            if let Some(before) = before_location {
+                let target = app.location.clone();
+                app.location = before;
+                let Some(resolved) =
+                    while_waiting(terminal, ticks, app, resolve_location(client, &target)).await?
+                else {
+                    return Ok(Some(Flow::Quit));
+                };
+                match resolved {
+                    Ok(backend) => on_location_changed(app, state, jobs, client, backend),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                        return Ok(Some(Flow::Lost(
+                            "connection lost while refreshing Location",
+                        )));
+                    }
+                    Err(error) => {
+                        on_location_changed(app, state, jobs, client, target);
+                        app.status(error.to_string(), true);
+                    }
+                }
+            }
+            state.session_gen = state.session_gen.wrapping_add(1);
+            app.transcript.reset_execution_observation();
+            state.sync = None;
+            state.buffered = Backlog::default();
+            state.needs_sync = app.id.is_some();
+            state.decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
+            app.fresh_decision_kinds.clear();
+            app.fresh = app.id.is_none();
+            state.needs_forms = true;
+            app.forms_fresh = false;
+            state.reading_changes = false;
+            state.changes_dirty = app.id.is_some();
+            state.reading_accounting = false;
+            state.project_reads = state.project_reads.wrapping_add(1);
+            state.project_read_due = true;
+            if let Some(swarm) = &mut app.rail_swarm {
+                swarm.dirty = true;
+            }
+            Ok(None)
+        }
+    }
 }
 
 async fn connected(
@@ -7559,26 +7890,49 @@ async fn connected(
     let mut jobs = JoinSet::new();
     app.frontend_route = None;
     app.frontend_manifests.clear();
-    let mut frontend_specs = VecDeque::from(app.settings.frontend_manifest_specs());
+    app.forms_fresh = false;
+    app.antigravity_context_live = false;
+    app.attention.reconnect();
+    app.rail_blockers.connect(&app.epoch);
+    if let Some(swarm) = &mut app.rail_swarm {
+        swarm.read = None;
+        swarm.dirty = true;
+    }
+    let mut state = LiveState {
+        session_gen: 0,
+        location_gen: 0,
+        bound_location: app.location.clone(),
+        frontend_specs: VecDeque::from(app.settings.frontend_manifest_specs()),
+        needs_sync: app.id.is_some(),
+        sync: None,
+        decision_reads: decision::Kind::ALL.map(|kind| (kind, DecisionRead::default())),
+        buffered: Backlog::default(),
+        listing: false,
+        loading_shell: None,
+        next_output: Instant::now(),
+        reading_changes: false,
+        changes_dirty: true,
+        needs_forms: true,
+        reading_forms: false,
+        needs_chrome: true,
+        reading_chrome: false,
+        needs_accounting: false,
+        reading_accounting: false,
+        needs_mcp: true,
+        reading_mcp: false,
+        swarm_read: 0,
+        project_reads: 0,
+        project_read_active: false,
+        project_read_due: app.inline_projects.is_some() || app.rail_swarm.is_some(),
+    };
     next_frontend_manifest(
         &mut jobs,
         client,
+        state.location_gen,
         &app.location,
         app.frontend_package_cache.as_deref(),
-        &mut frontend_specs,
+        &mut state.frontend_specs,
     );
-    let mut needs_sync = app.id.is_some();
-    let mut sync: Option<SessionSync> = None;
-    let mut decision_reads = decision::Kind::ALL.map(|kind| (kind, DecisionRead::default()));
-    let mut buffered = Backlog::default();
-    let mut listing = false;
-    let mut loading_shell: Option<u64> = None;
-    let mut next_output = Instant::now();
-    let mut reading_changes = false;
-    let mut changes_dirty = true;
-    let mut needs_forms = true;
-    let mut reading_forms = false;
-    app.forms_fresh = false;
     let mut next_refresh = Instant::now() + Duration::from_secs(10);
     let mut next_editor = Instant::now();
     let (editor_tx, mut editor_rx) = tokio::sync::mpsc::channel(32);
@@ -7590,13 +7944,6 @@ async fn connected(
             Reply::EditorSocketClosed
         });
     }
-    let mut needs_chrome = true;
-    let mut reading_chrome = false;
-    let mut needs_accounting = false;
-    let mut reading_accounting = false;
-    app.antigravity_context_live = false;
-    let mut needs_mcp = true;
-    let mut reading_mcp = false;
     let requests = crate::services::startup(app);
     service_jobs(&mut jobs, client, &app.location, requests);
     let mut remote_poll = interval(Duration::from_secs(2));
@@ -7610,37 +7957,33 @@ async fn connected(
     }
     if let Some(id) = app.id.clone() {
         let client = client.clone();
+        let session_gen = state.session_gen;
         jobs.spawn(async move {
             let recall = crate::recall::load(&client, &id).await;
-            Reply::Recall(id, recall)
+            Reply::Recall(session_gen, id, recall)
         });
     }
-    for (id, state) in &mut app.attention.states {
-        let key = (id.clone(), state.initial_generation());
+    for (id, attention) in &mut app.attention.states {
+        let key = (id.clone(), attention.initial_generation());
         if app
             .attention_initial
             .get(&key)
             .is_some_and(|receiver| receiver.borrow().is_none() && receiver.has_changed().is_err())
         {
-            state.refresh_initial();
+            attention.refresh_initial();
         }
     }
-    app.attention.reconnect();
-    app.inline_projects = None;
-    crate::browse::settle_owner(app, None);
-    app.rail_blockers.connect(&app.epoch);
-    app.rail_swarm = None;
-    let mut swarm_read = 0u64;
     let mut attention_settings = app.settings.attention().clone();
-    let mut project_reads = 0u64;
-    let mut project_read_active = false;
-    let mut project_read_due = false;
     loop {
-        if decision_reads.iter().all(|(_, read)| read.result.is_some())
-            && let Some(result) = sync.as_mut().and_then(SessionSync::settlement)
+        if state
+            .decision_reads
+            .iter()
+            .all(|(_, read)| read.result.is_some())
+            && let Some(result) = state.sync.as_mut().and_then(SessionSync::settlement)
         {
-            sync = None;
-            let error = decision_reads
+            state.sync = None;
+            let error = state
+                .decision_reads
                 .iter()
                 .find_map(|(_, read)| read.result.as_ref()?.as_ref().err());
             match result.and_then(|controls| {
@@ -7656,23 +7999,23 @@ async fn connected(
                 }
                 Err(error) => app.session_sync_error = Some(error.to_string()),
             }
-            match buffered.release() {
+            match state.buffered.release() {
                 Some(events) => {
                     for event in events {
-                        if !apply_event(app, &event, &mut needs_sync) {
+                        if !apply_event(app, &event, &mut state.needs_sync) {
                             return Ok(Flow::Lost("event could not be applied"));
                         }
                     }
                 }
-                None => needs_sync = true,
+                None => state.needs_sync = true,
             }
         }
         app.dock_live_decision();
-        if project_read_due && !project_read_active {
-            project_read_due = false;
-            project_read_active = true;
+        if state.project_read_due && !state.project_read_active {
+            state.project_read_due = false;
+            state.project_read_active = true;
             let client = client.clone();
-            let read = project_reads;
+            let read = state.project_reads;
             jobs.spawn(async move {
                 Reply::AttentionProjects(read, crate::projects::load(&client).await)
             });
@@ -7682,8 +8025,8 @@ async fn connected(
             && swarm.read.is_none()
         {
             swarm.dirty = false;
-            swarm_read = swarm_read.wrapping_add(1);
-            let read = swarm_read;
+            state.swarm_read = state.swarm_read.wrapping_add(1);
+            let read = state.swarm_read;
             swarm.read = Some(read);
             let (group, master, owner) = (
                 swarm.group.clone(),
@@ -7874,38 +8217,45 @@ async fn connected(
                 });
             }
         }
-        if needs_mcp && !reading_mcp {
+        if state.needs_mcp && !state.reading_mcp {
             let client = client.clone();
             let location = app.location.clone();
-            jobs.spawn(async move { Reply::Mcp(crate::mcp::list(&client, &location).await) });
-            needs_mcp = false;
-            reading_mcp = true;
+            let location_gen = state.location_gen;
+            jobs.spawn(async move {
+                Reply::Mcp(location_gen, crate::mcp::list(&client, &location).await)
+            });
+            state.needs_mcp = false;
+            state.reading_mcp = true;
         }
-        if needs_accounting
-            && !reading_accounting
+        if state.needs_accounting
+            && !state.reading_accounting
             && let Some(id) = app.id.clone()
         {
             let client = client.clone();
             let revision = app.diagnostics_revision;
-            jobs.spawn(async move { accounting(&client, id, revision).await });
-            needs_accounting = false;
-            reading_accounting = true;
+            let session_gen = state.session_gen;
+            jobs.spawn(async move { accounting(&client, session_gen, id, revision).await });
+            state.needs_accounting = false;
+            state.reading_accounting = true;
         }
-        if needs_chrome && !reading_chrome {
+        if state.needs_chrome && !state.reading_chrome {
             let client = client.clone();
             let location = app.location.clone();
-            jobs.spawn(async move { Reply::Chrome(chrome(&client, &location).await) });
-            needs_chrome = false;
-            reading_chrome = true;
+            let location_gen = state.location_gen;
+            jobs.spawn(
+                async move { Reply::Chrome(location_gen, chrome(&client, &location).await) },
+            );
+            state.needs_chrome = false;
+            state.reading_chrome = true;
         }
-        if let Some(state) = &mut app.completion
-            && state.trigger.mode == crate::completion::Mode::Mention
-            && !state.pending
-            && !state.settled
+        if let Some(completion) = &mut app.completion
+            && completion.trigger.mode == crate::completion::Mode::Mention
+            && !completion.pending
+            && !completion.settled
         {
-            state.pending = true;
-            let serial = state.serial;
-            let query = state.trigger.query.clone();
+            completion.pending = true;
+            let serial = completion.serial;
+            let query = completion.trigger.query.clone();
             let location = app.location.clone();
             let client = client.clone();
             app.completion_job = Some(jobs.spawn(async move {
@@ -7914,29 +8264,39 @@ async fn connected(
             }));
         }
         if let Modal::ShellOutput { shell, cursor, .. } = &app.modal
-            && loading_shell != Some(app.shell_serial)
-            && Instant::now() >= next_output
+            && state.loading_shell != Some(app.shell_serial)
+            && Instant::now() >= state.next_output
             && let Some(id) = app.id.clone()
         {
             let owner = app.shell_serial;
             let shell = shell.clone();
             let cursor = *cursor;
             let client = client.clone();
+            let session_gen = state.session_gen;
             jobs.spawn(async move {
-                Reply::Output(owner, shell::output(&client, &id, &shell, cursor).await)
+                Reply::Output(
+                    session_gen,
+                    owner,
+                    shell::output(&client, &id, &shell, cursor).await,
+                )
             });
-            loading_shell = Some(owner);
+            state.loading_shell = Some(owner);
         }
         if app.fresh
-            && changes_dirty
-            && !reading_changes
+            && state.changes_dirty
+            && !state.reading_changes
             && let Some(id) = app.id.clone()
         {
             let client = client.clone();
-            app.changes_status = "Loading captured changes".into();
-            jobs.spawn(async move { Reply::Changes(captured_changes(&client, &id).await) });
-            changes_dirty = false;
-            reading_changes = true;
+            let session_gen = state.session_gen;
+            if app.changes.is_empty() {
+                app.changes_status = "Loading captured changes".into();
+            }
+            jobs.spawn(
+                async move { Reply::Changes(session_gen, captured_changes(&client, &id).await) },
+            );
+            state.changes_dirty = false;
+            state.reading_changes = true;
         }
         if let Some(request) = crate::services::dots_due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
@@ -7946,40 +8306,55 @@ async fn connected(
         }
         if let Some(op) = crate::composer::due(app) {
             let client = client.clone();
-            jobs.spawn(async move { Reply::Composer(crate::composer::perform(&client, op).await) });
+            let session_gen = state.session_gen;
+            jobs.spawn(async move {
+                Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
+            });
         }
         if let Some((id, generation)) = app.due_shells() {
             let client = client.clone();
             jobs.spawn(async move { Reply::Shells(generation, shell::list(&client, &id).await) });
         }
-        if needs_forms && !reading_forms {
+        if state.needs_forms && !state.reading_forms {
             let client = client.clone();
             let location = app.location.clone();
-            jobs.spawn(
-                async move { Reply::Forms(decision::read_location(&client, &location).await) },
-            );
-            reading_forms = true;
-            needs_forms = false;
+            let location_gen = state.location_gen;
+            jobs.spawn(async move {
+                Reply::Forms(
+                    location_gen,
+                    decision::read_location(&client, &location).await,
+                )
+            });
+            state.reading_forms = true;
+            state.needs_forms = false;
         }
         if let Some(id) = &app.id {
-            for (kind, read) in &mut decision_reads {
+            let session_gen = state.session_gen;
+            for (kind, read) in &mut state.decision_reads {
                 if read.start() {
                     let (client, id, kind) = (client.clone(), id.clone(), *kind);
                     jobs.spawn(async move {
-                        Reply::Decisions(kind, decision::read(&client, &id, kind).await)
+                        Reply::Decisions(
+                            session_gen,
+                            kind,
+                            decision::read(&client, &id, kind).await,
+                        )
                     });
                 }
             }
         }
-        if needs_sync
-            && sync.is_none()
+        if state.needs_sync
+            && state.sync.is_none()
             && !app.paging
             && let Some(id) = app.id.clone()
         {
             let client = client.clone();
-            jobs.spawn(async move { Reply::SyncSnapshot(snapshot(&client, &id, None).await) });
-            needs_sync = false;
-            sync = Some(SessionSync::default());
+            let session_gen = state.session_gen;
+            jobs.spawn(async move {
+                Reply::SyncSnapshot(session_gen, snapshot(&client, &id, None).await)
+            });
+            state.needs_sync = false;
+            state.sync = Some(SessionSync::default());
             app.fresh = false;
         }
         if let Some(op) = crate::dot_thread::due(app, Instant::now()) {
@@ -8000,15 +8375,16 @@ async fn connected(
                 let call = session_call("session.autonomy.set", &id, change);
                 let mutation = Mutation::Control(identity, "Autonomy");
                 app.busy = Some(mutation.clone());
-                write(&mut jobs, client, mutation, call);
+                write(&mut jobs, client, state.session_gen, mutation, call);
             } else if let Some(op) = crate::actions::due(app)
                 && let Some(id) = app.id.clone()
             {
                 let client = client.clone();
+                let session_gen = state.session_gen;
                 let version = crate::actions::goal_version(app, &op);
                 jobs.spawn(async move {
                     let result = crate::actions::perform(&client, &id, &op, version).await;
-                    Reply::Act(id, op, result)
+                    Reply::Act(session_gen, id, op, result)
                 });
             } else if let Some((epoch, session, prompt)) = app.auto_prompt.as_ref()
                 && app.live_decisions().next().is_none()
@@ -8018,21 +8394,21 @@ async fn connected(
                 let prompt = prompt.clone();
                 app.auto_prompt = None;
                 if current {
-                    admit(app, &mut jobs, client, prompt)?;
+                    admit(app, &mut jobs, client, state.session_gen, prompt)?;
                 }
             } else {
                 match app.prepare_retry_head(Instant::now()) {
                     OutboxDispatch::None => {}
                     OutboxDispatch::Sync => {
-                        if sync.is_none() {
-                            needs_sync = true;
+                        if state.sync.is_none() {
+                            state.needs_sync = true;
                         }
                     }
                     OutboxDispatch::Wake(call) => {
-                        write(&mut jobs, client, Mutation::Woken, call);
+                        write(&mut jobs, client, state.session_gen, Mutation::Woken, call);
                     }
                     OutboxDispatch::AdmitHead(session) => {
-                        admit_head(app, &mut jobs, client, session)?;
+                        admit_head(app, &mut jobs, client, state.session_gen, session)?;
                     }
                     OutboxDispatch::CreateSession => {
                         if let Some(prompt) = app.receipt.as_ref().map(|r| r.prompt.clone())
@@ -8045,12 +8421,20 @@ async fn connected(
                                 });
                             }
                         } else {
-                            begin_session_creation(app, &mut jobs, client, None)?;
+                            begin_session_creation(
+                                app,
+                                &mut jobs,
+                                client,
+                                state.session_gen,
+                                None,
+                            )?;
                         }
                     }
                 }
             }
         }
+        let mut transition: Option<Transition> = None;
+        let mut paint_after: Option<(usize, usize)> = None;
         tokio::select! {
             biased;
             Some(event)=editor_rx.recv()=>{
@@ -8072,13 +8456,17 @@ async fn connected(
                     Feed::Event(value)=>wire::decode(value),
                     Feed::Resubscribed=>{
                         app.resubscribed();
-                        if sync.is_some() {buffered.gap();}
-                        needs_sync |= app.id.is_some();
-                        for (_, read) in &mut decision_reads {read.invalidate();}
-                        needs_forms = true;
-                        needs_mcp = true;
-                        needs_chrome = true;
-                        changes_dirty = true;
+                        if state.sync.is_some() {state.buffered.gap();}
+                        state.needs_sync |= app.id.is_some();
+                        for (_, read) in &mut state.decision_reads {read.invalidate();}
+                        state.needs_forms = true;
+                        state.needs_mcp = true;
+                        state.needs_chrome = true;
+                        state.changes_dirty = true;
+                        if app.inline_projects.is_some() || app.rail_swarm.is_some() {
+                            state.project_reads = state.project_reads.wrapping_add(1);
+                            state.project_read_due = true;
+                        }
                         continue;
                     }
                     Feed::Lost(reason)=>return Ok(Flow::Lost(reason)),
@@ -8087,15 +8475,15 @@ async fn connected(
                 if wire::field(&event,"sourceEpoch").is_some_and(|source|source!=app.epoch) {return Ok(Flow::Lost("runtime source changed"));}
                 if decision::location_form_changed(&event) {
                     app.forms_fresh = false;
-                    needs_forms = true;
+                    state.needs_forms = true;
                 }
                 app.prediction_event(&event);
                 let reads=app.project_event(&event);
                 if matches!(wire::field(&event,"type"),Some("vcs.branch.updated" | "agent.updated" | "command.updated" | "skill.updated")) {
-                    needs_chrome = true;
+                    state.needs_chrome = true;
                 }
                 if matches!(wire::field(&event,"type"),Some("mcp.status.changed" | "mcp.tools.changed")) {
-                    needs_mcp = true;
+                    state.needs_mcp = true;
                 }
                 if wire::field(&event,"type")==Some("server.connected") {
                     app.attention.available();
@@ -8114,8 +8502,8 @@ async fn connected(
                 }
                 notification_event(app, &event);
                 if reads.attention {
-                    project_reads=project_reads.wrapping_add(1);
-                    project_read_due=true;
+                    state.project_reads=state.project_reads.wrapping_add(1);
+                    state.project_read_due=true;
                 }
                 if app.id.is_none() { continue; }
                 if app.id.as_deref().is_some_and(|id| crate::transcript::belongs_to(id, &event)) {
@@ -8126,28 +8514,28 @@ async fn connected(
                             .any(|key| app.autonomy[*key] != event["data"]["state"][*key])
                     );
                     let changed = decision::Kind::for_event(kind);
-                    for (kind, read) in &mut decision_reads {
+                    for (kind, read) in &mut state.decision_reads {
                         if !autonomy && changed != Some(*kind) { continue; }
                         read.invalidate();
                         app.fresh_decision_kinds.remove(kind);
                         app.fresh = false;
                     }
                 }
-                needs_accounting |= app.accounting_event(&event);
+                state.needs_accounting |= app.accounting_event(&event);
                 if wire::field(&event["data"],"sessionID")==app.id.as_deref()
                     && wire::field(&event,"type")==Some("todo.updated")
                     && let Some(todos)=event["data"]["todos"].as_array() {
                     app.todos=todos.clone();
                 }
                 if matches!(wire::field(&event,"type"),Some("session.tool.success" | "session.task.updated")) {
-                    changes_dirty = true;
+                    state.changes_dirty = true;
                 }
                 app.observe_event(&event);
-                if sync.is_some() {
+                if state.sync.is_some() {
                     if app.id.as_deref().is_some_and(|owner|crate::transcript::belongs_to(owner,&event)) {
-                        buffered.hold(event);
+                        state.buffered.hold(event);
                     }
-                } else if !apply_event(app,&event,&mut needs_sync) {return Ok(Flow::Lost("event could not be applied"));}
+                } else if !apply_event(app,&event,&mut state.needs_sync) {return Ok(Flow::Lost("event could not be applied"));}
             }
             _=remote_poll.tick()=>{
                 let requests = app.services.remote.refresh();
@@ -8165,7 +8553,7 @@ async fn connected(
                             return Ok(Flow::Lost("upload connection aborted"));
                         }
                         if let Some(call)=app.upload_settled(attempt,result) {
-                            write(&mut jobs,client,Mutation::Admitted,call);
+                            write(&mut jobs,client,state.session_gen,Mutation::Admitted,call);
                         }
                     }
                     Reply::Clipboard(serial,epoch,id,result)=>{
@@ -8179,14 +8567,16 @@ async fn connected(
                             }
                         }
                     }
-                    Reply::Accounting(id,revision,diagnostics,usage)=>{
-                        reading_accounting=false;
+                    Reply::Accounting(session_gen,id,revision,diagnostics,usage)=>{
+                        if session_gen != state.session_gen { continue; }
+                        state.reading_accounting=false;
                         if app.id.as_deref()==Some(id.as_str()) {
                             app.accept_accounting(revision,diagnostics,usage);
                         }
                     }
-                    Reply::Mcp(result)=>{
-                        reading_mcp=false;
+                    Reply::Mcp(location_gen,result)=>{
+                        if location_gen != state.location_gen { continue; }
+                        state.reading_mcp=false;
                         match result {
                             Ok(servers)=>app.mcp=servers,
                             Err(error)=>if matches!(app.modal,Modal::Mcp(_)) {crate::actions::toast(app,crate::actions::Variant::Error,None,error,5000);},
@@ -8202,21 +8592,27 @@ async fn connected(
                         {
                             let client=client.clone();
                             let location=app.location.clone();
-                            jobs.spawn(async move {Reply::ProviderModels(serial,crate::model::refresh_provider_catalog(&client,&location).await)});
+                            let location_gen=state.location_gen;
+                            jobs.spawn(async move {Reply::ProviderModels(location_gen,serial,crate::model::refresh_provider_catalog(&client,&location).await)});
                         }
                     },
-                    Reply::ProviderModels(serial,data)=>app.apply_provider_models(serial,data),
-                    Reply::McpToggle(server,result)=>{
-                        if let Modal::Mcp(state)=&mut app.modal && state.loading.as_deref()==Some(server.as_str()) {state.loading=None;}
+                    Reply::ProviderModels(location_gen,serial,data)=>{
+                        if location_gen != state.location_gen { continue; }
+                        app.apply_provider_models(serial,data);
+                    },
+                    Reply::McpToggle(location_gen,server,result)=>{
+                        if location_gen != state.location_gen { continue; }
+                        if let Modal::Mcp(mcp)=&mut app.modal && mcp.loading.as_deref()==Some(server.as_str()) {mcp.loading=None;}
                         if let Err(error)=result {crate::actions::toast(app,crate::actions::Variant::Error,None,error,5000);}
-                        needs_mcp=true;
+                        state.needs_mcp=true;
                     }
-                    Reply::Todos(id,result)=>if app.id.as_deref()==Some(id.as_str()) && let Ok(mut value)=result && let Some(todos)=value["data"].as_array_mut() {
+                    Reply::Todos(session_gen,id,result)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) && let Ok(mut value)=result && let Some(todos)=value["data"].as_array_mut() {
                         app.todos=std::mem::take(todos);
                     },
-                    Reply::Chrome(data)=>{
-                        reading_chrome = false;
-                        app.branch = data.branch;
+                    Reply::Chrome(location_gen,data)=>{
+                        if location_gen != state.location_gen { continue; }
+                        state.reading_chrome = false;
+                        if let Some(branch) = data.branch { app.branch = branch; }
                         app.catalog.settle(data.agents.is_some() && data.catalog.is_ok() && data.default.is_some(), data.default);
                         if let Some(agents) = data.agents { app.agents = agents; }
                         match data.catalog { Ok(catalog) => { app.providers = catalog.providers; app.models = catalog.models; }, Err(error) => app.status(format!("Model catalog unavailable: {error}"), true) }
@@ -8224,12 +8620,12 @@ async fn connected(
                         if let Some(skills) = data.skills { app.skill_catalog = skills; }
                     }
                     Reply::Completion(location, serial, (result, references))=>app.completion_settled(location,serial,result,references),
-                    Reply::Projects(result)=>if let Modal::Projects(state)=&mut app.modal {
-                        state.scheduled=false;
-                        state.apply(result,epoch_millis());
+                    Reply::Projects(result)=>if let Modal::Projects(projects)=&mut app.modal {
+                        projects.scheduled=false;
+                        projects.apply(result,epoch_millis());
                         crate::browse::focus(app);
                     },
-                    Reply::Recall(id,result)=>if app.id.as_deref()==Some(id.as_str()) {
+                    Reply::Recall(session_gen,id,result)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) {
                         match result {Ok(mut recall)=>{for mut event in std::mem::take(&mut app.recall.entries) {event["type"]=json!("session.recall.recorded");recall.event(&event);} app.recall=recall;},Err(error)=>app.status(format!("Recall history unavailable: {error}"),true)}
                     },
                     Reply::Editor(directory,result)=>{
@@ -8247,8 +8643,8 @@ async fn connected(
                         }
                     }
                     Reply::AttentionProjects(read,result)=>{
-                        project_read_active=false;
-                        if read!=project_reads {continue;}
+                        state.project_read_active=false;
+                        if read!=state.project_reads {continue;}
                         if let Ok(snapshot)=&result {
                             app.apply_inline_projects(snapshot);
                             let current=app.id.as_deref().and_then(|owner| {
@@ -8270,7 +8666,7 @@ async fn connected(
                             }
                         }
                         app.attention.masters=result.ok().map(|snapshot|snapshot.projects.into_iter().map(|project|project.master.session).collect());
-                        for state in app.attention.states.values_mut() {state.masters=app.attention.masters.clone();}
+                        for attention in app.attention.states.values_mut() {attention.masters=app.attention.masters.clone();}
                     },
                     Reply::AttentionFailure(id,epoch,generation,event,result)=>{
                         if app.epoch==epoch && let Ok(session)=result && let Some(attention)=app.attention.states.get_mut(&id) {
@@ -8297,7 +8693,8 @@ async fn connected(
                             }
                         }
                     },
-                    Reply::EditorSent(id,epoch,selection,prompt,result)=>{
+                    Reply::EditorSent(session_gen,id,epoch,selection,prompt,result)=>{
+                        if session_gen != state.session_gen { continue; }
                         if app.receipt.as_ref().is_some_and(|r| r.state == SendState::Queued) {
                             if app.id.as_deref() == Some(id.as_str()) && app.epoch == epoch {
                                 app.busy = None;
@@ -8316,38 +8713,38 @@ async fn connected(
                                 }
                             }
                         } else if let Some(prompt)=editor_settled(app,&id,&epoch,&selection,*prompt,result) {
-                            admit(app,&mut jobs,client,prompt)?;
+                            admit(app,&mut jobs,client,state.session_gen,prompt)?;
                         }
                     },
                     Reply::InlineProjectWrite(epoch,owner,project,write,result)=>{
-                        let open=app.inline_projects.as_mut().filter(|state| {
-                            app.inline_project_epoch==epoch && state.current.as_deref()==Some(owner.as_str())
-                                && state.project_ref().is_some_and(|state| state.id==project)
-                        }).and_then(|state| state.settle(&write,result));
-                        project_reads=project_reads.wrapping_add(1);
-                        project_read_due=true;
+                        let open=app.inline_projects.as_mut().filter(|inline| {
+                            app.inline_project_epoch==epoch && inline.current.as_deref()==Some(owner.as_str())
+                                && inline.project_ref().is_some_and(|inline| inline.id==project)
+                        }).and_then(|inline| inline.settle(&write,result));
+                        state.project_reads=state.project_reads.wrapping_add(1);
+                        state.project_read_due=true;
                         if let Some(id)=open {
                             app.composer.tab=None;
-                            if app.id.as_ref()!=Some(&id) {return Ok(Flow::Switch(id));}
+                            if app.id.as_ref()!=Some(&id) {transition=Some(Transition::Switch(id));}
                         }
                     }
                     Reply::ProjectWrite(write,result)=>{
-                        let open=if let Modal::Projects(state)=&mut app.modal {state.settle(&write,result)} else {None};
+                        let open=if let Modal::Projects(projects)=&mut app.modal {projects.settle(&write,result)} else {None};
                         let client=client.clone();
                         jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
                         if let Some(id)=open {
                             app.modal=Modal::None;
-                            if app.id.as_ref()!=Some(&id) {return Ok(Flow::Switch(id));}
+                            if app.id.as_ref()!=Some(&id) {transition=Some(Transition::Switch(id));}
                         }
                     }
-                    Reply::Inventory(generation,more,result)=>if let Modal::Workspaces(state)=&mut app.modal {
+                    Reply::Inventory(generation,more,result)=>if let Modal::Workspaces(workspaces)=&mut app.modal {
                         let details=terminal.size()?.0>=120;
-                        if let Some(recent)=state.apply_page(generation,more,result,details) {
+                        if let Some(recent)=workspaces.apply_page(generation,more,result,details) {
                             workspace_jobs(&mut jobs,client,crate::workspaces::Load{page:None,recent:Some(recent)});
                         }
                     },
-                    Reply::Recent(generation,directory,result)=>if let Modal::Workspaces(state)=&mut app.modal {
-                        state.apply_recent(generation,directory,result);
+                    Reply::Recent(generation,directory,result)=>if let Modal::Workspaces(workspaces)=&mut app.modal {
+                        workspaces.apply_recent(generation,directory,result);
                     },
                     Reply::Usage(response)=>if let Modal::Usage(usage)=&mut app.modal {
                         for request in usage.apply(response) {
@@ -8356,8 +8753,8 @@ async fn connected(
                         }
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
-                    Reply::Autonomy(owner,result)=>{
-                        if app.id.as_ref() != Some(&owner) { continue; }
+                    Reply::Autonomy(session_gen,owner,result)=>{
+                        if session_gen != state.session_gen || app.id.as_ref() != Some(&owner) { continue; }
                         match result {Ok(value)=>{
                             crate::actions::apply_autonomy(&mut app.autonomy,value);
                             if app.autonomy["goal"]["status"]=="active" {app.dismiss_prediction();}
@@ -8368,27 +8765,28 @@ async fn connected(
                             match result {Ok(value)=>app.autonomy_defaults=value,Err(error)=>app.status(error.to_string(),true)}
                         }
                     }
-                    Reply::Models(result)=>if matches!(app.modal,Modal::Models{..}) {
+                    Reply::Models(location_gen,result)=>if location_gen==state.location_gen && matches!(app.modal,Modal::Models{..}) {
                         match result {Ok(catalog)=>{app.models=catalog.models;app.providers=catalog.providers},Err(error)=>app.status(error.to_string(),true)}
                     },
-                    Reply::Terminals(result)=>if matches!(app.modal,Modal::Terminals(_)) {
+                    Reply::Terminals(session_gen,result)=>if session_gen==state.session_gen && matches!(app.modal,Modal::Terminals(_)) {
                         match result {Ok(items)=>app.terminals=items,Err(error)=>app.status(error.to_string(),true)}
                     },
                     Reply::Shells(owner,result)=>app.settle_shells(owner,result),
-                    Reply::VerifyKill(owner,shell,result)=>{
-                        if owner!=app.shell_serial || !matches!(&app.modal,Modal::ShellOutput{shell:current,..} if current.id==shell.id && current.owner==shell.owner) {continue;}
+                    Reply::VerifyKill(session_gen,owner,shell,result)=>{
+                        if session_gen!=state.session_gen || owner!=app.shell_serial || !matches!(&app.modal,Modal::ShellOutput{shell:current,..} if current.id==shell.id && current.owner==shell.owner) {continue;}
                         if !app.can_write() {app.status("Shell stop was not sent",true);continue;}
                         let Ok(info)=result else {app.status("Shell ownership could not be verified",true);continue;};
-                        if wire::field(&info,"status")!=Some("running") {next_output=Instant::now();continue;}
+                        if wire::field(&info,"status")!=Some("running") {state.next_output=Instant::now();continue;}
                         let identity=Identity::KillShell(shell.owner.clone(),shell.id.clone());
                         if app.uncertain.contains(&identity) {app.status("Shell stop was not confirmed",true);continue;}
                         app.shell_serial+=1;
                         let mutation=Mutation::Control(identity,"Stop shell");
                         app.busy=Some(mutation.clone());
-                        write(&mut jobs,client,mutation,Call { operation:"shell.remove",scope:Scope::Location(shell.location),request:json!({"query":{},"params":{"id":shell.id}}) });
+                        write(&mut jobs,client,state.session_gen,mutation,Call { operation:"shell.remove",scope:Scope::Location(shell.location),request:json!({"query":{},"params":{"id":shell.id}}) });
                     }
-                    Reply::Output(owner,result)=>{
-                        if loading_shell==Some(owner) {loading_shell=None;}
+                    Reply::Output(session_gen,owner,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        if state.loading_shell==Some(owner) {state.loading_shell=None;}
                         if owner!=app.shell_serial {continue;}
                         if let Modal::ShellOutput{shell,text,ansi,cursor,..}=&mut app.modal {
                             match result {
@@ -8397,66 +8795,72 @@ async fn connected(
                                     shell::append_tail(text,&ansi.plain(&page.text));
                                     *cursor=page.cursor;
                                     app.shell_notice.clear();
-                                    next_output=Instant::now()+if page.more {Duration::ZERO} else if shell.status()=="running" {Duration::from_secs(1)} else {Duration::from_secs(86400)};
+                                    state.next_output=Instant::now()+if page.more {Duration::ZERO} else if shell.status()=="running" {Duration::from_secs(1)} else {Duration::from_secs(86400)};
                                 }
-                                Err(error)=>{app.shell_notice=format!("{error} · r retry");next_output=Instant::now()+Duration::from_secs(86400);}
+                                Err(error)=>{app.shell_notice=format!("{error} · r retry");state.next_output=Instant::now()+Duration::from_secs(86400);}
                             }
                         }
                     }
-                    Reply::Changes(result)=>{
-                        reading_changes=false;
+                    Reply::Changes(session_gen,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        state.reading_changes=false;
                         app.changes_result(result);
                     }
-                    Reply::SyncSnapshot(result)=>{
-                        let Some(id)=app.id.clone() else {return Ok(Flow::Lost("snapshot arrived without a selected Session"));};
+                    Reply::SyncSnapshot(session_gen,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        let Some(id)=app.id.clone() else { continue; };
                         let epoch=app.epoch.clone();
                         match result.and_then(|value|app.establish_snapshot(value,&epoch,&id)) {
                             Ok(())=>{
-                                needs_accounting=true;
+                                state.needs_accounting=true;
                                 {
                                     let client=client.clone();let id=id.clone();
-                                    jobs.spawn(async move {Reply::SyncControls(session_controls(&client,&id).await)});
+                                    jobs.spawn(async move {Reply::SyncControls(session_gen,session_controls(&client,&id).await)});
                                 }
                                 {
                                     let client=client.clone();let id=id.clone();
                                     jobs.spawn(async move {
-                                        Reply::SyncAutonomy(wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await.map(|mut result|result["data"].take()))
+                                        Reply::SyncAutonomy(session_gen,wire::read(&client,"session.autonomy.get",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await.map(|mut result|result["data"].take()))
                                     });
                                 }
                                 let client=client.clone();
                                 jobs.spawn(async move {
                                     let result=wire::read(&client,"session.todo.list",Scope::Session(id.clone()),json!({"params":{"sessionID":id}})).await;
-                                    Reply::Todos(id,result)
+                                    Reply::Todos(session_gen,id,result)
                                 });
                             }
                             Err(error)=>{
-                                sync=None;
+                                state.sync=None;
                                 app.session_sync_error=Some(error.to_string());
-                                buffered=Backlog::default();
+                                state.buffered=Backlog::default();
                             }
                         }
                     }
-                    Reply::SyncAutonomy(result)=>{
-                        if let Some(sync)=&mut sync {
+                    Reply::SyncAutonomy(session_gen,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        if let Some(sync)=&mut state.sync {
                             sync.autonomy=Some(result.map(|autonomy|app.establish_autonomy(autonomy)));
                         }
                     }
-                    Reply::SyncControls(result)=>{
-                        if let Some(sync)=&mut sync {
+                    Reply::SyncControls(session_gen,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        if let Some(sync)=&mut state.sync {
                             sync.controls=Some(result);
                         }
                     }
-                    Reply::Decisions(kind,result)=>{
-                        if let Some((_, read)) = decision_reads.iter_mut().find(|(source, _)| *source == kind)
+                    Reply::Decisions(session_gen,kind,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        if let Some((_, read)) = state.decision_reads.iter_mut().find(|(source, _)| *source == kind)
                             && let Some(decisions) = read.settle(result)
                         {
                             app.establish_decisions(kind, decisions);
                         }
                     }
-                    Reply::Forms(result)=>{
-                        reading_forms=false;
+                    Reply::Forms(location_gen,result)=>{
+                        if location_gen != state.location_gen { continue; }
+                        state.reading_forms=false;
                         match result {
-                            Ok(forms) if !needs_forms=>{
+                            Ok(forms) if !state.needs_forms=>{
                                 app.replace_decisions(|request| request.location.is_some(), forms);
                                 app.forms_fresh = true;
                             }
@@ -8467,7 +8871,8 @@ async fn connected(
                             }
                         }
                     }
-                    Reply::Older(cursor,result)=>{
+                    Reply::Older(session_gen,cursor,result)=>{
+                        if session_gen != state.session_gen { continue; }
                         app.paging=false;
                         let mut loaded=false;
                         if let Some(id)=&app.id {
@@ -8481,39 +8886,46 @@ async fn connected(
                             crate::actions::Next::Act(op)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();
                                 let version=crate::actions::goal_version(app,&op);
-                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
+                                jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(session_gen,id,op,result)});
                             },
                             crate::actions::Next::Older=>if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
-                                jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(cursor,result)});
+                                jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(session_gen,cursor,result)});
                             },
                             _=>{}
                         }
                         if crate::navigate::paged(app,loaded) && !app.paging && let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                             let client=client.clone(); app.paging=true;
-                            jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(cursor,result)});
+                            jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(session_gen,cursor,result)});
                         }
                     }
-                    Reply::Navigate(outcome)=>if let Some(id)=crate::navigate::apply(app,outcome) {return Ok(Flow::Switch(id));},
-                    Reply::FrontendManifest(location, manifest) => {
+                    Reply::Navigate(session_gen,outcome)=>{
+                        if session_gen != state.session_gen { continue; }
+                        if let Some(id)=crate::navigate::apply(app,outcome) {transition=Some(Transition::Switch(id));}
+                    },
+                    Reply::FrontendManifest(location_gen, location, manifest) => {
+                        if location_gen != state.location_gen { continue; }
                         if let Some(manifest) = manifest {
                             app.accept_frontend_manifest(&location, manifest);
                         }
                         next_frontend_manifest(
-                            &mut jobs, client, &app.location, app.frontend_package_cache.as_deref(), &mut frontend_specs,
+                            &mut jobs, client, state.location_gen, &app.location, app.frontend_package_cache.as_deref(), &mut state.frontend_specs,
                         );
                     }
-                    Reply::System(outcome)=>needs_chrome|=crate::system::apply(app,outcome),
-                    Reply::Skills(outcome)=>crate::skills::apply(app,outcome),
-                    Reply::Switcher(outcome)=>if crate::switcher::apply(app,outcome) {
-                        if !listing {
-                            let client=client.clone(); let location=app.location.clone();
-                            listing=true;
-                            jobs.spawn(async move {Reply::List(sessions(&client,&location,None).await)});
-                        }
-                        for op in crate::switcher::follow(app) {
-                            let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,op).await)});
+                    Reply::System(outcome)=>state.needs_chrome|=crate::system::apply(app,outcome),
+                    Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
+                    Reply::Switcher(location_gen,outcome)=>{
+                        if location_gen != state.location_gen { continue; }
+                        if crate::switcher::apply(app,outcome) {
+                            if !state.listing {
+                                let client=client.clone(); let location=app.location.clone();
+                                state.listing=true;
+                                jobs.spawn(async move {Reply::List(location_gen,sessions(&client,&location,None).await)});
+                            }
+                            for op in crate::switcher::follow(app) {
+                                let client=client.clone(); let location=app.location.clone();
+                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
+                            }
                         }
                     },
                     Reply::DotThread(outcome)=>{
@@ -8522,14 +8934,14 @@ async fn connected(
                             jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
                         }
                     }
-                    Reply::Integrations(result)=>if let Some(requests)=app.integrations(result) {
+                    Reply::Integrations(location_gen,result)=>if location_gen==state.location_gen && let Some(requests)=app.integrations(result) {
                         service_jobs(&mut jobs,client,&app.location,requests);
                     },
-                    Reply::Composer(outcome)=>crate::composer::apply(app,outcome),
+                    Reply::Composer(session_gen,outcome)=>if session_gen==state.session_gen {crate::composer::apply(app,outcome);},
                     Reply::Drafting(crate::drafting::Outcome::RemovedCopy(target, force, result))=>{
                         match crate::drafting::removal_response(app,*target,force,result) {
                             crate::drafting::Removed::None=>{},
-                            crate::drafting::Removed::Home(directory)=>return Ok(Flow::Home(directory)),
+                            crate::drafting::Removed::Home(directory)=>transition=Some(Transition::Home(directory)),
                             crate::drafting::Removed::Reload(op)=>{
                                 let client=client.clone();
                                 jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
@@ -8543,36 +8955,40 @@ async fn connected(
                             jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
                         } else if let Some(prompt) = app.take_home_copy_prompt() {
                             let next = if app.has_unsent_submissions() { None } else { Some(prompt) };
-                            begin_session_creation(app, &mut jobs, client, next)?;
+                            begin_session_creation(app, &mut jobs, client, state.session_gen, next)?;
                         } else if app.location!=before {
-                            return Ok(Flow::Resume);
+                            transition=Some(Transition::Resume { before_location: Some(before) });
                         }
                     }
                     Reply::Drafting(outcome)=>{
                         crate::drafting::apply(app,outcome);
-                        if let Some(id)=crate::drafting::destination(app) {return Ok(Flow::Switch(id));}
+                        if let Some(id)=crate::drafting::destination(app) {transition=Some(Transition::Switch(id));}
                     }
                     Reply::History(done)=>if let Some(clip)=crate::history::settle(app,done) {
                         let result=terminal.copy(&clip.text);
                         crate::history::copied(app,&clip,result);
                     },
-                    Reply::Act(id,op,result)=>{
-                        needs_sync|=crate::actions::settle(app,&id,op,result);
-                        if let Some(id)=crate::actions::destination(app) {return Ok(Flow::Switch(id));}
+                    Reply::Act(session_gen,id,op,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        state.needs_sync|=crate::actions::settle(app,&id,op,result);
+                        if let Some(id)=crate::actions::destination(app) {transition=Some(Transition::Switch(id));}
                     }
-                    Reply::List(result)=>{
-                        listing=false;
+                    Reply::List(location_gen,result)=>{
+                        if location_gen != state.location_gen { continue; }
+                        state.listing=false;
                         match result {Ok(items)=>crate::switcher::reload(app,items),Err(error)=>app.status(error.to_string(),true)}
                     }
-                    Reply::Write(Mutation::ChildAnswer { owner, revision, text }, result)=>{
-                        needs_sync |= app.settle_child_answer(&owner, revision, &text, result);
+                    Reply::Write(session_gen,Mutation::ChildAnswer { owner, revision, text }, result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        state.needs_sync |= app.settle_child_answer(&owner, revision, &text, result);
                     }
-                    Reply::Write(mutation,result)=>{
+                    Reply::Write(session_gen,mutation,result)=>{
+                        if session_gen != state.session_gen { continue; }
                         app.busy=None;
-                        if app.id.is_some() {needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
+                        if app.id.is_some() {state.needs_sync|=!matches!(mutation,Mutation::Admitted)&&result.is_ok();}
                         if matches!(&mutation,Mutation::Control(Identity::Decision(_),_)) {
                             app.forms_fresh=false;
-                            needs_forms=true;
+                            state.needs_forms=true;
                         }
                         match (mutation,result) {
                             (Mutation::Create(_),Ok(result))=>{
@@ -8583,9 +8999,8 @@ async fn connected(
                                         app.setup_autonomy.insert(id.into(),app.home_autonomy.clone());
                                     }
                                     crate::actions::created(app,id);
-                                    return Ok(Flow::Switch(id.to_owned()));
-                                }
-                                if app.has_unsent_submissions() {
+                                    transition=Some(Transition::Switch(id.to_owned()));
+                                } else if app.has_unsent_submissions() {
                                     let delay = send_retry_backoff(app.pending_create_retries);
                                     app.pending_create_retries = app.pending_create_retries.saturating_add(1);
                                     app.pending_create_retry_at = Some(Instant::now() + delay);
@@ -8607,7 +9022,7 @@ async fn connected(
                                 }
                             }
                             (mutation @ (Mutation::Admitted|Mutation::Woken),result)=>{
-                                needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
+                                state.needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
                                 if matches!(&identity,Identity::Autonomy(..)) {
@@ -8620,7 +9035,7 @@ async fn connected(
                                 }
                                 if let Identity::Decision(id)=&identity {
                                     if app.decisions.iter().any(|request| request.identity == *id && request.location.is_none())
-                                        && let Some((_, read)) = decision_reads.iter_mut().find(|(kind, _)| *kind == id.kind)
+                                        && let Some((_, read)) = state.decision_reads.iter_mut().find(|(kind, _)| *kind == id.kind)
                                     {
                                         read.invalidate();
                                         app.fresh_decision_kinds.remove(&id.kind);
@@ -8636,7 +9051,7 @@ async fn connected(
                             (Mutation::Control(identity,label),Err(error))=>{
                                 if app.has_unsent_submissions() && matches!(&identity, Identity::Model(..) | Identity::Agent(..)) {
                                     app.schedule_send_retry(Instant::now());
-                                    needs_sync |= app.id.is_some();
+                                    state.needs_sync |= app.id.is_some();
                                     continue;
                                 }
                                 if matches!(&identity,Identity::Model(..)|Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
@@ -8648,7 +9063,7 @@ async fn connected(
                                     draft.feedback = Some((format!("{label} {}", error.description()), true));
                                 }
                                 if matches!(error,Settlement::Unknown) {app.uncertain.insert(identity);}
-                                needs_sync|=app.id.is_some();
+                                state.needs_sync|=app.id.is_some();
                                 app.status(format!("{label} {}",error.description()),true);
                             }
                             (Mutation::ChildAnswer { .. } | Mutation::EditorContext(_), _) => unreachable!(),
@@ -8672,14 +9087,15 @@ async fn connected(
                     }
                     if Instant::now()>=next_refresh {
                         next_refresh=Instant::now()+Duration::from_secs(10);
-                        for (_, read) in &mut decision_reads {read.retry_failed();}
-                        needs_forms |= !app.forms_fresh && !reading_forms;
-                        if app.transcript.running {changes_dirty=true;}
-                        if !app.fresh && app.busy.is_none() {needs_sync|=sync.is_none();}
-                        if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {needs_sync|=sync.is_none();}
+                        for (_, read) in &mut state.decision_reads {read.retry_failed();}
+                        state.needs_forms |= !app.forms_fresh && !state.reading_forms;
+                        if app.transcript.running {state.changes_dirty=true;}
+                        if !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
+                        if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
                         if matches!(app.modal,Modal::Sessions(_)) {
                             let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
+                            let location_gen=state.location_gen;
+                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
                         }
                     }
                 }
@@ -8688,28 +9104,34 @@ async fn connected(
                     let action=app.edit(key,dimensions);
                     match action {
                         Action::Quit=>return Ok(Flow::Quit),
-                        Action::Switch(id) if app.id.as_ref()!=Some(&id)=>return Ok(Flow::Switch(id)),
+                        Action::Switch(id) if app.id.as_ref()!=Some(&id)=>{
+                            transition=Some(Transition::Switch(id));
+                            break;
+                        }
                         Action::Switch(_)=>{app.dot_thread=None; app.modal=Modal::None;},
                         Action::DotThread(op)=>{
                             let client=client.clone(); let location=app.location.clone();
                             jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
                         }
-                        Action::List if !listing=>{
-                            listing=true;
+                        Action::List if !state.listing=>{
+                            state.listing=true;
+                            let location_gen=state.location_gen;
                             {let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::List(sessions(&client,&location,None).await)});}
+                            jobs.spawn(async move {Reply::List(location_gen,sessions(&client,&location,None).await)});}
                             for op in crate::switcher::follow(app) {
                                 let client=client.clone(); let location=app.location.clone();
-                                jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,op).await)});
+                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
                             }
                         }
                         Action::Manage(op)=>{
                             let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::Switcher(crate::switcher::perform(&client,&location,op).await)});
+                            let location_gen=state.location_gen;
+                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
                         }
                         Action::Integrations=>{
                             let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::Integrations(wire::read(&client,"integration.list",Scope::Location(location),json!({"query":{}})).await)});
+                            let location_gen=state.location_gen;
+                            jobs.spawn(async move {Reply::Integrations(location_gen,wire::read(&client,"integration.list",Scope::Location(location),json!({"query":{}})).await)});
                         }
                         Action::Autonomy=>{
                             if matches!(app.modal,Modal::Approval(_)) {
@@ -8718,20 +9140,27 @@ async fn connected(
                             }
                             if let Some(owner)=app.id.clone() {
                                 let client=client.clone();
-                                jobs.spawn(async move {Reply::Autonomy(owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {Reply::Autonomy(session_gen,owner.clone(),wire::read(&client,"session.autonomy.get",Scope::Session(owner.clone()),json!({"params":{"sessionID":owner}})).await.map(|mut result|result["data"].take()))});
                             }
                         },
                         Action::Models=>{
                             let client=client.clone();let place=app.location.clone();
-                            jobs.spawn(async move {Reply::Models(crate::model::refresh_provider_catalog(&client,&place).await)});
+                            let location_gen=state.location_gen;
+                            jobs.spawn(async move {Reply::Models(location_gen,crate::model::refresh_provider_catalog(&client,&place).await)});
                         }
                         Action::Terminals=>if let Some(owner)=app.id.clone(){
                             let location=app.location.clone();let client=client.clone();
-                            jobs.spawn(async move {Reply::Terminals(crate::inspector::list(&client,&owner,&location).await)});
+                            let session_gen=state.session_gen;
+                            jobs.spawn(async move {Reply::Terminals(session_gen,crate::inspector::list(&client,&owner,&location).await)});
                         },
                         Action::Inspect(pty)=>if let Some(owner)=app.id.clone(){
                             match crate::inspector::run(terminal,ticks,client,&app.location,&owner,&pty).await {
-                                Ok(())=>{app.modal=Modal::None;return Ok(Flow::Resume);}
+                                Ok(())=>{
+                                    app.modal=Modal::None;
+                                    transition=Some(Transition::Resume { before_location: None });
+                                    break;
+                                }
                                 Err(error)=>app.status(error.to_string(),true),
                             }
                         },
@@ -8740,15 +9169,16 @@ async fn connected(
                             let owner=app.shell_serial;
                             let shell=shell.clone();
                             let client=client.clone();
-                            jobs.spawn(async move {let verified=shell::verify(&client,&id,&shell).await; Reply::VerifyKill(owner,shell,verified)});
+                            let session_gen=state.session_gen;
+                            jobs.spawn(async move {let verified=shell::verify(&client,&id,&shell).await; Reply::VerifyKill(session_gen,owner,shell,verified)});
                         },
-                        Action::Output=>next_output=Instant::now(),
+                        Action::Output=>state.next_output=Instant::now(),
                         Action::Usage(requests)=>for request in requests {
                             let client=client.clone();let location=app.location.clone();
                             jobs.spawn(async move {Reply::Usage(crate::usage::read(&client,&location,request).await)});
                         },
-                        Action::Changes=>changes_dirty=true,
-                        Action::Mcp=>needs_mcp=true,
+                        Action::Changes=>state.changes_dirty=true,
+                        Action::Mcp=>state.needs_mcp=true,
                         Action::Service(requests)=>service_jobs(&mut jobs,client,&app.location,requests),
                         Action::AntigravityLogin=>{
                             let requests=crate::connect::login(terminal,app)?;
@@ -8756,9 +9186,10 @@ async fn connected(
                         }
                         Action::McpToggle(server,operation)=>{
                             let client=client.clone();let location=app.location.clone();
+                            let location_gen=state.location_gen;
                             jobs.spawn(async move {
                                 let result=crate::mcp::toggle_server(&client,&location,&server,operation).await;
-                                Reply::McpToggle(server,result)
+                                Reply::McpToggle(location_gen,server,result)
                             });
                         }
                         Action::History(op)=>{
@@ -8784,28 +9215,29 @@ async fn connected(
                             jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
                         },
                         Action::Refresh=>{
-                            needs_sync|=app.id.is_some();
-                            for (_, read) in &mut decision_reads {read.invalidate();}
+                            state.needs_sync|=app.id.is_some();
+                            for (_, read) in &mut state.decision_reads {read.invalidate();}
                             app.fresh_decision_kinds.clear();
                             app.fresh &= app.id.is_none();
-                            needs_forms=true;
+                            state.needs_forms=true;
                             app.forms_fresh=false;
                         }
-                        Action::Older if !app.paging && sync.is_none() && app.fresh=>{
+                        Action::Older if !app.paging && state.sync.is_none() && app.fresh=>{
                             if let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
                                 let client=client.clone(); app.paging=true;
-                                jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(cursor,result)});
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(session_gen,cursor,result)});
                             }
                         }
                         Action::Send(_)=>{},
                         Action::RetrySend if app.can_write()=>{
                             if let Some(session)=app.id.clone() && let Some(receipt)=app.retry_receipt() {
-                                launch_submission(app,&mut jobs,client,session,receipt,false);
+                                launch_submission(app,&mut jobs,client,state.session_gen,session,receipt,false);
                             }
                         },
                         Action::Create(Some(_))=>{},
                         Action::Create(None) if app.can_write()=>{
-                            begin_session_creation(app, &mut jobs, client, None)?;
+                            begin_session_creation(app, &mut jobs, client, state.session_gen, None)?;
                         }
                         Action::Control(identity,call,label)=>{
                             let ready = match &identity {
@@ -8823,11 +9255,12 @@ async fn connected(
                                 Mutation::ChildAnswer { owner, revision: app.child_answer_revision, text: text.to_owned() }
                             } else {Mutation::Control(identity,label)};
                             app.busy=Some(mutation.clone());
-                            write(&mut jobs,client,mutation,call);
+                            write(&mut jobs,client,state.session_gen,mutation,call);
                         }
                         Action::Composer(op)=>{
                             let client=client.clone();
-                            jobs.spawn(async move {Reply::Composer(crate::composer::perform(&client,op).await)});
+                            let session_gen=state.session_gen;
+                            jobs.spawn(async move {Reply::Composer(session_gen,crate::composer::perform(&client,op).await)});
                         }
                         Action::Drafting(op)=>{
                             if let crate::drafting::Op::Prediction { session, .. } = &op {
@@ -8839,18 +9272,25 @@ async fn connected(
                         Action::Editor=>crate::drafting::edit_draft(app,terminal),
                         Action::Act(op)=>if let Some(id)=app.id.clone() {
                             let client=client.clone();
+                            let session_gen=state.session_gen;
                             let version=crate::actions::goal_version(app,&op);
-                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
+                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(session_gen,id,op,result)});
                         },
                         Action::Create(None)=>app.status("Waiting for Location or Session state; no Session was created",false),
-                        Action::Home(directory)=>return Ok(Flow::Home(directory)),
-                        Action::Landing=>return Ok(Flow::Landing),
+                        Action::Home(directory)=>{
+                            transition=Some(Transition::Home(directory));
+                            break;
+                        }
+                        Action::Landing=>{
+                            transition=Some(Transition::Landing);
+                            break;
+                        }
                         Action::Projects=>{
                             let client=client.clone();
                             jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
                         }
                         Action::InlineProjectWrite(mut write)=>{
-                            if let Some((owner,project))=app.inline_projects.as_ref().and_then(|state| state.current.as_ref().zip(state.project_ref())) {
+                            if let Some((owner,project))=app.inline_projects.as_ref().and_then(|inline| inline.current.as_ref().zip(inline.project_ref())) {
                                 let (owner,project)=(owner.clone(),project.id.clone());
                                 let epoch=app.inline_project_epoch;
                                 let client=client.clone();
@@ -8871,7 +9311,8 @@ async fn connected(
                         Action::Workspaces(load)=>workspace_jobs(&mut jobs,client,load),
                         Action::Navigate(op)=>{
                             let client=client.clone();
-                            jobs.spawn(async move {Reply::Navigate(crate::navigate::perform(&client,op).await)});
+                            let session_gen=state.session_gen;
+                            jobs.spawn(async move {Reply::Navigate(session_gen,crate::navigate::perform(&client,op).await)});
                         }
                         Action::System(op)=>{
                             let client=client.clone();
@@ -8879,7 +9320,8 @@ async fn connected(
                         }
                         Action::Skills(op)=>{
                             let client=client.clone();
-                            jobs.spawn(async move {Reply::Skills(crate::skills::perform(&client,op).await)});
+                            let location_gen=state.location_gen;
+                            jobs.spawn(async move {Reply::Skills(location_gen,crate::skills::perform(&client,op).await)});
                         }
                         Action::Suspend=>terminal.background()?,
                         Action::WorkspaceWrite(write,project,directory)=>{
@@ -8892,8 +9334,19 @@ async fn connected(
                         _=>{}
                     }
                 }
-                present(terminal,app,dimensions)?;
+                paint_after = Some(dimensions);
             }
+        }
+        if let Some(transition) = transition
+            && let Some(flow) = apply_transition(
+                terminal, ticks, app, client, &mut jobs, &mut state, transition,
+            )
+            .await?
+        {
+            return Ok(flow);
+        }
+        if let Some(dimensions) = paint_after {
+            present(terminal, app, dimensions)?;
         }
     }
 }
@@ -17896,5 +18349,152 @@ mod tests {
                 b: 255
             }
         );
+    }
+
+    #[test]
+    fn disconnect_preserves_running_and_hides_assistant_closing_footer_while_reconnecting() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_run".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch_live".into();
+        let snapshot = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_run",
+                "location": {"directory": "/synthetic"},
+                "agent": "God",
+                "model": {"providerID": "p", "id": "m"}
+            },
+            "watermark": {"aggregateID": "ses_run", "seq": 2},
+            "messages": [
+                {"id": "msg_1", "type": "user", "text": "Hello", "time": {"created": 1000, "consumed": 1001}},
+                {
+                    "id": "msg_2",
+                    "type": "assistant",
+                    "agent": "God",
+                    "model": {"providerID": "p", "id": "m"},
+                    "content": [{"type": "text", "text": "Working on it"}],
+                    "time": {"created": 1000, "completed": 25000}
+                }
+            ]
+        });
+        app.establish_snapshot(snapshot, "epoch_live", "ses_run")
+            .unwrap();
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: true,
+        });
+        let running_frame = image_frame(&app);
+        assert!(running_frame.contains("cooking"), "{running_frame}");
+        assert!(!running_frame.contains("24s"), "{running_frame}");
+
+        app.disconnected("Connection lost · retaining this view and draft");
+        assert!(app.transcript.running);
+        let reconnecting_frame = image_frame(&app);
+        assert!(
+            reconnecting_frame.contains("Reconnecting…"),
+            "{reconnecting_frame}"
+        );
+        assert!(!reconnecting_frame.contains("24s"), "{reconnecting_frame}");
+
+        app.resubscribed();
+        assert!(app.transcript.running);
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: true,
+        });
+        assert!(app.transcript.running);
+
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        assert!(!app.transcript.running);
+        app.online = true;
+        let idle_frame = image_frame(&app);
+        assert!(idle_frame.contains("God · p/M · 24s"), "{idle_frame}");
+    }
+
+    #[test]
+    fn reconnect_preserves_projects_swarm_usage_and_switch_clears_recall() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_master".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch_same".into();
+        app.branch = Some("main".into());
+        app.usage = Some(json!({"cost": 1.25}));
+        app.mcp = vec![json!({"name": "docs", "status": "connected"})];
+        app.recall.entries.push(json!({
+            "id": "rec_1",
+            "time": {"created": 10},
+            "data": {"items": [{"kind": "memory", "title": "Remembered"}]}
+        }));
+        assert!(!app.recall.entries.is_empty());
+
+        app.accept_accounting(app.diagnostics_revision, None, None);
+        assert_eq!(app.usage, Some(json!({"cost": 1.25})));
+
+        let project = crate::projects::Snapshot {
+            projects: vec![
+                crate::projects::Project::parse(&json!({
+                    "id": "grp_1",
+                    "name": "Alpha",
+                    "active": true,
+                    "master": {
+                        "sessionID": "ses_master",
+                        "title": "Lead",
+                        "state": {"type": "idle"},
+                        "location": {"directory": "/synthetic"},
+                        "lastActivity": 0
+                    },
+                    "members": [],
+                    "settings": {"concurrency": 2},
+                    "revision": 1
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        app.apply_inline_projects(&project);
+        app.rail_swarm = Some(crate::board::RailSwarm::new(
+            "grp_1".into(),
+            "ses_master".into(),
+            "ses_master".into(),
+        ));
+        assert!(app.inline_projects.is_some());
+        assert!(crate::browse::owned(&app));
+        assert!(app.rail_swarm.is_some());
+
+        app.disconnected("Connection lost");
+        app.bind_connection(app.location.clone(), "epoch_same");
+        assert!(app.inline_projects.is_some());
+        assert!(crate::browse::owned(&app));
+        assert!(app.rail_swarm.is_some());
+
+        app.bind_connection(app.location.clone(), "epoch_new");
+        assert!(app.inline_projects.is_none());
+        assert!(!crate::browse::owned(&app));
+        assert!(app.rail_swarm.is_none());
+
+        app.switch("ses_other".into());
+        assert!(app.recall.entries.is_empty());
+
+        app.landing();
+        assert!(!app.mcp.is_empty());
+
+        app.home("/other".into());
+        assert!(app.mcp.is_empty());
     }
 }

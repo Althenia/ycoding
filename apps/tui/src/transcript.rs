@@ -69,7 +69,6 @@ pub(crate) fn belongs_to(session: &str, event: &Value) -> bool {
 impl Transcript {
     pub fn reset_execution_observation(&mut self) {
         self.execution = ExecutionObservation::Sample;
-        self.running = false;
     }
 
     pub fn sample_execution(&mut self, running: bool) {
@@ -1277,5 +1276,28 @@ mod tests {
         assert!(view.checkpoint);
         assert!(view.before.is_none());
         assert!(view.find("msg_1").is_none());
+    }
+
+    #[test]
+    fn reset_execution_observation_preserves_running_until_sampled_or_settled() {
+        let mut view = Transcript::default();
+        view.latest(
+            "ses_a",
+            "epoch_a",
+            snapshot("epoch_a", 10, None, &["msg_1"]),
+        )
+        .unwrap();
+        let started = json!({"type":"session.execution.started","sourceEpoch":"epoch_a","durable":{"aggregateID":"ses_a","seq":11},"data":{"sessionID":"ses_a"}});
+        assert_eq!(view.event("ses_a", "epoch_a", &started), Event::Applied);
+        assert!(view.running);
+
+        view.reset_execution_observation();
+        assert!(view.running);
+
+        view.sample_execution(true);
+        assert!(view.running);
+
+        view.sample_execution(false);
+        assert!(!view.running);
     }
 }

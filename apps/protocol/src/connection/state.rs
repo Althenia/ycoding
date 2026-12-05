@@ -192,6 +192,7 @@ pub struct Connection {
     next_ping: u64,
     last_ping: Option<u64>,
     peer_ping: Option<u64>,
+    pending_pong: Option<u64>,
     tiny_rates: [VecDeque<(u64, u64)>; 2],
     normal_rates: [VecDeque<(u64, u64)>; 2],
     event_rotation: Option<String>,
@@ -1335,6 +1336,7 @@ impl Connection {
             next_ping: 1,
             last_ping: None,
             peer_ping: None,
+            pending_pong: None,
             tiny_rates: std::array::from_fn(|_| VecDeque::new()),
             normal_rates: std::array::from_fn(|_| VecDeque::new()),
             event_rotation: None,
@@ -1548,6 +1550,9 @@ impl Connection {
             }
         }
         if matches!(self.phase, Phase::Established | Phase::Confirm) && self.tiny_room() {
+            if self.pending_pong.is_some() {
+                include(self.now);
+            }
             let (deferred, paced) = self.credit_deferred();
             for receive in &self.receive[..3] {
                 if receive.pending_bytes > 0 {
@@ -1597,6 +1602,12 @@ impl Connection {
     fn advance_inner(&mut self) -> Result<(), ProtocolError> {
         if !matches!(self.phase, Phase::Established | Phase::Confirm) {
             return Ok(());
+        }
+        if let Some(id) = self.pending_pong
+            && self.tiny_room()
+        {
+            self.enqueue_control(v5::control::Kind::Pong(v5::Pong { id }))?;
+            self.pending_pong = None;
         }
         for index in 0..3 {
             let receive = &self.receive[index];
@@ -1953,6 +1964,16 @@ impl Connection {
                 Ok(Vec::new())
             }
             v5::frame::Body::BulkStart(start) => {
+                if !self.requests.contains_key(&start.request_id) {
+                    self.late_id(&start.request_id)?;
+                    self.consume(
+                        v5::LedgerClass::Normal,
+                        frame.delivery_ordinal.ok_or(ProtocolError::Malformed)?,
+                        self.now,
+                    )?;
+                    self.dropped_transfers = self.dropped_transfers.saturating_add(1);
+                    return Ok(Vec::new());
+                }
                 self.bulk_contract(&start, true)?;
                 let mut bytes = Vec::new();
                 if !forwarded {
@@ -2135,10 +2156,14 @@ impl Connection {
                             return Ok(Vec::new());
                         }
                         self.peer_ping = Some(ping.id);
-                        if !self.tiny_room() {
-                            return Ok(Vec::new());
+                        if self.tiny_room() {
+                            self.pending_pong = None;
+                            self.enqueue_control(v5::control::Kind::Pong(v5::Pong {
+                                id: ping.id,
+                            }))?;
+                        } else {
+                            self.pending_pong = Some(ping.id);
                         }
-                        self.enqueue_control(v5::control::Kind::Pong(v5::Pong { id: ping.id }))?;
                         Ok(Vec::new())
                     }
                     v5::control::Kind::Pong(pong) => {
@@ -3298,6 +3323,7 @@ impl Connection {
         self.awaiting_subscription.clear();
         self.queues.iter_mut().for_each(VecDeque::clear);
         self.queued_bytes = [0; 4];
+        self.pending_pong = None;
         self.send = std::array::from_fn(|_| Ledger::new(0));
         self.receive = std::array::from_fn(|_| ReceiveLedger::default());
         decisions.push(Decision::Closed(Close {

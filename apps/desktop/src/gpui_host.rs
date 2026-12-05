@@ -733,22 +733,23 @@ impl Desktop {
                 self.close_request();
             }
         }
-        let scope_changed = self.state.connection.revision() != revision
-            || self.state.chat.session.as_ref().map(|row| &row.id)
-                != snapshot.chat.session.as_ref().map(|row| &row.id);
-        if scope_changed {
+        let revision_changed = self.state.connection.revision() != revision;
+        let session_changed = session_scope_changed(&self.state, &snapshot);
+        if revision_changed || session_changed {
             self.suppressed_pairing = None;
             self.reset_service_form();
             self.prompted_child_answer = None;
             self.suspended_answer = None;
             self.suspended_answer_field = None;
-            self.scroll.scroll_to_bottom();
             self.close_request();
+        }
+        if session_changed {
+            self.scroll.scroll_to_bottom();
             self.find = false;
             self.inputs.remove("find");
             self.retained_transcript = None;
         } else if matches!(snapshot.chat.transcript, Read::Loading) {
-            if view::visible(&self.state.chat.transcript, revision).is_some() {
+            if view::displayable(&self.state.chat.transcript, &self.state.connection).is_some() {
                 self.retained_transcript = Some(self.state.clone());
             }
         } else {
@@ -3046,14 +3047,8 @@ impl Desktop {
             let mut rail = column().gap_2();
             let sessions_active = self.rail_mode == RailMode::Sessions;
             let dot_threads_active = self.rail_mode == RailMode::DotThreads;
-            let dot_count = state
-                .connection
-                .revision()
-                .map(|rev| {
-                    let groups = view::grouped_dot_threads(&state, rev);
-                    groups.pinned.len() + groups.active.len()
-                })
-                .unwrap_or(0);
+            let groups = view::displayable_grouped_dot_threads(&state);
+            let dot_count = groups.pinned.len() + groups.active.len();
             let dot_tab_label = if dot_count > 0 {
                 format!("Dot threads ({dot_count})")
             } else {
@@ -3113,9 +3108,20 @@ impl Desktop {
                         }),
                     ),
             );
+            let connected = state.connection.revision().is_some();
+            let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
             match self.rail_mode {
                 RailMode::Sessions => {
-                    if state.connection.revision().is_some() {
+                    if connected || reconnecting {
+                        let search_btn = if connected {
+                            self.button("search-sessions", "Search Sessions", None, Action::Search)
+                        } else {
+                            gpui_view::disabled_button(
+                                "search-sessions".into(),
+                                "Search Sessions",
+                                "Search Sessions".into(),
+                            )
+                        };
                         rail = rail
                             .child(self.field(
                                 "sessions-search",
@@ -3125,12 +3131,7 @@ impl Desktop {
                                 window,
                                 cx,
                             ))
-                            .child(self.button(
-                                "search-sessions",
-                                "Search Sessions",
-                                None,
-                                Action::Search,
-                            ));
+                            .child(search_btn);
                     }
                     rail = rail
                         .child(gpui_view::session_rail(
@@ -3146,7 +3147,36 @@ impl Desktop {
                         });
                 }
                 RailMode::DotThreads => {
-                    if state.connection.revision().is_some() {
+                    if connected || reconnecting {
+                        let search_btn = if connected {
+                            self.button(
+                                "search-dot-threads",
+                                "Search",
+                                None,
+                                Action::SearchDotThreads,
+                            )
+                        } else {
+                            gpui_view::disabled_button(
+                                "search-dot-threads".into(),
+                                "Search",
+                                "Search".into(),
+                            )
+                        };
+                        let refresh_btn = if connected {
+                            self.button(
+                                "dot-threads-refresh",
+                                "Refresh",
+                                None,
+                                Action::Intent(Intent::RefreshDotThreads),
+                            )
+                            .aria_label("Refresh Dot threads")
+                        } else {
+                            gpui_view::disabled_button(
+                                "dot-threads-refresh".into(),
+                                "Refresh",
+                                "Refresh Dot threads".into(),
+                            )
+                        };
                         rail = rail
                             .child(self.field(
                                 "dot-threads-search",
@@ -3161,21 +3191,8 @@ impl Desktop {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(self.button(
-                                        "search-dot-threads",
-                                        "Search",
-                                        None,
-                                        Action::SearchDotThreads,
-                                    ))
-                                    .child(
-                                        self.button(
-                                            "dot-threads-refresh",
-                                            "Refresh",
-                                            None,
-                                            Action::Intent(Intent::RefreshDotThreads),
-                                        )
-                                        .aria_label("Refresh Dot threads"),
-                                    ),
+                                    .child(search_btn)
+                                    .child(refresh_btn),
                             );
                     }
                     rail = rail.child(gpui_view::dot_threads_rail(&state, submit.clone(), palette));
@@ -3304,14 +3321,22 @@ impl Desktop {
                 },
             )
             .when_some(
-                crate::companion::Owner::current(&state).and_then(|owner| {
-                    let parent_id = state.chat.session.as_ref()?.parent_id.clone()?;
-                    (self.opening_session.is_none()
-                        && state.chat.selected_session.as_ref() == Some(&owner.session))
-                    .then_some((owner, parent_id))
-                }),
+                (state.page == Page::Chat && self.opening_session.is_none())
+                    .then(|| {
+                        let session = state.chat.session.as_ref()?;
+                        let parent_id = session.parent_id.clone()?;
+                        (state.chat.selected_session.as_ref() == Some(&session.id)).then(|| {
+                            let owner = crate::companion::Owner::current(&state);
+                            (owner, parent_id)
+                        })
+                    })
+                    .flatten()
+                    .filter(|(owner, _)| {
+                        owner.is_some()
+                            || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting)
+                    }),
                 |header, (owner, parent_id)| {
-                    header.child(
+                    let button = if let Some(owner) = owner {
                         self.button(
                             "chat-parent-session",
                             "Parent Session",
@@ -3322,8 +3347,16 @@ impl Desktop {
                             )),
                         )
                         .flex_none()
-                        .aria_label("Open parent Session"),
-                    )
+                        .aria_label("Open parent Session")
+                    } else {
+                        gpui_view::disabled_button(
+                            "chat-parent-session".into(),
+                            "Parent Session",
+                            "Open parent Session".into(),
+                        )
+                        .flex_none()
+                    };
+                    header.child(button)
                 },
             )
             .child(
@@ -3366,23 +3399,43 @@ impl Desktop {
                 .flex_none()
                 .aria_label("Commands"),
             )
-            .when(state.connection.revision().is_some(), |header| {
-                header
-                    .child(
-                        self.button(
-                            "dots-access",
-                            "Dots access",
-                            None,
-                            Action::System(management::Tab::Dots),
-                        )
-                        .flex_none(),
-                    )
-                    .child(
-                        self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
-                            .flex_none()
-                            .aria_label("Refresh"),
-                    )
-            });
+            .when(
+                state.connection.revision().is_some()
+                    || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting),
+                |header| {
+                    if state.connection.revision().is_some() {
+                        header
+                            .child(
+                                self.button(
+                                    "dots-access",
+                                    "Dots access",
+                                    None,
+                                    Action::System(management::Tab::Dots),
+                                )
+                                .flex_none(),
+                            )
+                            .child(
+                                self.button("refresh", "↻", None, Action::Intent(Intent::Refresh))
+                                    .flex_none()
+                                    .aria_label("Refresh"),
+                            )
+                    } else {
+                        header
+                            .child(
+                                gpui_view::disabled_button(
+                                    "dots-access".into(),
+                                    "Dots access",
+                                    "Dots access".into(),
+                                )
+                                .flex_none(),
+                            )
+                            .child(
+                                gpui_view::disabled_button("refresh".into(), "↻", "Refresh".into())
+                                    .flex_none(),
+                            )
+                    }
+                },
+            );
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
         } else if self.palette.is_open() {
@@ -3621,8 +3674,9 @@ impl Desktop {
         }
         let mut body = column().flex_1().min_h_0();
         let revision = state.connection.revision();
+        let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
         let mut tools = div().flex().gap_1().flex_wrap();
-        if let Some(revision) = revision {
+        if revision.is_some() || reconnecting {
             for (label, pane) in [
                 ("Conversation", Pane::Transcript),
                 ("Requests", Pane::Requests),
@@ -3634,33 +3688,63 @@ impl Desktop {
                 {
                     continue;
                 }
-                tools = tools.child(self.button(
-                    label,
-                    label,
-                    Some(self.pane == pane),
-                    Action::Pane(pane),
-                ));
+                if revision.is_some() {
+                    tools = tools.child(self.button(
+                        label,
+                        label,
+                        Some(self.pane == pane),
+                        Action::Pane(pane),
+                    ));
+                } else {
+                    tools = tools.child(gpui_view::disabled_button(
+                        label.into(),
+                        label,
+                        label.into(),
+                    ));
+                }
             }
             if let Some(session) = &state.chat.session {
-                tools = tools
-                    .child(self.button(
-                        "captured-changes",
-                        "Captured changes",
-                        None,
-                        Action::Companion(companion::Action::Show(crate::companion::Tab::Changes)),
-                    ))
-                    .child(self.button(
-                        "pin-session",
-                        view::pin_label(session),
-                        Some(session.pinned),
-                        Action::Intent(view::pin_intent(revision, session)),
-                    ))
-                    .child(self.button(
-                        "find-transcript",
-                        "Find in conversation",
-                        Some(self.find),
-                        Action::Find(None),
-                    ));
+                if let Some(revision) = revision {
+                    tools = tools
+                        .child(self.button(
+                            "captured-changes",
+                            "Captured changes",
+                            None,
+                            Action::Companion(companion::Action::Show(
+                                crate::companion::Tab::Changes,
+                            )),
+                        ))
+                        .child(self.button(
+                            "pin-session",
+                            view::pin_label(session),
+                            Some(session.pinned),
+                            Action::Intent(view::pin_intent(revision, session)),
+                        ))
+                        .child(self.button(
+                            "find-transcript",
+                            "Find in conversation",
+                            Some(self.find),
+                            Action::Find(None),
+                        ));
+                } else {
+                    let pin_label = view::pin_label(session);
+                    tools = tools
+                        .child(gpui_view::disabled_button(
+                            "captured-changes".into(),
+                            "Captured changes",
+                            "Captured changes".into(),
+                        ))
+                        .child(gpui_view::disabled_button(
+                            "pin-session".into(),
+                            &pin_label,
+                            pin_label.clone(),
+                        ))
+                        .child(gpui_view::disabled_button(
+                            "find-transcript".into(),
+                            "Find in conversation",
+                            "Find in conversation".into(),
+                        ));
+                }
             }
         }
         body = body
@@ -3678,15 +3762,17 @@ impl Desktop {
         });
         if self.find {
             let query = self.field_text("find");
-            let filtered = view::visible(
-                &visible.as_ref().unwrap_or(&state).chat.transcript,
-                revision,
-            )
-            .map(|messages| {
-                let mut messages = messages.clone();
-                view::filter_transcript(&mut messages, &query);
-                messages
-            });
+            let source_transcript = &visible.as_ref().unwrap_or(&state).chat.transcript;
+            let source_revision = match source_transcript {
+                Read::Ready(data) => Some(data.revision),
+                _ => None,
+            };
+            let filtered =
+                view::displayable(source_transcript, &state.connection).map(|messages| {
+                    let mut messages = messages.clone();
+                    view::filter_transcript(&mut messages, &query);
+                    messages
+                });
             let field = self.field("find", "Find in conversation", "", None, window, cx);
             body = body.child(
                 div()
@@ -3701,14 +3787,14 @@ impl Desktop {
                     .child(self.button("close-find", "Close find", None, Action::CloseFind)),
             );
             if let Some(messages) = filtered
-                && let Some(revision) = revision
+                && let Some(transcript_revision) = source_revision
             {
                 let mut filtered = (*state).clone();
                 if !query.trim().is_empty() {
                     filtered.chat.transcript_history = None;
                 }
                 filtered.chat.transcript = Read::Ready(ui::AtRevision {
-                    revision,
+                    revision: transcript_revision,
                     value: messages,
                 });
                 visible = Some(filtered);
@@ -4264,6 +4350,12 @@ impl Desktop {
     }
 }
 
+fn session_scope_changed(previous: &State, next: &State) -> bool {
+    previous.chat.selected_session != next.chat.selected_session
+        || previous.chat.session.as_ref().map(|row| &row.id)
+            != next.chat.session.as_ref().map(|row| &row.id)
+}
+
 fn composer_on_page(state: &State) -> bool {
     state.page == Page::Chat || state.page == Page::Team && state.chat.session.is_some()
 }
@@ -4324,6 +4416,50 @@ mod tests {
         state.chat.selected_session = Some("ses_child".into());
         assert!(drafts.sync(&mut draft, &state));
         assert_eq!(draft.text(), "Unsent child draft");
+    }
+
+    #[test]
+    fn same_session_reconnect_does_not_change_session_scope() {
+        let mut previous = State::default();
+        previous.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "test".into(),
+            pid: 1,
+        };
+        previous.chat.selected_session = Some("ses_same".into());
+        previous.chat.session = Some(ui::SessionRow {
+            id: "ses_same".into(),
+            title: "Same".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: false,
+        });
+
+        let mut reconnecting = previous.clone();
+        reconnecting.connection.phase = ui::ConnectionPhase::Reconnecting;
+        reconnecting.connection.generation += 1;
+        reconnecting.chat.session.as_mut().unwrap().status_known = false;
+        reconnecting.chat.session.as_mut().unwrap().running = false;
+        assert!(!session_scope_changed(&previous, &reconnecting));
+
+        let mut ready_next = reconnecting.clone();
+        ready_next.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 2,
+            version: "test".into(),
+            pid: 1,
+        };
+        assert!(!session_scope_changed(&reconnecting, &ready_next));
+
+        let mut switched = ready_next.clone();
+        switched.chat.selected_session = Some("ses_other".into());
+        assert!(session_scope_changed(&ready_next, &switched));
     }
 
     #[gpui::test]

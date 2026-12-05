@@ -470,7 +470,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   }
   window.addEventListener("ycoding:open-companion", openCompanion)
   onCleanup(() => window.removeEventListener("ycoding:open-companion", openCompanion))
-  const appScope = createMemo(() => state().transport.kind === "open" && state().activeSessionID
+  const appScope = createMemo(() => state().activeDeviceID !== undefined && state().activeSessionID !== undefined
     ? JSON.stringify([state().activeDeviceID, state().generation, state().activeSessionID])
     : undefined)
   const [companionApp, setCompanionApp] = createSignal<OpenMcpApp>()
@@ -1106,6 +1106,8 @@ function SessionPanel(props: {
   onCleanup(() => detachFeed())
   const cached = () => cachedSessionsView(state().connection, state().sessions.length)
   const counts = () => sessionFilterCounts(state().sessions, state().view, state().sessionFilter)
+  const railReadOnly = () => state().sessionRowsStale === true || cached() !== undefined || state().connection.kind === "error" || state().connection.kind === "offline"
+  const controlsDisabled = () => state().transport.kind !== "open" || cached() !== undefined || state().connection.kind === "error" || state().connection.kind === "offline"
   return (
     <div class="pane session-panel" ref={feed}>
       <Show
@@ -1113,21 +1115,11 @@ function SessionPanel(props: {
           state().activeDeviceID !== undefined &&
           (state().connection.kind === "connected" ||
             state().connection.kind === "connecting" ||
-            state().connection.kind === "loading")
+            state().connection.kind === "loading" ||
+            state().sessions.length > 0 ||
+            state().sessionGroups.length > 0)
         }
-        fallback={
-          <>
-            <Show when={state().connection.kind !== "offline"}><DeviceEmptyState onNavigate={props.onNavigate} /></Show>
-            <Show when={cached()}>
-              {(view) => (
-                <>
-                  <p class="panel__note">{view().note}</p>
-                  <SessionRailList project={props.project} sessions={state().sessions} readOnly onSelectSession={props.onSelectSession} onVirtualizer={(rows) => { feedRows = rows }} />
-                </>
-              )}
-            </Show>
-          </>
-        }
+        fallback={<Show when={state().connection.kind !== "offline"}><DeviceEmptyState onNavigate={props.onNavigate} /></Show>}
       >
         <Show when={state().sessionGroups.length > 0 || state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
           <label class="field session-search">
@@ -1138,16 +1130,17 @@ function SessionPanel(props: {
               aria-label="Search sessions"
               placeholder="Search sessions"
               value={state().sessionQuery}
-              disabled={state().transport.kind !== "open" || cached() !== undefined}
+              disabled={controlsDisabled()}
               onInput={(event) => remote.store.searchSessions(event.currentTarget.value)}
             />
           </label>
           <div class="session-filters" role="group" aria-label="Session status">
             <For each={sessionFilters}>{(value) => {
               const label = `${value[0]?.toUpperCase()}${value.slice(1)}`
-              return <button type="button" class={`session-filters__option${state().sessionFilter === value ? " session-filters__option--active" : ""}`} aria-label={counts()[value] === undefined ? undefined : `${label} ${counts()[value]}`} aria-pressed={state().sessionFilter === value} disabled={state().transport.kind !== "open" || cached() !== undefined} onClick={() => remote.store.searchSessions(state().sessionQuery, value)}>{label}<Show when={counts()[value] !== undefined}><span class="session-filters__count">{counts()[value]}</span></Show></button>
+              return <button type="button" class={`session-filters__option${state().sessionFilter === value ? " session-filters__option--active" : ""}`} aria-label={counts()[value] === undefined ? undefined : `${label} ${counts()[value]}`} aria-pressed={state().sessionFilter === value} disabled={controlsDisabled()} onClick={() => remote.store.searchSessions(state().sessionQuery, value)}>{label}<Show when={counts()[value] !== undefined}><span class="session-filters__count">{counts()[value]}</span></Show></button>
             }}</For>
           </div>
+          <Show when={cached()}>{(view) => <p class="panel__note">{view().note}</p>}</Show>
           <Show when={state().sessionListNotice}>{(notice) => <p class="panel__note" role="status" aria-label="Session list status">{notice()}</p>}</Show>
           <Show when={state().sessions.length > 0} fallback={
             <Show when={state().sessionListStatus === "loading"} fallback={<NoSessionsState />}>
@@ -1162,7 +1155,7 @@ function SessionPanel(props: {
               project={props.project}
               onVirtualizer={(rows) => { feedRows = rows }}
               sessions={state().sessionFilter === "all" ? prioritizePanelSessions(state().sessions, state().view) : state().sessions}
-              readOnly={state().sessionRowsStale === true}
+              readOnly={railReadOnly()}
               busy={state().sessionRowsStale === true}
               onSelectSession={props.onSelectSession}
               onNavigate={props.onNavigate}
@@ -1767,7 +1760,7 @@ function WorkspacesPage(): JSX.Element {
   const labels = () => workspaceLabels(workspaces())
   const [selection, setSelection] = createSignal<{ readonly id: string; readonly trigger: HTMLButtonElement }>()
   const selected = () => workspaces().find(workspace => workspace.id === selection()?.id)
-  return <section class="sessions-page workspaces-page" aria-label="Workspaces"><h1>Workspaces</h1><p>Repositories previously opened on the connected machine.</p><Show when={connected()} fallback={<p role="status">Connect to a machine to see its workspaces.</p>}><Show when={!query().isFetching || workspaces().length > 0} fallback={<p role="status">Loading workspaces…</p>}><Show when={!query().isError} fallback={<div role="alert"><p>{query().error?.message ?? "Workspaces could not be loaded."}</p><button type="button" class="button button--secondary" onClick={() => void query().refetch()}>Retry</button></div>}><Show when={workspaces().length > 0} fallback={<p>No previously opened workspaces are available.</p>}><ul class="workspace-nav__list"><For each={workspaces()}>{(workspace) => <li class="workspace-nav__item"><button type="button" class="workspace-nav__inspect" aria-label={`View workspace ${labels().get(workspace.id) ?? workspace.directory}`} onClick={(event) => setSelection({ id: workspace.id, trigger: event.currentTarget })}><Icon name="folder" size={16} /><span><strong>{labels().get(workspace.id) ?? workspace.directory}</strong><span class="project-meta"> {workspace.directory}</span></span><Icon name="chevron-right" size={16} /></button></li>}</For></ul></Show></Show></Show></Show><Show when={selected()}>{(workspace) => <Modal class="overlay--sheet overlay--workspace-details" label={labels().get(workspace().id) ?? workspace().directory} returnFocus={selection()!.trigger} onClose={() => setSelection(undefined)}><div class="pane"><h2>Workspace</h2><dl class="defs"><div class="defs__row"><dt>Directory</dt><dd>{workspace().directory}</dd></div></dl><Link to="/remote/sessions" class="button button--primary" ariaLabel="Open workspace Sessions" onClick={() => { remote.store.selectWorkspace(workspace().id); setSelection(undefined) }}>Open Sessions<Icon name="chevron-right" /></Link></div></Modal>}</Show></section>
+  return <section class="sessions-page workspaces-page" aria-label="Workspaces"><h1>Workspaces</h1><p>Repositories previously opened on the connected machine.</p><Show when={connected() || (remote.state().activeDeviceID !== undefined && workspaces().length > 0)} fallback={<p role="status">Connect to a machine to see its workspaces.</p>}><Show when={!query().isFetching || workspaces().length > 0} fallback={<p role="status">Loading workspaces…</p>}><Show when={!query().isError} fallback={<div role="alert"><p>{query().error?.message ?? "Workspaces could not be loaded."}</p><button type="button" class="button button--secondary" onClick={() => void query().refetch()}>Retry</button></div>}><Show when={workspaces().length > 0} fallback={<p>No previously opened workspaces are available.</p>}><ul class="workspace-nav__list"><For each={workspaces()}>{(workspace) => <li class="workspace-nav__item"><button type="button" class="workspace-nav__inspect" aria-label={`View workspace ${labels().get(workspace.id) ?? workspace.directory}`} onClick={(event) => setSelection({ id: workspace.id, trigger: event.currentTarget })}><Icon name="folder" size={16} /><span><strong>{labels().get(workspace.id) ?? workspace.directory}</strong><span class="project-meta"> {workspace.directory}</span></span><Icon name="chevron-right" size={16} /></button></li>}</For></ul></Show></Show></Show></Show><Show when={selected()}>{(workspace) => <Modal class="overlay--sheet overlay--workspace-details" label={labels().get(workspace().id) ?? workspace().directory} returnFocus={selection()!.trigger} onClose={() => setSelection(undefined)}><div class="pane"><h2>Workspace</h2><dl class="defs"><div class="defs__row"><dt>Directory</dt><dd>{workspace().directory}</dd></div></dl><Link to="/remote/sessions" class="button button--primary" ariaLabel="Open workspace Sessions" onClick={() => { remote.store.selectWorkspace(workspace().id); setSelection(undefined) }}>Open Sessions<Icon name="chevron-right" /></Link></div></Modal>}</Show></section>
 }
 
 function attachSessionFeed(element: HTMLDivElement, store: ReturnType<typeof useRemote>["store"], virtualRows: () => ReturnType<typeof createRowVirtualizer> | undefined) {

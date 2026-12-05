@@ -459,7 +459,9 @@ impl Desktop {
         palette: presentation::ShellPalette,
     ) -> Div {
         let mut panel = column().gap_3();
-        if state.connection.revision().is_some() {
+        let connected = state.connection.revision().is_some();
+        let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
+        if connected || reconnecting {
             let search_field = self.field(
                 "dot-threads-search",
                 "Search Dot threads",
@@ -468,24 +470,42 @@ impl Desktop {
                 window,
                 cx,
             );
+            let search_btn = if connected {
+                self.button(
+                    "overview-dot-threads-search",
+                    "Search",
+                    None,
+                    Action::SearchDotThreads,
+                )
+            } else {
+                gpui_view::disabled_button(
+                    "overview-dot-threads-search".into(),
+                    "Search",
+                    "Search".into(),
+                )
+            };
+            let refresh_btn = if connected {
+                self.button(
+                    "overview-dot-threads-refresh",
+                    "Refresh",
+                    None,
+                    Action::Intent(Intent::RefreshDotThreads),
+                )
+            } else {
+                gpui_view::disabled_button(
+                    "overview-dot-threads-refresh".into(),
+                    "Refresh",
+                    "Refresh".into(),
+                )
+            };
             panel = panel.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(search_field))
-                    .child(self.button(
-                        "overview-dot-threads-search",
-                        "Search",
-                        None,
-                        Action::SearchDotThreads,
-                    ))
-                    .child(self.button(
-                        "overview-dot-threads-refresh",
-                        "Refresh",
-                        None,
-                        Action::Intent(Intent::RefreshDotThreads),
-                    )),
+                    .child(search_btn)
+                    .child(refresh_btn),
             );
         }
         panel.child(dot_threads_panel_view(state, &self.sender, palette))
@@ -1227,13 +1247,15 @@ fn dot_threads_panel_view(
         .scene_probe("dot-threads-overview-panel")
         .debug_selector(|| "dot-threads-overview-panel".into())
         .gap_3();
-    let Some(revision) = state.connection.revision() else {
-        return panel.child("Dot threads unavailable. Connect to a backend first.");
-    };
-    if view::visible(&state.dot_threads, Some(revision)).is_none() {
+    let Some((_, actionable_revision)) =
+        view::displayable_at(&state.dot_threads, &state.connection)
+    else {
+        if state.connection.revision().is_none() {
+            return panel.child("Dot threads unavailable. Connect to a backend first.");
+        }
         return panel.child(view::unavailable(&state.dot_threads, "Dot threads"));
-    }
-    let groups = view::grouped_dot_threads(state, revision);
+    };
+    let groups = view::displayable_grouped_dot_threads(state);
     if groups.is_empty() {
         let message = if state.dot_threads_search.trim().is_empty() {
             "No Dot threads yet."
@@ -1273,11 +1295,27 @@ fn dot_threads_panel_view(
             );
         for thread in threads {
             let selected = state.dot_thread.as_ref().is_some_and(|active| {
-                active.revision == revision && active.thread_id == thread.thread_id
+                active.thread_id == thread.thread_id
+                    && actionable_revision.is_none_or(|revision| active.revision == revision)
             });
             let title = view::safe_text(thread.title());
             let pin_label = view::dot_thread_pin_label(&title, is_pinned);
             let archive_label = view::dot_thread_archive_label(&title, is_archived);
+            let open_control = if actionable_revision.is_some() {
+                button(
+                    format!("overview-dot-thread-{}", thread.thread_id),
+                    title.clone(),
+                    format!("Open {title}"),
+                    Some(selected),
+                    Action::Intent(Intent::OpenDotThread(thread.thread_id.clone())),
+                )
+            } else {
+                gpui_view::disabled_button(
+                    format!("overview-dot-thread-{}", thread.thread_id),
+                    &title,
+                    format!("Open {title}"),
+                )
+            };
             let mut row = div()
                 .flex()
                 .items_center()
@@ -1296,13 +1334,7 @@ fn dot_threads_panel_view(
                 } else {
                     palette.subtle
                 }))
-                .child(button(
-                    format!("overview-dot-thread-{}", thread.thread_id),
-                    title.clone(),
-                    format!("Open {title}"),
-                    Some(selected),
-                    Action::Intent(Intent::OpenDotThread(thread.thread_id.clone())),
-                ))
+                .child(open_control)
                 .child(gpui_view::dot_thread_badge(
                     &format!("overview-dot-thread-badge-{}", thread.thread_id),
                     palette,
@@ -1314,27 +1346,45 @@ fn dot_threads_panel_view(
                     palette,
                 ));
             }
-            row = row
-                .child(button(
+            let pin_text = if is_pinned { "Unpin" } else { "Pin" };
+            let archive_text = if is_archived { "Unarchive" } else { "Archive" };
+            let pin_control = if actionable_revision.is_some() {
+                button(
                     format!("overview-pin-dot-thread-{}", thread.thread_id),
-                    if is_pinned { "Unpin" } else { "Pin" }.into(),
+                    pin_text.into(),
                     pin_label,
                     Some(is_pinned),
                     Action::Intent(Intent::PinDotThread {
                         thread_id: thread.thread_id.clone(),
                         pinned: !is_pinned,
                     }),
-                ))
-                .child(button(
+                )
+            } else {
+                gpui_view::disabled_button(
+                    format!("overview-pin-dot-thread-{}", thread.thread_id),
+                    pin_text,
+                    pin_label,
+                )
+            };
+            let archive_control = if actionable_revision.is_some() {
+                button(
                     format!("overview-archive-dot-thread-{}", thread.thread_id),
-                    if is_archived { "Unarchive" } else { "Archive" }.into(),
+                    archive_text.into(),
                     archive_label,
                     Some(is_archived),
                     Action::Intent(Intent::ArchiveDotThread {
                         thread_id: thread.thread_id.clone(),
                         archived: !is_archived,
                     }),
-                ));
+                )
+            } else {
+                gpui_view::disabled_button(
+                    format!("overview-archive-dot-thread-{}", thread.thread_id),
+                    archive_text,
+                    archive_label,
+                )
+            };
+            row = row.child(pin_control).child(archive_control);
             group = group.child(row);
         }
         panel = panel.child(group);
@@ -1361,9 +1411,10 @@ fn sessions_panel_view(
             }),
         )
     };
-    let revision = state.connection.revision();
     let mut panel = column();
-    let Some((revision, page)) = revision.zip(view::visible(&state.sessions, revision)) else {
+    let Some((page, actionable_revision)) =
+        view::displayable_at(&state.sessions, &state.connection)
+    else {
         return panel.child(view::unavailable(&state.sessions, "Sessions"));
     };
     let items = page
@@ -1403,12 +1454,16 @@ fn sessions_panel_view(
             Some(pin_mode),
             Action::PinMode,
         ))
-        .child(button(
-            "overview-new".into(),
-            "New Chat".into(),
-            None,
-            Action::Intent(Intent::NewChat),
-        ))
+        .child(if actionable_revision.is_some() {
+            button(
+                "overview-new".into(),
+                "New Chat".into(),
+                None,
+                Action::Intent(Intent::NewChat),
+            )
+        } else {
+            gpui_view::disabled_button("overview-new".into(), "New Chat", "New Chat".into())
+        })
         .child(button(
             "overview-workspaces".into(),
             "Open Workspaces".into(),
@@ -1421,27 +1476,38 @@ fn sessions_panel_view(
         .filter(|row| session_filter == 0 || view::session_status(row) == labels[session_filter])
     {
         empty = false;
-        let (label, intent) = if pin_mode {
-            (view::pin_label(row), view::pin_intent(revision, row))
+        let label = if pin_mode {
+            view::pin_label(row)
         } else {
-            (
-                view::safe_text(&row.title),
+            view::safe_text(&row.title)
+        };
+        let row_button = if let Some(revision) = actionable_revision {
+            let intent = if pin_mode {
+                view::pin_intent(revision, row)
+            } else {
                 Intent::SelectSession {
                     revision,
                     session_id: row.id.clone(),
-                },
+                }
+            };
+            button(
+                format!("overview-session-{}", row.id),
+                label,
+                pin_mode.then_some(row.pinned),
+                Action::Intent(intent),
+            )
+        } else {
+            gpui_view::disabled_button(
+                format!("overview-session-{}", row.id),
+                &label,
+                label.clone(),
             )
         };
         let row_header = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(button(
-                format!("overview-session-{}", row.id),
-                label,
-                pin_mode.then_some(row.pinned),
-                Action::Intent(intent),
-            ))
+            .child(row_button)
             .when(row.origin.as_deref() == Some("dots-executor"), |header| {
                 header.child(gpui_view::dots_origin_badge(&row.id, palette))
             });
@@ -1458,15 +1524,23 @@ fn sessions_panel_view(
         panel = panel.child("No Sessions found.");
     }
     if let Some(cursor) = &page.next {
-        panel = panel.child(button(
-            "overview-more".into(),
-            "Load more Sessions".into(),
-            None,
-            Action::Intent(Intent::MoreSessions {
-                revision,
-                cursor: cursor.clone(),
-            }),
-        ));
+        panel = panel.child(if let Some(revision) = actionable_revision {
+            button(
+                "overview-more".into(),
+                "Load more Sessions".into(),
+                None,
+                Action::Intent(Intent::MoreSessions {
+                    revision,
+                    cursor: cursor.clone(),
+                }),
+            )
+        } else {
+            gpui_view::disabled_button(
+                "overview-more".into(),
+                "Load more Sessions",
+                "Load more Sessions".into(),
+            )
+        });
     }
     panel
 }

@@ -32,6 +32,7 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 - Nothing generated is checked in on the Rust side. Change the `.proto` files or `build.rs`, never an `OUT_DIR` file.
 - The Rust `Connection` and the TypeScript one in `apps/shared/src/protocol/v5/connection` implement the same contract for native peers and for the browser and relay Worker. Change connection semantics in both, and keep `CONTRACT_DIGEST` in `apps/shared/src/protocol/generated/v5/contract.ts` equal to the Rust digest.
 - The machine takes caller time in milliseconds and caller-measured byte reservations. Keep it free of clocks, sockets and allocation policy that a binding owns.
+- Late `BulkStart` frames for cancelled requests are dropped and credited like `BulkPiece` and `BulkEnd` without closing the connection, and incoming `Ping` frames defer their `Pong` until tiny-ledger room frees instead of stalling heartbeat.
 - Revision-5 changes stay additive: keep operation IDs, names, field tags and types ([wire compatibility](../../specs/wire-operation-inventory.md#remote-v5-compatibility)). A change to the protocol is a public-contract change ([Boundaries](../../AGENTS.md#boundaries)).
 
 ## Changing it

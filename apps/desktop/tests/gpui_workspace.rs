@@ -245,3 +245,112 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
     });
     assert!(cx.debug_bounds("team-open-selected").is_none());
 }
+
+#[gpui::test]
+fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestAppContext) {
+    let mut state = ui::State {
+        page: ui::Page::Team,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 5,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_master".into(),
+        title: "Master".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.team = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: ui::Team {
+            session_id: "ses_master".into(),
+            total: 1,
+            active: 1,
+            children: vec![ui::TeamChild {
+                session_id: "ses_first".into(),
+                title: "First child".into(),
+                agent: Some("first".into()),
+                status: "running".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    });
+    state.usage = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: ycoding_desktop::usage::Report {
+            rows: vec![ycoding_desktop::usage::Row {
+                label: "Provider A".into(),
+                lines: vec!["100 tokens".into()],
+                incident: None,
+                accounting: None,
+                detail: None,
+                quota: Some(ycoding_desktop::usage::QuotaProvider {
+                    account: Some("Team".into()),
+                    status: Some("available".into()),
+                    windows: vec![],
+                }),
+            }],
+            ..Default::default()
+        },
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+
+    for phase in [
+        ui::ConnectionPhase::Reconnecting,
+        ui::ConnectionPhase::Ready {
+            revision: 6,
+            version: "test".into(),
+            pid: 1,
+        },
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state.connection.phase = phase.clone();
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("team-roster").is_some());
+        assert!(cx.debug_bounds("team-selected-ses_first").is_some());
+        let open = cx.debug_bounds("team-open-selected").unwrap().center();
+        cx.simulate_click(open, Default::default());
+        assert!(actions.borrow().is_empty());
+    }
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.page = ui::Page::Usage;
+            view.state.connection.phase = ui::ConnectionPhase::Reconnecting;
+            cx.notify();
+        });
+    });
+    assert!(cx.debug_bounds("usage-quota-card-0").is_some());
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 6,
+                version: "test".into(),
+                pid: 1,
+            };
+            cx.notify();
+        });
+    });
+    assert!(cx.debug_bounds("usage-quota-card-0").is_some());
+}

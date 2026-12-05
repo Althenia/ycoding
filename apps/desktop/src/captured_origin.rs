@@ -40,8 +40,18 @@ pub(crate) fn current(state: &State) -> Option<&CapturedOrigins> {
     let Read::Ready(data) = &state.chat.captured_origins else {
         return None;
     };
-    (Owner::current(state).as_ref() == Some(&data.owner)
-        && state.chat.selected_session.as_ref() == Some(&data.owner.session))
+    let live_or_reconnecting = matches!(
+        state.connection.phase,
+        crate::ui::ConnectionPhase::Ready { .. } | crate::ui::ConnectionPhase::Reconnecting
+    );
+    (state.page == crate::ui::Page::Chat
+        && live_or_reconnecting
+        && state.chat.selected_session.as_ref() == Some(&data.owner.session)
+        && state
+            .chat
+            .session
+            .as_ref()
+            .is_some_and(|session| session.id == data.owner.session))
     .then_some(data.as_ref())
 }
 
@@ -160,6 +170,15 @@ mod tests {
         assert!(current(&state).is_none());
         state.chat.selected_session = Some("ses_origin".into());
         state.connection.generation += 1;
+        state.connection.phase = crate::ui::ConnectionPhase::Reconnecting;
+        assert!(current(&state).is_some());
+        state.connection.phase = crate::ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "test".into(),
+            pid: 1,
+        };
+        assert!(current(&state).is_some());
+        state.connection.phase = crate::ui::ConnectionPhase::Connecting;
         assert!(current(&state).is_none());
     }
 

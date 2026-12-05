@@ -232,7 +232,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
       </header>
       <Collapsible open={expanded()} id={bodyID} class="transcript-tool__body">
         <div class="transcript-tool__content">
-        <Show when={expanded() && props.part().status === "completed" && remote.state().transport.kind === "open" && remote.state().activeSessionID}>
+        <Show when={expanded() && props.part().status === "completed" && remote.state().activeDeviceID !== undefined && remote.state().activeSessionID !== undefined}>
           <McpAppResult scope={appScope()} text={output().content.flatMap((block) => block.kind === "text" ? [block.text] : []).join("\n")}
             load={() => remote.store.loadMcpApp(remote.state().activeSessionID!, props.messageID, props.part().callID)}
             onOpen={(app) => window.dispatchEvent(new CustomEvent("ycoding:companion-app", { detail: app }))} />

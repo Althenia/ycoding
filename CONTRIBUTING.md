@@ -131,7 +131,7 @@ Change the page that owns the behavior, in the same change:
 | Configuration or the command surface | `docs/configuration.md` |
 | Memory, Recall or Harness² | `docs/memory.md`, `docs/cue-retrieval.md`, `docs/harness.md` |
 | A cross-module contract | the relevant file under `specs/` |
-| A contributor rule or required check | `AGENTS.md` or this page |
+| A contributor rule, folder layout, ownership, command or required check | every affected `AGENTS.md`, `CONTRIBUTING.md`, and `README.md` |
 | A visual rule | the owning `DESIGN.md` |
 
 Write documentation as a specification of current behavior. Do not narrate history, and keep proposals in clearly marked proposal documents. [The documentation index](./docs/README.md) has the full placement and authoring rules.

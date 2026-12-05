@@ -108,3 +108,114 @@ fn shell_routes_navigation_and_pending_actions_to_the_same_controller(cx: &mut T
         actions.borrow(),
     );
 }
+
+#[gpui::test]
+fn shell_retains_rail_and_pending_inputs_read_only_across_reconnect_gap(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 7,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.sessions = ui::Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: ui::SessionPage {
+            items: vec![ui::SessionRow {
+                id: "ses_example".into(),
+                title: "Session".into(),
+                directory: None,
+                parent_id: None,
+                origin: None,
+                activity: 1,
+                archived: false,
+                pinned: false,
+                ordinary: true,
+                status_known: true,
+                running: false,
+                waiting: false,
+            }],
+            next: None,
+        },
+    });
+    state.chat.selected_session = Some("ses_example".into());
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_example".into(),
+        title: "Session".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 1,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: vec![ui::PendingInput {
+            id: "msg_example".into(),
+            text: "Pending".into(),
+            delivery: ui::PendingDelivery::Queue,
+        }],
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (view, cx) = cx.add_window_view(move |window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Shell {
+            state,
+            actions: output,
+            focus,
+        }
+    });
+
+    for phase in [
+        ui::ConnectionPhase::Reconnecting,
+        ui::ConnectionPhase::Ready {
+            revision: 8,
+            version: "test".into(),
+            pid: 1,
+        },
+    ] {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state.connection.phase = phase.clone();
+                cx.notify();
+            });
+        });
+        for selector in [
+            "new-chat",
+            "session-ses_example",
+            "pin-ses_example",
+            "Remove-msg_example",
+        ] {
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} should remain mounted during {phase:?}"));
+            cx.simulate_click(bounds.center(), Default::default());
+        }
+        assert!(
+            actions.borrow().is_empty(),
+            "stale/reconnecting clicks must not dispatch intents during {phase:?}: {:?}",
+            actions.borrow()
+        );
+    }
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            if let ui::Read::Ready(page) = &mut view.state.sessions {
+                page.revision = 8;
+            }
+            cx.notify();
+        });
+    });
+    let row = cx.debug_bounds("session-ses_example").unwrap();
+    cx.simulate_click(row.center(), Default::default());
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Intent::SelectSession { revision: 8, session_id }] if session_id == "ses_example"
+    ));
+}

@@ -88,6 +88,7 @@ struct Fixture {
     saved_session: bool,
     fail_saved_session: bool,
     saved_session_directory: Option<&'static str>,
+    in_place_switch: bool,
 }
 
 impl Fixture {
@@ -101,6 +102,89 @@ impl Fixture {
         let log = self.logs.get(id);
         if self.stall == Some(name) {
             return None;
+        }
+        if self.in_place_switch {
+            let directory = "/synthetic";
+            let location = json!({"directory": directory, "project": {"id": "global", "directory": directory}});
+            let mut root = session(ROOT);
+            root["title"] = json!("Root Parent");
+            let mut child = session(CHILD);
+            child["title"] = json!("Child Worker");
+            child["agent"] = json!("worker");
+            let mut other = session("ses_other");
+            other["title"] = json!("Other Session");
+            return match name {
+                "location.get" => Some(Ok(json!({"data": location}))),
+                "session.get" => {
+                    let target = match id {
+                        CHILD => child,
+                        "ses_other" => other,
+                        _ => root,
+                    };
+                    Some(Ok(json!({"data": target})))
+                }
+                "session.snapshot" => {
+                    let (target, text) = match id {
+                        CHILD => (child, "Child subagent message"),
+                        "ses_other" => (other, "Other session message"),
+                        _ => (root, "Root parent message"),
+                    };
+                    Some(Ok(json!({
+                        "data": {
+                            "session": target,
+                            "sourceEpoch": SOURCE,
+                            "messages": [{"id": format!("msg_{id}"), "type": "user", "text": text, "time": {"created": 100}}],
+                            "watermark": {"type": "log.synced", "aggregateID": id, "seq": 1}
+                        }
+                    })))
+                }
+                "session.autonomy.get" => Some(Ok(json!({
+                    "data": {
+                        "mode": "normal",
+                        "permissions": "manual",
+                        "guardrails": "manual",
+                        "answers": "manual",
+                        "revision": 1,
+                        "effective": {"permissions": "manual", "guardrails": "manual", "answers": "manual", "deferred": false, "guardrailsEnabled": true, "inherited": {}}
+                    }
+                }))),
+                "session.list" => {
+                    let items = if request["query"]["parentID"] == ROOT {
+                        vec![child]
+                    } else {
+                        vec![root, other]
+                    };
+                    Some(Ok(json!({"data": {"data": items, "cursor": {}}})))
+                }
+                "session.active" => Some(Ok(json!({"data": {}}))),
+                "session.pending.list"
+                | "session.todo.list"
+                | "session.guardrail.request.list"
+                | "session.permission.list"
+                | "session.form.list"
+                | "session.question.list"
+                | "session.review.list"
+                | "session.capturedChanges.list"
+                | "coordination.list" => Some(Ok(json!({"data": []}))),
+                "form.request.list" | "shell.list" | "agent.list" | "command.list"
+                | "skill.list" | "model.list" => {
+                    Some(Ok(json!({"location": location, "data": []})))
+                }
+                "vcs.branch" => Some(Ok(
+                    json!({"location": location, "data": {"current": "main"}}),
+                )),
+                "model.default" => Some(Err(
+                    json!({"_tag": "InvalidRequestError", "message": "none"}),
+                )),
+                "session.subagent.list" => Some(Ok(json!({
+                    "data": {
+                        "data": [],
+                        "cursor": {},
+                        "summary": {"total": 0, "active": 0, "running": 0, "waiting": 0}
+                    }
+                }))),
+                _ => None,
+            };
         }
         if self.saved_session {
             let mut session = session(ROOT);
@@ -693,6 +777,10 @@ async fn run(
                 fixture.fail_saved_session,
             )
             .await;
+        }
+        #[cfg(unix)]
+        if fixture.in_place_switch {
+            return review_terminal::in_place_switch(address).await;
         }
         #[cfg(unix)]
         if fixture.review_form {

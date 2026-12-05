@@ -204,7 +204,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     void loadPreview()
   }
 
-  const setSource = (source?: Source) => {
+  const setSource = (source?: Source, options?: { readonly preserve?: boolean }) => {
     owner?.signal.abort()
     previewFlight?.abort()
     statusFlight = undefined
@@ -212,6 +212,11 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     statusAgain = false
     previewAgain = false
     owner = source ? { source, signal: new AbortController() } : undefined
+    if (options?.preserve) {
+      if (view.readingFrame || view.busy !== undefined) update({ readingFrame: false, busy: undefined })
+      if (owner) void refresh()
+      return
+    }
     view = idle
     publish(owner ? view : undefined)
     if (owner) void refresh()

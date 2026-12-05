@@ -34,26 +34,28 @@ impl RenderOnce for Page {
             .aria_label(team::TITLE)
             .flex_1()
             .min_h_0();
-        let source = self
-            .state
-            .connection
-            .revision()
-            .zip(self.state.chat.session.as_ref().map(|session| &session.id));
-        let data = team::current(&self.state).map(|(team, _)| team);
+        let master_id = self.state.chat.session.as_ref().map(|session| &session.id);
+        let display_source = master_id.filter(|_| {
+            matches!(
+                self.state.connection.phase,
+                ui::ConnectionPhase::Ready { .. } | ui::ConnectionPhase::Reconnecting
+            )
+        });
+        let team_data = (self.state.page == ui::Page::Team)
+            .then(|| crate::view::displayable_at(&self.state.team, &self.state.connection))
+            .flatten()
+            .filter(|(team, _)| Some(&team.session_id) == master_id);
+        let data = team_data.map(|(team, _)| team);
+        let actionable_revision = team_data.and_then(|(_, revision)| revision);
         let heading = div()
             .text_lg()
             .font_weight(FontWeight::SEMIBOLD)
             .child(team::TITLE);
         let mut controls = div().flex().flex_wrap().gap_1().items_center();
-        let selection = source.map(|(revision, id)| {
-            window.use_keyed_state(
-                SharedString::from(format!(
-                    "team-{}-{revision}-{id}",
-                    self.state.connection.generation
-                )),
-                cx,
-                |_, _| Selection::default(),
-            )
+        let selection = display_source.map(|id| {
+            window.use_keyed_state(SharedString::from(format!("team-{id}")), cx, |_, _| {
+                Selection::default()
+            })
         });
         if let Some(selection) = &selection {
             for layout in team::Layout::ALL {
@@ -72,14 +74,22 @@ impl RenderOnce for Page {
                     },
                 ));
             }
-            let refresh = self.submit.clone();
-            controls = controls.child(button(
-                "team-refresh".into(),
-                "Refresh Team",
-                "Refresh Team".into(),
-                None,
-                move |_| refresh(Intent::Refresh),
-            ));
+            if self.state.connection.revision().is_some() {
+                let refresh = self.submit.clone();
+                controls = controls.child(button(
+                    "team-refresh".into(),
+                    "Refresh Team",
+                    "Refresh Team".into(),
+                    None,
+                    move |_| refresh(Intent::Refresh),
+                ));
+            } else {
+                controls = controls.child(super::disabled_button(
+                    "team-refresh".into(),
+                    "Refresh Team",
+                    "Refresh Team".into(),
+                ));
+            }
         }
         root = root.child(
             col()
@@ -88,8 +98,8 @@ impl RenderOnce for Page {
                 .child(team::summary(data))
                 .child(controls),
         );
-        let (Some((revision, _)), Some(selection), Some(data)) = (source, selection, data) else {
-            let (label, role) = match (&self.state.team, source) {
+        let (Some(_), Some(selection), Some(data)) = (display_source, selection, data) else {
+            let (label, role) = match (&self.state.team, display_source) {
                 (_, None) => ("Open a Session to see its Team.".into(), Role::Status),
                 (Read::Loading, _) => ("Reading direct subagents…".into(), Role::Status),
                 (Read::Failed(error), _) => (safe_text(error), Role::Alert),
@@ -186,7 +196,7 @@ impl RenderOnce for Page {
                                 "Open",
                                 child,
                                 &data,
-                                revision,
+                                actionable_revision,
                                 &self.submit,
                             )
                             .w(px(70.)),
@@ -215,7 +225,7 @@ impl RenderOnce for Page {
                             "Open",
                             child,
                             &data,
-                            revision,
+                            actionable_revision,
                             &self.submit,
                         )),
                 );
@@ -230,19 +240,27 @@ impl RenderOnce for Page {
                     .child("Reading more subagents…"),
             );
         } else if let Some(cursor) = &data.next {
-            let page = Intent::MoreTeam {
-                revision,
-                master_id: data.session_id.clone(),
-                cursor: cursor.clone(),
-            };
-            let submit = self.submit.clone();
-            roster = roster.child(button(
-                "team-more".into(),
-                "Load more subagents",
-                "Load more subagents".into(),
-                None,
-                move |_| submit(page.clone()),
-            ));
+            if let Some(revision) = actionable_revision {
+                let page = Intent::MoreTeam {
+                    revision,
+                    master_id: data.session_id.clone(),
+                    cursor: cursor.clone(),
+                };
+                let submit = self.submit.clone();
+                roster = roster.child(button(
+                    "team-more".into(),
+                    "Load more subagents",
+                    "Load more subagents".into(),
+                    None,
+                    move |_| submit(page.clone()),
+                ));
+            } else {
+                roster = roster.child(super::disabled_button(
+                    "team-more".into(),
+                    "Load more subagents",
+                    "Load more subagents".into(),
+                ));
+            }
         }
         if let Read::Failed(error) = &data.paging {
             roster = roster.child(
@@ -314,7 +332,8 @@ impl RenderOnce for Page {
                         .child(safe_text(&value)),
                 );
             }
-            if let Some(open) = self.open_request
+            if let Some(revision) = actionable_revision
+                && let Some(open) = self.open_request
                 && !crate::view::child_answer_blocked(&self.state)
                 && let Some(question) = crate::view::visible(&self.state.chat.requests, Some(revision))
                     .and_then(|items| items.iter().find(|item| {
@@ -336,7 +355,7 @@ impl RenderOnce for Page {
                 team::OPEN_CHILD,
                 child,
                 &data,
-                revision,
+                actionable_revision,
                 &self.submit,
             ));
         } else {
@@ -399,23 +418,25 @@ fn open_child(
     text: &str,
     child: &ui::TeamChild,
     team: &Team,
-    revision: u64,
+    revision: Option<u64>,
     submit: &Rc<dyn Fn(Intent)>,
 ) -> Stateful<Div> {
-    let submit = submit.clone();
     let session_id = child.session_id.clone();
-    let intent = team::open_child(team, revision, child);
-    button(
-        if id == "team-open-selected" {
-            id.into()
-        } else {
-            format!("{id}-{session_id}")
-        },
-        text,
-        format!("{text}: {}", safe_text(&child.title)),
-        None,
-        move |_| submit(intent.clone()),
-    )
+    let button_id = if id == "team-open-selected" {
+        id.into()
+    } else {
+        format!("{id}-{session_id}")
+    };
+    let label = format!("{text}: {}", safe_text(&child.title));
+    if let Some(revision) = revision {
+        let submit = submit.clone();
+        let intent = team::open_child(team, revision, child);
+        button(button_id, text, label, None, move |_| {
+            submit(intent.clone())
+        })
+    } else {
+        super::disabled_button(button_id, text, label)
+    }
 }
 
 fn button(

@@ -46,6 +46,20 @@ pub(crate) fn action_button(
     action_button_with_body(id, text, label, pressed, activate)
 }
 
+pub(crate) fn disabled_button(id: String, text: &str, label: String) -> Stateful<Div> {
+    div()
+        .scene_probe(&id)
+        .debug_selector(|| id.clone())
+        .id(id)
+        .role(Role::Button)
+        .aria_label(format!("{label}, unavailable"))
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .opacity(0.6)
+        .child(text.to_owned())
+}
+
 pub(crate) fn action_button_with_body(
     id: String,
     body: impl IntoElement,
@@ -440,7 +454,7 @@ pub fn workspace_rows(
         .min_h_0()
         .gap_2()
         .overflow_y_scroll();
-    let rows = match &state.workspace {
+    let (rows, actionable_revision) = match &state.workspace {
         Read::Unavailable => return panel.child("Workspace unavailable.").into_any_element(),
         Read::Loading => return panel.child("Loading workspace…").into_any_element(),
         Read::Failed(error) => {
@@ -448,49 +462,52 @@ pub fn workspace_rows(
                 .child(crate::view::safe_text(error))
                 .into_any_element();
         }
-        Read::Ready(rows) if state.connection.revision() == Some(rows.revision) => rows,
-        Read::Ready(_) => return panel.child("Workspace unavailable.").into_any_element(),
+        Read::Ready(_) => match crate::view::displayable_at(&state.workspace, &state.connection) {
+            Some(pair) => pair,
+            None => return panel.child("Workspace unavailable.").into_any_element(),
+        },
     };
     if state.page == ui::Page::Projects
-        && let Some(projects) = crate::view::visible(&state.projects, Some(rows.revision))
+        && let Some((projects, project_rev)) =
+            crate::view::displayable_at(&state.projects, &state.connection)
         && !projects.is_empty()
     {
-        panel = panel.child(project_page::boards(
-            state,
-            projects,
-            rows.revision,
-            &submit,
-        ));
-        if rows.value.is_empty() {
+        panel = panel.child(project_page::boards(state, projects, project_rev, &submit));
+        if rows.is_empty() {
             return panel.into_any_element();
         }
     }
-    if rows.value.is_empty() {
+    if rows.is_empty() {
         return panel
             .child("Nothing was reported for this view.")
             .into_any_element();
     }
-    for (index, row) in rows.value.iter().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
         let title = crate::view::safe_text(&row.title);
         panel = panel
             .child(title.clone())
             .child(crate::view::display(&row.details));
         if let Some(id) = &row.session_id {
-            let session_id = id.clone();
-            let action = submit.clone();
-            let revision = rows.revision;
-            panel = panel.child(action_button(
-                format!("workspace-session-{index}"),
-                "Open Session".into(),
-                format!("Open Session: {title}"),
-                None,
-                Rc::new(move || {
-                    action(Intent::SelectSession {
-                        revision,
-                        session_id: session_id.clone(),
-                    })
-                }),
-            ));
+            let button_id = format!("workspace-session-{index}");
+            let label = format!("Open Session: {title}");
+            if let Some(revision) = actionable_revision {
+                let session_id = id.clone();
+                let action = submit.clone();
+                panel = panel.child(action_button(
+                    button_id,
+                    "Open Session".into(),
+                    label,
+                    None,
+                    Rc::new(move || {
+                        action(Intent::SelectSession {
+                            revision,
+                            session_id: session_id.clone(),
+                        })
+                    }),
+                ));
+            } else {
+                panel = panel.child(disabled_button(button_id, "Open Session", label));
+            }
         }
     }
     panel.into_any_element()
@@ -564,22 +581,24 @@ pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoEle
         .gap_2()
         .max_h(gpui::px(128.))
         .overflow_y_scroll();
-    let requests = match &state.chat.requests {
+    let (requests, actionable_revision) = match &state.chat.requests {
         Read::Unavailable => return panel.child("Requests unavailable."),
         Read::Loading => return panel.child("Loading requests…"),
         Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
-        Read::Ready(requests) if state.connection.revision() == Some(requests.revision) => requests,
-        Read::Ready(_) => return panel.child("Requests unavailable."),
+        Read::Ready(_) => {
+            match crate::view::displayable_at(&state.chat.requests, &state.connection) {
+                Some(pair) => pair,
+                None => return panel.child("Requests unavailable."),
+            }
+        }
     };
     if !requests
-        .value
         .iter()
         .any(|item| !matches!(item.kind, ui::RequestKind::Review(_)))
     {
         return panel.child("No pending requests for this Session.");
     }
     for item in requests
-        .value
         .iter()
         .filter(|item| !matches!(item.kind, ui::RequestKind::Review(_)))
     {
@@ -594,27 +613,33 @@ pub fn requests(state: &ui::State, open: Rc<dyn Fn(RequestKey)>) -> impl IntoEle
             }
         }
         let title = request_label(item);
-        let key = RequestKey::new(requests.revision, item);
-        let action = open.clone();
-        panel = panel
-            .when(!child, |panel| {
-                panel.child(crate::view::display(&item.details))
-            })
-            .child(action_button(
-                format!("request-{}-{}", item.owner_session_id, item.id),
-                if child {
-                    "Answer".into()
-                } else {
-                    title.clone()
-                },
-                if child {
-                    format!("Answer {title}")
-                } else {
-                    format!("Open request: {title}")
-                },
+        let button_id = format!("request-{}-{}", item.owner_session_id, item.id);
+        let text = if child {
+            "Answer".into()
+        } else {
+            title.clone()
+        };
+        let label = if child {
+            format!("Answer {title}")
+        } else {
+            format!("Open request: {title}")
+        };
+        panel = panel.when(!child, |panel| {
+            panel.child(crate::view::display(&item.details))
+        });
+        if let Some(revision) = actionable_revision {
+            let key = RequestKey::new(revision, item);
+            let action = open.clone();
+            panel = panel.child(action_button(
+                button_id,
+                text,
+                label,
                 None,
                 Rc::new(move || action(key.clone())),
             ));
+        } else {
+            panel = panel.child(disabled_button(button_id, &text, label));
+        }
     }
     panel
 }
@@ -1113,21 +1138,18 @@ pub fn dot_threads_rail(
         .min_h_0()
         .flex_1()
         .overflow_y_scroll();
-    let Some(revision) = state.connection.revision() else {
-        return panel.child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette.secondary_ink))
-                .child("Dot threads unavailable."),
-        );
-    };
-    match &state.dot_threads {
+    let actionable_revision = match &state.dot_threads {
         Read::Unavailable => {
+            let text = if state.connection.revision().is_some() {
+                "Dot threads unavailable. Enable Dots access to browse cloud threads."
+            } else {
+                "Dot threads unavailable."
+            };
             return panel.child(
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(palette.secondary_ink))
-                    .child("Dot threads unavailable. Enable Dots access to browse cloud threads."),
+                    .child(text),
             );
         }
         Read::Loading => {
@@ -1146,17 +1168,21 @@ pub fn dot_threads_rail(
                     .child(crate::view::safe_text(error)),
             );
         }
-        Read::Ready(ready) if ready.revision != revision => {
-            return panel.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child("Loading Dot threads…"),
-            );
+        Read::Ready(_) => {
+            match crate::view::displayable_at(&state.dot_threads, &state.connection) {
+                Some((_, revision)) => revision,
+                None => {
+                    return panel.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child("Dot threads unavailable."),
+                    );
+                }
+            }
         }
-        Read::Ready(_) => {}
-    }
-    let groups = crate::view::grouped_dot_threads(state, revision);
+    };
+    let groups = crate::view::displayable_grouped_dot_threads(state);
     if groups.is_empty() {
         let message = if state.dot_threads_search.trim().is_empty() {
             "No Dot threads yet."
@@ -1205,23 +1231,31 @@ pub fn dot_threads_rail(
             );
         for thread in threads {
             let thread_id = thread.thread_id.clone();
-            let open = submit.clone();
-            let pin_submit = submit.clone();
-            let archive_submit = submit.clone();
-            let selected = state
-                .dot_thread
-                .as_ref()
-                .is_some_and(|active| active.revision == revision && active.thread_id == thread_id);
+            let selected = state.dot_thread.as_ref().is_some_and(|active| {
+                active.thread_id == thread_id
+                    && actionable_revision.is_none_or(|revision| active.revision == revision)
+            });
             let title = crate::view::safe_text(thread.title());
             let status_label = thread.status_label();
             let label = match status_label {
                 Some(status) => format!("{title}, Dot thread, {status}"),
                 None => format!("{title}, Dot thread"),
             };
-            let pin_id = thread_id.clone();
-            let archive_id = thread_id.clone();
             let pin_label = crate::view::dot_thread_pin_label(&title, is_pinned);
             let archive_label = crate::view::dot_thread_archive_label(&title, is_archived);
+            let open_control = if actionable_revision.is_some() {
+                let open = submit.clone();
+                let open_id = thread_id.clone();
+                action_button(
+                    format!("dot-thread-{thread_id}"),
+                    title.clone(),
+                    label,
+                    Some(selected),
+                    Rc::new(move || open(Intent::OpenDotThread(open_id.clone()))),
+                )
+            } else {
+                disabled_button(format!("dot-thread-{thread_id}"), &title, label)
+            };
             let mut row = div()
                 .scene_probe(&format!("dot-thread-row-{thread_id}"))
                 .flex()
@@ -1255,17 +1289,7 @@ pub fn dot_threads_rail(
                         .items_center()
                         .min_w_0()
                         .gap_1()
-                        .child(
-                            action_button(
-                                format!("dot-thread-{thread_id}"),
-                                title.clone(),
-                                label,
-                                Some(selected),
-                                Rc::new(move || open(Intent::OpenDotThread(thread_id.clone()))),
-                            )
-                            .flex_1()
-                            .min_w_0(),
-                        )
+                        .child(open_control.flex_1().min_w_0())
                         .child(dot_thread_badge(
                             &format!("dot-thread-badge-{}", thread.thread_id),
                             palette,
@@ -1279,38 +1303,62 @@ pub fn dot_threads_rail(
                     palette,
                 ));
             }
+            let pin_text = if is_pinned { "Unpin" } else { "Pin" };
+            let archive_text = if is_archived { "Unarchive" } else { "Archive" };
+            let pin_control = if actionable_revision.is_some() {
+                let pin_submit = submit.clone();
+                let pin_id = thread_id.clone();
+                action_button(
+                    format!("pin-dot-thread-{}", thread.thread_id),
+                    pin_text.into(),
+                    pin_label,
+                    Some(is_pinned),
+                    Rc::new(move || {
+                        pin_submit(Intent::PinDotThread {
+                            thread_id: pin_id.clone(),
+                            pinned: !is_pinned,
+                        })
+                    }),
+                )
+            } else {
+                disabled_button(
+                    format!("pin-dot-thread-{}", thread.thread_id),
+                    pin_text,
+                    pin_label,
+                )
+            };
+            let archive_control = if actionable_revision.is_some() {
+                let archive_submit = submit.clone();
+                let archive_id = thread_id.clone();
+                action_button(
+                    format!("archive-dot-thread-{}", thread.thread_id),
+                    archive_text.into(),
+                    archive_label,
+                    Some(is_archived),
+                    Rc::new(move || {
+                        archive_submit(Intent::ArchiveDotThread {
+                            thread_id: archive_id.clone(),
+                            archived: !is_archived,
+                        })
+                    }),
+                )
+            } else {
+                disabled_button(
+                    format!("archive-dot-thread-{}", thread.thread_id),
+                    archive_text,
+                    archive_label,
+                )
+            };
             meta_bar = meta_bar
                 .child(
-                    action_button(
-                        format!("pin-dot-thread-{}", thread.thread_id),
-                        if is_pinned { "Unpin" } else { "Pin" }.into(),
-                        pin_label,
-                        Some(is_pinned),
-                        Rc::new(move || {
-                            pin_submit(Intent::PinDotThread {
-                                thread_id: pin_id.clone(),
-                                pinned: !is_pinned,
-                            })
-                        }),
-                    )
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.secondary_ink)),
+                    pin_control
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink)),
                 )
                 .child(
-                    action_button(
-                        format!("archive-dot-thread-{}", thread.thread_id),
-                        if is_archived { "Unarchive" } else { "Archive" }.into(),
-                        archive_label,
-                        Some(is_archived),
-                        Rc::new(move || {
-                            archive_submit(Intent::ArchiveDotThread {
-                                thread_id: archive_id.clone(),
-                                archived: !is_archived,
-                            })
-                        }),
-                    )
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.secondary_ink)),
+                    archive_control
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink)),
                 );
             row = row.child(meta_bar);
             group = group.child(row);
@@ -1338,22 +1386,90 @@ pub fn session_rail(
         .min_h_0()
         .flex_1()
         .overflow_y_scroll();
-    if state.connection.revision().is_some() {
-        let new_chat = submit.clone();
-        panel = panel.child(action_button(
-            "new-chat".into(),
-            "New Chat".into(),
-            "New Chat".into(),
-            None,
-            Rc::new(move || new_chat(Intent::NewChat)),
-        ));
-    }
-    let Some(revision) = state.connection.revision() else {
-        return panel.child("Sessions unavailable.");
-    };
-    let page = match crate::view::rail_status(&state.sessions, Some(revision)) {
-        Ok(page) => page,
-        Err(status) => return panel.child(status),
+    let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
+    let (page, actionable_revision) = match &state.sessions {
+        Read::Failed(_) => {
+            if state.connection.revision().is_some() {
+                let new_chat = submit.clone();
+                panel = panel.child(action_button(
+                    "new-chat".into(),
+                    "New Chat".into(),
+                    "New Chat".into(),
+                    None,
+                    Rc::new(move || new_chat(Intent::NewChat)),
+                ));
+            } else if reconnecting {
+                panel = panel.child(disabled_button(
+                    "new-chat".into(),
+                    "New Chat",
+                    "New Chat".into(),
+                ));
+            }
+            return panel.child("Sessions could not be read. Check the connection and refresh.");
+        }
+        Read::Ready(_) => {
+            let pair = crate::view::displayable_at(&state.sessions, &state.connection);
+            if state.connection.revision().is_some() && pair.is_some_and(|(_, rev)| rev.is_some()) {
+                let new_chat = submit.clone();
+                panel = panel.child(action_button(
+                    "new-chat".into(),
+                    "New Chat".into(),
+                    "New Chat".into(),
+                    None,
+                    Rc::new(move || new_chat(Intent::NewChat)),
+                ));
+            } else if state.connection.revision().is_some() || reconnecting {
+                panel = panel.child(disabled_button(
+                    "new-chat".into(),
+                    "New Chat",
+                    "New Chat".into(),
+                ));
+            }
+            match pair {
+                Some(pair) => pair,
+                None => return panel.child("Sessions unavailable."),
+            }
+        }
+        Read::Loading => {
+            if state.connection.revision().is_some() {
+                let new_chat = submit.clone();
+                panel = panel.child(action_button(
+                    "new-chat".into(),
+                    "New Chat".into(),
+                    "New Chat".into(),
+                    None,
+                    Rc::new(move || new_chat(Intent::NewChat)),
+                ));
+            } else if reconnecting {
+                panel = panel.child(disabled_button(
+                    "new-chat".into(),
+                    "New Chat",
+                    "New Chat".into(),
+                ));
+            }
+            return panel.child("Loading Sessions…");
+        }
+        Read::Unavailable => {
+            if state.connection.revision().is_some() {
+                let new_chat = submit.clone();
+                panel = panel.child(action_button(
+                    "new-chat".into(),
+                    "New Chat".into(),
+                    "New Chat".into(),
+                    None,
+                    Rc::new(move || new_chat(Intent::NewChat)),
+                ));
+                return panel.child("Loading Sessions…");
+            }
+            if reconnecting {
+                panel = panel.child(disabled_button(
+                    "new-chat".into(),
+                    "New Chat",
+                    "New Chat".into(),
+                ));
+            }
+            return panel.child("Sessions unavailable.");
+        }
     };
     let rail = crate::view::rail(&page.items, searched, filter);
     let footer = crate::view::rail_footer(rail.counts[0].1, page.next.is_some(), false);
@@ -1376,14 +1492,47 @@ pub fn session_rail(
         panel = panel.child(section.key.label());
         for entry in section.entries {
             let session_id = entry.row.id.clone();
-            let select = submit.clone();
-            let intent = crate::view::pin_intent(revision, entry.row);
-            let pin = submit.clone();
             let selected = state
                 .chat
                 .session
                 .as_ref()
                 .is_some_and(|session| session.id == entry.row.id);
+            let title = crate::view::safe_text(&entry.row.title);
+            let row_label = crate::view::safe_text(&entry.label);
+            let pin_text = if entry.row.pinned { "Unpin" } else { "Pin" };
+            let pin_label = crate::view::safe_text(&crate::view::pin_label(entry.row));
+            let (select_control, pin_control) = if let Some(revision) = actionable_revision {
+                let select = submit.clone();
+                let open_id = session_id.clone();
+                let intent = crate::view::pin_intent(revision, entry.row);
+                let pin = submit.clone();
+                (
+                    action_button(
+                        format!("session-{session_id}"),
+                        title,
+                        row_label,
+                        Some(selected),
+                        Rc::new(move || {
+                            select(Intent::SelectSession {
+                                revision,
+                                session_id: open_id.clone(),
+                            })
+                        }),
+                    ),
+                    action_button(
+                        format!("pin-{}", entry.row.id),
+                        pin_text.into(),
+                        pin_label,
+                        None,
+                        Rc::new(move || pin(intent.clone())),
+                    ),
+                )
+            } else {
+                (
+                    disabled_button(format!("session-{session_id}"), &title, row_label),
+                    disabled_button(format!("pin-{}", entry.row.id), pin_text, pin_label),
+                )
+            };
             let row = div()
                 .scene_probe(&format!("session-list-row-{session_id}"))
                 .flex()
@@ -1406,33 +1555,12 @@ pub fn session_rail(
                                 .bg(rgb(palette.current_ink)),
                         )
                 })
-                .child(
-                    action_button(
-                        format!("session-{session_id}"),
-                        crate::view::safe_text(&entry.row.title),
-                        crate::view::safe_text(&entry.label),
-                        Some(selected),
-                        Rc::new(move || {
-                            select(Intent::SelectSession {
-                                revision,
-                                session_id: session_id.clone(),
-                            })
-                        }),
-                    )
-                    .flex_1()
-                    .min_w_0(),
-                )
+                .child(select_control.flex_1().min_w_0())
                 .when(
                     entry.row.origin.as_deref() == Some("dots-executor"),
                     |row| row.child(dots_origin_badge(&entry.row.id, palette)),
                 )
-                .child(action_button(
-                    format!("pin-{}", entry.row.id),
-                    if entry.row.pinned { "Unpin" } else { "Pin" }.into(),
-                    crate::view::safe_text(&crate::view::pin_label(entry.row)),
-                    None,
-                    Rc::new(move || pin(intent.clone())),
-                ));
+                .child(pin_control);
             panel = panel.child(row);
         }
     }
@@ -1440,19 +1568,24 @@ pub fn session_rail(
         panel = panel.child(archived);
     }
     if let (Some(cursor), Some((loaded, more))) = (&page.next, footer) {
-        let next = cursor.clone();
-        panel = panel.child(loaded).child(action_button(
-            "more-sessions".into(),
-            more.into(),
-            "Load more Sessions".into(),
-            None,
-            Rc::new(move || {
-                submit(Intent::MoreSessions {
-                    revision,
-                    cursor: next.clone(),
-                })
-            }),
-        ));
+        let more_control = if let Some(revision) = actionable_revision {
+            let next = cursor.clone();
+            action_button(
+                "more-sessions".into(),
+                more.into(),
+                "Load more Sessions".into(),
+                None,
+                Rc::new(move || {
+                    submit(Intent::MoreSessions {
+                        revision,
+                        cursor: next.clone(),
+                    })
+                }),
+            )
+        } else {
+            disabled_button("more-sessions".into(), more, "Load more Sessions".into())
+        };
+        panel = panel.child(loaded).child(more_control);
     }
     panel
 }
@@ -1474,11 +1607,17 @@ pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
         Read::Unavailable => panel,
         Read::Loading => panel.child("Loading pending messages…"),
         Read::Failed(error) => panel.child(crate::view::safe_text(error)),
-        Read::Ready(items) if state.connection.revision() != Some(items.revision) => panel,
-        Read::Ready(items) if items.value.is_empty() => panel,
-        Read::Ready(items) => {
-            panel = panel.child(format!("Pending messages ({})", items.value.len()));
-            for item in &items.value {
+        Read::Ready(_) => {
+            let Some((items, actionable_revision)) =
+                crate::view::displayable_at(&state.chat.pending_inputs, &state.connection)
+            else {
+                return panel;
+            };
+            if items.is_empty() {
+                return panel;
+            }
+            panel = panel.child(format!("Pending messages ({})", items.len()));
+            for item in items {
                 let mut row = div()
                     .flex()
                     .flex_col()
@@ -1493,24 +1632,29 @@ pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
                         ("Remove", PendingInputAction::Remove),
                         ("Steer", PendingInputAction::Steer),
                     ] {
-                        let submit = submit.clone();
-                        let session_id = session.id.clone();
-                        let message_id = item.id.clone();
-                        let revision = items.revision;
-                        row = row.child(action_button(
-                            format!("{label}-{message_id}"),
-                            label.into(),
-                            format!("{label} pending message"),
-                            None,
-                            Rc::new(move || {
-                                submit(Intent::ChangePendingInput {
-                                    revision,
-                                    session_id: session_id.clone(),
-                                    message_id: message_id.clone(),
-                                    action,
-                                })
-                            }),
-                        ));
+                        let button_id = format!("{label}-{}", item.id);
+                        let aria = format!("{label} pending message");
+                        if let Some(revision) = actionable_revision {
+                            let submit = submit.clone();
+                            let session_id = session.id.clone();
+                            let message_id = item.id.clone();
+                            row = row.child(action_button(
+                                button_id,
+                                label.into(),
+                                aria,
+                                None,
+                                Rc::new(move || {
+                                    submit(Intent::ChangePendingInput {
+                                        revision,
+                                        session_id: session_id.clone(),
+                                        message_id: message_id.clone(),
+                                        action,
+                                    })
+                                }),
+                            ));
+                        } else {
+                            row = row.child(disabled_button(button_id, label, aria));
+                        }
                     }
                 }
                 panel = panel.child(row);
@@ -1566,19 +1710,24 @@ fn transcript_rows(
         .gap_2()
         .w_full()
         .min_w_0();
+    let display_phase = matches!(
+        state.connection.phase,
+        ui::ConnectionPhase::Reconnecting | ui::ConnectionPhase::Ready { .. }
+    );
     if let Some(history) = state.chat.transcript_pages.as_ref().filter(|history| {
-        state.connection.revision() == Some(history.revision)
-            && state.connection.generation == history.generation
+        display_phase
             && state.chat.selected_session.as_deref() == Some(&history.page.session)
             && matches!(&state.chat.transcript, Read::Ready(transcript) if transcript.revision == history.revision)
     }) {
+        let actionable = state.connection.revision() == Some(history.revision)
+            && state.connection.generation == history.generation;
         if let Some(error) = &history.error {
             panel = panel.child(crate::view::safe_text(error));
         }
         if let Some(cursor) = &history.page.before {
             if history.loading {
                 panel = panel.child("Reading older history…");
-            } else {
+            } else if actionable {
                 let intent = Intent::MoreTranscript {
                     revision: history.revision,
                     session_id: history.page.session.clone(),
@@ -1592,16 +1741,27 @@ fn transcript_rows(
                     None,
                     Rc::new(move || submit(intent.clone())),
                 ));
+            } else {
+                panel = panel.child(disabled_button(
+                    "more-transcript".into(),
+                    "Load older messages",
+                    "Load older messages".into(),
+                ));
             }
         }
     }
-    let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
     let mut confirmed_ids = std::collections::HashSet::new();
     let messages = match &state.chat.transcript {
         Read::Ready(messages)
-            if reconnecting || state.connection.revision() == Some(messages.revision) =>
+            if crate::view::displayable(&state.chat.transcript, &state.connection).is_some() =>
         {
-            Some(messages)
+            Some((
+                messages,
+                state
+                    .connection
+                    .revision()
+                    .filter(|revision| *revision == messages.revision),
+            ))
         }
         Read::Loading if state.chat.outbox.is_empty() => {
             return panel.child("Loading transcript…");
@@ -1612,11 +1772,22 @@ fn transcript_rows(
         _ if state.chat.outbox.is_empty() => return panel.child("Transcript unavailable."),
         _ => None,
     };
-    if let Some(messages) = messages {
+    if let Some((messages, actionable_revision)) = messages {
+        let session_key = state
+            .chat
+            .selected_session
+            .as_deref()
+            .or_else(|| {
+                state
+                    .chat
+                    .session
+                    .as_ref()
+                    .map(|session| session.id.as_str())
+            })
+            .unwrap_or("session");
         let history = state.chat.transcript_history.as_ref().filter(|history| {
             state.page == ui::Page::Chat
-                && state.connection.revision() == Some(history.revision)
-                && state.connection.generation == history.generation
+                && display_phase
                 && state
                     .chat
                     .session
@@ -1633,13 +1804,7 @@ fn transcript_rows(
             panel = panel.child("No messages in this Session.");
         }
         let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
-        let scope = history.map(|history| {
-            (
-                history.revision,
-                history.generation,
-                history.session_id.as_str(),
-            )
-        });
+        let scope = history.map(|history| history.session_id.as_str());
         let captured = crate::captured_origin::current(state);
         for message in &messages.value {
             confirmed_ids.insert(message.id.as_str());
@@ -1675,31 +1840,39 @@ fn transcript_rows(
                         });
                     }
                 }
-                if !reconnecting && let Some(session) = &state.chat.session {
+                if let Some(session) = &state.chat.session {
                     for part in &message.parts {
                         if let ui::MessagePart::Attachment { name, digest, .. } = part {
                             if !state.attachment.as_ref().is_some_and(|item| item.pending) {
-                                let action = save_attachment.clone();
-                                let session_id = session.id.clone();
-                                let message_id = message.id.clone();
-                                let digest = digest.clone();
-                                let revision = messages.revision;
                                 let label =
                                     format!("Save attachment: {}", crate::view::safe_text(name));
-                                bubble = bubble.child(action_button(
-                                    format!("save-{message_id}-{digest}"),
-                                    label.clone(),
-                                    label,
-                                    None,
-                                    Rc::new(move || {
-                                        action(
-                                            revision,
-                                            session_id.clone(),
-                                            message_id.clone(),
-                                            digest.clone(),
-                                        )
-                                    }),
-                                ));
+                                let button_id = format!("save-{}-{digest}", message.id);
+                                if let Some(revision) = actionable_revision {
+                                    let action = save_attachment.clone();
+                                    let session_id = session.id.clone();
+                                    let message_id = message.id.clone();
+                                    let digest = digest.clone();
+                                    bubble = bubble.child(action_button(
+                                        button_id,
+                                        label.clone(),
+                                        label,
+                                        None,
+                                        Rc::new(move || {
+                                            action(
+                                                revision,
+                                                session_id.clone(),
+                                                message_id.clone(),
+                                                digest.clone(),
+                                            )
+                                        }),
+                                    ));
+                                } else {
+                                    bubble = bubble.child(disabled_button(
+                                        button_id,
+                                        &label,
+                                        label.clone(),
+                                    ));
+                                }
                             }
                             if let Some(item) = state.attachment.as_ref().filter(|item| {
                                 item.message_id == message.id && item.digest == *digest
@@ -1751,11 +1924,8 @@ fn transcript_rows(
                                 "Thought"
                             };
                             row = row.child(TranscriptDisclosure {
-                                id: format!(
-                                    "reasoning-{}-{}-{index}",
-                                    messages.revision, message.id
-                                )
-                                .into(),
+                                id: format!("reasoning-{session_key}-{}-{index}", message.id)
+                                    .into(),
                                 summary: seconds.map_or_else(
                                     || label.into(),
                                     |seconds| format!("{label} · {seconds}s"),
@@ -1772,8 +1942,7 @@ fn transcript_rows(
                             evidence,
                         } => {
                             row = row.child(TranscriptDisclosure {
-                                id: format!("tools-{}-{}-{index}", messages.revision, message.id)
-                                    .into(),
+                                id: format!("tools-{session_key}-{}-{index}", message.id).into(),
                                 summary,
                                 evidence,
                                 reasoning: false,
@@ -1811,8 +1980,8 @@ fn transcript_rows(
                         .collect();
                     row = row.child(TranscriptDisclosure {
                         id: format!(
-                            "captured-origin-{}-{}-{}-{index}",
-                            captured.owner.revision, captured.owner.generation, message.id,
+                            "captured-origin-{}-{}-{index}",
+                            captured.owner.session, message.id,
                         )
                         .into(),
                         summary,

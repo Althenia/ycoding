@@ -49,10 +49,7 @@ pub(super) struct Row {
 }
 
 impl Row {
-    pub(super) fn new(
-        (revision, generation, session): (u64, u64, &str),
-        notice: &TranscriptNotice,
-    ) -> Option<Self> {
+    pub(super) fn new(session: &str, notice: &TranscriptNotice) -> Option<Self> {
         let (kind, id, title, meta) = match notice {
             TranscriptNotice::Recall(record) => {
                 let summary = recall::summary(record)?;
@@ -71,7 +68,7 @@ impl Row {
             ),
         };
         Some(Self {
-            key: format!("{kind}-{revision}-{generation}-{session}-{id}").into(),
+            key: format!("{kind}-{session}-{id}").into(),
             id: id.into(),
             title,
             meta,

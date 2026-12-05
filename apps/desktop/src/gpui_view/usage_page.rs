@@ -535,17 +535,9 @@ fn render(
             cx.stop_propagation();
         });
 
-    let report = match &state.usage {
-        Read::Ready(report) if state.connection.revision() == Some(report.revision) => {
-            Some(&report.value)
-        }
-        _ => None,
-    };
+    let report = crate::view::displayable(&state.usage, &state.connection);
     let selected_detail = window.use_keyed_state(
-        SharedString::from(format!(
-            "usage-retained-detail-{:?}-{query:?}",
-            state.connection.revision()
-        )),
+        SharedString::from(format!("usage-retained-detail-{query:?}")),
         cx,
         |_, _| None::<String>,
     );
@@ -562,10 +554,7 @@ fn render(
     let details_open = shown_detail.is_some();
     let scroll = window
         .use_keyed_state(
-            SharedString::from(format!(
-                "usage-report-scroll-{:?}-{query:?}",
-                state.connection.revision()
-            )),
+            SharedString::from(format!("usage-report-scroll-{query:?}")),
             cx,
             |_, _| gpui::ScrollHandle::new(),
         )
@@ -590,10 +579,7 @@ fn render(
                 let key = &row.detail.as_ref()?.key;
                 let focus = window
                     .use_keyed_state(
-                        SharedString::from(format!(
-                            "usage-retained-row-{:?}-{query:?}-{key}",
-                            state.connection.revision()
-                        )),
+                        SharedString::from(format!("usage-retained-row-{query:?}-{key}")),
                         cx,
                         |_, cx| cx.focus_handle(),
                     )

@@ -2370,10 +2370,19 @@ async fn run(
         sync_interaction(&workspace, &snapshot, &mut view, &mut jobs);
         let lost_companion = {
             let state = lock(&snapshot);
-            state
-                .companion
-                .as_ref()
-                .is_some_and(|data| companion::Owner::current(&state).as_ref() != Some(&data.owner))
+            state.companion.as_ref().is_some_and(|data| {
+                let same_session = state.page == ui::Page::Chat
+                    && state
+                        .chat
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.id == data.owner.session);
+                let preserving = matches!(
+                    state.connection.phase,
+                    ui::ConnectionPhase::Reconnecting | ui::ConnectionPhase::Ready { .. }
+                );
+                !(same_session && preserving)
+            })
         };
         if lost_companion {
             close_companion(&snapshot, &mut view);
@@ -2547,8 +2556,12 @@ fn start_companion(
         let previous = state
             .companion
             .as_ref()
-            .filter(|data| data.owner == request.owner)
+            .filter(|data| data.owner.session == request.owner.session)
             .cloned()
+            .map(|mut data| {
+                data.rebind_owner(request.owner.clone());
+                data
+            })
             .unwrap_or_else(|| companion::Snapshot::new(request.owner.clone()));
         let mut loading = previous.clone();
         if !loading.begin(&request.query) {
@@ -2647,13 +2660,17 @@ fn connection_ready(
     view.model_request = view.model_request.wrapping_add(1);
     view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
+        let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
+        let same_session = view.selected.is_some() && state.chat.selected_session == view.selected;
         state.connection.mode = Some(mode);
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision,
             version,
             pid,
         };
-        state.dot_threads = ui::Read::Unavailable;
+        if !same_session && !reconnecting {
+            state.dot_threads = ui::Read::Unavailable;
+        }
         if let Some(dot) = &mut state.dot_thread
             && view.dot_thread.as_deref() == Some(dot.thread_id.as_str())
         {
@@ -2663,12 +2680,30 @@ fn connection_ready(
         } else {
             state.dot_thread = None;
         }
-        let previous_outbox = std::mem::take(&mut state.chat.outbox);
-        state.chat = ui::Chat {
-            selected_session: view.selected.clone(),
-            outbox: previous_outbox,
-            ..Default::default()
-        };
+        let previous = std::mem::take(&mut state.chat);
+        if same_session {
+            state.chat = ui::Chat {
+                selected_session: view.selected.clone(),
+                session: previous.session,
+                transcript: previous.transcript,
+                context: previous.context,
+                context_transcript: previous.context_transcript,
+                transcript_pages: previous.transcript_pages,
+                transcript_history: previous.transcript_history,
+                captured_origins: previous.captured_origins,
+                files: previous.files,
+                pending_inputs: previous.pending_inputs,
+                directories: previous.directories,
+                outbox: previous.outbox,
+                ..Default::default()
+            };
+        } else {
+            state.chat = ui::Chat {
+                selected_session: view.selected.clone(),
+                outbox: previous.outbox,
+                ..Default::default()
+            };
+        }
         state.attachment = None;
     });
 }
@@ -3485,10 +3520,12 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.connection.generation = state.connection.generation.saturating_add(1);
         state.connection.mode = mode;
         state.connection.phase = phase;
-        state.sessions = ui::Read::Unavailable;
-        state.dot_threads = ui::Read::Unavailable;
         if !reconnecting {
+            state.sessions = ui::Read::Unavailable;
+            state.dot_threads = ui::Read::Unavailable;
             state.dot_thread = None;
+            state.workspace = ui::Read::Unavailable;
+            state.usage = ui::Read::Unavailable;
         }
         let previous = std::mem::take(&mut state.chat);
         if reconnecting {
@@ -3500,10 +3537,17 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
                 session
             });
             state.chat.transcript = previous.transcript;
+            state.chat.context = previous.context;
+            state.chat.context_transcript = previous.context_transcript;
+            state.chat.files = previous.files;
+            state.chat.pending_inputs = previous.pending_inputs;
+            state.chat.transcript_pages = previous.transcript_pages;
+            state.chat.transcript_history = previous.transcript_history;
+            state.chat.captured_origins = previous.captured_origins;
+            state.chat.directories = previous.directories;
         }
         state.chat.outbox = previous.outbox;
         state.attachment = None;
-        state.workspace = ui::Read::Unavailable;
         state.backend_settings = ui::Read::Unavailable;
         state.backend_settings_busy = false;
         state.backend_settings_review = false;
@@ -3514,7 +3558,6 @@ fn mark_connection(snapshot: &Snapshot, connection: connection::State) {
         state.service_notice = None;
         state.service_review_required = false;
         state.remote_pending = None;
-        state.usage = ui::Read::Unavailable;
         state.usage_clear_confirm = None;
         state.usage_clear_pending = false;
         state.models = ui::Read::Unavailable;
@@ -3673,7 +3716,11 @@ async fn refresh_with_usage(
         }
         let dot_directory = active_dot_directory(&lock(&snapshot));
         if !append {
-            update(&snapshot, |state| state.sessions = ui::Read::Loading);
+            update(&snapshot, |state| {
+                if !matches!(state.sessions, ui::Read::Ready(_)) {
+                    state.sessions = ui::Read::Loading;
+                }
+            });
         }
         let dot_threads_future = async {
             if append {
@@ -3758,10 +3805,18 @@ async fn refresh_with_usage(
                 state.chat.context_transcript = ui::Read::Loading;
             }
             if request.reads.chat {
-                state.chat.requests = ui::Read::Loading;
-                state.chat.pending_inputs = ui::Read::Loading;
-                state.chat.files = ui::Read::Loading;
-                state.chat.revert = ui::Read::Loading;
+                if !matches!(state.chat.requests, ui::Read::Ready(_)) {
+                    state.chat.requests = ui::Read::Loading;
+                }
+                if !matches!(state.chat.pending_inputs, ui::Read::Ready(_)) {
+                    state.chat.pending_inputs = ui::Read::Loading;
+                }
+                if !matches!(state.chat.files, ui::Read::Ready(_)) {
+                    state.chat.files = ui::Read::Loading;
+                }
+                if !matches!(state.chat.revert, ui::Read::Ready(_)) {
+                    state.chat.revert = ui::Read::Loading;
+                }
             }
         });
         let (session, transcript, details) = tokio::join!(
@@ -3953,10 +4008,7 @@ async fn refresh_with_usage(
                 .transcript_history
                 .as_ref()
                 .is_some_and(|history| {
-                    history.session_id == id
-                        && history.revision == request.revision
-                        && history.generation == generation
-                        && matches!(history.notices, ui::Read::Ready(_))
+                    history.session_id == id && matches!(history.notices, ui::Read::Ready(_))
                 })
             {
                 state.chat.transcript_history = Some(ui::TranscriptHistory {
@@ -3973,9 +4025,9 @@ async fn refresh_with_usage(
                 && state.page == ui::Page::Chat
                 && let Some(history) = &mut state.chat.transcript_history
                 && history.session_id == id
-                && history.revision == request.revision
-                && history.generation == generation
             {
+                history.revision = request.revision;
+                history.generation = generation;
                 history.notices = match result {
                     Ok(notices) => ui::Read::Ready(notices),
                     Err(error) => ui::Read::Failed(error.to_string()),
@@ -3988,7 +4040,9 @@ async fn refresh_with_usage(
             return;
         }
         update(&snapshot, |state| {
-            state.chat.directories = ui::Read::Loading
+            if !matches!(state.chat.directories, ui::Read::Ready(_)) {
+                state.chat.directories = ui::Read::Loading;
+            }
         });
         let result = workspace.repositories().await;
         publish(&workspace, &snapshot, request.revision, |state| {
@@ -4018,7 +4072,9 @@ async fn refresh_with_usage(
                 return;
             };
             publish(&workspace, &snapshot, request.revision, |state| {
-                if state.page == ui::Page::Team && crate::team::current(state).is_none() {
+                if state.page == ui::Page::Team
+                    && !matches!(&state.team, ui::Read::Ready(team) if team.value.session_id == master)
+                {
                     state.team = ui::Read::Loading;
                 }
             });
@@ -4090,7 +4146,11 @@ async fn refresh_with_usage(
             }
             return;
         }
-        update(&snapshot, |state| state.workspace = ui::Read::Loading);
+        update(&snapshot, |state| {
+            if !matches!(state.workspace, ui::Read::Ready(_)) {
+                state.workspace = ui::Read::Loading;
+            }
+        });
         let result = workspace_rows(&workspace, request.page, request.selected.as_deref()).await;
         publish(&workspace, &snapshot, request.revision, |state| {
             if state.page != request.page {
@@ -6615,6 +6675,417 @@ mod workspace_page_tests {
 
         mark_connection(&snapshot, connection::State::Connecting { mode: Mode::Own });
         assert_eq!(lock(&snapshot).chat, ui::Chat::default());
+    }
+
+    #[test]
+    fn reconnect_and_ready_on_same_session_preserve_read_only_state_while_clearing_requests() {
+        let mut state = ui::State {
+            page: ui::Page::Chat,
+            ..ui::State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.connection.generation = 3;
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: ui::SessionPage {
+                items: vec![ui::SessionRow {
+                    id: "ses_selected".into(),
+                    title: "Selected Session".into(),
+                    directory: None,
+                    parent_id: None,
+                    origin: None,
+                    activity: 10,
+                    archived: false,
+                    pinned: false,
+                    ordinary: true,
+                    running: true,
+                    status_known: true,
+                    waiting: false,
+                }],
+                next: None,
+            },
+        });
+        state.dot_threads = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::DotThreadSummary {
+                thread_id: "thr_1".into(),
+                kind: "task".into(),
+                name: Some("Thread 1".into()),
+                preview: None,
+                status: Some("active".into()),
+                updated_at: Some(10),
+            }],
+        });
+        state.workspace = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::DisplayRow {
+                title: "Row".into(),
+                details: ui::DisplayValue::Text("Detail".into()),
+                session_id: Some("ses_selected".into()),
+            }],
+        });
+        state.usage = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: crate::usage::Report::default(),
+        });
+        state.chat.selected_session = Some("ses_selected".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_selected".into(),
+            title: "Selected Session".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 10,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            running: true,
+            status_known: true,
+            waiting: false,
+        });
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::Message {
+                id: "msg_1".into(),
+                created: 1,
+                streaming: false,
+                author: "Agent".into(),
+                text: "Confirmed text".into(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: Vec::new(),
+            }],
+        });
+        state.chat.context = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: Some(companion::ContextReport {
+                used: 1200,
+                limit: 8000,
+                breakdown: vec![("System", 1200)],
+                retained_messages: 1,
+                model: "gpt-5".into(),
+                provider: "openai".into(),
+                stale: None,
+            }),
+        });
+        state.chat.context_transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: companion::ContextTranscript {
+                retained: vec![],
+                cache: None,
+            },
+        });
+        state.chat.files = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::PendingInput {
+                id: "msg_pending".into(),
+                text: "Queued".into(),
+                delivery: ui::PendingDelivery::Queue,
+            }],
+        });
+        state.chat.pending_input_busy = true;
+        state.chat.transcript_pages = Some(ui::TranscriptPages {
+            revision: 1,
+            generation: 3,
+            page: workspace::transcript_paging::Page {
+                session: "ses_selected".into(),
+                epoch: "ep_1".into(),
+                watermark: Some(1),
+                messages: vec![],
+                before: Some("cur_1".into()),
+            },
+            loading: false,
+            error: None,
+            prepend: 0,
+        });
+        state.chat.transcript_history = Some(ui::TranscriptHistory {
+            session_id: "ses_selected".into(),
+            revision: 1,
+            generation: 3,
+            notices: ui::Read::Ready(vec![]),
+        });
+        let owner = companion::Owner::current(&state).unwrap();
+        state.chat.captured_origins =
+            ui::Read::Ready(Arc::new(crate::captured_origin::CapturedOrigins {
+                owner: owner.clone(),
+                groups: vec![],
+                partial: false,
+            }));
+        state.chat.directories = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::Directory {
+                name: "repo".into(),
+                path: "/work/repo".into(),
+            }],
+        });
+        state.chat.requests = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![ui::PendingRequest {
+                id: "req_1".into(),
+                owner_session_id: "ses_selected".into(),
+                title: "Allow".into(),
+                details: ui::DisplayValue::Empty,
+                kind: ui::RequestKind::Permission {
+                    allow_always: false,
+                },
+            }],
+        });
+        state.attachment = Some(ui::AttachmentExport {
+            message_id: "msg_1".into(),
+            digest: "d1".into(),
+            pending: true,
+            notice: "Saving".into(),
+        });
+        state.companion = Some(companion::Snapshot::new(owner));
+        let snapshot = Arc::new(Mutex::new(Arc::new(state)));
+
+        mark_connection(
+            &snapshot,
+            connection::State::Reconnecting { mode: Mode::Shared },
+        );
+        {
+            let state = lock(&snapshot).clone();
+            assert!(matches!(state.sessions, ui::Read::Ready(_)));
+            assert!(matches!(state.dot_threads, ui::Read::Ready(_)));
+            assert!(matches!(state.workspace, ui::Read::Ready(_)));
+            assert!(matches!(state.usage, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.context, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.context_transcript, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.files, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.pending_inputs, ui::Read::Ready(_)));
+            assert!(state.chat.transcript_pages.is_some());
+            assert!(state.chat.transcript_history.is_some());
+            assert!(matches!(state.chat.captured_origins, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.directories, ui::Read::Ready(_)));
+            assert!(state.companion.is_some());
+            assert!(matches!(state.chat.requests, ui::Read::Unavailable));
+            assert!(!state.chat.pending_input_busy);
+            assert!(state.attachment.is_none());
+        }
+
+        let mut view = View {
+            selected: Some("ses_selected".into()),
+            ..View::default()
+        };
+        connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+        {
+            let state = lock(&snapshot).clone();
+            assert_eq!(state.connection.revision(), Some(2));
+            assert_eq!(
+                state.chat.session.as_ref().map(|s| s.title.as_str()),
+                Some("Selected Session")
+            );
+            assert!(matches!(state.chat.transcript, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.context, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.context_transcript, ui::Read::Ready(_)));
+            assert!(state.chat.transcript_pages.is_some());
+            assert!(state.chat.transcript_history.is_some());
+            assert!(matches!(state.chat.captured_origins, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.files, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.pending_inputs, ui::Read::Ready(_)));
+            assert!(matches!(state.chat.directories, ui::Read::Ready(_)));
+            assert!(matches!(state.sessions, ui::Read::Ready(_)));
+            assert!(matches!(state.dot_threads, ui::Read::Ready(_)));
+            assert!(state.companion.is_some());
+            assert!(matches!(state.chat.requests, ui::Read::Unavailable));
+            assert!(!state.chat.pending_input_busy);
+            assert!(state.attachment.is_none());
+            assert!(state.chat.child_answer_result.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn background_refresh_does_not_overwrite_ready_reads_with_loading() {
+        struct GatedClient {
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<tokio::sync::Notify>,
+        }
+        impl crate::client::Client for GatedClient {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                'a,
+                Result<crate::client::AttachmentAsset, crate::client::ClientError>,
+            > {
+                Box::pin(async { Err(crate::client::ClientError::Unavailable) })
+            }
+
+            fn request(
+                &self,
+                _: ycoding_protocol::v5::Request,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                '_,
+                Result<ycoding_protocol::v5::Result, crate::client::ClientError>,
+            > {
+                let entered = self.entered.clone();
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    entered.notify_waiters();
+                    gate.notified().await;
+                    Err(crate::client::ClientError::Unavailable)
+                })
+            }
+
+            fn transcript_events<'a>(
+                &'a self,
+                _: &'a str,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<'a, Result<Vec<Value>, crate::client::ClientError>>
+            {
+                let entered = self.entered.clone();
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    entered.notify_waiters();
+                    gate.notified().await;
+                    Ok(Vec::new())
+                })
+            }
+
+            fn next_event(
+                &self,
+                _: crate::client::Cancellation,
+            ) -> crate::client::ClientFuture<
+                '_,
+                Result<Option<crate::client::ClientEvent>, crate::client::ClientError>,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(
+                &self,
+            ) -> crate::client::ClientFuture<'_, Result<(), crate::client::ClientError>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let client: Arc<dyn crate::client::Client> = Arc::new(GatedClient {
+            entered: entered.clone(),
+            gate: gate.clone(),
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let mut state = ui::State {
+            page: ui::Page::Chat,
+            ..ui::State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 2,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: ui::SessionPage::default(),
+        });
+        state.workspace = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.selected_session = Some("ses_1".into());
+        state.chat.requests = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.files = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.revert = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: None,
+        });
+        state.chat.directories = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: vec![],
+        });
+        state.chat.transcript_history = Some(ui::TranscriptHistory {
+            session_id: "ses_1".into(),
+            revision: 1,
+            generation: 0,
+            notices: ui::Read::Ready(vec![]),
+        });
+        let snapshot = Arc::new(Mutex::new(Arc::new(state)));
+
+        let task = tokio::spawn(refresh(
+            workspace.clone(),
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads::ALL,
+                selected: Some("ses_1".into()),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        ));
+        entered.notified().await;
+        tokio::task::yield_now().await;
+        {
+            let mid = lock(&snapshot).clone();
+            assert!(matches!(mid.sessions, ui::Read::Ready(_)));
+            assert!(matches!(mid.chat.requests, ui::Read::Ready(_)));
+            assert!(matches!(mid.chat.pending_inputs, ui::Read::Ready(_)));
+            assert!(matches!(mid.chat.files, ui::Read::Ready(_)));
+            assert!(matches!(mid.chat.revert, ui::Read::Ready(_)));
+            assert!(matches!(mid.chat.directories, ui::Read::Ready(_)));
+            assert!(matches!(
+                mid.chat.transcript_history.as_ref().map(|h| &h.notices),
+                Some(ui::Read::Ready(_))
+            ));
+        }
+        gate.notify_waiters();
+        let _ = task.await;
+        assert!(matches!(
+            &lock(&snapshot).chat.transcript_history,
+            Some(history) if history.revision == 2 && matches!(history.notices, ui::Read::Ready(_))
+        ));
+
+        update(&snapshot, |state| {
+            state.page = ui::Page::Workspaces;
+            state.workspace = ui::Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: vec![],
+            });
+        });
+        let task = tokio::spawn(refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    page: true,
+                    ..Reads::default()
+                },
+                selected: None,
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Workspaces,
+            },
+        ));
+        entered.notified().await;
+        tokio::task::yield_now().await;
+        assert!(matches!(lock(&snapshot).workspace, ui::Read::Ready(_)));
+        gate.notify_waiters();
+        let _ = task.await;
     }
 
     #[test]

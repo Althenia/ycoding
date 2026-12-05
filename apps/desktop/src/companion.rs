@@ -178,6 +178,14 @@ impl Snapshot {
             bridges: Read::Unavailable,
         }
     }
+
+    pub(crate) fn rebind_owner(&mut self, owner: Owner) {
+        if self.owner != owner {
+            self.owner = owner;
+            self.latest_autonomy = None;
+            self.more = Read::Unavailable;
+        }
+    }
     /// Returns true when the open Context needs a new effective-policy snapshot.
     pub(crate) fn observe_autonomy(&mut self, value: Option<&serde_json::Value>) -> bool {
         let open = !matches!(self.context, Read::Unavailable);

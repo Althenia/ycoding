@@ -365,6 +365,24 @@ fn shared(
     }))
 }
 
+#[cfg(test)]
+pub(crate) fn test_shared(services: Services, dispatcher: Dispatcher) -> Arc<Shared> {
+    let (shutdown, _) = watch::channel(false);
+    let (drain, _) = mpsc::channel(1);
+    shared(
+        services,
+        dispatcher,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Moq {
+            port: 0,
+            certificates: Vec::new(),
+        },
+        shutdown,
+        drain,
+    )
+    .unwrap()
+}
+
 fn start(
     listener: TcpListener,
     router: Router,

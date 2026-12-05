@@ -256,6 +256,13 @@ impl Driver {
             .ended(&self.epoch, &sub_id)
             == Some(true)
         {
+            if !self.streams[position].accepted {
+                self.shared
+                    .environment
+                    .subscriptions
+                    .remove(&self.epoch, &sub_id);
+                return Progress::Done;
+            }
             return self.end_stream(&sub_id);
         }
         if !self.streams[position].accepted {

@@ -119,7 +119,7 @@ Test rules:
 
 ## Documentation
 
-Update documentation in the same change, in the page that owns the behavior. [`CONTRIBUTING.md`](./CONTRIBUTING.md#documentation) maps changes to pages and [`docs/README.md`](./docs/README.md) holds the authoring rules. In short: specify current behavior, do not narrate history, add no status banners, and keep proposals out of current-behavior pages.
+Update documentation in the same change, in the page that owns the behavior, and keep every affected `AGENTS.md`, `CONTRIBUTING.md`, and `README.md` current whenever a change alters behavior, layout, ownership, commands, or checks. [`CONTRIBUTING.md`](./CONTRIBUTING.md#documentation) maps changes to pages and [`docs/README.md`](./docs/README.md) holds the authoring rules. In short: specify current behavior, do not narrate history, add no status banners, and keep proposals out of current-behavior pages.
 
 ## Design rules
 

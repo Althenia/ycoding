@@ -29,6 +29,7 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 ## Rules
 
 - The projector inserts the message row and removes the pending row in the same write that records promotion.
+- Every `session.created.2` emitter writes `"scope"` explicitly. Duplicate `inputID` retries return the first admission without committing a staged revert, without waking an already-consumed Session, and without failing a deactivated explicit skill activation.
 - History assembly appends: tool results, skill messages, TeamView observations and new prompts never rewrite earlier provider input on the same model, account and instruction epoch. Changes to `model_history.rs`, `instruction_assembly*` or `system_prompt/` extend `apps/core/tests/prompt_prefix_stability.rs` with the real transition ([provider rules](../../../../AGENTS.md#providers-and-usage)).
 - Keep Session history, OKF memory, Recall receipts and Harness² guidance separate; compaction summaries are never written to memory.
 

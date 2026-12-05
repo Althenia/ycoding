@@ -110,6 +110,7 @@ struct Driver {
     completions: mpsc::Sender<(String, Option<Settled>)>,
     runtime: Handle,
     close: Option<Close>,
+    pending_completions: VecDeque<(String, Settled)>,
     transfers: VecDeque<Transfer>,
     next_transfer: u64,
     pending_logs: HashMap<String, PendingLog>,
@@ -163,6 +164,7 @@ pub(crate) async fn run(
         completions,
         runtime,
         close: None,
+        pending_completions: VecDeque::new(),
         transfers: VecDeque::new(),
         next_transfer: 1,
         pending_logs: HashMap::new(),
@@ -218,7 +220,9 @@ pub(crate) async fn run(
                     break;
                 }
             },
-            Some((request_id, result)) = results.recv() => driver.complete(request_id, result),
+            Some((request_id, result)) = results.recv(), if driver.pending_completions.is_empty() => {
+                driver.complete(request_id, result)
+            }
             _ = wake.notified() => {}
             _ = async {
                 match deadline {
@@ -239,6 +243,7 @@ impl Driver {
     fn pump(&mut self) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         while self.close.is_none() {
+            self.feed_completions();
             self.feed_transfers();
             self.feed_subs();
             self.feed_streams();
@@ -393,6 +398,7 @@ impl Driver {
         };
         self.pending_logs.remove(request_id);
         self.pending_events.remove(request_id);
+        self.pending_completions.retain(|(id, _)| id != request_id);
         let Some(inflight) = self.inflight.remove(request_id) else {
             return;
         };
@@ -406,51 +412,65 @@ impl Driver {
         if self.inflight.remove(&request_id).is_none() {
             return;
         }
-        match settled {
-            None => self.fail(ProtocolError::Direction),
-            Some(Settled::Asset { metadata, bulk }) => {
-                let reserved = self.reserve(
-                    v5::LedgerClass::Normal,
-                    v5::frame::Body::Result(metadata.clone()),
-                );
-                let now = self.now();
-                match self.connection.respond(metadata, reserved, now) {
-                    Ok(()) => {
-                        let transfer_id = format!("t{}", self.next_transfer);
-                        self.next_transfer += 1;
-                        self.transfers.push_back(Transfer {
-                            bulk,
-                            transfer_id,
-                            started: false,
-                            offset: 0,
-                            index: 0,
-                        });
+        let Some(settled) = settled else {
+            return self.fail(ProtocolError::Direction);
+        };
+        self.pending_completions.push_back((request_id, settled));
+        self.feed_completions();
+    }
+
+    fn push_transfer(&mut self, bulk: Bulk) {
+        let transfer_id = format!("t{}", self.next_transfer);
+        self.next_transfer += 1;
+        self.transfers.push_back(Transfer {
+            bulk,
+            transfer_id,
+            started: false,
+            offset: 0,
+            index: 0,
+        });
+    }
+
+    fn feed_completions(&mut self) {
+        while self.close.is_none() {
+            let Some((request_id, settled)) = self.pending_completions.pop_front() else {
+                break;
+            };
+            match settled {
+                Settled::Asset { metadata, bulk } => {
+                    let reserved = self.reserve(
+                        v5::LedgerClass::Normal,
+                        v5::frame::Body::Result(metadata.clone()),
+                    );
+                    let now = self.now();
+                    match self.connection.respond(metadata.clone(), reserved, now) {
+                        Ok(()) => self.push_transfer(bulk),
+                        Err(ProtocolError::Unknown) => {}
+                        Err(ProtocolError::Limit) => {
+                            self.pending_completions
+                                .push_front((request_id, Settled::Asset { metadata, bulk }));
+                            break;
+                        }
+                        Err(error) => self.fail(error),
                     }
-                    Err(ProtocolError::Unknown) => {}
-                    Err(error) => self.fail(error),
                 }
-            }
-            Some(Settled::Bulk(bulk)) => {
-                let transfer_id = format!("t{}", self.next_transfer);
-                self.next_transfer += 1;
-                self.transfers.push_back(Transfer {
-                    bulk,
-                    transfer_id,
-                    started: false,
-                    offset: 0,
-                    index: 0,
-                });
-            }
-            Some(Settled::Result(result)) => {
-                let reserve = self.reserve(
-                    v5::LedgerClass::Normal,
-                    v5::frame::Body::Result(result.clone()),
-                );
-                let now = self.now();
-                match self.connection.respond(result.clone(), reserve, now) {
-                    Ok(()) => self.subscribe(request_id, &result),
-                    Err(ProtocolError::Unknown) => {}
-                    Err(error) => self.fail(error),
+                Settled::Bulk(bulk) => self.push_transfer(bulk),
+                Settled::Result(result) => {
+                    let reserve = self.reserve(
+                        v5::LedgerClass::Normal,
+                        v5::frame::Body::Result(result.clone()),
+                    );
+                    let now = self.now();
+                    match self.connection.respond(result.clone(), reserve, now) {
+                        Ok(()) => self.subscribe(request_id, &result),
+                        Err(ProtocolError::Unknown) => {}
+                        Err(ProtocolError::Limit) => {
+                            self.pending_completions
+                                .push_front((request_id, Settled::Result(result)));
+                            break;
+                        }
+                        Err(error) => self.fail(error),
+                    }
                 }
             }
         }
@@ -616,6 +636,9 @@ impl Driver {
                 }),
             }
         }
+        if !self.subs.iter().any(|sub| sub.follow) {
+            self.follow = None;
+        }
     }
 
     fn advance_sub(&mut self, position: usize) -> Progress {
@@ -626,6 +649,14 @@ impl Driver {
             .ended(&self.epoch, &self.subs[position].sub_id)
             == Some(true)
         {
+            if !self.subs[position].accepted {
+                let sub_id = self.subs[position].sub_id.clone();
+                self.shared
+                    .environment
+                    .subscriptions
+                    .remove(&self.epoch, &sub_id);
+                return Progress::Done;
+            }
             return self.end_sub(position);
         }
         if !self.subs[position].accepted {
@@ -650,8 +681,13 @@ impl Driver {
             let sub = &self.subs[position];
             (sub.hydrated, sub.follow, sub.dirty)
         };
-        if hydrated && !(follow && dirty) {
-            return Progress::Live;
+        if hydrated {
+            if !follow {
+                return self.end_sub(position);
+            }
+            if !dirty {
+                return Progress::Live;
+            }
         }
         self.subs[position].dirty = false;
         let progress = self.emit_page(position);
@@ -716,11 +752,10 @@ impl Driver {
             self.wake.notify_one();
             return Progress::Live;
         }
-        self.subs[position].hydrated = true;
         let watermark = page.watermark;
         let created_ms = self.subs[position].last_created_ms;
         match self.emit_synced(&scope, &sub_id, &session, watermark, created_ms) {
-            Ok(()) => {}
+            Ok(()) => self.subs[position].hydrated = true,
             Err(ProtocolError::Limit) => return Progress::Blocked,
             Err(error) => return Progress::Failed(error),
         }
@@ -844,6 +879,7 @@ impl Driver {
         }
         self.pending_logs.clear();
         self.pending_events.clear();
+        self.pending_completions.clear();
         self.shared.environment.subscriptions.release(&self.epoch);
         self.shared
             .environment
@@ -890,4 +926,730 @@ fn stash_events(shared: &Arc<Shared>, request: &v5::Request) -> Option<v5::Scope
     decode_strict::<v5::EventSubscribeRequest>(&request.payload)
         .ok()
         .map(|query| query.scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Configuration, Core, Identity, LocalAuth, Services, SnapshotSettings, handlers,
+        server::test_shared,
+    };
+    use std::path::PathBuf;
+    use ycoding_core::{
+        process::guardrails::{Limits, Paths, Settings},
+        resources::agent,
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{ObjectEncoder, location, project, schema::AbsolutePath},
+        ycoding_store::{
+            Metadata, Options, Store, native, project as store_project, session::NewEvent,
+        },
+    };
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Outcome},
+    };
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    struct Harness {
+        driver: Driver,
+        client: Connection,
+        results: mpsc::Receiver<(String, Option<Settled>)>,
+        _store: Store,
+    }
+
+    fn transfer_all(from: &mut Connection, to: &mut Connection) {
+        while let Some(prepared) = from.prepare_handoff(0) {
+            let bytes = prepared.frame().encode_to_vec();
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            from.handoff(prepared, bytes.len() as u64, 0).unwrap();
+            let token = to.admit_incoming(bytes.len() as u64).unwrap();
+            to.accept_incoming(&token, frame, 0).unwrap();
+        }
+    }
+
+    fn reserve_client(epoch: &str, ledger: v5::LedgerClass, body: v5::frame::Body) -> u64 {
+        v5::Frame {
+            revision: 5,
+            connection_epoch: Some(epoch.into()),
+            ledger: Some(ledger as i32),
+            delivery_ordinal: Some(u64::MAX),
+            tiny_consumed_through: Some(u64::MAX),
+            body: Some(body),
+        }
+        .encoded_len() as u64
+    }
+
+    fn global_scope() -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Global(v5::Empty {})),
+        }
+    }
+
+    fn session_scope(id: &str) -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Session(id.into())),
+        }
+    }
+
+    fn machine_scope() -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Machine(v5::Empty {})),
+        }
+    }
+
+    impl Harness {
+        fn new(server_budgets: Budgets, client_budgets: Budgets) -> Self {
+            let store = Store::disposable(
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+                Metadata::new([7; 16], 1),
+            )
+            .unwrap();
+            let client_store = store.client();
+            let execution = execution::Execution::global().unwrap_or_else(|| {
+                execution::Execution::install(
+                    SessionStore::new(client_store.clone()),
+                    Arc::new(NoLocations),
+                    ycoding_core::job::Jobs::new(),
+                    None,
+                )
+                .unwrap_or_else(|_| execution::Execution::global().unwrap())
+            });
+            let configuration = Configuration {
+                agents: Arc::new(agent::Service::new(vec![])),
+                publisher: Arc::new(|_| Ok(())),
+                helpers: None,
+                guardrails: Settings {
+                    paths: Paths {
+                        workdir: "/synthetic".into(),
+                        project: "/synthetic".into(),
+                        home: "/synthetic".into(),
+                        tmpdir: None,
+                        trusted_paths: vec![],
+                    },
+                    global_roots: vec![],
+                    custom: Arc::new(Vec::new),
+                    enabled: true,
+                    limits: Limits::default(),
+                    decide_reviews: false,
+                    decide_hard_reviews: true,
+                },
+                snapshots: SnapshotSettings {
+                    git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                    data: PathBuf::from("/synthetic"),
+                    enabled: false,
+                },
+            };
+            let core = Core::new(
+                client_store,
+                execution,
+                configuration,
+                ycoding_core::generation_activity::Service::new(0, 0),
+                PathBuf::from("/synthetic"),
+            );
+            let services = Services {
+                identity: Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "source-test".into(),
+                },
+                auth: LocalAuth::disabled(),
+                cors: vec![],
+                budgets: server_budgets.clone(),
+                core: Some(core),
+            };
+            let dispatcher = handlers::standard().unwrap();
+            let shared = test_shared(services, dispatcher);
+            let epoch = "epoch-test".to_owned();
+            let event_types = BTreeSet::from([
+                v5::SessionLogItem::full_name(),
+                v5::PublicEvent::full_name(),
+            ]);
+            let mut server_conn = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::Server,
+                    peer_role: v5::PeerRole::LocalClient,
+                    source_epoch: "source-test".into(),
+                    connection_epoch: epoch.clone(),
+                    budgets: server_budgets,
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types: event_types.clone(),
+                },
+                shared.dispatcher.descriptors(),
+                0,
+            )
+            .unwrap();
+            let mut client_conn = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::LocalClient,
+                    peer_role: v5::PeerRole::Server,
+                    source_epoch: "source-test".into(),
+                    connection_epoch: epoch.clone(),
+                    budgets: client_budgets,
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types,
+                },
+                OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            client_conn.start(0).unwrap();
+            for _ in 0..8 {
+                transfer_all(&mut client_conn, &mut server_conn);
+                transfer_all(&mut server_conn, &mut client_conn);
+            }
+            let (completions, results) = mpsc::channel(limits::PENDING_REQUESTS as usize * 2);
+            let runtime = Handle::current();
+            let driver = Driver {
+                connection: server_conn,
+                shared,
+                epoch,
+                closed: Arc::new(AtomicBool::new(false)),
+                started: Instant::now(),
+                inflight: HashMap::new(),
+                lanes: Lanes {
+                    runtime: runtime.clone(),
+                    senders: HashMap::new(),
+                },
+                completions,
+                runtime,
+                close: None,
+                pending_completions: VecDeque::new(),
+                transfers: VecDeque::new(),
+                next_transfer: 1,
+                pending_logs: HashMap::new(),
+                subs: Vec::new(),
+                pending_events: HashMap::new(),
+                streams: Vec::new(),
+                follow: None,
+                wake: Arc::new(Notify::new()),
+            };
+            Self {
+                driver,
+                client: client_conn,
+                results,
+                _store: store,
+            }
+        }
+
+        fn core(&self) -> &Core {
+            self.driver
+                .shared
+                .environment
+                .services
+                .core
+                .as_ref()
+                .unwrap()
+        }
+
+        async fn seed_session(&self, id: &str) -> session::Id {
+            self._store
+                .submit(|tx| {
+                    store_project::ProjectTable::insert(
+                        tx,
+                        &store_project::Project {
+                            id: "prj_test".into(),
+                            worktree: "/synthetic".into(),
+                            vcs: None,
+                            name: None,
+                            icon_url: None,
+                            icon_url_override: None,
+                            icon_color: None,
+                            time_created: 1,
+                            time_updated: 1,
+                            time_initialized: None,
+                            sandboxes: vec![],
+                            commands: None,
+                        },
+                    )
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let id = session::Id::new(id).unwrap();
+            let project = project::Id::new("prj_test").unwrap();
+            let location = location::Ref {
+                directory: AbsolutePath::new("/synthetic").unwrap(),
+                workspace_id: None,
+            };
+            let event = NewEvent {
+                id: "evt_seed_1".into(),
+                aggregate_id: id.as_lossless().clone(),
+                created: 1_000,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("title", &LosslessString::from("Seeded"))
+                    .field("created", &1_000.0)
+                    .finish(),
+            };
+            self.core().sessions.create(event).await.unwrap();
+            id
+        }
+
+        fn send_request(&mut self, operation: &str, scope: v5::Scope, payload: Vec<u8>) -> String {
+            let op_id = self
+                .driver
+                .shared
+                .dispatcher
+                .operation_id(operation)
+                .unwrap();
+            let now = self.driver.now();
+            let reserve = reserve_client(
+                &self.driver.epoch,
+                v5::LedgerClass::Normal,
+                v5::frame::Body::Request(v5::Request {
+                    request_id: "999999".into(),
+                    operation_id: op_id,
+                    scope: scope.clone(),
+                    payload: payload.clone(),
+                }),
+            );
+            let request_id = self
+                .client
+                .request(op_id, scope, payload, reserve, now)
+                .unwrap();
+            self.flush_client_to_driver();
+            request_id
+        }
+
+        fn flush_client_to_driver(&mut self) {
+            let now = self.driver.now();
+            while let Some(prepared) = self.client.prepare_handoff(now) {
+                let bytes = prepared.frame().encode_to_vec();
+                self.client
+                    .handoff(prepared, bytes.len() as u64, now)
+                    .unwrap();
+                self.driver.receive(&bytes);
+            }
+        }
+
+        fn deliver_to_client(&mut self, frames: &[Vec<u8>]) -> Vec<(Option<u64>, Vec<Decision>)> {
+            let now = self.driver.now();
+            let mut delivered = Vec::new();
+            for bytes in frames {
+                let token = self.client.admit_incoming(bytes.len() as u64).unwrap();
+                let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+                let ordinal = frame.delivery_ordinal;
+                let decisions = self.client.accept_incoming(&token, frame, now).unwrap();
+                delivered.push((ordinal, decisions));
+            }
+            delivered
+        }
+
+        fn deliver_server_get_results(
+            &mut self,
+            frames: &[Vec<u8>],
+            expected_len: usize,
+            consume: bool,
+        ) -> Vec<String> {
+            let mut settled = Vec::new();
+            for (ordinal, decisions) in self.deliver_to_client(frames) {
+                for decision in decisions {
+                    if let Decision::Settled {
+                        request_id,
+                        outcome: Outcome::Success { payload, .. },
+                    } = decision
+                    {
+                        let decoded =
+                            v5::ServerGetResult::decode(payload.payload.as_slice()).unwrap();
+                        assert_eq!(
+                            convert::domain(&decoded.urls.items[0])
+                                .unwrap()
+                                .to_utf8()
+                                .unwrap()
+                                .len(),
+                            expected_len
+                        );
+                        settled.push(request_id);
+                        if consume && let Some(ordinal) = ordinal {
+                            let now = self.driver.now();
+                            self.client
+                                .consume(v5::LedgerClass::Normal, ordinal, now)
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            if consume {
+                self.flush_client_to_driver();
+            }
+            settled
+        }
+    }
+
+    fn subscription_id_from_event_result(settled: &Option<Settled>) -> String {
+        let Some(Settled::Result(result)) = settled else {
+            panic!("expected inline result");
+        };
+        let Some(v5::result::Outcome::Success(payload)) = &result.outcome else {
+            panic!("expected success payload");
+        };
+        let decoded = v5::EventSubscribeResult::decode(payload.payload.as_slice()).unwrap();
+        convert::domain(&decoded.subscription_id)
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    }
+
+    fn subscription_id_from_log_result(settled: &Option<Settled>) -> String {
+        let Some(Settled::Result(result)) = settled else {
+            panic!("expected inline result");
+        };
+        let Some(v5::result::Outcome::Success(payload)) = &result.outcome else {
+            panic!("expected success payload");
+        };
+        let decoded = v5::SessionLogResult::decode(payload.payload.as_slice()).unwrap();
+        convert::domain(&decoded.subscription_id)
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    }
+
+    fn inline_server_get_result(request_id: &str, op_id: u32, payload_len: usize) -> Settled {
+        let result = v5::ServerGetResult {
+            urls: v5::ServerGetResultUrls {
+                items: vec![convert::text(&"x".repeat(payload_len))],
+            },
+        };
+        Settled::Result(v5::Result {
+            request_id: request_id.into(),
+            operation_id: op_id,
+            settlement: v5::Settlement::Completed as i32,
+            outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                type_name: v5::ServerGetResult::full_name(),
+                payload: result.encode_to_vec(),
+            })),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsubscribe_before_accept_cleans_up_event_stream_without_closing_1002() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_race_event").await;
+        let baseline_subscribers = harness.core().events.subscribers();
+        let request_id = harness.send_request(
+            "event.subscribe",
+            global_scope(),
+            v5::EventSubscribeRequest {
+                scope: session_scope("ses_race_event"),
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_event_result(&settled);
+        harness.driver.complete(done_id, settled);
+        assert_eq!(harness.driver.streams.len(), 1);
+        assert_eq!(
+            harness.core().events.subscribers(),
+            baseline_subscribers + 1
+        );
+        assert!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .end(&harness.driver.epoch, &sub_id)
+        );
+
+        let frames = harness.driver.pump();
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(harness.driver.streams.is_empty());
+        assert_eq!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .ended(&harness.driver.epoch, &sub_id),
+            None
+        );
+        assert_eq!(harness.core().events.subscribers(), baseline_subscribers);
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            assert!(!matches!(frame.body, Some(v5::frame::Body::StreamEnd(_))));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsubscribe_before_accept_cleans_up_session_log_sub_without_closing_1002() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_race_log").await;
+        let request_id = harness.send_request(
+            "session.log",
+            session_scope("ses_race_log"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_race_log"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(true),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(done_id, settled);
+        assert_eq!(harness.driver.subs.len(), 1);
+        assert!(!harness.driver.subs[0].accepted);
+        assert!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .end(&harness.driver.epoch, &sub_id)
+        );
+
+        let frames = harness.driver.pump();
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(harness.driver.subs.is_empty());
+        assert!(harness.driver.follow.is_none());
+        assert_eq!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .ended(&harness.driver.epoch, &sub_id),
+            None
+        );
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            assert!(!matches!(frame.body, Some(v5::frame::Body::StreamEnd(_))));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finite_session_log_retries_emit_synced_and_ends_after_limit_backpressure() {
+        let budgets = Budgets {
+            event_queue_count: 1,
+            interactive_coalesce_ms: 0,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        harness.seed_session("ses_finite_sync").await;
+        let request_id = harness.send_request(
+            "session.log",
+            session_scope("ses_finite_sync"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_finite_sync"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(false),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(done_id, settled);
+
+        let frames = harness.driver.pump();
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(
+            harness.driver.subs.is_empty(),
+            "finite session.log stalled after emit_synced hit Limit"
+        );
+
+        let mut synced_count = 0;
+        let mut created_count = 0;
+        let mut ended_sub = false;
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            match frame.body {
+                Some(v5::frame::Body::EventBatch(batch)) if batch.subscription_id == sub_id => {
+                    for record in batch.events {
+                        let item =
+                            v5::SessionLogItem::decode(record.event.payload.as_slice()).unwrap();
+                        match item.kind {
+                            Some(v5::session_log_item::Kind::Value1(_)) => created_count += 1,
+                            Some(v5::session_log_item::Kind::Value52(_)) => synced_count += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                Some(v5::frame::Body::StreamEnd(end)) if end.subscription_id == sub_id => {
+                    ended_sub = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(created_count, 1);
+        assert_eq!(synced_count, 1);
+        assert!(ended_sub);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finite_session_log_retries_stream_end_after_limit_without_duplicate_synced() {
+        let budgets = Budgets {
+            interactive_coalesce_ms: 0,
+            event_queue_bytes: 260,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        harness.seed_session("ses_finite_end").await;
+        let request_id = harness.send_request(
+            "session.log",
+            session_scope("ses_finite_end"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_finite_end"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: Some(1),
+                    follow: Some(false),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(done_id, settled);
+
+        let frames = harness.driver.pump();
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(
+            harness.driver.subs.is_empty(),
+            "finite session.log stalled after StreamEnd hit Limit"
+        );
+
+        let mut synced_count = 0;
+        let mut ended_sub = false;
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            match frame.body {
+                Some(v5::frame::Body::EventBatch(batch)) if batch.subscription_id == sub_id => {
+                    for record in batch.events {
+                        let item =
+                            v5::SessionLogItem::decode(record.event.payload.as_slice()).unwrap();
+                        if matches!(item.kind, Some(v5::session_log_item::Kind::Value52(_))) {
+                            synced_count += 1;
+                        }
+                    }
+                }
+                Some(v5::frame::Body::StreamEnd(end)) if end.subscription_id == sub_id => {
+                    ended_sub = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(synced_count, 1);
+        assert!(ended_sub);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_applies_backpressure_on_normal_queue_bytes_instead_of_closing_1002() {
+        let budgets = Budgets {
+            normal_window_bytes: 128 * 1024,
+            credit_bytes: 1,
+            credit_delay_ms: 0,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op_id = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+
+        let r1 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r2 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r3 = harness.send_request("server.get", machine_scope(), Vec::new());
+
+        for _ in 0..3 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+
+        harness.driver.complete(
+            r1.clone(),
+            Some(inline_server_get_result(&r1, op_id, 65_500)),
+        );
+        let frames1 = harness.driver.pump();
+        assert!(frames1.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(_))
+        )));
+        assert!(harness.driver.close.is_none());
+
+        harness.driver.complete(
+            r2.clone(),
+            Some(inline_server_get_result(&r2, op_id, 65_500)),
+        );
+        let frames2 = harness.driver.pump();
+        assert!(!frames2.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(_))
+        )));
+        assert!(harness.driver.close.is_none());
+
+        harness.driver.complete(
+            r3.clone(),
+            Some(inline_server_get_result(&r3, op_id, 65_500)),
+        );
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed on NORMAL_QUEUE_BYTES backpressure: {:?}",
+            harness.driver.close
+        );
+        assert_eq!(harness.driver.pending_completions.len(), 1);
+
+        let mut settled_ids = harness.deliver_server_get_results(&frames1, 65_500, true);
+
+        let frames3 = harness.driver.pump();
+        assert!(harness.driver.close.is_none());
+        assert_eq!(frames3.len(), 1);
+        assert!(harness.driver.pending_completions.is_empty());
+        settled_ids.extend(harness.deliver_server_get_results(&frames3, 65_500, true));
+
+        let frames4 = harness.driver.pump();
+        assert!(harness.driver.close.is_none());
+        assert_eq!(frames4.len(), 1);
+        settled_ids.extend(harness.deliver_server_get_results(&frames4, 65_500, false));
+        assert_eq!(settled_ids, vec![r1, r2, r3]);
+    }
 }

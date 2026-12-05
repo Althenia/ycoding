@@ -35,7 +35,9 @@ impl Snapshot {
     pub(crate) fn begin(&mut self, query: &Query) -> bool {
         match query {
             Query::Activity => {
-                self.activity = Read::Loading;
+                if !matches!(self.activity, Read::Ready(_)) {
+                    self.activity = Read::Loading;
+                }
                 self.more = Read::Unavailable;
             }
             Query::More(cursor)
@@ -52,9 +54,21 @@ impl Snapshot {
                 }
                 self.shell = Read::Loading;
             }
-            Query::Changes => self.changes = Read::Loading,
-            Query::Context => self.context = Read::Loading,
-            Query::Bridges => self.bridges = Read::Loading,
+            Query::Changes => {
+                if !matches!(self.changes, Read::Ready(_)) {
+                    self.changes = Read::Loading;
+                }
+            }
+            Query::Context => {
+                if !matches!(self.context, Read::Ready(_)) {
+                    self.context = Read::Loading;
+                }
+            }
+            Query::Bridges => {
+                if !matches!(self.bridges, Read::Ready(_)) {
+                    self.bridges = Read::Loading;
+                }
+            }
         }
         true
     }

@@ -1629,13 +1629,19 @@ fn reviews(app: &App, width: usize) -> Dock {
     let rows: Vec<_> = app.decisions.iter().filter(|row| row.is_review()).collect();
     let selected = review_index(app, &rows);
     let mut body = Vec::new();
+    let mut note = Row::default();
     if !app.fresh {
         let notice = if app.notice.is_empty() || !app.danger {
             "Refreshing reviews..."
         } else {
             &app.notice
         };
-        body.push(Row::from(vec![text(terminal::safe(notice), WARNING)]));
+        let row = Row::from(vec![text(terminal::safe(notice), WARNING)]);
+        if rows.is_empty() {
+            body.push(row);
+        } else {
+            note = row;
+        }
     } else if rows.is_empty() {
         body.push(Row::from(vec![text("No deferred reviews", SUBDUED)]));
     }
@@ -1708,7 +1714,7 @@ fn reviews(app: &App, width: usize) -> Dock {
     Dock {
         body,
         focus: lead + selected,
-        note: Row::default(),
+        note,
         hints: hint_row(spaced(hints)).into(),
         caret: None,
     }
@@ -3668,6 +3674,32 @@ mod tests {
                 "   Enter inspect   ↑↓ move   r refresh   Esc close"
             );
         }
+    }
+
+    #[test]
+    fn review_refresh_keeps_populated_rows_in_place_without_shifting() {
+        let mut app = review_app();
+        let fresh_lines = dock(&app, WIDE);
+        let fresh_row = row_of(&fresh_lines, "Guardrail review");
+
+        app.fresh = false;
+        let refreshing_lines = dock(&app, WIDE);
+        let refreshing_row = row_of(&refreshing_lines, "Guardrail review");
+        assert_eq!(refreshing_row, fresh_row);
+        assert!(
+            refreshing_lines
+                .iter()
+                .skip(refreshing_row + 1)
+                .any(|line| line.contains("Refreshing reviews..."))
+        );
+
+        app.decisions.clear();
+        let empty_lines = dock(&app, WIDE);
+        assert!(
+            empty_lines
+                .iter()
+                .any(|line| line.contains("Refreshing reviews..."))
+        );
     }
 
     #[test]

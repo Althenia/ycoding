@@ -39,6 +39,8 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 - Startup settles interrupted history before serving and never resumes or replays work; `recover_restart` runs only in managed service mode ([failure and recovery](../../docs/architecture.md#failure-and-recovery)).
 - Shutdown stops the connector, Meeting runtimes and Session execution before Core and the store close. Keep that order when adding an owner.
 - `event.subscribe` uses a strict feed queue: an overflowing stream ends alone and the client resynchronizes. Do not make it lossy or unbounded.
+- `connection.rs` buffers completed RPC responses in FIFO order when `NORMAL_QUEUE_BYTES` is full instead of closing `1002`, cleans up streams unsubscribed before acceptance without emitting `StreamEnd`, and retries finite `session.log` `emit_synced` and `StreamEnd` across `Limit` backpressure.
+- `log.rs` defaults missing `session.created.2` `scope` to `bound` (`1`), decodes both modern `source` (`tool` and `external`) and legacy `parentAssistantMessageID`/`toolCallID` fields on `session.task.updated.1` (`launched`), handles `supervising`, and decodes `guardrail::Source` through `Source::decode`.
 - Do not log or return credentials, passwords, raw provider payloads or headers.
 
 ## Changing it

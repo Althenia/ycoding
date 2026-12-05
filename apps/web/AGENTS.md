@@ -26,3 +26,9 @@ Use native wheel, touch, keyboard, or jump controls to leave latest-follow befor
 Bound resolved managed-image reuse to 32 sources and 8 MiB of data-URL text, evicting least-recently used sources without invalidating mounted previews or lightboxes. Coalesce pending reads independently of that resolved budget; never abort a pending read for cache eviction. Preserve MIME validation, explicit retry, and selection/connection teardown. Evicted sources may be fetched again.
 
 Run `bun test test/remote-image.test.ts src/remote/image-cache.test.ts` and the configured-Chrome `bun test verify/image-cache.integration.test.ts` after changing this cache or its ownership.
+
+## Prompt delivery and reconnect stability
+
+Prompt, command and skill submissions stay accepted while offline, reconnecting or loading placement: the composer releases its draft immediately into an optimistic user bubble with the animated `.delivery-status__dots` receipt, queues the send under its stable idempotent `messageID`, reconciles against reloaded snapshot and pending state on reconnect, and retries automatically with bounded backoff without rendering red send-error strips or error toasts.
+
+Reopen, close, offline hold/wake and same-device reconnect transitions batch state updates atomically and retain last-confirmed rail, carousel, catalog, team, todo, workspace, MCP App, interaction and captured-change state while revalidating in the background.

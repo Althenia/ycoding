@@ -504,6 +504,33 @@ pub fn visible<T>(read: &Read<AtRevision<T>>, revision: Option<u64>) -> Option<&
     }
 }
 
+pub fn displayable<'a, T>(read: &'a Read<AtRevision<T>>, connection: &Connection) -> Option<&'a T> {
+    match (read, &connection.phase) {
+        (Read::Ready(data), ConnectionPhase::Reconnecting | ConnectionPhase::Ready { .. }) => {
+            Some(&data.value)
+        }
+        _ => None,
+    }
+}
+
+pub fn displayable_at<'a, T>(
+    read: &'a Read<AtRevision<T>>,
+    connection: &Connection,
+) -> Option<(&'a T, Option<u64>)> {
+    match (read, &connection.phase) {
+        (Read::Ready(data), ConnectionPhase::Reconnecting | ConnectionPhase::Ready { .. }) => {
+            Some((
+                &data.value,
+                connection
+                    .revision()
+                    .filter(|revision| *revision == data.revision),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub fn visible_dot_threads(state: &State, revision: u64) -> Vec<&crate::ui::DotThreadSummary> {
     let Some(threads) = visible(&state.dot_threads, Some(revision)) else {
         return Vec::new();
@@ -514,9 +541,19 @@ pub fn visible_dot_threads(state: &State, revision: u64) -> Vec<&crate::ui::DotT
         .collect()
 }
 
-pub fn grouped_dot_threads(state: &State, revision: u64) -> crate::dot_thread::DotThreadGroups<'_> {
+pub fn displayable_dot_threads(state: &State) -> Vec<&crate::ui::DotThreadSummary> {
+    let Some(threads) = displayable(&state.dot_threads, &state.connection) else {
+        return Vec::new();
+    };
+    threads
+        .iter()
+        .filter(|thread| thread.matches_search(&state.dot_threads_search))
+        .collect()
+}
+
+pub fn displayable_grouped_dot_threads(state: &State) -> crate::dot_thread::DotThreadGroups<'_> {
     crate::dot_thread::group_threads(
-        visible_dot_threads(state, revision),
+        displayable_dot_threads(state),
         &state.pinned_dot_threads,
         &state.archived_dot_threads,
     )
@@ -1433,6 +1470,7 @@ pub fn rail_footer(loaded: usize, more: bool, loading: bool) -> Option<(String, 
     })
 }
 
+#[cfg(test)]
 pub fn rail_status(
     read: &Read<AtRevision<crate::ui::SessionPage>>,
     revision: Option<u64>,

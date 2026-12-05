@@ -640,18 +640,30 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const interaction = createInteractionControl((value) => setState({ interaction: value }))
   let interactionWatching = false
   let interactionToken: number | undefined
+  let interactionScope: { readonly deviceID: string; readonly sessionID: string; readonly token: number } | undefined
   let interactionOwner: { readonly transport: RemoteTransport; readonly token: number } | undefined
   const syncInteraction = () => {
     const owner = transport
+    const deviceID = container.state.activeDeviceID
     const sessionID = container.state.activeSessionID
     const token = selectionToken
-    if (!interactionWatching || !owner || !sessionID || container.state.transport.kind !== "open" || subscribedSessionID !== sessionID || interactionToken !== token) {
-      if (interactionOwner) interaction.setSource()
+    const sameTarget = interactionScope !== undefined && interactionScope.deviceID === deviceID && interactionScope.sessionID === sessionID && interactionScope.token === token
+    if (!interactionWatching || !deviceID || !sessionID || interactionToken !== token) {
+      if (interactionOwner || interactionScope) interaction.setSource()
       interactionOwner = undefined
+      interactionScope = undefined
+      return
+    }
+    if (!owner || container.state.transport.kind !== "open" || subscribedSessionID !== sessionID) {
+      if (interactionOwner) interaction.setSource(undefined, { preserve: sameTarget })
+      else if (!sameTarget && interactionScope) interaction.setSource()
+      interactionOwner = undefined
+      if (!sameTarget) interactionScope = undefined
       return
     }
     if (interactionOwner?.transport === owner && interactionOwner.token === token) return
     interactionOwner = { transport: owner, token }
+    interactionScope = { deviceID, sessionID, token }
     interaction.setSource({
       status: async (signal) => {
         const result = await owner.request("session.interaction.status", { sessionID, signal })
@@ -671,7 +683,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const result = await owner.request("session.interaction.resume", { sessionID, input: { generation } })
         if (result.status !== "ok") throw new Error("Interaction Resume was not confirmed")
       },
-    })
+    }, { preserve: sameTarget })
   }
 
   const clearPendingLatency = () => {
@@ -750,12 +762,24 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     scheduleLatencyUpload()
   })
 
-  const clearCatalogs = () => {
+  const invalidateCatalogReads = () => {
     catalogGeneration += 1
     catalogReads.clear()
     fileReads.clear()
     fileTokens.clear()
+  }
+
+  const clearCatalogs = () => {
+    invalidateCatalogReads()
     setState({ catalogs: {} })
+  }
+
+  const refreshCatalogs = () => {
+    for (const key of Object.keys(container.state.catalogs)) {
+      const target: CatalogTarget | undefined = key.startsWith("session:") ? { sessionID: key.slice("session:".length) }
+        : key.startsWith("workspace:") ? { workspaceID: key.slice("workspace:".length) } : undefined
+      if (target !== undefined) void api.loadCatalog(target, { refresh: true })
+    }
   }
 
   const currentScope = (): QueryScope | undefined =>
@@ -1344,6 +1368,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           if (activityWatching && container.state.familyActivity?.status !== "unsupported") void loadFamilyActivity(owner, rootID)
           void loadTeamEconomics(owner, token, rootID, tasks.map((task) => task.sessionID), "accounting")
           if (currentTeam.shellStatus === "loading" || refresh && currentTeam.shellStatus !== "unsupported") void loadTeamShells(owner, token, rootID)
+          if (refresh && currentTeam.sideChatStatus === "ready") void loadSideChats(owner, token, rootID)
         }
       }
     }
@@ -1581,8 +1606,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       statusReadAttempts = 0
       statusFrameRevision += 1
       statusBaseline = false
-      setState({ sessionStatus: undefined, carouselSessions: [], carouselStatus: "loading" })
-      if (reopened) clearCatalogs()
+      if (!reopened && container.state.carouselStatus !== "ready" && (container.state.carouselSessions?.length ?? 0) === 0) {
+        setState({ sessionStatus: container.state.sessionStatus, carouselSessions: [], carouselStatus: "loading" })
+      }
+      if (reopened) invalidateCatalogReads()
     }
     const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
@@ -1593,9 +1620,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       reviewRead = undefined
       cancelFamilyRefresh?.()
       cancelFamilyRefresh = undefined
-      setState({ teamCues: [], familyActivity: container.state.familyActivity === undefined ? undefined : { ...container.state.familyActivity, status: "loading" },
-        ...(container.state.team === undefined ? {} : { team: { ...container.state.team, status: "loading", pageLoading: false, refreshing: false,
-          shellStatus: "loading", sideChatStatus: "loading", sideChatLoading: false, economicsUnsupported: false, accountingUnsupported: false } }) })
+      setState({ teamCues: [],
+        ...(container.state.team === undefined ? {} : { team: { ...container.state.team, pageLoading: false, refreshing: false,
+          sideChatLoading: false, economicsUnsupported: false, accountingUnsupported: false } }) })
     }
     if (rejected && status.kind === "closed") {
       clearPendingLatency()
@@ -1651,8 +1678,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (status.kind === "open") scheduleLatencyUpload()
     if (opened) void loadNotices(owner)
     if (opened) {
-      setState({ sessionListStatus: "loading" })
+      if (container.state.sessionListStatus !== "ready") setState({ sessionListStatus: "loading" })
       void refreshSessionGroups(owner)
+      if (reopened || Object.keys(container.state.catalogs).length > 0) refreshCatalogs()
     }
     if (status.kind === "open" && container.state.activeSessionID !== undefined) {
       void readSessionStatus(owner)
@@ -1840,14 +1868,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       ...base.messages.filter((message) => (olderMessageIDs.has(message.id) || message.kind === "oversized" && message.state === "pending" || message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending === true) && !snapshot.messages.some((fresh) => fresh.id === message.id)),
       ...snapshot.messages,
     ]
-    const samePosition = base?.id === sessionID && base.watermark === snapshot.watermark &&
+    const sameSession = base?.id === sessionID
+    const samePosition = sameSession && base.watermark === snapshot.watermark &&
       snapshot.sourceEpoch !== undefined && base.sourceEpoch === snapshot.sourceEpoch
+    const compactionIndex = snapshot.messages.findLastIndex((message) => message.kind === "compaction" && message.status === "completed")
+    const compacted = compactionIndex >= 0 && compactionIndex > snapshot.messages.findLastIndex((message) => message.kind === "assistant")
     const projected: SessionView = {
       ...(base ?? createSessionView(sessionID)),
       id: sessionID,
       messages: visibleTranscript(combined),
-      generationSpeed: snapshot.generationSpeed,
-      contextWindow: samePosition ? base.contextWindow : snapshot.contextWindow,
+      generationSpeed: snapshot.generationSpeed ?? (sameSession ? base.generationSpeed : undefined),
+      contextWindow: samePosition ? base.contextWindow : snapshot.contextWindow ?? (sameSession && !compacted ? base.contextWindow : undefined),
       ...(snapshot.title === undefined ? {} : { title: snapshot.title }),
       ...(snapshot.sessionID !== sessionID || snapshot.scope === undefined ? {} : { scope: snapshot.scope }),
       ...(snapshot.agent === undefined ? {} : { agent: snapshot.agent }),
@@ -2069,7 +2100,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (outcome.status === "failed" && outcome.error.code === "unknown_operation") capturedUnsupported = true
         const page = outcome.status === "ok" ? readCapturedChangesPage(outcome.value) : undefined
         if (page === undefined) {
-          setState({ view: container.state.view?.id === sessionID ? { ...container.state.view, capturedChanges: undefined } : container.state.view })
+          if (capturedUnsupported) setState({ view: container.state.view?.id === sessionID ? { ...container.state.view, capturedChanges: undefined } : container.state.view })
           return
         }
         groups.push(...page.data)
@@ -2383,7 +2414,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const delay = 500 * 2 ** statusReadAttempts
         statusReadAttempts += 1
         schedule(() => {
-          if (isCurrentConnection(owner) && container.state.sessionStatus === undefined) void readSessionStatus(owner)
+          if (isCurrentConnection(owner) && !statusBaseline) void readSessionStatus(owner)
         }, delay)
       }
     }
@@ -3234,75 +3265,81 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return true
   }
 
-  const disconnectDevice = (retainMachineOffline = false) => {
-    clearPendingLatency()
-    latency.clear()
-    goalsInFlight.clear()
-    submittedGoals.clear()
-    if (!retainMachineOffline) {
-      offlineDeviceID = undefined
-      endOfflineEpisode()
-    }
-    clearImageSources()
-    cancelFamilyRefresh?.()
-    cancelFamilyRefresh = undefined
-    cancelUpload("Attachment upload was cancelled by disconnection. Files were not sent.")
-    accountToken += 1
-    clearCatalogs()
-    cancelStatusReload?.()
-    cancelStatusReload = undefined
-    cancelSessionsFrameWindow?.()
-    cancelSessionsFrameWindow = undefined
-    sessionsFrameQueued = false
-    resetCapturedRefresh()
-    resetTaskCosts()
-    statusReloadLocal = false
-    carouselRefreshPending = false
-    carouselRevision += 1
-    const active = transport
-    transport = undefined
-    lastStatusKind = "idle"
-    connectionOpened = false
-    active?.close(1000, "disconnected")
-    cancelSearch?.()
-    sessionPages = []
-    openRootInfo = undefined
-    subscribedSessionID = undefined
-    queued = []
-    sessionsToken += 1
-    for (const jobID of Array.from(compactionWaiters.keys())) settleCompaction(jobID, "unknown")
-    endScope({
-      activeDeviceID: undefined,
-      transport: { kind: "idle" },
-      telemetryConsent: { status: "loading" },
-      advertised: [],
-      sessions: [],
-      carouselSessions: [],
-      carouselStatus: "idle",
-      sessionRowsStale: false,
-      sessionGroups: [],
-      selectedWorkspaceID: undefined,
-      selectedSessionInfo: undefined,
-      sessionListStatus: "idle",
-      sessionListNotice: undefined,
-      sessionPageLoading: false,
-      sessionPaginationLoading: false,
-      sessionHasNext: false,
-      sessionHasPrevious: false,
-      drafts: {},
-      queuedPromptDrafts: {},
-      promptDraftFocus: undefined,
-      mutations: container.state.mutations.filter((mutation) => !isGoalSetting(mutation)),
-      mutationToasts: [],
-      sessionCreation: undefined,
-      activeSessionID: undefined,
-      view: undefined,
-      team: undefined, familyActivity: undefined, todos: undefined,
-      teamCues: [],
-      lastRelayDrop: undefined,
-      connection: container.state.owner === undefined ? { kind: "signed-out" } : deviceConnection(container.state.devices.length),
+  const disconnectDevice = (retainMachineOffline = false, offlinePatch?: Partial<RemoteStoreState>) => {
+    batch(() => {
+      clearPendingLatency()
+      latency.clear()
+      goalsInFlight.clear()
+      submittedGoals.clear()
+      if (!retainMachineOffline) {
+        offlineDeviceID = undefined
+        endOfflineEpisode()
+      }
+      clearImageSources()
+      cancelFamilyRefresh?.()
+      cancelFamilyRefresh = undefined
+      cancelUpload("Attachment upload was cancelled by disconnection. Files were not sent.")
+      accountToken += 1
+      if (offlinePatch === undefined) clearCatalogs()
+      if (offlinePatch !== undefined) invalidateCatalogReads()
+      cancelStatusReload?.()
+      cancelStatusReload = undefined
+      cancelSessionsFrameWindow?.()
+      cancelSessionsFrameWindow = undefined
+      sessionsFrameQueued = false
+      resetCapturedRefresh()
+      resetTaskCosts()
+      statusReloadLocal = false
+      carouselRefreshPending = false
+      carouselRevision += 1
+      const active = transport
+      transport = undefined
+      lastStatusKind = "idle"
+      connectionOpened = false
+      active?.close(1000, "disconnected")
+      cancelSearch?.()
+      if (offlinePatch === undefined) {
+        sessionPages = []
+        openRootInfo = undefined
+      }
+      subscribedSessionID = undefined
+      queued = []
+      sessionsToken += 1
+      for (const jobID of Array.from(compactionWaiters.keys())) settleCompaction(jobID, "unknown")
+      endScope({
+        activeDeviceID: undefined,
+        transport: { kind: "idle" },
+        telemetryConsent: { status: "loading" },
+        advertised: [],
+        sessions: [],
+        carouselSessions: [],
+        carouselStatus: "idle",
+        sessionRowsStale: false,
+        sessionGroups: [],
+        selectedWorkspaceID: undefined,
+        selectedSessionInfo: undefined,
+        sessionListStatus: "idle",
+        sessionListNotice: undefined,
+        sessionPageLoading: false,
+        sessionPaginationLoading: false,
+        sessionHasNext: false,
+        sessionHasPrevious: false,
+        drafts: {},
+        queuedPromptDrafts: {},
+        promptDraftFocus: undefined,
+        mutations: container.state.mutations.filter((mutation) => !isGoalSetting(mutation)),
+        mutationToasts: [],
+        sessionCreation: undefined,
+        activeSessionID: undefined,
+        view: undefined,
+        team: undefined, familyActivity: undefined, todos: undefined,
+        teamCues: [],
+        lastRelayDrop: undefined,
+        connection: container.state.owner === undefined ? { kind: "signed-out" } : deviceConnection(container.state.devices.length),
+        ...offlinePatch,
+      })
+      endAlerts(retainMachineOffline)
     })
-    endAlerts(retainMachineOffline)
   }
 
   /**
@@ -3311,39 +3348,44 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * read-only.
    */
   const holdMachineOffline = (deviceID: string, name: string, retainMachineOffline: boolean) => {
-    const sessions = container.state.sessions
-    const sessionGroups = container.state.sessionGroups
-    const selectedWorkspaceID = container.state.selectedWorkspaceID
-    const drafts = container.state.drafts
-    const queuedPromptDrafts = container.state.queuedPromptDrafts
-    const activeSessionID = container.state.activeSessionID
-    const selectedSessionInfo = container.state.selectedSessionInfo
-    const view = container.state.view
     const creation = container.state.sessionCreation
-    disconnectDevice(retainMachineOffline)
-    offlineDeviceID = deviceID
-    setState({
-      activeDeviceID: deviceID,
-      sessions,
-      sessionGroups,
-      selectedWorkspaceID,
-      sessionListStatus: "ready",
-      sessionPageLoading: false,
-      sessionPaginationLoading: false,
-      sessionHasNext: false,
-      sessionHasPrevious: false,
-      drafts,
-      queuedPromptDrafts,
-      activeSessionID,
-      selectedSessionInfo,
-      view,
-      mutations: sendMutationsForDevice(deviceID),
-      sessionCreation: creation?.status === "creating"
-        ? { ...creation, status: "unknown", message: "The machine went offline before creation settled. Check or retry this session explicitly." }
-        : creation,
-      connection: { kind: "offline", deviceName: name },
-      transport: { kind: "idle" },
-      notifications: delivery.entries(),
+    const retainedTeam = container.state.team === undefined
+      ? undefined
+      : { ...container.state.team, pageLoading: false, refreshing: false, sideChatLoading: false, economicsUnsupported: false, accountingUnsupported: false }
+    batch(() => {
+      disconnectDevice(retainMachineOffline, {
+        activeDeviceID: deviceID,
+        advertised: container.state.advertised,
+        sessions: container.state.sessions,
+        sessionGroups: container.state.sessionGroups,
+        selectedWorkspaceID: container.state.selectedWorkspaceID,
+        sessionListStatus: "ready",
+        sessionPageLoading: false,
+        sessionPaginationLoading: false,
+        sessionHasNext: false,
+        sessionHasPrevious: false,
+        carouselSessions: container.state.carouselSessions,
+        carouselStatus: container.state.carouselStatus,
+        sessionStatus: container.state.sessionStatus,
+        telemetryConsent: container.state.telemetryConsent,
+        drafts: container.state.drafts,
+        queuedPromptDrafts: container.state.queuedPromptDrafts,
+        promptDraftFocus: container.state.promptDraftFocus,
+        activeSessionID: container.state.activeSessionID,
+        selectedSessionInfo: container.state.selectedSessionInfo,
+        view: container.state.view,
+        history: container.state.history,
+        todos: container.state.todos,
+        team: retainedTeam,
+        familyActivity: container.state.familyActivity,
+        mutations: sendMutationsForDevice(deviceID),
+        sessionCreation: creation?.status === "creating"
+          ? { ...creation, status: "unknown", message: "The machine went offline before creation settled. Check or retry this session explicitly." }
+          : creation,
+        connection: { kind: "offline", deviceName: name },
+        transport: { kind: "idle" },
+      })
+      offlineDeviceID = deviceID
     })
   }
 
@@ -3361,17 +3403,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     cancelOfflineProbe?.()
     cancelOfflineProbe = undefined
     episode.attempts += 1
-    const retained = {
-      sessions: container.state.sessions,
-      sessionGroups: container.state.sessionGroups,
-      selectedWorkspaceID: container.state.selectedWorkspaceID,
-      sessionListStatus: container.state.sessionListStatus,
-      activeSessionID: container.state.activeSessionID,
-      selectedSessionInfo: container.state.selectedSessionInfo,
-      view: container.state.view,
-    }
-    api.connect(episode.deviceID)
-    setState(retained)
+    batch(() => {
+      api.connect(episode.deviceID)
+    })
   }
 
   const scheduleOfflineProbe = () => {
@@ -3710,9 +3744,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       connectionOpened = false
       previous?.close(1000, "switching device")
       cancelSearch?.()
-      sessionPages = []
-      openRootInfo = undefined
-      clearCatalogs()
+      if (!sameDevice) {
+        sessionPages = []
+        openRootInfo = undefined
+      }
       cancelStatusReload?.()
       cancelStatusReload = undefined
       statusReadOwner = undefined
@@ -3728,16 +3763,51 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       subscribedSessionID = undefined
       queued = []
       sessionsToken += 1
-      endScope({ activeDeviceID: deviceID, transport: { kind: "idle" }, telemetryConsent: { status: "loading" }, sessions: [], carouselSessions: [], carouselStatus: "loading", sessionStatus: undefined, advertised: [], activeSessionID: undefined, view: undefined, notice: undefined, drafts, queuedPromptDrafts, promptDraftFocus,
-        mutations: container.state.mutations.filter((mutation) => !isGoalSetting(mutation)),
-        mutationToasts: [],
-        lastRelayDrop: container.state.activeDeviceID === deviceID ? container.state.lastRelayDrop : undefined,
-        team: undefined, familyActivity: undefined, teamCues: [], todos: undefined,
-        sessionGroups: [], selectedWorkspaceID: undefined, selectedSessionInfo: undefined, sessionQuery: "", sessionFilter: "all",
-        sessionListStatus: "idle", sessionListNotice: undefined, sessionRowsStale: false, sessionPageLoading: false, sessionPaginationLoading: false, sessionHasNext: false, sessionHasPrevious: false,
-        sessionCreation: creation?.status === "creating" ? { ...creation, status: "unknown", message: "The connection changed before creation settled. Check or retry this session explicitly." } : creation,
+      const retainedTeam = sameDevice && container.state.team !== undefined
+        ? { ...container.state.team, pageLoading: false, refreshing: false, sideChatLoading: false, economicsUnsupported: false, accountingUnsupported: false }
+        : undefined
+      batch(() => {
+        if (sameDevice) invalidateCatalogReads()
+        if (!sameDevice) clearCatalogs()
+        endScope({
+          activeDeviceID: deviceID,
+          transport: { kind: "idle" },
+          telemetryConsent: sameDevice ? container.state.telemetryConsent : { status: "loading" },
+          sessions: sameDevice ? container.state.sessions : [],
+          carouselSessions: sameDevice ? container.state.carouselSessions : [],
+          carouselStatus: sameDevice ? container.state.carouselStatus : "loading",
+          sessionStatus: sameDevice ? container.state.sessionStatus : undefined,
+          advertised: sameDevice ? container.state.advertised : [],
+          activeSessionID: sameDevice ? container.state.activeSessionID : undefined,
+          view: sameDevice ? container.state.view : undefined,
+          history: sameDevice ? container.state.history : undefined,
+          notice: undefined,
+          drafts,
+          queuedPromptDrafts,
+          promptDraftFocus,
+          mutations: container.state.mutations.filter((mutation) => !isGoalSetting(mutation)),
+          mutationToasts: [],
+          lastRelayDrop: sameDevice ? container.state.lastRelayDrop : undefined,
+          team: retainedTeam,
+          familyActivity: sameDevice ? container.state.familyActivity : undefined,
+          teamCues: [],
+          todos: sameDevice ? container.state.todos : undefined,
+          sessionGroups: sameDevice ? container.state.sessionGroups : [],
+          selectedWorkspaceID: sameDevice ? container.state.selectedWorkspaceID : undefined,
+          selectedSessionInfo: sameDevice ? container.state.selectedSessionInfo : undefined,
+          sessionQuery: sameDevice ? container.state.sessionQuery : "",
+          sessionFilter: sameDevice ? container.state.sessionFilter : "all",
+          sessionListStatus: sameDevice ? container.state.sessionListStatus : "idle",
+          sessionListNotice: undefined,
+          sessionRowsStale: false,
+          sessionPageLoading: false,
+          sessionPaginationLoading: false,
+          sessionHasNext: false,
+          sessionHasPrevious: false,
+          sessionCreation: creation?.status === "creating" ? { ...creation, status: "unknown", message: "The connection changed before creation settled. Check or retry this session explicitly." } : creation,
+        })
+        endAlerts(offlineEpisode?.deviceID === deviceID, switching)
       })
-      endAlerts(offlineEpisode?.deviceID === deviceID, switching)
       const created = options.createTransport(deviceID, {
         onRequestTiming: (sample) => {
           if (isCurrentConnection(created) && sample.outcome === "ok" && !sample.operation.startsWith("notice.") && !sample.operation.startsWith("telemetry."))
@@ -4113,15 +4183,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       if (!isCurrentConnection(owner) || container.state.transport.kind !== "open") return
       const generation = catalogGeneration
-      setState({ catalogs: { ...container.state.catalogs, [key]: { status: "loading", agents: [], models: [], commands: [], skills: [], references: [], resources: [] } } })
+      const keepReady = cached?.status === "ready"
+      if (!keepReady) setState({ catalogs: { ...container.state.catalogs, [key]: { status: "loading", agents: [], models: [], commands: [], skills: [], references: [], resources: [] } } })
       const read = (async () => {
         const outcome = await owner.request("catalog.get",
           "sessionID" in target ? { sessionID: target.sessionID } : { workspaceID: target.workspaceID })
         if (generation !== catalogGeneration || !isCurrentConnection(owner)) return
         const value = outcome.status === "ok" ? readCatalog(outcome.value) : undefined
         const previous = container.state.catalogs[key]
-        if (previous?.status !== "loading") return
-        setState({ catalogs: { ...container.state.catalogs, [key]: value ?? { ...previous,
+        if (previous === undefined || (!keepReady && previous.status !== "loading")) return
+        if (value !== undefined) {
+          setState({ catalogs: { ...container.state.catalogs, [key]: value } })
+          return
+        }
+        if (keepReady && previous.status === "ready") {
+          if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
+            setState({ catalogs: { ...container.state.catalogs, [key]: { ...previous, status: "unsupported", message: describeOutcome(outcome, "Catalog") } } })
+          }
+          return
+        }
+        setState({ catalogs: { ...container.state.catalogs, [key]: { ...previous,
           status: outcome.status === "failed" && outcome.error.code === "unknown_operation" ? "unsupported" : "error",
           message: outcome.status === "ok" ? "The device returned an unreadable catalog." : describeOutcome(outcome, "Catalog"),
         } } })
@@ -4878,7 +4959,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     capturedUnsupported = false
     const scope = currentScope()
     if (scope !== undefined) {
-      void queryClient.resetQueries({ queryKey: swarmLedgerKey(scope), exact: true })
+      void queryClient.invalidateQueries({ queryKey: swarmLedgerKey(scope), exact: true })
       void queryClient.invalidateQueries({ queryKey: [...remoteKeys.scope(scope), "swarm-board"] })
     }
     const sessionID = container.state.activeSessionID
