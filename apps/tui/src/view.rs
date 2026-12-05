@@ -1551,7 +1551,12 @@ pub(crate) fn legacy_dialog_close_hit(
         return false;
     };
     let panel = dialog.panel;
-    let start = panel.x + panel.width.saturating_sub(7);
+    let right = if matches!(app.modal, Modal::Decision) && panel.width < 30 {
+        1
+    } else {
+        4
+    };
+    let start = panel.x + panel.width.saturating_sub(right + 3);
     dialog.close_row < panel.lines.len()
         && row == panel.y + dialog.close_row
         && (start..(start + 3).min(panel.x + panel.width)).contains(&col)
@@ -2689,7 +2694,10 @@ pub(crate) struct DecisionDock {
     pub height: usize,
 }
 
-pub(crate) fn decision_dock(app: &App, (width, height): (usize, usize)) -> Option<DecisionDock> {
+pub(crate) fn decision_dock_budget(
+    app: &App,
+    (width, height): (usize, usize),
+) -> Option<DecisionDock> {
     if !matches!(app.modal, Modal::Decision)
         || app.id.is_none()
         || app.frontend_route().is_some()
@@ -2708,6 +2716,16 @@ pub(crate) fn decision_dock(app: &App, (width, height): (usize, usize)) -> Optio
         width: session_main_width(width, placement, rail_cols),
         top: bottom - height,
         height,
+    })
+}
+
+pub(crate) fn decision_dock(app: &App, size: (usize, usize)) -> Option<DecisionDock> {
+    let budget = decision_dock_budget(app, size)?;
+    let panel = crate::review_dialog::layout(app, size).dialog.panel;
+    Some(DecisionDock {
+        width: budget.width,
+        top: panel.y,
+        height: panel.lines.len(),
     })
 }
 

@@ -258,6 +258,15 @@ pub(crate) enum Modal {
     Service(Box<crate::services::Dialog>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DecisionState {
+    Active,
+    Submitting,
+    Syncing,
+    Uncertain,
+    Settled,
+}
+
 pub(crate) struct DecisionDraft {
     pub request: decision::Pending,
     pub answer: Editor,
@@ -3191,6 +3200,10 @@ impl App {
                 if outside || view::legacy_dialog_close_hit(self, dimensions, row, col) {
                     Key::Escape
                 } else if matches!(self.modal, Modal::Decision)
+                    && self
+                        .decision_draft
+                        .as_ref()
+                        .is_some_and(|draft| self.decision_editable(draft))
                     && let Some(index) =
                         crate::review_dialog::layout(self, dimensions).action_at(row, col)
                 {
@@ -3200,6 +3213,10 @@ impl App {
                     }
                     return Action::None;
                 } else if matches!(self.modal, Modal::Decision)
+                    && self
+                        .decision_draft
+                        .as_ref()
+                        .is_some_and(|draft| self.decision_editable(draft))
                     && let Some(choice) =
                         crate::review_dialog::choice_at(self, dimensions, row, col)
                 {
@@ -3213,7 +3230,12 @@ impl App {
                 } else if let Some(index) = view::legacy_dialog_index(self, dimensions, row, col) {
                     match &mut self.modal {
                         Modal::Decision => {
-                            if let Some(draft) = self.decision_draft.as_mut() {
+                            if self
+                                .decision_draft
+                                .as_ref()
+                                .is_some_and(|draft| self.decision_editable(draft))
+                                && let Some(draft) = self.decision_draft.as_mut()
+                            {
                                 draft.selected = Some(index);
                                 draft.feedback = None;
                             }
@@ -5571,27 +5593,49 @@ impl App {
         self.modal = Modal::Pending(0);
     }
 
-    pub(crate) fn review_feedback<'a>(&self, draft: &'a DecisionDraft) -> Option<(&'a str, bool)> {
+    pub(crate) fn decision_state(&self, draft: &DecisionDraft) -> DecisionState {
         let identity = Identity::Decision(draft.request.identity.clone());
         if matches!(&self.busy, Some(Mutation::Control(active, _)) if *active == identity) {
-            return Some(("Submitting decision…", false));
+            return DecisionState::Submitting;
         }
         if self.uncertain.contains(&identity) {
-            return Some((
-                "Decision outcome uncertain. This request will not be repeated.",
-                true,
-            ));
+            return DecisionState::Uncertain;
+        }
+        if !self.online || !self.current_decision_state(&draft.request) {
+            return DecisionState::Syncing;
+        }
+        if !self.decisions.iter().any(|item| draft.matches(item)) {
+            return DecisionState::Settled;
+        }
+        DecisionState::Active
+    }
+
+    pub(crate) fn decision_editable(&self, draft: &DecisionDraft) -> bool {
+        matches!(
+            self.decision_state(draft),
+            DecisionState::Active | DecisionState::Syncing
+        )
+    }
+
+    pub(crate) fn review_feedback<'a>(&self, draft: &'a DecisionDraft) -> Option<(&'a str, bool)> {
+        match self.decision_state(draft) {
+            DecisionState::Submitting => return Some(("Submitting decision…", false)),
+            DecisionState::Uncertain => {
+                return Some((
+                    "Decision outcome uncertain. This request will not be repeated.",
+                    true,
+                ));
+            }
+            _ => {}
         }
         if let Some((message, danger)) = &draft.feedback {
             return Some((message, *danger));
         }
-        if !self.online || !self.current_decision_state(&draft.request) {
-            return Some(("Waiting for current request state", false));
+        match self.decision_state(draft) {
+            DecisionState::Syncing => Some(("Waiting for current request state", false)),
+            DecisionState::Settled => Some(("Request is no longer current", true)),
+            _ => None,
         }
-        if !self.decisions.iter().any(|item| draft.matches(item)) {
-            return Some(("Request is no longer current", true));
-        }
-        None
     }
 
     pub(crate) fn live_decisions(&self) -> impl Iterator<Item = &decision::Pending> {
@@ -5717,6 +5761,53 @@ impl App {
                 draft.scroll = offset;
             }
             return Action::None;
+        }
+        let Some(state) = self
+            .decision_draft
+            .as_ref()
+            .map(|draft| self.decision_state(draft))
+        else {
+            self.modal = Modal::None;
+            return Action::None;
+        };
+        if matches!(
+            state,
+            DecisionState::Settled | DecisionState::Uncertain | DecisionState::Submitting
+        ) {
+            match key {
+                Key::Escape => {}
+                Key::Tab | Key::BackTab => {
+                    if state != DecisionState::Submitting
+                        && let Some(draft) = self.decision_draft.as_mut()
+                    {
+                        draft.selected = None;
+                    }
+                    return Action::None;
+                }
+                Key::Enter => {
+                    if state == DecisionState::Settled {
+                        let identity = self
+                            .decision_draft
+                            .as_ref()
+                            .map(|draft| draft.request.identity.clone());
+                        let message = if identity.as_ref().is_some_and(|id| {
+                            self.decisions.iter().any(|entry| entry.identity == *id)
+                        }) {
+                            "The request changed; reopen it before answering"
+                        } else {
+                            "That request is not pending in the current view"
+                        };
+                        self.decision_notice(message, true);
+                    } else if state == DecisionState::Uncertain {
+                        self.decision_notice(
+                            "Decision outcome uncertain. This request will not be repeated.",
+                            true,
+                        );
+                    }
+                    return Action::None;
+                }
+                _ => return Action::None,
+            }
         }
         let Some(draft) = self.decision_draft.as_mut() else {
             self.modal = Modal::None;

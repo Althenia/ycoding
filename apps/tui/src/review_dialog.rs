@@ -3,7 +3,7 @@ use crate::{
     chrome,
     dialog::{self, CompactPanel, FOCUSED, FOCUSED_TEXT, PANEL, Panel, SUBDUED, TEXT, style},
     dock,
-    session::{App, DecisionDraft},
+    session::{App, DecisionDraft, DecisionState},
     terminal::{self, Line},
 };
 use crossterm::style::{Color, ContentStyle};
@@ -11,6 +11,8 @@ use std::ops::Range;
 
 type Cells = Vec<(usize, String, ContentStyle)>;
 pub(crate) const MAX_ROWS: usize = 13;
+const LABEL_COL: usize = 10;
+const ALIGNED_MIN: usize = 44;
 
 struct Button {
     columns: Range<usize>,
@@ -65,9 +67,8 @@ fn buttons(actions: &[&str], selected: Option<usize>, width: usize) -> Vec<Vec<B
 }
 
 struct Description {
-    rows: Vec<(String, ContentStyle)>,
+    rows: Vec<Cells>,
     width: usize,
-    tight: bool,
 }
 
 impl Description {
@@ -75,16 +76,107 @@ impl Description {
         self.rows.extend(
             wrap(text, self.width)
                 .into_iter()
-                .map(|text| (text, style(ink, PANEL, bold))),
+                .map(|line| vec![(0, line, style(ink, PANEL, bold))]),
         );
     }
 
-    fn section(&mut self, title: &str) {
-        if !self.rows.is_empty() && !self.tight {
-            self.push("", SUBDUED, false);
+    fn push_kv(&mut self, label: Option<&str>, text: &str, value_ink: Color, value_bg: Color) {
+        if self.width >= ALIGNED_MIN {
+            let val_x = LABEL_COL + 1;
+            let val_w = self.width.saturating_sub(val_x).max(1);
+            let lines = wrap(text, val_w);
+            for (index, line) in lines.into_iter().enumerate() {
+                let mut cells = Vec::new();
+                if index == 0
+                    && let Some(label) = label
+                {
+                    cells.push((
+                        0,
+                        terminal::trim_cells(label, LABEL_COL),
+                        style(SUBDUED, PANEL, false),
+                    ));
+                }
+                let display = if value_bg != PANEL {
+                    let used = terminal::cell_width(&line);
+                    format!("{line}{}", " ".repeat(val_w.saturating_sub(used)))
+                } else {
+                    line
+                };
+                cells.push((val_x, display, style(value_ink, value_bg, false)));
+                self.rows.push(cells);
+            }
+            return;
         }
-        self.tight = false;
-        self.push(title, SUBDUED, true);
+        if let Some(label) = label {
+            self.push(label, SUBDUED, true);
+        }
+        for line in wrap(text, self.width) {
+            let display = if value_bg != PANEL {
+                let used = terminal::cell_width(&line);
+                format!("{line}{}", " ".repeat(self.width.saturating_sub(used)))
+            } else {
+                line
+            };
+            self.rows
+                .push(vec![(0, display, style(value_ink, value_bg, false))]);
+        }
+    }
+
+    fn push_escalation(&mut self, text: &str, show_label: bool) {
+        let heading = "Project escalation";
+        let heading_w = terminal::cell_width(heading);
+        if show_label
+            && self.width >= ALIGNED_MIN
+            && heading_w + 2 + terminal::cell_width(text) <= self.width
+            && !text.contains('\n')
+        {
+            self.rows.push(vec![
+                (0, heading.into(), style(chrome::WARNING, PANEL, true)),
+                (
+                    heading_w + 2,
+                    terminal::safe(text),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ]);
+            return;
+        }
+        if show_label {
+            self.push(heading, chrome::WARNING, true);
+        }
+        self.push(text, SUBDUED, false);
+    }
+
+    fn push_provenance(&mut self, items: &[String]) {
+        if items.is_empty() {
+            return;
+        }
+        let max_w = if self.width >= ALIGNED_MIN {
+            self.width.saturating_sub(LABEL_COL + 1).max(1)
+        } else {
+            self.width
+        };
+        let mut packed = Vec::<String>::new();
+        let mut current = String::new();
+        for item in items {
+            let safe = terminal::safe(item);
+            let joined = if current.is_empty() {
+                safe.clone()
+            } else {
+                format!("{current} · {safe}")
+            };
+            if !current.is_empty() && terminal::cell_width(&joined) > max_w {
+                packed.push(std::mem::take(&mut current));
+                current = safe;
+            } else {
+                current = joined;
+            }
+        }
+        if !current.is_empty() {
+            packed.push(current);
+        }
+        for (index, line) in packed.into_iter().enumerate() {
+            self.push_kv((index == 0).then_some("Source"), &line, SUBDUED, PANEL);
+        }
     }
 
     fn new(
@@ -96,39 +188,59 @@ impl Description {
         let mut body = Self {
             rows: Vec::new(),
             width,
-            tight: false,
         };
         if let Some(title) = full_title {
             body.push(title, TEXT, true);
         }
         if let Some(field) = &draft.structured {
-            for (index, line) in field.prompt().iter().enumerate() {
-                body.push(line, TEXT, index == 0);
+            let prompt = field.prompt();
+            let external_url = field.external_url();
+            for (index, line) in prompt.iter().enumerate() {
+                let (ink, bold) = if index == 0 {
+                    (TEXT, true)
+                } else if external_url.as_deref() == Some(line.as_str()) {
+                    (chrome::INFO, false)
+                } else if line == "Ctrl+O open in browser" {
+                    (SUBDUED, false)
+                } else {
+                    (TEXT, false)
+                };
+                body.push(line, ink, bold);
+            }
+            if let Some(constraints) = field.constraints() {
+                body.push(&constraints, SUBDUED, false);
+            }
+            if let Some(note) = field.assessment_note() {
+                body.push(&note, chrome::WARNING, false);
             }
         }
         if let Some(label) = unplaced_label {
-            body.section(label);
+            body.push(label, SUBDUED, true);
         }
-        let mut section = "";
+        let mut prev_label = "";
         for (label, text) in &draft.request.detail {
-            if matches!(*label, "Reason" | "Operation") {
-                body.push(&format!("{label}: {text}"), TEXT, false);
-                body.tight = true;
-                continue;
+            let show = prev_label != *label;
+            prev_label = label;
+            match *label {
+                "Recovery" => body.push(text, chrome::WARNING, false),
+                "Interrupted tools" => {
+                    body.push_kv(show.then_some("Tools"), text, SUBDUED, PANEL);
+                }
+                "Question" => body.push(text, TEXT, false),
+                "Project escalation" => body.push_escalation(text, show),
+                "Command" => {
+                    body.push_kv(show.then_some("Command"), text, TEXT, chrome::BAND);
+                }
+                other => {
+                    body.push_kv(show.then_some(other), text, TEXT, PANEL);
+                }
             }
-            if section != *label {
-                section = label;
-                body.section(section);
-            }
-            body.push(text, TEXT, false);
         }
-        body.section("Request details");
-        for text in &draft.request.provenance {
-            body.push(text, SUBDUED, false);
-        }
+        let mut provenance = draft.request.provenance.clone();
         if let Some(location) = &draft.request.location {
-            body.push(&format!("Location  {}", location.directory), SUBDUED, false);
+            provenance.push(format!("Location {}", location.directory));
         }
+        body.push_provenance(&provenance);
         body
     }
 }
@@ -144,6 +256,48 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn divider_row(kind: &str, position: Option<&str>, width: usize) -> Cells {
+    let rule = style(chrome::BORDER, PANEL, false);
+    let label = style(SUBDUED, PANEL, true);
+    let pos_style = style(SUBDUED, PANEL, false);
+    let kind_w = terminal::cell_width(kind);
+    let pos_w = position.map_or(0, terminal::cell_width);
+
+    if let Some(pos) = position {
+        let full_need = 3 + kind_w + 2 + pos_w + 3;
+        if full_need <= width {
+            let mid = width - full_need;
+            let mut cells = vec![
+                (0, "── ".into(), rule),
+                (3, kind.to_owned(), label),
+                (3 + kind_w + 1, "─".repeat(mid), rule),
+            ];
+            let pos_x = width - pos_w - 3;
+            cells.push((pos_x, pos.to_owned(), pos_style));
+            cells.push((width - 2, "──".into(), rule));
+            return cells;
+        }
+        if kind_w + 2 + pos_w <= width {
+            let gap = width - kind_w - pos_w;
+            let mut cells = vec![(0, kind.to_owned(), label)];
+            if gap >= 3 {
+                cells.push((kind_w + 1, "─".repeat(gap - 2), rule));
+            }
+            cells.push((width - pos_w, pos.to_owned(), pos_style));
+            return cells;
+        }
+    }
+    if 3 + kind_w + 2 <= width {
+        let tail = width - (3 + kind_w + 1);
+        return vec![
+            (0, "── ".into(), rule),
+            (3, kind.to_owned(), label),
+            (3 + kind_w + 1, "─".repeat(tail), rule),
+        ];
+    }
+    vec![(0, kind.to_owned(), label)]
 }
 
 pub(crate) struct Layout {
@@ -193,7 +347,7 @@ struct Choices {
     other: Option<(usize, usize)>,
 }
 
-fn choices(draft: &DecisionDraft, width: usize) -> Choices {
+fn choices(draft: &DecisionDraft, width: usize, editable: bool) -> Choices {
     let mut rows = Vec::new();
     let mut focus = 0;
     let mut other = None;
@@ -203,7 +357,7 @@ fn choices(draft: &DecisionDraft, width: usize) -> Choices {
     let (choices, focused) = field.choices();
     let subdued = style(SUBDUED, PANEL, false);
     for (index, choice) in choices.iter().enumerate() {
-        let active = index == focused;
+        let active = editable && index == focused;
         if active {
             focus = rows.len();
         }
@@ -228,13 +382,14 @@ fn choices(draft: &DecisionDraft, width: usize) -> Choices {
         if beside && let Some(text) = description.take() {
             cells.push((used + 2, text, subdued));
         }
-        rows.push((cells, Some(index)));
-        rows.extend(label.map(|line| (vec![(inset, line, ink)], Some(index))));
+        let hit = editable.then_some(index);
+        rows.push((cells, hit));
+        rows.extend(label.map(|line| (vec![(inset, line, ink)], hit)));
         if let Some(text) = description {
             rows.extend(
                 wrap(&text, width.saturating_sub(inset))
                     .into_iter()
-                    .map(|line| (vec![(inset, line, subdued)], Some(index))),
+                    .map(|line| (vec![(inset, line, subdued)], hit)),
             );
         }
         if active && field.editor().is_some() {
@@ -282,9 +437,38 @@ fn take(free: &mut usize, want: usize) -> usize {
     taken
 }
 
+fn status_badge(app: &App, draft: &DecisionDraft, state: DecisionState) -> (Vec<String>, Color) {
+    match state {
+        DecisionState::Submitting => (
+            vec![" SUBMITTING ".into(), " SENDING ".into()],
+            chrome::WARNING,
+        ),
+        DecisionState::Uncertain => (vec![" UNCERTAIN ".into()], chrome::ERROR),
+        DecisionState::Settled => (vec![" SETTLED ".into(), " DONE ".into()], SUBDUED),
+        DecisionState::Syncing => (vec![" SYNCING ".into(), " WAIT ".into()], chrome::WARNING),
+        DecisionState::Active if draft.request.is_review() => {
+            (vec![" REVIEW BOX ".into(), " BOX ".into()], TEXT)
+        }
+        DecisionState::Active => {
+            let live_count = app.live_decisions().count();
+            let mut labels = Vec::new();
+            if live_count > 1
+                && let Some(pos) = app
+                    .live_decisions()
+                    .position(|item| item.identity == draft.request.identity)
+            {
+                labels.push(format!(" LIVE REQUEST · {}/{live_count} ", pos + 1));
+            }
+            labels.push(" LIVE REQUEST ".into());
+            labels.push(" LIVE ".into());
+            (labels, TEXT)
+        }
+    }
+}
+
 pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
-    let dock = crate::view::decision_dock(app, size);
-    let (width, height) = dock.map_or_else(
+    let dock = crate::view::decision_dock_budget(app, size);
+    let (width, max_height) = dock.map_or_else(
         || {
             (
                 dialog::bounded_width(size.0, dialog::PANEL_WIDTH),
@@ -319,41 +503,43 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
     let blank = || dialog::row(width, Vec::new());
     let subdued = style(SUBDUED, PANEL, false);
     let draft = app.decision_draft.as_ref();
+    let state = draft.map_or(DecisionState::Active, |draft| app.decision_state(draft));
+    let editable = matches!(state, DecisionState::Active | DecisionState::Syncing);
     let title = terminal::safe(draft.map_or("Decision request", |d| d.request.title.as_str()));
     let esc = width.saturating_sub(right + 3);
     let title_room = esc.saturating_sub(left + 1);
-    let accent = draft.map_or(chrome::WARNING, |draft| {
-        let kind = draft.request.answer_kind();
-        if kind.starts_with("Hard guardrail") {
-            chrome::ERROR
-        } else if kind.starts_with("Permission")
-            || kind.starts_with("Guardrail")
-            || kind.starts_with("Recovery")
-        {
-            chrome::WARNING
-        } else {
-            chrome::INFO
-        }
-    });
+    let accent = if state == DecisionState::Settled {
+        SUBDUED
+    } else {
+        draft.map_or(chrome::WARNING, |draft| {
+            let kind = draft.request.answer_kind();
+            if kind.starts_with("Hard guardrail") {
+                chrome::ERROR
+            } else if kind.starts_with("Permission")
+                || kind.starts_with("Guardrail")
+                || kind.starts_with("Recovery")
+            {
+                chrome::WARNING
+            } else {
+                chrome::INFO
+            }
+        })
+    };
     let mut heading = vec![(
         left,
         terminal::trim_cells(&title, title_room),
         style(accent, PANEL, true),
     )];
     if let Some(draft) = draft {
-        let labels = if draft.request.is_review() {
-            [" REVIEW BOX ", " BOX "]
-        } else {
-            [" LIVE REQUEST ", " LIVE "]
-        };
-        if let Some(label) = labels
-            .into_iter()
-            .find(|label| terminal::cell_width(&title) + label.len() + 3 <= title_room)
-        {
+        let (labels, badge_fg) = status_badge(app, draft, state);
+        if let Some(label) = labels.into_iter().find(|label| {
+            terminal::cell_width(&title) + terminal::cell_width(label) + 3 <= title_room
+        }) {
+            let badge_w = terminal::cell_width(&label);
             heading.push((
-                esc - label.len() - 2,
-                label.into(),
-                style(TEXT, chrome::BAND, true),
+                esc - badge_w - 2,
+                label,
+                style(badge_fg, chrome::BAND, true),
             ));
         }
     }
@@ -367,15 +553,25 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
     let mut scroll = (0, 0, 0);
     let mut close_row = 0;
     if let Some(draft) = draft {
-        let mut free = height;
-        let editor = match &draft.structured {
-            Some(field) => field.editor(),
-            None => draft.request.plain_answer.then_some(&draft.answer),
+        let mut free = max_height;
+        let editor = if editable {
+            match &draft.structured {
+                Some(field) => field.editor(),
+                None => draft.request.plain_answer.then_some(&draft.answer),
+            }
+        } else {
+            None
         };
-        let listed = choices(draft, content);
-        let actions = &draft.request.actions;
-        let button_rows = buttons(actions, draft.selected, content);
-        let part_need = listed.rows.len() + if editor.is_some() { 3 } else { 0 };
+        let listed = choices(draft, content, editable);
+        let actions = if editable {
+            draft.request.actions.as_slice()
+        } else {
+            &[]
+        };
+        let selected = editable.then_some(draft.selected).flatten();
+        let button_rows = buttons(actions, selected, content);
+        let editor_lines = editor.map_or(0, |editor| editor.view(content.max(1), 3).0.len().max(1));
+        let part_need = listed.rows.len() + editor_lines;
         let need_o = part_need + button_rows.len();
         let feedback = app.review_feedback(draft).map(|(message, error)| {
             let ink = if error {
@@ -386,12 +582,19 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             (wrap(message, content), style(ink, PANEL, true))
         });
 
-        let kind = draft.structured.as_ref().map_or_else(
-            || draft.request.answer_kind().to_owned(),
-            |field| field.answer_kind(),
-        );
+        let kind = match state {
+            DecisionState::Settled => "Read-only · request settled".to_owned(),
+            DecisionState::Uncertain => "Read-only · outcome uncertain".to_owned(),
+            DecisionState::Submitting => "Submitting · waiting for settlement".to_owned(),
+            DecisionState::Active | DecisionState::Syncing => {
+                draft.structured.as_ref().map_or_else(
+                    || draft.request.answer_kind().to_owned(),
+                    |field| field.answer_kind(),
+                )
+            }
+        };
         let labelled = terminal::cell_width(&kind) <= content;
-        let focus_span = draft.selected.map_or(1, |selected| {
+        let focus_span = selected.map_or(1, |selected| {
             button_rows
                 .iter()
                 .filter(|row| row.iter().any(|button| button.index == selected))
@@ -416,25 +619,24 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         if let Some((rows, ink)) = &feedback
             && rows.len() > status
         {
-            body.section("Decision feedback");
+            body.push("Decision feedback", SUBDUED, true);
             body.rows
-                .extend(rows.iter().map(|text| (text.clone(), *ink)));
+                .extend(rows.iter().map(|text| vec![(0, text.clone(), *ink)]));
         }
         let need_d = body.rows.len();
         let mut d = take(&mut free, need_d.min(1));
-        o += take(&mut free, need_o.min(4.max(height / 2)).saturating_sub(o));
+        o += take(
+            &mut free,
+            need_o.min(4.max(max_height / 2)).saturating_sub(o),
+        );
         d += take(&mut free, need_d.min(3).saturating_sub(d));
         let label = if labelled { take(&mut free, 1) } else { 0 };
-        let gap_heading = take(&mut free, 1);
-        let bottom = take(&mut free, 1);
-        let gap_hint = take(&mut free, 1);
         d += take(&mut free, need_d - d);
         o += take(&mut free, need_o - o);
+        let top_rule = take(&mut free, 1);
         let gap_actions = take(&mut free, usize::from(part_need > 0 && !actions.is_empty()));
-        let gap_choice = take(&mut free, 1);
-        let gap_options = take(&mut free, 1);
-        let lead = take(&mut free, 1);
-        let filler = if dock.is_some() { free } else { 0 };
+        let gap_choice = take(&mut free, usize::from(label == 0 && need_d > d));
+        let bottom = take(&mut free, usize::from(dock.is_none() && max_height >= 10));
 
         let limit = need_d - d;
         let first = draft.scroll.min(limit);
@@ -442,14 +644,24 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         let position = (limit > 0).then(|| format!("{}–{} of {}", first + 1, first + d, need_d));
         let right_aligned = |text: &str| content.saturating_sub(terminal::cell_width(text));
 
-        lines.resize_with(lead, blank);
-        close_row = lead;
+        if top_rule > 0 {
+            let rule_ink = if state == DecisionState::Settled {
+                chrome::BORDER
+            } else {
+                accent
+            };
+            lines.push(row(vec![(
+                0,
+                "─".repeat(content),
+                style(rule_ink, PANEL, false),
+            )]));
+        }
+        close_row = lines.len();
         if heading_rows > 0 {
             lines.push(dialog::row(width, heading));
         }
-        lines.resize_with(lines.len() + gap_heading, blank);
-        for (text, ink) in body.rows.iter().skip(first).take(d) {
-            lines.push(row(vec![(0, text.clone(), *ink)]));
+        for cells in body.rows.iter().skip(first).take(d) {
+            lines.push(row(cells.clone()));
         }
         if gap_choice > 0 {
             lines.push(row(position
@@ -458,23 +670,13 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
                 .collect()));
         }
         if label > 0 {
-            let fits = |text: &&String| {
-                terminal::cell_width(&kind) + 3 + terminal::cell_width(text) <= content
-            };
-            let mut cells = vec![(0, kind.clone(), style(SUBDUED, PANEL, true))];
-            if gap_choice == 0
-                && let Some(text) = position.as_ref().filter(fits)
-            {
-                cells.push((right_aligned(text), text.clone(), subdued));
-            }
-            lines.push(row(cells));
+            lines.push(row(divider_row(&kind, position.as_deref(), content)));
         }
-        lines.resize_with(lines.len() + gap_options, blank);
 
         let shown = if part_need == 0 {
             button_rows.len().min(o)
         } else if o == 1 {
-            usize::from(draft.selected.is_some()).min(button_rows.len())
+            usize::from(selected.is_some()).min(button_rows.len())
         } else {
             button_rows.len().min(o.saturating_sub(1))
         };
@@ -520,9 +722,7 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             lines.resize_with(lines.len() + gap_actions, blank);
         }
         let focused = |row: &Vec<Button>| {
-            draft
-                .selected
-                .is_some_and(|selected| row.iter().any(|button| button.index == selected))
+            selected.is_some_and(|selected| row.iter().any(|button| button.index == selected))
         };
         let first_row = button_rows.iter().position(focused).unwrap_or(0);
         let last_row = button_rows.iter().rposition(focused).unwrap_or(0);
@@ -540,43 +740,61 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
                 .map(|button| (button.columns.start, button.text, button.ink))
                 .collect()));
         }
-        lines.resize_with(lines.len() + filler, blank);
         if let Some((rows, ink)) = &feedback {
             for text in rows.iter().take(status) {
                 lines.push(row(vec![(0, text.clone(), *ink)]));
             }
         }
-        lines.resize_with(lines.len() + gap_hint, blank);
         if hint > 0 {
-            let choosing = draft
-                .structured
-                .as_ref()
-                .is_some_and(|field| !field.choices().0.is_empty());
-            let fields = draft
-                .structured
-                .as_ref()
-                .map_or(0, |field| field.field_count());
-            let hints: Vec<_> = [
-                (!actions.is_empty()).then_some(("Tab", "action", 1)),
-                Some(("Enter", "confirm", 0)),
-                choosing.then_some(("↑↓", "option", 2)),
-                choosing.then_some(("Space", "select", 3)),
-                (fields > 1).then_some(("^N/^P", "field", 4)),
-                (limit > 0).then_some(("PgUp/PgDn", "scroll", 5)),
-                Some(("Esc", "back", 6)),
-            ]
-            .into_iter()
-            .flatten()
-            .map(|(key, action, rank)| Hint { key, action, rank })
-            .collect();
+            let choosing = editable
+                && draft
+                    .structured
+                    .as_ref()
+                    .is_some_and(|field| !field.choices().0.is_empty());
+            let fields = if editable {
+                draft
+                    .structured
+                    .as_ref()
+                    .map_or(0, |field| field.field_count())
+            } else {
+                0
+            };
+            let external = editable
+                && draft
+                    .structured
+                    .as_ref()
+                    .and_then(|field| field.external_url())
+                    .is_some();
+            let hints: Vec<_> = if editable {
+                [
+                    (!actions.is_empty()).then_some(("Tab", "action", 1)),
+                    Some(("Enter", "confirm", 0)),
+                    choosing.then_some(("↑↓", "option", 2)),
+                    choosing.then_some(("Space", "select", 3)),
+                    (fields > 1).then_some(("^N/^P", "field", 4)),
+                    external.then_some(("^O", "open", 4)),
+                    (limit > 0).then_some(("PgUp/PgDn", "scroll", 5)),
+                    Some(("Esc", "back", 6)),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|(key, action, rank)| Hint { key, action, rank })
+                .collect()
+            } else {
+                [
+                    (limit > 0).then_some(("PgUp/PgDn", "scroll", 1)),
+                    Some(("Esc", "back", 0)),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|(key, action, rank)| Hint { key, action, rank })
+                .collect()
+            };
             lines.push(row(hint_row(&hints, content)));
         }
         lines.resize_with(lines.len() + bottom, blank);
-    } else if height > 0 {
+    } else if max_height > 0 {
         lines.push(dialog::row(width, heading));
-    }
-    if let Some(dock) = dock {
-        lines.resize_with(dock.height, blank);
     }
     let panel = Panel {
         x: 0,
@@ -586,9 +804,11 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
         cursor,
     };
     let panel = if let Some(dock) = dock {
+        let bottom = dock.top + dock.height;
+        let top = bottom.saturating_sub(panel.lines.len());
         Panel {
-            y: dock.top,
-            cursor: panel.cursor.map(|(x, y)| (x, dock.top + y)),
+            y: top,
+            cursor: panel.cursor.map(|(x, y)| (x, top + y)),
             ..panel
         }
     } else {

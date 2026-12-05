@@ -452,19 +452,30 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
     use decision::Kind::*;
     let size = (192, 51);
     let footer_start = 48;
-    let panel_top = footer_start - crate::review_dialog::MAX_ROWS;
     let main = size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0);
     let question = json!({"id":"qst_sample","sessionID":"ses_review","questions":[{"question":"Which label?","options":[{"label":"sample","description":"Use the sample label"}]}]});
     let form = json!({"id":"frm_sample","sessionID":"ses_review","title":"Questions","fields":[{"key":"label","type":"string","required":true}]});
     let permission = json!({"id":"per_sample","sessionID":"ses_review","action":"read","resources":["notes/a"],"save":["notes/*"]});
     let mut short_guard = guardrail();
     short_guard["resources"] = json!(["echo sample"]);
-    for (kind, item, marker, last_action) in [
-        (Question, question, "Which label?", "Reject question"),
-        (Form, form, "Questions", "Cancel request"),
-        (Permission, permission, "Permission request", "Deny"),
-        (Guardrail, short_guard, "Guardrail review", "Cancel request"),
-        (Guardrail, guardrail(), "Guardrail review", "Cancel request"),
+    for (kind, item, marker, last_action, capped) in [
+        (Question, question, "Which label?", "Reject question", false),
+        (Form, form, "Questions", "Cancel request", false),
+        (Permission, permission, "Permission request", "Deny", false),
+        (
+            Guardrail,
+            short_guard,
+            "Guardrail review",
+            "Cancel request",
+            false,
+        ),
+        (
+            Guardrail,
+            guardrail(),
+            "Guardrail review",
+            "Cancel request",
+            true,
+        ),
     ] {
         let mut app = open_request(kind, item, size);
         app.rail.hidden = false;
@@ -474,6 +485,19 @@ fn decision_dock_keeps_session_chrome_and_transcript_visible() {
             json!({"id":"msg_latest","type":"user","text":"Latest transcript message","time":{"created":1}}),
         ];
         app.draft.replace("Keep this composer draft");
+        let panel = crate::review_dialog::layout(&app, size).dialog.panel;
+        let panel_top = panel.y;
+        assert_eq!(panel_top + panel.lines.len(), footer_start);
+        assert!(panel.lines.len() <= crate::review_dialog::MAX_ROWS);
+        if capped {
+            assert_eq!(panel.lines.len(), crate::review_dialog::MAX_ROWS);
+        } else {
+            assert!(
+                panel.lines.len() < crate::review_dialog::MAX_ROWS,
+                "{kind:?} short request should use natural compact height, got {}",
+                panel.lines.len()
+            );
+        }
         let docked = screen(&app, size);
         let rows: Vec<_> = docked.lines().collect();
         assert!(

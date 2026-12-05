@@ -612,3 +612,421 @@ fn decision_panel_stays_within_thirteen_rows_with_buttons_below_choices() {
         dock.join("\n")
     );
 }
+
+#[test]
+fn decision_panel_tokens_match_tui_design_md() {
+    let design = include_str!("../../DESIGN.md");
+    let front_matter = design
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split("\n---\n").next())
+        .expect("apps/tui/DESIGN.md front matter");
+    let hex_of = |token: &str| {
+        front_matter
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                let rest = trimmed.strip_prefix(&format!("{token}: \"#"))?;
+                rest.strip_suffix('"')
+            })
+            .unwrap_or_else(|| panic!("missing color token {token} in apps/tui/DESIGN.md"))
+    };
+    let parse_rgb = |hex: &str| {
+        let r = u8::from_str_radix(&hex[0..2], 16).unwrap();
+        let g = u8::from_str_radix(&hex[2..4], 16).unwrap();
+        let b = u8::from_str_radix(&hex[4..6], 16).unwrap();
+        crossterm::style::Color::Rgb { r, g, b }
+    };
+    for (token, actual) in [
+        ("primary", crate::dialog::FOCUSED),
+        ("surface-offset", crate::dialog::PANEL),
+        ("surface-overlay", crate::chrome::BAND),
+        ("text", crate::dialog::TEXT),
+        ("text-subdued", crate::dialog::SUBDUED),
+        ("border", crate::chrome::BORDER),
+        ("on-primary", crate::dialog::FOCUSED_TEXT),
+        ("destructive", crate::chrome::ERROR),
+        ("on-destructive", crate::chrome::DESTRUCTIVE_TEXT),
+        ("warning", crate::chrome::WARNING),
+        ("error", crate::chrome::ERROR),
+        ("info", crate::chrome::INFO),
+    ] {
+        assert_eq!(
+            actual,
+            parse_rgb(hex_of(token)),
+            "DESIGN.md token {token} drifted from Rust constant"
+        );
+    }
+}
+
+#[test]
+fn short_guardrail_uses_compact_height_aligned_layout_and_deduplicates_shell_details() {
+    let size = (120, 36);
+    let request = json!({
+        "id": "grq_compact",
+        "action": "shell",
+        "reason": "Deletes a direct child of the home directory",
+        "hardReview": true,
+        "resources": [
+            "rm -rf ~/build-cache && echo done",
+            "rm -rf ~/build-cache && echo done"
+        ],
+        "directories": ["/Users/owner/build-cache", "/Users/owner/build-cache"],
+        "ruleIDs": ["standard.review.home-child", "standard.review.home-child"],
+        "coordinationEscalation": {
+            "reasons": [{"sessionID": "ses_master", "reason": "Escalated for approval"}]
+        }
+    });
+    let app = open(decision::Kind::Guardrail, request, size);
+    let panel = crate::review_dialog::layout(&app, size).dialog.panel;
+    assert!(
+        panel.lines.len() < crate::review_dialog::MAX_ROWS,
+        "short guardrail should size to content without blank filler rows (got {} rows)",
+        panel.lines.len()
+    );
+    let buffer = draw(&app, size);
+    let rendered = rows(&buffer);
+    let dock = &rendered[panel.y..panel.y + panel.lines.len()];
+    let text = dock.join("\n");
+
+    let top_rule_y = panel.y;
+    assert_eq!(buffer[(3, top_rule_y as u16)].symbol(), "─", "{text}");
+    assert_eq!(
+        buffer[(3, top_rule_y as u16)].fg,
+        Color::from_crossterm(crate::chrome::ERROR),
+        "hard guardrail top hairline should use error accent"
+    );
+
+    assert_eq!(
+        text.matches("rm -rf ~/build-cache && echo done").count(),
+        1,
+        "duplicate shell command must be collapsed:\n{text}"
+    );
+    assert_eq!(
+        text.matches("/Users/owner/build-cache").count(),
+        1,
+        "duplicate directory scope must be collapsed:\n{text}"
+    );
+    assert_eq!(
+        text.matches("standard.review.home-child").count(),
+        1,
+        "duplicate rule ID must be collapsed:\n{text}"
+    );
+    assert!(
+        text.contains("Escalated for approval"),
+        "project escalation must be rendered:\n{text}"
+    );
+
+    let reason_y = panel.y + find(dock, "Deletes a direct child of the home directory");
+    let command_y = panel.y + find(dock, "rm -rf ~/build-cache && echo done");
+    let reason_label_x = rendered[reason_y].find("Reason").unwrap();
+    let reason_val_x = rendered[reason_y].find("Deletes a direct child").unwrap();
+    let command_val_x = rendered[command_y].find("rm -rf ~/build-cache").unwrap();
+    assert_eq!(
+        reason_val_x, command_val_x,
+        "2-column detail values should align vertically:\n{text}"
+    );
+    assert_eq!(
+        buffer[(reason_label_x as u16, reason_y as u16)].fg,
+        Color::from_crossterm(crate::dialog::SUBDUED),
+        "detail label must use subdued ink"
+    );
+    assert_eq!(
+        buffer[(command_val_x as u16, command_y as u16)].bg,
+        Color::from_crossterm(crate::chrome::BAND),
+        "shell command should sit on the surface-overlay well"
+    );
+
+    let divider_y = panel.y + find(dock, "Hard guardrail · one-time decisions only");
+    assert!(
+        rendered[divider_y].contains("─"),
+        "choice-mode divider should frame the label with a hairline:\n{text}"
+    );
+    let rule_x = rendered[divider_y].find('─').unwrap();
+    assert_eq!(
+        buffer[(rule_x as u16, divider_y as u16)].fg,
+        Color::from_crossterm(crate::chrome::BORDER)
+    );
+}
+
+#[test]
+fn typed_form_and_question_variants_render_headers_constraints_external_and_assessments() {
+    let size = (120, 40);
+    let form = json!({
+        "id": "frm_rich",
+        "title": "Deployment gate",
+        "assessment": {
+            "mode": "auto",
+            "sourceSessionID": "ses_judge",
+            "fields": [
+                {
+                    "key": "replicas",
+                    "status": "assessed",
+                    "reason": "Recommended safe default",
+                    "grades": []
+                },
+                {
+                    "key": "targets",
+                    "status": "assessed",
+                    "reason": "CLI is verified",
+                    "grades": [
+                        {"choice": "cli", "confidence": 0.92, "evidence": "Passing build"}
+                    ]
+                }
+            ]
+        },
+        "fields": [
+            {"key": "replicas", "title": "Replica count", "type": "integer", "required": true, "minimum": 1, "maximum": 8},
+            {"key": "ratio", "title": "Canary ratio", "type": "number", "minimum": 0.1, "maximum": 1.0},
+            {"key": "targets", "title": "Targets", "type": "multiselect", "custom": true, "options": [
+                {"value": "cli", "label": "CLI", "description": "Native binary"},
+                {"value": "web", "label": "Web"}
+            ]},
+            {"key": "oauth", "title": "Authorize external", "type": "external", "url": "https://example.test/authorize"}
+        ]
+    });
+    let mut app = open(decision::Kind::Form, form, size);
+    let rendered = rows(&draw(&app, size)).join("\n");
+    assert!(rendered.contains("Whole number"), "{rendered}");
+    assert!(
+        rendered.contains("1 / 4 · Replica count · required"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("min 1"), "{rendered}");
+    assert!(rendered.contains("Recommended safe default"), "{rendered}");
+
+    app.edit(Key::Paste("4".into()), size);
+    app.edit(Key::Ctrl('n'), size);
+    let rendered = rows(&draw(&app, size)).join("\n");
+    assert!(rendered.contains("Number"), "{rendered}");
+    assert!(rendered.contains("2 / 4 · Canary ratio"), "{rendered}");
+
+    app.edit(Key::Ctrl('n'), size);
+    let rendered = rows(&draw(&app, size)).join("\n");
+    assert!(
+        rendered.contains("Multiple choice · or type your own"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("92%"), "{rendered}");
+    assert!(rendered.contains("Passing build"), "{rendered}");
+
+    app.edit(Key::Ctrl('n'), size);
+    let rendered = rows(&draw(&app, size)).join("\n");
+    assert!(rendered.contains("External action"), "{rendered}");
+    assert!(
+        rendered.contains("https://example.test/authorize"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Ctrl+O"), "{rendered}");
+    let Action::OpenUrl(url) = app.edit(Key::Ctrl('o'), size) else {
+        panic!("Ctrl+O must open the external form URL");
+    };
+    assert_eq!(url, "https://example.test/authorize");
+
+    let q = question(json!({
+        "header": "Cache strategy",
+        "question": "Which cache layer should handle retries?",
+        "options": choices(&["Warm", "Cold"])
+    }));
+    let app = open(decision::Kind::Question, q, size);
+    let rendered = rows(&draw(&app, size)).join("\n");
+    assert!(rendered.contains("Cache strategy"), "{rendered}");
+    assert!(
+        rendered.contains("Which cache layer should handle retries?"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn recovery_editor_uses_warning_uncertainty_and_subdued_tools() {
+    let size = (120, 36);
+    let item = json!({
+        "kind": "recovery",
+        "itemID": "rev_rec",
+        "reason": "restart",
+        "payload": {
+            "type": "recovery",
+            "tools": [{"name": "shell"}, {"name": "edit"}]
+        }
+    });
+    let app = open(decision::Kind::Review, item, size);
+    let buffer = draw(&app, size);
+    let rendered = rows(&buffer);
+    let uncertain_y = find(&rendered, "could not confirm");
+    let uncertain_x = rendered[uncertain_y].find("The backend").unwrap();
+    assert_eq!(
+        buffer[(uncertain_x as u16, uncertain_y as u16)].fg,
+        Color::from_crossterm(crate::chrome::WARNING)
+    );
+    let tool_y = find(&rendered, "shell");
+    let tool_x = rendered[tool_y].find("shell").unwrap();
+    assert_eq!(
+        buffer[(tool_x as u16, tool_y as u16)].fg,
+        Color::from_crossterm(crate::dialog::SUBDUED)
+    );
+}
+
+#[test]
+fn settled_and_uncertain_requests_stay_read_only_and_reload_never_restores_actions() {
+    let size = (110, 34);
+    let request = json!({
+        "id": "grq_settle",
+        "action": "shell",
+        "reason": "Outside repository",
+        "hardReview": true,
+        "resources": [format!("echo {} tail-marker", "line ".repeat(140))]
+    });
+    let mut app = open(decision::Kind::Guardrail, request, size);
+    app.edit(Key::Tab, size);
+    assert_eq!(app.decision_draft.as_ref().unwrap().selected, Some(0));
+
+    app.decisions.clear();
+    let settled_layout = crate::review_dialog::layout(&app, size);
+    let settled_screen = rows(&draw(&app, size)).join("\n");
+    assert!(settled_screen.contains("SETTLED"), "{settled_screen}");
+    assert!(
+        settled_screen.contains("Read-only · request settled"),
+        "{settled_screen}"
+    );
+    assert!(
+        !settled_screen.contains("Enter confirm"),
+        "settled request must not advertise Enter confirm:\n{settled_screen}"
+    );
+    assert!(
+        !settled_screen.contains("[▸ Deny]") && !settled_screen.contains("[  Allow once]"),
+        "settled request must omit interactive action buttons:\n{settled_screen}"
+    );
+    assert!(settled_layout.dialog.panel.cursor.is_none());
+
+    assert!(matches!(app.edit(Key::Tab, size), Action::None));
+    assert!(app.decision_draft.as_ref().unwrap().selected.is_none());
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+
+    let before_scroll = rows(&draw(&app, size)).join("\n");
+    assert!(matches!(app.edit(Key::PageDown, size), Action::None));
+    assert_ne!(rows(&draw(&app, size)).join("\n"), before_scroll);
+
+    let mut uncertain_app = open(
+        decision::Kind::Permission,
+        json!({"id": "per_unc", "action": "read", "resources": ["notes/a"]}),
+        size,
+    );
+    let identity = Identity::Decision(uncertain_app.decisions[0].identity.clone());
+    uncertain_app.uncertain.insert(identity);
+    let unc_screen = rows(&draw(&uncertain_app, size)).join("\n");
+    assert!(unc_screen.contains("UNCERTAIN"), "{unc_screen}");
+    assert!(
+        unc_screen.contains("Read-only · outcome uncertain"),
+        "{unc_screen}"
+    );
+    assert!(!unc_screen.contains("Enter confirm"), "{unc_screen}");
+    assert!(!unc_screen.contains("[  Deny]"), "{unc_screen}");
+    assert!(matches!(uncertain_app.edit(Key::Tab, size), Action::None));
+    assert!(matches!(uncertain_app.edit(Key::Enter, size), Action::None));
+
+    app.establish_decisions(decision::Kind::Guardrail, Vec::new());
+    assert!(!matches!(app.modal, Modal::Decision));
+    assert!(app.decision_draft.is_none());
+}
+
+#[test]
+fn decision_block_visual_matrix_captures_standard_narrow_and_restored_states() {
+    let capture = |app: &App, size: (usize, usize)| -> String {
+        let panel = crate::review_dialog::layout(app, size).dialog.panel;
+        let full = rows(&draw(app, size));
+        full[panel.y..panel.y + panel.lines.len()]
+            .iter()
+            .map(|row| {
+                row.chars()
+                    .skip(panel.x)
+                    .take(panel.width)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut guard = open(
+        decision::Kind::Guardrail,
+        json!({
+            "id": "grq_matrix",
+            "action": "shell",
+            "reason": "Deletes a direct child of the home directory",
+            "hardReview": true,
+            "resources": ["rm -rf ~/build-cache && echo done", "rm -rf ~/build-cache && echo done"],
+            "directories": ["/Users/owner/build-cache"],
+            "ruleIDs": ["standard.review.home-child"]
+        }),
+        (120, 36),
+    );
+    let unfocused = capture(&guard, (120, 36));
+    assert!(unfocused.contains("[  Deny] [  Allow once] [  Show again] [  Cancel request]"));
+    guard.edit(Key::Tab, (120, 36));
+    guard.edit(Key::Tab, (120, 36));
+    let focused = capture(&guard, (120, 36));
+    assert!(focused.contains("[  Deny] [▸ Allow once] [  Show again] [  Cancel request]"));
+    guard.decisions.clear();
+    let settled = capture(&guard, (120, 36));
+    assert!(settled.contains("SETTLED"));
+    assert!(settled.contains("Read-only · request settled"));
+    assert!(!settled.contains("Enter confirm"));
+
+    let mut perm = open(
+        decision::Kind::Permission,
+        json!({
+            "id": "per_matrix",
+            "action": "edit",
+            "reason": "Modifies configuration outside workspace",
+            "resources": ["~/.config/ycoding/cli.json"],
+            "save": ["~/.config/ycoding/*"]
+        }),
+        (120, 36),
+    );
+    perm.edit(Key::Tab, (120, 36));
+    let perm_view = capture(&perm, (120, 36));
+    assert!(perm_view.contains("[▸ Deny] [  Allow once] [  Allow for this Session]"));
+
+    let mut ques = open(
+        decision::Kind::Question,
+        question(json!({
+            "header": "Release channel",
+            "question": "Which channel should publish the verified archive?",
+            "options": choices(&["Stable", "Canary"])
+        })),
+        (120, 36),
+    );
+    ques.edit(Key::Down, (120, 36));
+    ques.edit(Key::Down, (120, 36));
+    ques.edit(Key::Paste("internal-preview".into()), (120, 36));
+    let ques_view = capture(&ques, (120, 36));
+    assert!(ques_view.starts_with("   ─"), "{ques_view}");
+    assert!(
+        ques_view.contains("Session ses_design · Request qst_design"),
+        "{ques_view}"
+    );
+    assert!(ques_view.contains("internal-preview"));
+    assert!(ques_view.contains("[  Reply] [  Reject question]"));
+
+    let mut narrow = open(
+        decision::Kind::Guardrail,
+        json!({
+            "id": "grq_narrow",
+            "action": "shell",
+            "reason": "Runs outside workspace",
+            "hardReview": false,
+            "resources": ["rsync -av ./dist /srv/release/v1 && chmod -R 755 /srv/release/v1 && echo ok"],
+            "directories": ["/srv/release/v1"],
+            "ruleIDs": ["standard.review.outside-repo"]
+        }),
+        (38, 14),
+    );
+    narrow.edit(Key::Tab, (38, 14));
+    narrow.edit(Key::PageDown, (38, 14));
+    let narrow_view = capture(&narrow, (38, 14));
+    assert!(narrow_view.contains("[▸ Deny]"));
+    assert!(narrow_view.contains("Enter confirm"));
+
+    let short_form = open(decision::Kind::Form, long_form(), (160, 16));
+    let short_view = capture(&short_form, (160, 16));
+    assert!(short_view.contains("[  Reply] [  Cancel request]"));
+    assert!(short_view.contains("Enter confirm"));
+}

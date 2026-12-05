@@ -17,6 +17,7 @@ pub(crate) const BACKGROUND_TEXT: Color = TEXT;
 pub(crate) const SUBDUED: Color = rgb(152, 162, 179);
 pub(crate) const LABEL: Color = rgb(111, 120, 133);
 pub(crate) const BAND: Color = rgb(37, 42, 51);
+pub(crate) const BORDER: Color = rgb(59, 66, 77);
 const SEPARATOR: Color = rgb(75, 83, 95);
 pub(crate) const SUCCESS: Color = rgb(103, 215, 164);
 pub(crate) const WARNING: Color = rgb(240, 190, 98);

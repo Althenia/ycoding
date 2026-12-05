@@ -77,6 +77,7 @@ pub(crate) struct Structured {
     fields: Vec<Value>,
     answers: Vec<Option<Value>>,
     editors: Vec<Editor>,
+    assessment: Option<Value>,
     index: usize,
     option: usize,
 }
@@ -286,12 +287,16 @@ impl Structured {
         let Some(item) = self.fields.get(self.index) else {
             return vec!["No fields".into()];
         };
-        let label = if self.form {
+        let header = (!self.form)
+            .then(|| field(item, "header"))
+            .flatten()
+            .filter(|value| !value.is_empty());
+        let question = if self.form {
             field(item, "title").or_else(|| field(item, "key"))
         } else {
             field(item, "question")
-        }
-        .unwrap_or("Answer");
+        };
+        let label = header.or(question).unwrap_or("Answer");
         let visible = self.visible();
         let position = visible
             .iter()
@@ -307,6 +312,11 @@ impl Structured {
             "{position} / {} · {label}{required}",
             visible.len()
         )];
+        if let (Some(header), Some(question)) = (header, question)
+            && header != question
+        {
+            lines.push(question.into());
+        }
         if let Some(description) = field(item, "description") {
             lines.push(description.into());
         }
@@ -319,6 +329,73 @@ impl Structured {
             }
         }
         lines
+    }
+
+    pub(crate) fn constraints(&self) -> Option<String> {
+        if !self.form {
+            return None;
+        }
+        let item = self.fields.get(self.index)?;
+        let mut parts = Vec::new();
+        match field(item, "type") {
+            Some("number" | "integer") => {
+                if let Some(min) = item.get("minimum").filter(|v| v.is_number()) {
+                    parts.push(format!("min {min}"));
+                }
+                if let Some(max) = item.get("maximum").filter(|v| v.is_number()) {
+                    parts.push(format!("max {max}"));
+                }
+            }
+            Some("string") => {
+                if let Some(min) = item["minLength"].as_u64() {
+                    parts.push(format!("min {min} chars"));
+                }
+                if let Some(max) = item["maxLength"].as_u64() {
+                    parts.push(format!("max {max} chars"));
+                }
+            }
+            Some("multiselect") => {
+                if let Some(min) = item["minItems"].as_u64() {
+                    parts.push(format!("min {min} selected"));
+                }
+                if let Some(max) = item["maxItems"].as_u64() {
+                    parts.push(format!("max {max} selected"));
+                }
+            }
+            _ => {}
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    fn field_assessment(&self) -> Option<&Value> {
+        let assessment = self.assessment.as_ref()?;
+        let fields = assessment["fields"].as_array()?;
+        let item = self.fields.get(self.index)?;
+        if self.form {
+            let key = field(item, "key")?;
+            fields.iter().find(|entry| field(entry, "key") == Some(key))
+        } else {
+            fields.get(self.index)
+        }
+    }
+
+    pub(crate) fn assessment_note(&self) -> Option<String> {
+        let assessment = self.assessment.as_ref()?;
+        let mut parts = Vec::new();
+        if let Some(mode) = field(assessment, "mode") {
+            let source = field(assessment, "sourceSessionID")
+                .map_or_else(String::new, |id| format!(" · {id}"));
+            parts.push(format!("Answers {mode}{source}"));
+        }
+        if let Some(entry) = self.field_assessment() {
+            if let Some(status) = field(entry, "status") {
+                parts.push(status.to_owned());
+            }
+            if let Some(reason) = field(entry, "reason") {
+                parts.push(reason.to_owned());
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     pub(crate) fn answer_kind(&self) -> String {
@@ -357,16 +434,44 @@ impl Structured {
             })
         };
         let options = self.options();
+        let grades = self
+            .field_assessment()
+            .and_then(|entry| entry["grades"].as_array());
+        let grade_note = |value: &Value, label: &str| {
+            let grade = grades?.iter().find(|grade| {
+                grade.get("choice") == Some(value) || grade["choice"].as_str() == Some(label)
+            })?;
+            let confidence = grade["confidence"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{}%", (v * 100.0).round() as i64));
+            let evidence = field(grade, "evidence");
+            match (confidence, evidence) {
+                (Some(pct), Some(ev)) => Some(format!("{pct} · {ev}")),
+                (Some(pct), None) => Some(pct),
+                (None, Some(ev)) => Some(ev.to_owned()),
+                (None, None) => None,
+            }
+        };
         let mut choices: Vec<_> = options
             .iter()
             .enumerate()
-            .map(|(index, (label, value))| Choice {
-                label: label.clone(),
-                description: item["options"]
+            .map(|(index, (label, value))| {
+                let base = item["options"]
                     .get(index)
                     .and_then(|option| field(option, "description"))
-                    .map(str::to_owned),
-                selected: chosen(value),
+                    .map(str::to_owned);
+                let description = match (base, grade_note(value, label)) {
+                    (Some(base), Some(grade)) => Some(format!("{base} · {grade}")),
+                    (Some(base), None) => Some(base),
+                    (None, Some(grade)) => Some(grade),
+                    (None, None) => None,
+                };
+                Choice {
+                    label: label.clone(),
+                    description,
+                    selected: chosen(value),
+                }
             })
             .collect();
         if self.custom() && !options.is_empty() {
@@ -545,6 +650,7 @@ impl Pending {
             fields,
             answers,
             editors,
+            assessment: content.get("assessment").cloned(),
             index: 0,
             option: 0,
         };
@@ -855,34 +961,38 @@ impl Pending {
             }
             _ => return None,
         };
+        if kind == Kind::Review {
+            append_escalation(item, &mut detail);
+        }
+        append_escalation(content, &mut detail);
         let mut provenance = Vec::new();
         if kind == Kind::Review
             && let Some(reason) = field(item, "reason")
         {
-            provenance.push(format!("Deferred  {reason}"));
+            provenance.push(format!("Deferred {reason}"));
         }
         if let Some(title) = field(item, "sessionTitle") {
             provenance.push(title.to_owned());
         }
-        provenance.push(format!("Session  {}", identity.owner));
+        provenance.push(format!("Session {}", identity.owner));
         if kind == Kind::Review {
-            provenance.push(format!("Review item  {}", identity.id));
+            provenance.push(format!("Review item {}", identity.id));
             if let Some(request) = field(content, "requestID") {
-                provenance.push(format!("Request  {request}"));
+                provenance.push(format!("Request {request}"));
             }
         } else {
-            provenance.push(format!("Request  {}", identity.id));
+            provenance.push(format!("Request {}", identity.id));
         }
         if let Some(root) = field(item, "rootSessionID").filter(|root| *root != identity.owner) {
-            provenance.push(format!("Root Session  {root}"));
+            provenance.push(format!("Root Session {root}"));
         }
         if let Some(child) = &identity.child {
-            provenance.push(format!("Child Session  {child}"));
+            provenance.push(format!("Child Session {child}"));
         }
-        for source in [&content["source"], &item["origin"]] {
+        for source in [&content["source"], &content["tool"], &item["origin"]] {
             for key in ["messageID", "callID", "requestID", "questionID"] {
                 if let Some(value) = field(source, key) {
-                    provenance.push(format!("{key}  {value}"));
+                    provenance.push(format!("{key} {value}"));
                 }
             }
         }
@@ -911,25 +1021,58 @@ fn list(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+fn append_escalation(source: &Value, detail: &mut Vec<(&'static str, String)>) {
+    let mut seen = BTreeSet::new();
+    for entry in list(&source["coordinationEscalation"]["reasons"]) {
+        let Some(reason) = field(entry, "reason") else {
+            continue;
+        };
+        let formatted = match field(entry, "sessionID") {
+            Some(session) => format!("{session} · {reason}"),
+            None => reason.to_owned(),
+        };
+        if seen.insert(formatted.clone())
+            && !detail
+                .iter()
+                .any(|(label, value)| *label == "Project escalation" && value == &formatted)
+        {
+            detail.push(("Project escalation", formatted));
+        }
+    }
+}
+
 fn describe_operation(content: &Value, detail: &mut Vec<(&'static str, String)>) {
     if let Some(reason) = field(content, "reason") {
         detail.push(("Reason", reason.into()));
     }
-    if let Some(action) = field(content, "action") {
+    let action = field(content, "action");
+    if let Some(action) = action {
         detail.push(("Operation", action.into()));
     }
+    let resource_label = if action == Some("shell") {
+        "Command"
+    } else {
+        "Resources"
+    };
     for (key, label) in [
-        ("resources", "Requested resources"),
-        ("directories", "Directories"),
+        ("resources", resource_label),
+        ("directories", "Scope"),
         ("ruleIDs", "Rules"),
-        ("save", "Allow for this Session · matching patterns"),
+        ("save", "Always"),
     ] {
-        detail.extend(
-            list(&content[key])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|value| (label, value.to_owned())),
-        );
+        let mut seen = BTreeSet::new();
+        for value in list(&content[key]).iter().filter_map(Value::as_str) {
+            if seen.insert(value) {
+                detail.push((label, value.to_owned()));
+            }
+        }
+    }
+    if let Some(label) = field(&content["risk"], "label") {
+        let summary = match content["risk"]["level"].as_u64() {
+            Some(level) => format!("{label} (level {level})"),
+            None => label.to_owned(),
+        };
+        detail.push(("Risk", summary));
     }
 }
 
