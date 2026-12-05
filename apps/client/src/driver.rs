@@ -609,7 +609,7 @@ impl Driver {
                     let reason = if resync.source_epoch == self.source_epoch.as_ref() {
                         "runtime reported a delivery gap"
                     } else {
-                        "event source changed"
+                        crate::SOURCE_CHANGED
                     };
                     for id in ids {
                         self.invalidate(&id, Error::ResyncRequired(reason))?;

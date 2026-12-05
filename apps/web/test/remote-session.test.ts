@@ -2483,6 +2483,7 @@ describe("remote store integration", () => {
       // The device switch replaces the socket, so the alerts it raised end with it.
       test.store.connect("dev_1")
       expect(test.sockets).toHaveLength(2)
+      await waitFor(() => test.store.state().connection.kind === "connected")
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
       await test.store.selectSession("ses_a")
       test.sockets[1]?.statusFrame(["ses_a"], [])

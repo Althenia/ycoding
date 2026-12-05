@@ -35,6 +35,10 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "b9424ad2ec1bb7d49
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "b9424ad2ec1bb7d4935d2a167312b91fdd17ab82", default-features = false, features = ["font-kit", "runtime_shaders"] }
 gpui_macos = { git = "https://github.com/zed-industries/zed", rev = "b9424ad2ec1bb7d4935d2a167312b91fdd17ab82", default-features = false, optional = true }
 
+[dev-dependencies]
+prost.workspace = true
+ycoding-moq = { path = "../moq" }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "b9424ad2ec1bb7d4935d2a167312b91fdd17ab82", default-features = false, features = ["test-support"] }
 

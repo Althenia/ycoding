@@ -640,6 +640,7 @@ export class Connection {
         this.httpCredits.delete(transferID)
         continue
       }
+      if (this.creditDeferred(now).deferred) break
       const before = this.queue.length
       decisions.push(
         ...this.queueFrame(
@@ -1380,6 +1381,14 @@ export class Connection {
       const oldest = owner.handed[0]
       if (oldest) deadline = Math.min(deadline, oldest.time + this.budgets.deliveryTimeoutMs)
     }
+    if (this.phase === "established" || this.phase === "confirm") {
+      for (const kind of [LedgerClass.NORMAL, LedgerClass.TINY] as const) {
+        if (this.queue.some((record) => this.classify(record.frame) === kind)) {
+          const release = this.sendRateRelease(kind, 0, this.now)
+          if (release !== undefined) deadline = Math.min(deadline, Math.max(release, this.now))
+        }
+      }
+    }
     if (this.phase === "established") {
       for (const record of this.queue) {
         if (record.available > this.now) deadline = Math.min(deadline, record.available)
@@ -1387,9 +1396,21 @@ export class Connection {
       if (this.hasTinyRoom()) {
         if (!relay && this.outstandingPing === undefined)
           deadline = Math.min(deadline, this.lastPing + this.budgets.pingIntervalMs)
+        const credit = this.creditDeferred(this.now)
         for (const ledger of this.ledgers.values()) {
           if (!ledger.grantBytes || ledger.consumed === ledger.grantSent) continue
-          deadline = Math.min(deadline, ledger.grantTime! + this.budgets.creditDelayMs)
+          if (ledger.grantBytes >= this.budgets.creditBytes) {
+            if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
+            else if (!credit.deferred) deadline = Math.min(deadline, this.now)
+          } else {
+            const due = ledger.grantTime! + this.budgets.creditDelayMs
+            if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(due, credit.at, this.now))
+            else if (!credit.deferred) deadline = Math.min(deadline, Math.max(due, this.now))
+          }
+        }
+        if (this.httpCredits.size > 0) {
+          if (credit.at !== undefined) deadline = Math.min(deadline, Math.max(credit.at, this.now))
+          else if (!credit.deferred) deadline = Math.min(deadline, this.now)
         }
       }
     }
@@ -2318,6 +2339,7 @@ export class Connection {
         (ledger.grantBytes < this.budgets.creditBytes && now - ledger.grantTime! < this.budgets.creditDelayMs)
       )
         continue
+      if (this.creditDeferred(now).deferred) break
       const before = this.queue.length
       decisions.push(
         ...this.queueFrame(
@@ -2404,6 +2426,8 @@ export class Connection {
         )
       )
         return false
+      if ((kind === LedgerClass.NORMAL || kind === LedgerClass.TINY) && this.sendRateRelease(kind, 0, now) !== undefined)
+        return false
       return (
         record.available <= now &&
         record.bytes <=
@@ -2473,17 +2497,61 @@ export class Connection {
     return scope.target.case === "session" ? scope.target.value : subscriptionID
   }
 
+  private rateCap(kind: LedgerClass, incoming: boolean) {
+    if (kind === LedgerClass.TINY) return this.budgets.tinyRate
+    const role = incoming ? this.options.peer : this.options.role
+    return role === PeerRole.LOCAL_CLIENT || role === PeerRole.REMOTE_CLIENT
+      ? this.budgets.clientRate
+      : this.budgets.agentRate
+  }
+
+  private sendRateWindow() {
+    const window = this.budgets.rateWindowMs
+    return window + Math.floor(window / 4)
+  }
+
+  private sendRateRelease(kind: LedgerClass, reserved: number, now = this.now): number | undefined {
+    if (kind !== LedgerClass.TINY && kind !== LedgerClass.NORMAL) return undefined
+    const window = this.sendRateWindow()
+    const tiny = kind === LedgerClass.TINY
+    const live = this.rates.filter(
+      (record) => record.direction === "send" && record.tiny === tiny && now - record.time < window,
+    )
+    const cap = Math.max(0, this.rateCap(kind, false) - reserved)
+    if (cap === 0) return undefined
+    if (live.length >= cap) {
+      const oldest = live[live.length - cap]
+      return oldest === undefined ? undefined : oldest.time + window
+    }
+    if (tiny && live.reduce((total, record) => total + record.bytes, 0) + this.budgets.tinyFrameBytes > this.budgets.tinyRateBytes) {
+      const oldest = live[0]
+      return oldest === undefined ? undefined : oldest.time + window
+    }
+    return undefined
+  }
+
+  private creditDeferred(now = this.now): { deferred: boolean; at?: number } {
+    let queued = 0
+    for (const record of this.queue) {
+      if (this.classify(record.frame) === LedgerClass.TINY) queued++
+    }
+    if (this.prepared && this.classify(this.prepared.record.frame) === LedgerClass.TINY) queued++
+    const reserved = queued + Math.floor(this.budgets.tinyRate / 4)
+    if (reserved >= this.rateCap(LedgerClass.TINY, false))
+      return { deferred: true, at: this.sendRateRelease(LedgerClass.TINY, 0, now) }
+    const at = this.sendRateRelease(LedgerClass.TINY, reserved, now)
+    return at === undefined ? { deferred: false } : { deferred: true, at }
+  }
+
   private rate(direction: "send" | "receive", kind: LedgerClass, bytes: number, now: number) {
     if (kind !== LedgerClass.TINY && kind !== LedgerClass.NORMAL) return true
-    this.rates = this.rates.filter((record) => now - record.time < this.budgets.rateWindowMs)
+    const sendWindow = this.sendRateWindow()
+    this.rates = this.rates.filter(
+      (record) => now - record.time < (record.direction === "receive" ? this.budgets.rateWindowMs : sendWindow),
+    )
     const tiny = kind === LedgerClass.TINY
     const records = this.rates.filter((record) => record.direction === direction && record.tiny === tiny)
-    const role = direction === "send" ? this.options.role : this.options.peer
-    const limit = tiny
-      ? this.budgets.tinyRate
-      : role === PeerRole.REMOTE_CLIENT
-        ? this.budgets.clientRate
-        : this.budgets.agentRate
+    const limit = this.rateCap(kind, direction === "receive")
     if (
       records.length >= limit ||
       (tiny && records.reduce((total, record) => total + record.bytes, 0) + bytes > this.budgets.tinyRateBytes)

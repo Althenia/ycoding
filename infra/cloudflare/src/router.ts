@@ -591,6 +591,8 @@ async function issueDeviceToken(deps: RouterDeps, request: Request, rateLimit: (
   if (!parsed.ok) return apiError(400, parsed.error.code, parsed.error.message)
   const issued = await deps.service.redeemChallenge(parsed.value)
   if (!issued.ok) return apiError(401, "unauthorized", "Device authentication failed")
+  const authorized = await deps.service.authorizeAgentCommand(parsed.value.deviceID)
+  if (authorized.ok) await renewRelayAgent(deps, authorized.value.userID, parsed.value.deviceID, issued.value.accessExpiresAt)
   const body: DeviceTokenResponse = issued.value
   return jsonResponse(body)
 }
@@ -601,6 +603,8 @@ async function refreshDeviceCredentials(deps: RouterDeps, request: Request, rate
   if (!parsed.ok) return apiError(400, parsed.error.code, parsed.error.message)
   const refreshed = await deps.service.refreshCredentials(parsed.value)
   if (!refreshed.ok) return apiError(401, "unauthorized", "Device credentials cannot be rotated")
+  const authorized = await deps.service.authorizeAgentCommand(parsed.value.deviceID)
+  if (authorized.ok) await renewRelayAgent(deps, authorized.value.userID, parsed.value.deviceID, refreshed.value.accessExpiresAt)
   const body: DeviceTokenResponse = refreshed.value
   return jsonResponse(body)
 }
@@ -782,11 +786,10 @@ async function postRelay(
   ownerID: string,
   deviceID: string,
   protocol: RelayProtocol,
-  path: "revoke-session" | "close-device",
-  sessionID?: string,
+  path: "revoke-session" | "close-device" | "renew-agent",
+  extra?: Readonly<Record<string, string>>,
 ): Promise<boolean> {
-  const headers = new Headers({ "x-ycoding-internal": "1" })
-  if (sessionID !== undefined) headers.set("x-ycoding-target-session", sessionID)
+  const headers = new Headers({ "x-ycoding-internal": "1", ...extra })
   const target = relayTarget(ownerID, deviceID, protocol)
   try {
     const response = await deps.relay
@@ -800,7 +803,16 @@ async function postRelay(
 }
 
 async function notifyRelay(deps: RouterDeps, ownerID: string, deviceID: string, path: "revoke-session" | "close-device", sessionID?: string): Promise<void> {
-  await Promise.all(relayProtocols.map((protocol) => postRelay(deps, ownerID, deviceID, protocol, path, sessionID)))
+  const extra = sessionID === undefined ? undefined : { "x-ycoding-target-session": sessionID }
+  await Promise.all(relayProtocols.map((protocol) => postRelay(deps, ownerID, deviceID, protocol, path, extra)))
+}
+
+async function renewRelayAgent(deps: RouterDeps, ownerID: string, deviceID: string, expiresAt: number): Promise<void> {
+  await postRelay(deps, ownerID, deviceID, 5, "renew-agent", {
+    "x-ycoding-owner": ownerID,
+    "x-ycoding-device": deviceID,
+    "x-ycoding-credential-expires-at": String(expiresAt),
+  })
 }
 
 function presenceProtocol(request: Request): RelayProtocol {

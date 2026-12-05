@@ -5259,3 +5259,182 @@ fn ended_log_ahead_of_live_events_does_not_deadlock_a_later_oversized_resync() {
         assert_eq!(agent.stats().queued_bytes[1], 0);
     }
 }
+
+fn closed(decisions: &[Decision]) -> Option<ProtocolError> {
+    decisions.iter().find_map(|decision| match decision {
+        Decision::Closed(close) => Some(close.category),
+        _ => None,
+    })
+}
+
+fn relay_frames(from: &mut Binding, to: &mut Binding, now: u64) -> Vec<Decision> {
+    let mut delivered = Vec::new();
+    loop {
+        let decisions = from.poll(now);
+        assert_eq!(closed(&decisions), None, "sender closed at {now} ms");
+        let Some(frame) = decisions.into_iter().find_map(|decision| match decision {
+            Decision::Send(frame) => Some(frame),
+            _ => None,
+        }) else {
+            return delivered;
+        };
+        delivered.push(Decision::Send(frame.clone()));
+        let received = to.receive(frame.clone(), frame.encoded_len() as u64, now);
+        assert_eq!(closed(&received), None, "receiver closed at {now} ms");
+        if received
+            .iter()
+            .any(|decision| matches!(decision, Decision::Settled { .. }))
+            && matches!(frame.body, Some(v5::frame::Body::Result(_)))
+        {
+            to.consume(
+                v5::LedgerClass::Normal,
+                frame.delivery_ordinal.unwrap(),
+                now,
+            )
+            .unwrap();
+        }
+        delivered.extend(received);
+        loop {
+            let decisions = to.poll(now);
+            assert_eq!(closed(&decisions), None, "receiver closed at {now} ms");
+            let Some(reply) = decisions.into_iter().find_map(|decision| match decision {
+                Decision::Send(frame) => Some(frame),
+                _ => None,
+            }) else {
+                break;
+            };
+            let received = from.receive(reply.clone(), reply.encoded_len() as u64, now);
+            assert_eq!(closed(&received), None, "sender closed at {now} ms");
+        }
+    }
+}
+
+fn next_wake(now: u64, peers: [&Binding; 2]) -> u64 {
+    peers
+        .iter()
+        .filter_map(|peer| peer.machine.next_deadline())
+        .min()
+        .map_or(now + 1, |deadline| deadline.max(now + 1))
+}
+
+#[test]
+fn healthy_bulk_delivery_paces_credits_within_the_peer_tiny_rate() {
+    let length = 48 * 1024 * 1024;
+    let (mut client, mut server, result, start) = asset_pair(length);
+    server.consume(v5::LedgerClass::Normal, 1, 5).unwrap();
+    server.respond(result, 5).unwrap();
+    server
+        .queue_frame(v5::frame::Body::BulkStart(start), 5)
+        .unwrap();
+    let body = vec![255u8; length];
+    let mut pieces = body.chunks(65536).enumerate().peekable();
+    let mut now = 5;
+    let mut ended = false;
+    let mut wakes = 0;
+    while client.release_bulk("asset-1").is_err() {
+        wakes += 1;
+        assert!(wakes < 20_000, "delivery stalled at {now} ms");
+        while let Some((index, bytes)) = pieces.peek() {
+            let piece = v5::frame::Body::BulkPiece(v5::BulkPiece {
+                transfer_id: "asset-1".into(),
+                index: *index as u32,
+                offset: (*index * 65536) as u64,
+                data: bytes.to_vec(),
+            });
+            match server.queue_frame(piece, now) {
+                Ok(()) => {
+                    pieces.next();
+                }
+                Err(ProtocolError::Limit) => break,
+                Err(error) => panic!("piece {index}: {error:?}"),
+            }
+        }
+        if pieces.peek().is_none() && !ended {
+            ended = server
+                .queue_frame(
+                    v5::frame::Body::BulkEnd(v5::BulkEnd {
+                        transfer_id: "asset-1".into(),
+                        byte_count: length as u64,
+                        outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+                    }),
+                    now,
+                )
+                .is_ok();
+        }
+        if relay_frames(&mut server, &mut client, now).is_empty()
+            && relay_frames(&mut client, &mut server, now).is_empty()
+        {
+            now = next_wake(now, [&client, &server]);
+        }
+    }
+    assert!(
+        now < 60_000,
+        "a 48 MiB transfer must finish without waiting out the delivery timeout: {now} ms"
+    );
+}
+
+#[test]
+fn request_bursts_wait_for_the_rate_window_instead_of_closing_the_connection() {
+    let (mut client, mut server) = pair();
+    let cap = Budgets::default().client_rate;
+    let window = Budgets::default().rate_window_ms;
+    let mut now = 10;
+    let mut handed = Vec::new();
+    for _ in 0..cap + 10 {
+        let id = stop(&mut client, now);
+        let request = loop {
+            let decisions = client.poll(now);
+            assert_eq!(closed(&decisions), None, "client closed at {now} ms");
+            match decisions.into_iter().find_map(|decision| match decision {
+                Decision::Send(frame) => Some(frame),
+                _ => None,
+            }) {
+                Some(frame) if matches!(frame.body, Some(v5::frame::Body::Request(_))) => {
+                    break frame;
+                }
+                Some(frame) => {
+                    let received = server.receive(frame.clone(), frame.encoded_len() as u64, now);
+                    assert_eq!(closed(&received), None);
+                }
+                None => {
+                    let wake = client
+                        .machine
+                        .next_deadline()
+                        .expect("a paced request reports when it can be sent");
+                    assert!(
+                        wake > now,
+                        "a blocked request must not spin: {wake} at {now}"
+                    );
+                    now = wake;
+                }
+            }
+        };
+        handed.push(now);
+        let received = server.receive(request.clone(), request.encoded_len() as u64, now);
+        assert_eq!(closed(&received), None, "server closed at {now} ms");
+        let ordinal = request.delivery_ordinal.unwrap();
+        server
+            .consume(v5::LedgerClass::Normal, ordinal, now)
+            .unwrap();
+        server.respond(result(&id), now).unwrap();
+        let delivered = relay_frames(&mut server, &mut client, now);
+        let settled = delivered
+            .iter()
+            .any(|decision| matches!(decision, Decision::Settled { request_id, .. } if *request_id == id));
+        assert!(settled, "request {id} settles");
+        relay_frames(&mut client, &mut server, now);
+        now += 10;
+    }
+    assert_eq!(handed.len(), cap + 10);
+    assert!(
+        handed[cap] - handed[0] >= window,
+        "request {} left {} ms after the first; the peer allows {cap} per {window} ms",
+        cap + 1,
+        handed[cap] - handed[0]
+    );
+    assert!(
+        handed
+            .windows(cap + 1)
+            .all(|span| span[cap] - span[0] >= window)
+    );
+}

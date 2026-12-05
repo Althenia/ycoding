@@ -269,6 +269,26 @@ export class BinaryRelayAdapter {
         if (sessionID) await this.#relay.revokeSession(sessionID)
         break
       }
+      case "/_ycoding/v5/renew-agent": {
+        const owner = request.headers.get("x-ycoding-owner")
+        const device = request.headers.get("x-ycoding-device")
+        const expiresAt = Number(request.headers.get("x-ycoding-credential-expires-at"))
+        if (
+          !owner ||
+          !device ||
+          !this.namespace.idFromName(`v5:${owner}:${device}`).equals(this.ctx.id) ||
+          !Number.isSafeInteger(expiresAt) ||
+          expiresAt <= 0
+        )
+          return new Response("Invalid agent renewal", { status: 400 })
+        const updated = this.#relay.renewAgent(expiresAt)
+        if (updated) {
+          this.#attached.set(updated.connectionID, updated)
+          const saved = this.#saved.get(updated.connectionID)
+          if (saved) this.#saved.set(updated.connectionID, { ...saved, identity: updated })
+        }
+        break
+      }
       default:
         return new Response("Not found", { status: 404 })
     }

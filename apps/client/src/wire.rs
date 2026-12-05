@@ -50,7 +50,7 @@ impl StreamPlan {
             let event = decode(&record.event)?;
             let source = field(&event, "sourceEpoch");
             if source.is_some_and(|source| !is_text(source, epoch)) {
-                return Err(Error::ResyncRequired("event source changed"));
+                return Err(Error::ResyncRequired(crate::SOURCE_CHANGED));
             }
             let cursor = match self {
                 Self::Public(_) => None,

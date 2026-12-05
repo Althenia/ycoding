@@ -1594,3 +1594,149 @@ async fn local_control_socket_owns_enable_disable_and_server_lifetime_cleanup() 
     server.shutdown().await.unwrap();
     relay.shutdown().await;
 }
+
+struct ExpiringAccess {
+    origin: String,
+    device: String,
+    ttl_ms: i64,
+    calls: Arc<AtomicUsize>,
+    revoke_after: Option<usize>,
+}
+
+impl Credentials for ExpiringAccess {
+    fn enrolled(&self) -> ycoding_runtime::Boxed<Result<Enrolled, Error>> {
+        let enrolled = Enrolled::new(&self.origin, self.device.clone());
+        Box::pin(async move { enrolled })
+    }
+
+    fn access(&self) -> ycoding_runtime::Boxed<Result<Credential, Error>> {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        let origin = self.origin.clone();
+        let device = self.device.clone();
+        let ttl = self.ttl_ms;
+        let revoked = self.revoke_after.is_some_and(|limit| call > limit);
+        Box::pin(async move {
+            if revoked {
+                return Err(Error::Unauthorized);
+            }
+            Ok(Credential::new(
+                "stand-in-token".into(),
+                now() + ttl,
+                origin,
+                device,
+            ))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_place_credential_renewal_keeps_one_relay_connection_across_multiple_ttls() {
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let credentials = Arc::new(ExpiringAccess {
+        origin: relay.origin(),
+        device: "device-a".into(),
+        ttl_ms: 400,
+        calls: calls.clone(),
+        revoke_after: None,
+    });
+    let saved = Arc::new(AtomicBool::new(false));
+    let control = Control::load(Arc::new(Saved(saved)), unenrolled()).await;
+    let mut settings = Settings::new(credentials);
+    settings.reconnect_initial = Duration::from_millis(30);
+    settings.reconnect_max = Duration::from_millis(100);
+    let connector = Connector::start(
+        control.clone(),
+        settings,
+        environment(Some(control.clone())),
+        Arc::new(test_dispatcher()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+
+    let opening = relay.opening().await;
+    assert_eq!(opening.generation, 1);
+    wait_state(&control, State::On).await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while calls.load(Ordering::Acquire) < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "expected in-place credential renewals"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(control.status().state, State::On);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), relay.opening())
+            .await
+            .is_err(),
+        "in-place renewal must not open a replacement relay connection"
+    );
+
+    let request_id = opening
+        .request(
+            operation("workspace.list").operation_id,
+            machine(),
+            v5::WorkspaceListRequest {
+                payload: v5::WorkspaceListRequestPayload::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    let answer = relay
+        .matching(opening.generation, |frame| {
+            matches!(
+                &frame.body,
+                Some(v5::frame::Body::Result(result))
+                    if result.request_id == request_id
+                        && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))
+            )
+        })
+        .await;
+    assert!(matches!(answer.body, Some(v5::frame::Body::Result(_))));
+
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_device_during_in_place_renewal_stops_the_connector() {
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let credentials = Arc::new(ExpiringAccess {
+        origin: relay.origin(),
+        device: "device-a".into(),
+        ttl_ms: 300,
+        calls: calls.clone(),
+        revoke_after: Some(1),
+    });
+    let saved = Arc::new(AtomicBool::new(false));
+    let control = Control::load(Arc::new(Saved(saved)), unenrolled()).await;
+    let mut settings = Settings::new(credentials);
+    settings.reconnect_initial = Duration::from_millis(30);
+    settings.reconnect_max = Duration::from_millis(100);
+    let connector = Connector::start(
+        control.clone(),
+        settings,
+        environment(Some(control.clone())),
+        Arc::new(test_dispatcher()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+
+    let opening = relay.opening().await;
+    wait_state(&control, State::On).await;
+    wait_state(&control, State::Error).await;
+    relay.closed(opening.generation).await;
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), relay.opening())
+            .await
+            .is_err(),
+        "revoked renewal must stop without reconnecting"
+    );
+
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+}

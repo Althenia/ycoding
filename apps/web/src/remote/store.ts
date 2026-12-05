@@ -1489,8 +1489,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const deviceConnection = (devices: number): RemoteConnectionState =>
     devices === 0 ? { kind: "no-device-enrolled" } : { kind: "no-device-selected" }
 
-  const connectionFor = (status: RemoteTransportStatus, deviceID: string | undefined): RemoteConnectionState => {
-    if (status.kind === "open") return { kind: "connected", deviceName: deviceID ? deviceName(deviceID) : "device" }
+  const connectionFor = (owner: RemoteTransport | undefined, status: RemoteTransportStatus, deviceID: string | undefined): RemoteConnectionState => {
+    if (status.kind === "open") {
+      return owner !== undefined && answeredBy === owner
+        ? { kind: "connected", deviceName: deviceID ? deviceName(deviceID) : "device" }
+        : { kind: "connecting" }
+    }
     if (status.kind === "connecting" || status.kind === "reconnecting") return { kind: "connecting" }
     if (status.kind === "closed") {
       if (!status.retryable && (status.code === 4401 || status.code === 4403)) return { kind: "signed-out" }
@@ -1639,7 +1643,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void api.load()
       return
     }
-    setState({ transport: status, connection: offlineEpisode !== undefined && status.kind !== "closed" ? container.state.connection : connectionFor(status, container.state.activeDeviceID), notifications: delivery.entries(),
+    setState({ transport: status, connection: offlineEpisode !== undefined && status.kind !== "closed" ? container.state.connection : connectionFor(owner, status, container.state.activeDeviceID), notifications: delivery.entries(),
       ...(status.kind === "closed" ? { lastRelayDrop: { code: status.code, reason: status.reason } } : {}) })
     syncInteraction()
     if (reopened) latencyUnsupported = false
@@ -2310,9 +2314,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const recoveredConnection = (owner: RemoteTransport): Partial<Pick<RemoteStoreState, "connection">> => {
-    if (owner.status().kind === "open") offlineDeviceID = undefined
-    return container.state.connection.kind === "offline" || container.state.connection.kind === "error"
-      ? { connection: connectionFor(owner.status(), container.state.activeDeviceID) }
+    if (owner.status().kind === "open") {
+      answeredBy = owner
+      offlineDeviceID = undefined
+    }
+    return container.state.connection.kind === "offline" || container.state.connection.kind === "error" || container.state.connection.kind === "connecting"
+      ? { connection: connectionFor(owner, owner.status(), container.state.activeDeviceID) }
       : {}
   }
 
@@ -3391,14 +3398,29 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
-  /** The relay accepts a connection before it knows whether an agent is attached, so only an answered read proves the machine is back. */
-  const confirmMachineOnline = () => {
+  const confirmMachineOnline = (owner?: RemoteTransport) => {
+    if (owner !== undefined && (!isCurrentConnection(owner) || owner.status().kind !== "open")) return
+    const deviceID = container.state.activeDeviceID
+    if (deviceID === undefined) return
     const episode = offlineEpisode
-    if (episode === undefined || episode.deviceID !== container.state.activeDeviceID) return
-    endOfflineEpisode()
-    offlineDeviceID = undefined
-    setState({ connection: { kind: "connected", deviceName: deviceName(episode.deviceID) } })
-    resumeSends()
+    if (episode !== undefined && episode.deviceID === deviceID) {
+      endOfflineEpisode()
+      offlineDeviceID = undefined
+      setState({ connection: { kind: "connected", deviceName: deviceName(episode.deviceID) } })
+      resumeSends()
+      return
+    }
+    if (container.state.connection.kind === "connecting") {
+      offlineDeviceID = undefined
+      setState({ connection: { kind: "connected", deviceName: deviceName(deviceID) } })
+      resumeSends()
+    }
+  }
+
+  const recordAgentAnswer = (owner: RemoteTransport) => {
+    if (!isCurrentConnection(owner) || owner.status().kind !== "open") return
+    answeredBy = owner
+    confirmMachineOnline(owner)
   }
 
   const api: RemoteStore = {
@@ -3718,10 +3740,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       endAlerts(offlineEpisode?.deviceID === deviceID, switching)
       const created = options.createTransport(deviceID, {
         onRequestTiming: (sample) => {
-          if (isCurrentConnection(created) && sample.outcome === "ok" && !sample.operation.startsWith("notice.") && !sample.operation.startsWith("telemetry.")) {
-            answeredBy = created
-            confirmMachineOnline()
-          }
+          if (isCurrentConnection(created) && sample.outcome === "ok" && !sample.operation.startsWith("notice.") && !sample.operation.startsWith("telemetry."))
+            recordAgentAnswer(created)
           if (isCurrentConnection(created) && sample.operation !== "telemetry.consent.get" && sample.operation !== "telemetry.consent.set" &&
             sample.operation !== "telemetry.append" && sample.operation !== "telemetry.list") latency.recordRequest(sample)
         },

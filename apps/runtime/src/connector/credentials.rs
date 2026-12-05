@@ -2,7 +2,7 @@ use super::Error;
 use crate::{dispatch::Boxed, ids};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
 };
 use ycoding_core::remote::{self, Device};
 
@@ -64,7 +64,7 @@ impl Credential {
         }
         Ok(Peer {
             live: Arc::new(AtomicBool::new(true)),
-            expires_at: self.expires_at,
+            expires_at: Arc::new(AtomicI64::new(self.expires_at)),
             origin: enrolled.origin.clone(),
             device: enrolled.device.clone(),
         })
@@ -114,7 +114,7 @@ fn failure(error: remote::Error) -> Error {
 #[derive(Clone)]
 pub struct Peer {
     live: Arc<AtomicBool>,
-    expires_at: i64,
+    expires_at: Arc<AtomicI64>,
     origin: String,
     device: String,
 }
@@ -137,7 +137,20 @@ impl Peer {
     }
 
     pub fn authorized(&self) -> bool {
-        self.live.load(Ordering::Acquire) && self.expires_at > crate::ids::now_millis()
+        self.live.load(Ordering::Acquire)
+            && self.expires_at.load(Ordering::Acquire) > crate::ids::now_millis()
+    }
+
+    pub(crate) fn renew(
+        &self,
+        enrolled: &Enrolled,
+        credential: &Credential,
+        now: i64,
+    ) -> Result<(), Error> {
+        let next = credential.authenticate(enrolled, now)?;
+        let expires_at = next.expires_at.load(Ordering::Acquire);
+        self.expires_at.fetch_max(expires_at, Ordering::AcqRel);
+        Ok(())
     }
 
     pub(crate) fn revoke(&self) {

@@ -84,6 +84,14 @@ pub enum Error {
     StreamInterrupted,
 }
 
+const SOURCE_CHANGED: &str = "event source changed";
+
+impl Error {
+    pub fn source_changed(&self) -> bool {
+        matches!(self, Self::ResyncRequired(reason) if *reason == SOURCE_CHANGED)
+    }
+}
+
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

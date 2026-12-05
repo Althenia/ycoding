@@ -577,13 +577,16 @@ async fn connect(
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
     let mut woken = false;
+    let mut credential_expires_at = credential.expires_at;
     let expiry = tokio::time::sleep(Duration::from_millis(
-        credential
-            .expires_at
+        credential_expires_at
             .saturating_sub(ids::now_millis())
             .max(0) as u64,
     ));
     tokio::pin!(expiry);
+    let renew_at = tokio::time::sleep(renewal_delay(credential_expires_at, ids::now_millis()));
+    tokio::pin!(renew_at);
+    let mut renewal: Option<crate::dispatch::Boxed<Result<super::Credential, Error>>> = None;
     loop {
         if !control.current(intent.generation) {
             return Err(Error::Transport);
@@ -730,6 +733,48 @@ async fn connect(
         }
         tokio::select! {
             _ = &mut expiry => return Err(ConnectionFailure::CredentialRenewal.into()),
+            _ = &mut renew_at, if driver.established && renewal.is_none() => {
+                let credentials = settings.credentials.clone();
+                renewal = Some(Box::pin(async move {
+                    tokio::time::timeout(Duration::from_secs(30), credentials.access())
+                        .await
+                        .map_err(|_| Error::Transport)
+                        .and_then(|result| result)
+                }));
+            },
+            renewed = async { renewal.as_mut().unwrap().await }, if renewal.is_some() => {
+                renewal = None;
+                match renewed {
+                    Ok(next) => {
+                        let now = ids::now_millis();
+                        driver.peer.renew(&enrolled, &next, now)?;
+                        if next.expires_at > credential_expires_at {
+                            credential_expires_at = next.expires_at;
+                            let remaining = Duration::from_millis(
+                                credential_expires_at.saturating_sub(now).max(0) as u64,
+                            );
+                            expiry.as_mut().reset(tokio::time::Instant::now() + remaining);
+                            renew_at.as_mut().reset(
+                                tokio::time::Instant::now() + renewal_delay(credential_expires_at, now),
+                            );
+                            tracing::debug!("renewed remote device credential in place");
+                        } else {
+                            renew_at.as_mut().reset(
+                                tokio::time::Instant::now() + settings.reconnect_initial,
+                            );
+                        }
+                    }
+                    Err(error @ (Error::Unauthorized | Error::Forbidden | Error::NotEnrolled | Error::EnrollmentStore)) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        tracing::debug!("remote device credential renewal failed; retrying before expiry");
+                        renew_at.as_mut().reset(
+                            tokio::time::Instant::now() + settings.reconnect_initial,
+                        );
+                    }
+                }
+            },
             _ = wake.notified() => { woken = true; },
             changed = async {
                 if let Some(publication) = &mut quota_published {
@@ -866,6 +911,12 @@ async fn connect(
             }
         }
     }
+}
+
+fn renewal_delay(expires_at: i64, now: i64) -> Duration {
+    let remaining = expires_at.saturating_sub(now).max(0) as u64;
+    let lead = (remaining / 4).min(60_000);
+    Duration::from_millis(remaining.saturating_sub(lead))
 }
 
 fn closed(code: Option<u16>, established: bool) -> Error {

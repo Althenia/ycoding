@@ -11808,6 +11808,7 @@ dependencies = [
  "icu_collator",
  "libc",
  "objc2 0.6.5",
+ "prost",
  "pulldown-cmark",
  "ring",
  "serde",
@@ -11820,6 +11821,7 @@ dependencies = [
  "vt100",
  "ycoding-client",
  "ycoding-jsonc",
+ "ycoding-moq",
  "ycoding-protocol",
  "ycoding-schema",
 ]

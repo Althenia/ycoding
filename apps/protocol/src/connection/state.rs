@@ -1538,15 +1538,33 @@ impl Connection {
                 include(due.max(self.now));
             }
         }
+        if matches!(self.phase, Phase::Established | Phase::Confirm) {
+            for class in [0, 3] {
+                if !self.queues[class].is_empty()
+                    && let Some(release) = self.send_rate_release(class, 0)
+                {
+                    include(release.max(self.now));
+                }
+            }
+        }
         if matches!(self.phase, Phase::Established | Phase::Confirm) && self.tiny_room() {
+            let (deferred, paced) = self.credit_deferred();
             for receive in &self.receive[..3] {
                 if receive.pending_bytes > 0 {
                     if receive.pending_bytes >= self.config.budgets.credit_bytes {
-                        include(self.now);
+                        if let Some(at) = paced {
+                            include(at.max(self.now));
+                        } else if !deferred {
+                            include(self.now);
+                        }
                     } else if let Some(since) = receive.pending_since
                         && let Some(due) = since.checked_add(self.config.budgets.credit_delay_ms)
                     {
-                        include(due.max(self.now));
+                        if let Some(at) = paced {
+                            include(due.max(at).max(self.now));
+                        } else if !deferred {
+                            include(due.max(self.now));
+                        }
                     }
                 }
             }
@@ -1589,7 +1607,7 @@ impl Connection {
                     }))
             {
                 let consumed = receive.consumed;
-                if self.tiny_room() {
+                if self.tiny_room() && !self.credit_deferred().0 {
                     self.enqueue_control(v5::control::Kind::Credit(v5::Credit {
                         ledger: (index + 1) as i32,
                         consumed_through: consumed,
@@ -2438,31 +2456,23 @@ impl Connection {
             return Ok(());
         }
         let direction = usize::from(incoming);
+        let window = if incoming {
+            self.config.budgets.rate_window_ms
+        } else {
+            self.send_rate_window()
+        };
+        let cap = self.rate_cap(class, incoming);
         let rate = if class == 3 {
             &mut self.tiny_rates[direction]
         } else {
             &mut self.normal_rates[direction]
         };
-        while rate.front().is_some_and(|(time, _)| {
-            self.now.saturating_sub(*time) >= self.config.budgets.rate_window_ms
-        }) {
+        while rate
+            .front()
+            .is_some_and(|(time, _)| self.now.saturating_sub(*time) >= window)
+        {
             rate.pop_front();
         }
-        let sender = if incoming {
-            self.config.peer_role
-        } else {
-            self.config.local_role
-        };
-        let cap = if class == 3 {
-            self.config.budgets.tiny_rate
-        } else if matches!(
-            sender,
-            v5::PeerRole::LocalClient | v5::PeerRole::RemoteClient
-        ) {
-            self.config.budgets.client_rate
-        } else {
-            self.config.budgets.agent_rate
-        };
         if rate.len() >= cap
             || class == 3
                 && rate
@@ -2476,6 +2486,79 @@ impl Connection {
         }
         rate.push_back((self.now, bytes));
         Ok(())
+    }
+
+    fn rate_cap(&self, class: usize, incoming: bool) -> usize {
+        let sender = if incoming {
+            self.config.peer_role
+        } else {
+            self.config.local_role
+        };
+        if class == 3 {
+            self.config.budgets.tiny_rate
+        } else if matches!(
+            sender,
+            v5::PeerRole::LocalClient | v5::PeerRole::RemoteClient
+        ) {
+            self.config.budgets.client_rate
+        } else {
+            self.config.budgets.agent_rate
+        }
+    }
+
+    fn send_rate_window(&self) -> u64 {
+        let window = self.config.budgets.rate_window_ms;
+        window.saturating_add(window / 4)
+    }
+
+    fn send_rate_release(&self, class: usize, reserved: usize) -> Option<u64> {
+        let window = self.send_rate_window();
+        let rate = if class == 3 {
+            &self.tiny_rates[0]
+        } else {
+            &self.normal_rates[0]
+        };
+        let live = rate
+            .iter()
+            .filter(|(time, _)| self.now.saturating_sub(*time) < window)
+            .collect::<Vec<_>>();
+        let cap = self.rate_cap(class, false).saturating_sub(reserved);
+        if cap == 0 {
+            return None;
+        }
+        if live.len() >= cap {
+            return live
+                .get(live.len() - cap)
+                .map(|entry| entry.0.saturating_add(window));
+        }
+        if class == 3
+            && live
+                .iter()
+                .map(|entry| entry.1)
+                .sum::<u64>()
+                .saturating_add(limits::TINY_FRAME_BYTES)
+                > self.config.budgets.tiny_rate_bytes
+        {
+            return live.first().map(|entry| entry.0.saturating_add(window));
+        }
+        None
+    }
+
+    fn credit_deferred(&self) -> (bool, Option<u64>) {
+        let queued = self.queues[3].len()
+            + usize::from(
+                self.prepared
+                    .as_ref()
+                    .is_some_and(|record| record.class == 3),
+            );
+        let reserved = queued + self.config.budgets.tiny_rate / 4;
+        if reserved >= self.rate_cap(3, false) {
+            return (true, self.send_rate_release(3, 0));
+        }
+        match self.send_rate_release(3, reserved) {
+            Some(at) => (true, Some(at)),
+            None => (false, None),
+        }
     }
 
     fn tiny_room(&self) -> bool {
@@ -2693,6 +2776,9 @@ impl Connection {
                 return queued.ready_at <= self.now;
             }
             if queued.ready_at > self.now || queued.bytes > self.send[class].available() {
+                return false;
+            }
+            if (class == 0 || class == 3) && self.send_rate_release(class, 0).is_some() {
                 return false;
             }
             match &queued.frame.body {

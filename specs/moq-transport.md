@@ -64,6 +64,7 @@ The closing peer sends the application close before closing the WebSocket and le
 - Call the v5 `admit_incoming(byte_length)` / `admitIncoming` before buffering a complete object beyond the directional frame cap (`CLIENT_FRAME_BYTES`, `SERVER_FRAME_BYTES`). A carrier reads the object length prefix first and fails the connection with the v5 limit close when the length exceeds the cap, without allocating the payload.
 - QMux records are at most 16,382 bytes; an object may span records and streams frames may span WebSocket messages.
 - MoQ and QUIC flow control are transport backpressure only. v5 credits remain the only delivery-consumption authority; native handoff to the carrier is not consumption.
+- Senders pace normal and tiny frames—including flow-control credits—within a widened send window (1.25× the peer rate window) and expose the next release time through `next_deadline` / `nextDeadline`, so request bursts and bulk deliveries stay inside peer rate limits without closing the connection.
 
 ## Durable relay state
 

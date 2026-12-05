@@ -112,7 +112,7 @@ pub enum ClientError {
     Incompatible,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientEvent {
     Connected {
         connection_epoch: String,
@@ -495,7 +495,10 @@ fn connect_error(error: SharedError) -> ClientError {
 
 enum Events {
     New,
-    Active(Subscription),
+    Active {
+        stream: Subscription,
+        identity: ClientEvent,
+    },
     Ended,
 }
 
@@ -511,42 +514,62 @@ impl NativeClient {
         match &mut *events {
             Events::New => {
                 *events = Events::Ended;
-                let payload = Domain::Object(vec![(
-                    "scope".encode_utf16().collect(),
-                    Domain::Object(vec![(
-                        "global".encode_utf16().collect(),
-                        Domain::Object(vec![]),
-                    )]),
-                )]);
-                let mut subscription = self
-                    .client
-                    .subscribe("event.subscribe", Scope::Global, payload)
-                    .await
-                    .map_err(|_| ClientError::Protocol)?;
-                let Some(first) = subscription
-                    .next()
-                    .await
-                    .map_err(|_| ClientError::Protocol)?
-                else {
+                let Some((stream, identity)) = self.subscribe(ClientError::Protocol).await? else {
                     return Ok(None);
                 };
-                let event = connected(&first)?;
-                *events = Events::Active(subscription);
-                Ok(Some(event))
+                *events = Events::Active {
+                    stream,
+                    identity: identity.clone(),
+                };
+                Ok(Some(identity))
             }
-            Events::Active(subscription) => match subscription.next().await {
+            Events::Active { stream, identity } => match stream.next().await {
                 Ok(Some(event)) => ycoding_client::to_json(event)
                     .map(|event| Some(ClientEvent::Event(ycoding_schema::stringify_json(&event))))
                     .map_err(|_| ClientError::Protocol),
                 Ok(None) => Ok(None),
-                Err(SharedError::ResyncRequired(_)) => {
+                Err(error @ SharedError::ResyncRequired(_)) if !error.source_changed() => {
+                    let established = identity.clone();
                     *events = Events::Ended;
+                    let Some((stream, identity)) = self.subscribe(ClientError::Unavailable).await?
+                    else {
+                        return Ok(None);
+                    };
+                    if identity != established {
+                        return Err(ClientError::Unavailable);
+                    }
+                    *events = Events::Active { stream, identity };
                     Ok(Some(ClientEvent::Resync))
                 }
-                Err(_) => Err(ClientError::Unavailable),
+                Err(_) => {
+                    *events = Events::Ended;
+                    Err(ClientError::Unavailable)
+                }
             },
             Events::Ended => Ok(None),
         }
+    }
+
+    async fn subscribe(
+        &self,
+        failure: ClientError,
+    ) -> Result<Option<(Subscription, ClientEvent)>, ClientError> {
+        let payload = Domain::Object(vec![(
+            "scope".encode_utf16().collect(),
+            Domain::Object(vec![(
+                "global".encode_utf16().collect(),
+                Domain::Object(vec![]),
+            )]),
+        )]);
+        let mut stream = self
+            .client
+            .subscribe("event.subscribe", Scope::Global, payload)
+            .await
+            .map_err(|_| failure)?;
+        let Some(first) = stream.next().await.map_err(|_| failure)? else {
+            return Ok(None);
+        };
+        Ok(Some((stream, connected(&first)?)))
     }
 }
 
@@ -808,6 +831,10 @@ fn request_scope(scope: v5::scope::Target, request: &Domain) -> Result<Scope, Cl
         }),
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/native_events_support/mod.rs"]
+mod native_events;
 
 #[cfg(test)]
 mod tests {

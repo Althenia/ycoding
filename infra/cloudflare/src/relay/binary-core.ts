@@ -26,6 +26,7 @@ import {
   Streaming,
   WireLimit,
   SubscriptionSnapshotSchema,
+  StreamEndSchema,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
   event_unsubscribe_RequestSchema,
@@ -111,13 +112,21 @@ export type RelayDeps = {
   readonly notifyPush?: (ownerID: string, event: PushEvent) => Promise<readonly PushOutcome[]>
   readonly quota?: QuotaDelivery
 }
+type PeerSubscription = {
+  scope: Scope
+  epoch: string
+  operation: OperationDescriptor
+  requestID: string
+  accepted?: boolean
+  orphaned?: boolean
+}
 type Peer = {
   identity: RelayConnection
   connection: Connection
   seenAt: number
   notices: boolean
   requests: Map<string, Admission>
-  subscriptions: Map<string, { scope: Scope; epoch: string; operation: OperationDescriptor; requestID: string }>
+  subscriptions: Map<string, PeerSubscription>
 }
 type Admission = {
   peer: Peer
@@ -265,7 +274,7 @@ export function createRelay(deps: RelayDeps) {
         if (frame.body.case === "result" && frame.body.value.outcome.case === "success") {
           const requestID = frame.body.value.requestId
           const subscription = [...peer.subscriptions].find(([, item]) => item.requestID === requestID)
-          if (subscription)
+          if (subscription) {
             decisions(
               peer,
               peer.connection.acceptSubscription(
@@ -277,6 +286,13 @@ export function createRelay(deps: RelayDeps) {
                 subscription[1].epoch,
               ),
             )
+            subscription[1].accepted = true
+            if (subscription[1].orphaned && alive(peer)) {
+              peer.subscriptions.delete(subscription[0])
+              budget.release(RelayLimits.forwardingMetadataBytes)
+              queued(peer, { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: subscription[0] }) })
+            }
+          }
         }
         deps.send(peer.identity.connectionID, bytes)
       } finally {
@@ -436,7 +452,7 @@ export function createRelay(deps: RelayDeps) {
     return [
       ...new Set([
         ...[...peer.subscriptions.values()].flatMap((item) =>
-          item.scope.target.case === "session" ? [item.scope.target.value] : [],
+          !item.orphaned && item.scope.target.case === "session" ? [item.scope.target.value] : [],
         ),
         ...[...peer.requests.values()].flatMap((item) =>
           item.interest && !item.cancelled && item.dispatch.request.scope?.target.case === "session"
@@ -508,6 +524,18 @@ export function createRelay(deps: RelayDeps) {
       backendEpochs.clear()
       budget.release(acceptedInterests.size * RelayLimits.forwardingMetadataBytes)
       acceptedInterests.clear()
+      for (const client of [...peers.values()]) {
+        if (client.identity.role !== "client" || !alive(client)) continue
+        for (const [id, subscription] of [...client.subscriptions]) {
+          if (subscription.accepted) {
+            client.subscriptions.delete(id)
+            budget.release(RelayLimits.forwardingMetadataBytes)
+            queued(client, { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: id }) })
+          } else {
+            subscription.orphaned = true
+          }
+        }
+      }
     }
     notifyBulk()
     wakeAgentWaiters()
@@ -1677,7 +1705,10 @@ export function createRelay(deps: RelayDeps) {
           connectionID: peer.identity.connectionID,
           seenAt: peer.seenAt,
           notices: peer.notices,
-          subscriptions: [...peer.subscriptions],
+          subscriptions: [...peer.subscriptions].map(([id, item]) => [
+            id,
+            { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID },
+          ]),
           connection,
         })
       }
@@ -1736,7 +1767,7 @@ export function createRelay(deps: RelayDeps) {
           seenAt: saved.seenAt,
           notices: saved.notices,
           requests: new Map(),
-          subscriptions: new Map(saved.subscriptions),
+          subscriptions: new Map(saved.subscriptions.map(([id, item]) => [id, { ...item, accepted: true }])),
         }
         peers.set(connection.connectionID, peer)
         if (connection.role === "agent") agent = peer
@@ -1854,6 +1885,7 @@ export function createRelay(deps: RelayDeps) {
         agent = peer
         recordOffline(undefined)
         await persistOffline()
+        flushAll()
       }
     },
     handleClientMessage: (connectionID: string, data: string | ArrayBuffer) => message("client", connectionID, data),
@@ -1874,6 +1906,13 @@ export function createRelay(deps: RelayDeps) {
       if (!peer || agent !== peer) return
       drop(peer, 1012, "EPOCH")
       await persistOffline()
+      flushAll()
+    },
+    renewAgent(expiresAt: number): RelayConnection | undefined {
+      if (!agent || !alive(agent)) return undefined
+      if (!Number.isSafeInteger(expiresAt) || expiresAt <= agent.identity.credentialExpiresAt) return undefined
+      agent.identity = { ...agent.identity, credentialExpiresAt: expiresAt }
+      return agent.identity
     },
     async revokeSession(sessionID: string) {
       for (const peer of peers.values()) if (peer.identity.browserSessionID === sessionID) drop(peer, 4401, "DIRECTION")

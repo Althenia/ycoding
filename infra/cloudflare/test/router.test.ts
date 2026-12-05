@@ -537,7 +537,12 @@ describe("router: device enrollment and credentials", () => {
       jsonRequest(`${origin}/api/devices/refresh`, { deviceID: device.deviceID, refreshToken: tokens.refreshToken }),
     )
     expect(refreshed.status).toBe(200)
-    const rotated = (await refreshed.json()) as { refreshToken: string }
+    const rotated = (await refreshed.json()) as { accessExpiresAt: number; refreshToken: string }
+    const renewals = h.relayCalls.filter((call) => new URL(call.request.url).pathname === "/_ycoding/v5/renew-agent")
+    expect(renewals.map((call) => [call.name, call.request.headers.get("x-ycoding-credential-expires-at")])).toEqual([
+      [`v5:${owner.userID}:${device.deviceID}`, String((tokens as { accessExpiresAt: number }).accessExpiresAt)],
+      [`v5:${owner.userID}:${device.deviceID}`, String(rotated.accessExpiresAt)],
+    ])
     expect(
       (
         await h.router(
@@ -1444,6 +1449,7 @@ describe("router: retired MCP events authorization", () => {
     const owner = await signIn(h, "owner")
     const device = await enrollDevice(h, owner.userID)
     const tokens = await issueDeviceTokens(h, device)
+    h.relayCalls.length = 0
     const url = `${origin}/api/devices/${device.deviceID}/mcp/events/authorize`
     for (const headers of [{}, sessionCookie(owner.token), { authorization: `Bearer ${tokens.accessToken}` }])
       for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
