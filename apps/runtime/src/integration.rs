@@ -5,6 +5,7 @@ use crate::{
     services::IntegrationServices,
 };
 use ycoding_core::resources::credential::Error;
+use ycoding_core::tools::builtin::antigravity;
 use ycoding_core::ycoding_schema::{JsonObject, JsonValue, integration};
 use ycoding_protocol::v5;
 
@@ -27,11 +28,28 @@ pub fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationError> {
     Ok(())
 }
 
+fn hides_antigravity_oauth(invocation: &Invocation, query: &v5::LocationQuery) -> bool {
+    let Ok(location) = invocation.location(query.location.as_ref()) else {
+        return false;
+    };
+    let Ok(core) = invocation.core() else {
+        return false;
+    };
+    let Some(resolver) = core.catalogs.as_ref() else {
+        return false;
+    };
+    let Ok(catalogs) = resolver(&location.info) else {
+        return false;
+    };
+    catalogs.models.catalog().antigravity_route() == antigravity::Route::Acp
+}
+
 pub async fn list(
     invocation: Invocation,
     request: v5::IntegrationListRequest,
 ) -> Result<v5::IntegrationListResult, Failure> {
     let (location, services) = resolve(&invocation, &request.query)?;
+    let hide_antigravity = hides_antigravity_oauth(&invocation, &request.query);
     let items = services
         .registry
         .list_by(|first, second| {
@@ -44,7 +62,14 @@ pub async fn list(
     Ok(v5::IntegrationListResult {
         location,
         data: v5::IntegrationListResultData {
-            items: items.iter().map(integration_convert::info).collect(),
+            items: items
+                .iter()
+                .filter(|item| {
+                    !hide_antigravity
+                        || item.id.as_lossless().as_str() != Some(antigravity::PROVIDER_ID)
+                })
+                .map(integration_convert::info)
+                .collect(),
         },
     })
 }
@@ -54,10 +79,17 @@ pub async fn get(
     request: v5::IntegrationGetRequest,
 ) -> Result<v5::IntegrationGetResult, Failure> {
     let (location, services) = resolve(&invocation, &request.query)?;
-    let info = services
-        .registry
-        .get(&convert::domain(&request.params.integration_id)?)
-        .map_err(|_| Failure::Unavailable("Integration registry unavailable".into()))?;
+    let id = convert::domain(&request.params.integration_id)?;
+    let info = if id.as_str() == Some(antigravity::PROVIDER_ID)
+        && hides_antigravity_oauth(&invocation, &request.query)
+    {
+        None
+    } else {
+        services
+            .registry
+            .get(&id)
+            .map_err(|_| Failure::Unavailable("Integration registry unavailable".into()))?
+    };
     Ok(v5::IntegrationGetResult {
         location,
         data: v5::IntegrationGetResultData {

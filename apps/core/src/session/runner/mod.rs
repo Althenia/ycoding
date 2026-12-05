@@ -880,7 +880,7 @@ impl Local {
         context: Option<&Context>,
         antigravity_run: &mut antigravity::Run,
     ) -> Result<Resolution, Unresolved> {
-        if antigravity::selected(selection) {
+        if self.uses_antigravity_acp(selection) {
             let context = context.ok_or_else(|| {
                 Unresolved::other(error(
                     "model.antigravity",
@@ -1711,7 +1711,7 @@ impl Local {
             }
             let primary = route.primary.clone().unwrap_or_else(|| selection.clone());
             let selection = route.current.clone().unwrap_or(selection);
-            let uses_acp = antigravity::selected(&selection);
+            let uses_acp = local.uses_antigravity_acp(&selection);
             if uses_acp && active_acp.is_none() {
                 active_acp = Some(self.claim_acp_run(&session.id));
             }
@@ -1721,8 +1721,12 @@ impl Local {
             };
             // A new user turn reuses the live ACP session; the run itself rebinds when the
             // selection changes, and is closed only when the Session leaves ACP.
-            if !uses_acp && let Some(run) = bound_acp.as_mut() {
-                run.cancel().await;
+            if !uses_acp {
+                if let Some(run) = bound_acp.as_mut() {
+                    run.cancel().await;
+                } else if let Some(run) = self.release_acp_run(&session.id, true) {
+                    run.lock().await.cancel().await;
+                }
             }
             let mut empty_acp = antigravity::Run::default();
             let antigravity_run = bound_acp.as_deref_mut().unwrap_or(&mut empty_acp);
@@ -1747,13 +1751,13 @@ impl Local {
                 || tool_recovery_attempts > 0
                 || model_override.is_some()
                 || is_claude_cli
-                || antigravity::selected(&selection)
+                || uses_acp
             {
                 None
             } else {
                 local.next_fallback(&primary, &selection, &route.tried)
             };
-            let provider_context = if antigravity::selected(&selection) || is_claude_cli {
+            let provider_context = if uses_acp || is_claude_cli {
                 let message_id = match &restart {
                     Some(restart) => restart.assistant.clone(),
                     None => session_message::Id::from_event(&projector::random_event_id()?),

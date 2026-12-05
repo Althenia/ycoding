@@ -23,7 +23,7 @@ const CLAUDE: &str =
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn antigravity_acp_recovers_an_answerless_output_limit() {
     let directory = launcher::Directory::new();
-    let (mut runtime, _, client, location_scope, _) = start(&directory, None, false).await;
+    let (mut runtime, _, client, location_scope) = spawn_server(&directory, None, false).await;
     let location = quoted(directory.0.join("project").to_str().unwrap());
     let created = call(
         &client,
@@ -128,7 +128,7 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     let blocked = directory.0.join("blocked");
     std::fs::create_dir(&blocked).unwrap();
     std::fs::write(blocked.join("ycoding.json"), r#"{"experimental":{"policies":[{"action":"provider.use","resource":"antigravity","effect":"deny"}]}}"#).unwrap();
-    let (mut runtime, url, client, first, _) = start(&directory, None, true).await;
+    let (mut runtime, url, client, first) = spawn_server(&directory, None, true).await;
     let other = directory.0.join("other");
     std::fs::create_dir(&other).unwrap();
     let second = Scope::Location(Location {
@@ -221,6 +221,125 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     assert!(runtime.wait().success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_oauth_route_disables_acp_per_location() {
+    let directory = launcher::Directory::new();
+    let oauth = directory.0.join("oauth");
+    let acp = directory.0.join("acp");
+    std::fs::create_dir(&oauth).unwrap();
+    std::fs::create_dir(&acp).unwrap();
+    std::fs::write(
+        oauth.join("ycoding.json"),
+        r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        acp.join("ycoding.json"),
+        r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
+    )
+    .unwrap();
+    let (mut runtime, _, client, default_scope) = spawn_server(&directory, None, true).await;
+    let oauth_scope = Scope::Location(Location {
+        directory: oauth.to_str().unwrap().into(),
+        workspace_id: None,
+    });
+    let acp_scope = Scope::Location(Location {
+        directory: acp.to_str().unwrap().into(),
+        workspace_id: None,
+    });
+    let query = r#"{"query":{}}"#;
+    call(&client, "provider.refresh", oauth_scope.clone(), query).await;
+    let oauth_providers = call(&client, "provider.list", oauth_scope.clone(), query).await;
+    assert!(
+        array(field(&oauth_providers, "data"))
+            .iter()
+            .all(|provider| optional(provider, "package").and_then(string)
+                != Some("antigravity-acp"))
+    );
+    let oauth_models = call(&client, "model.list", oauth_scope.clone(), query).await;
+    assert!(
+        array(field(&oauth_models, "data"))
+            .iter()
+            .all(|model| optional(model, "package").and_then(string) != Some("antigravity-acp"))
+    );
+    let oauth_provider = call(
+        &client,
+        "provider.get",
+        oauth_scope.clone(),
+        r#"{"query":{},"params":{"providerID":"antigravity"}}"#,
+    )
+    .await;
+    assert_eq!(
+        optional(field(&oauth_provider, "data"), "id").and_then(string),
+        Some("antigravity")
+    );
+    assert_ne!(
+        optional(field(&oauth_provider, "data"), "package").and_then(string),
+        Some("antigravity-acp")
+    );
+    let oauth_integrations = call(&client, "integration.list", oauth_scope.clone(), query).await;
+    assert!(
+        array(field(&oauth_integrations, "data"))
+            .iter()
+            .any(|item| optional(item, "id").and_then(string) == Some("antigravity"))
+    );
+    assert!(!directory.0.join("bin/agy-model-listings").exists());
+
+    for scope in [default_scope, acp_scope.clone()] {
+        let integrations = call(&client, "integration.list", scope.clone(), query).await;
+        assert!(
+            array(field(&integrations, "data"))
+                .iter()
+                .all(|item| optional(item, "id").and_then(string) != Some("antigravity"))
+        );
+        let providers = call(&client, "provider.list", scope.clone(), query).await;
+        assert!(array(field(&providers, "data")).iter().any(|provider| {
+            optional(provider, "id").and_then(string) == Some("antigravity")
+                && optional(provider, "package").and_then(string) == Some("antigravity-acp")
+        }));
+        let models = call(&client, "model.list", scope, query).await;
+        assert!(array(field(&models, "data")).iter().any(|model| {
+            optional(model, "providerID").and_then(string) == Some("antigravity")
+                && optional(model, "id").and_then(string) == Some("gemini-4-neon")
+                && optional(model, "package").and_then(string) == Some("antigravity-acp")
+        }));
+    }
+    assert_eq!(
+        std::fs::read_to_string(directory.0.join("bin/agy-model-listings")).unwrap(),
+        "models\n"
+    );
+
+    let acp_provider = call(
+        &client,
+        "provider.get",
+        acp_scope,
+        r#"{"query":{},"params":{"providerID":"antigravity"}}"#,
+    )
+    .await;
+    assert_eq!(
+        optional(field(&acp_provider, "data"), "package").and_then(string),
+        Some("antigravity-acp")
+    );
+
+    let oauth_providers = call(&client, "provider.list", oauth_scope.clone(), query).await;
+    assert!(
+        array(field(&oauth_providers, "data"))
+            .iter()
+            .all(|provider| optional(provider, "package").and_then(string)
+                != Some("antigravity-acp"))
+    );
+    let oauth_models = call(&client, "model.list", oauth_scope, query).await;
+    assert!(
+        array(field(&oauth_models, "data"))
+            .iter()
+            .all(|model| optional(model, "package").and_then(string) != Some("antigravity-acp"))
+    );
+
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+}
+
 async fn routed_children(selection: &str, provider: &str) {
     let directory = launcher::Directory::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -237,7 +356,12 @@ async fn routed_children(selection: &str, provider: &str) {
         }
     }));
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let (mut runtime, _, client, location, _) = start(&directory, Some(&endpoint), false).await;
+    let (mut runtime, _, client, location) = if provider == "Antigravity" {
+        spawn_server(&directory, Some(&endpoint), false).await
+    } else {
+        let (runtime, url, client, location, _) = start(&directory, Some(&endpoint), false).await;
+        (runtime, url, client, location)
+    };
     let created = call(
         &client,
         "session.create",
@@ -500,11 +624,11 @@ fn assert_compiled_runtime(pid: u32) {
     );
 }
 
-async fn start(
+async fn spawn_server(
     directory: &launcher::Directory,
     child_endpoint: Option<&str>,
     project_configuration: bool,
-) -> (launcher::Runtime, String, Client, Scope, String) {
+) -> (launcher::Runtime, String, Client, Scope) {
     let project = directory.0.join("project");
     let bin = directory.0.join("bin");
     std::fs::create_dir(&project).unwrap();
@@ -527,7 +651,7 @@ models)
   printf '%s\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)' ;;
 acp)
   case "$2" in
-  *'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)"]'*) ;;
+  *'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
   *) exit 2 ;;
   esac
   exec '{exe}' --ignored --exact fixture::provider_acp_fixture --nocapture 3>&1 >/dev/null ;;
@@ -641,6 +765,16 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
         directory: project.display().to_string(),
         workspace_id: None,
     });
+    (runtime, url, client, location_scope)
+}
+
+async fn start(
+    directory: &launcher::Directory,
+    child_endpoint: Option<&str>,
+    project_configuration: bool,
+) -> (launcher::Runtime, String, Client, Scope, String) {
+    let (runtime, url, client, location_scope) =
+        spawn_server(directory, child_endpoint, project_configuration).await;
     let mut updates = client
         .subscribe(
             "event.subscribe",

@@ -22,6 +22,30 @@ pub(crate) mod acp;
 pub const PROVIDER_ID: &str = "antigravity";
 pub const PACKAGE: &str = "antigravity-acp";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Route {
+    #[default]
+    Acp,
+    OAuth,
+}
+
+impl Route {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "acp" => Some(Self::Acp),
+            "oauth" => Some(Self::OAuth),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::OAuth => "oauth",
+        }
+    }
+}
+
 pub fn executable(path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|directory| directory.is_absolute())
@@ -299,8 +323,14 @@ impl AmbientModelCatalog {
     }
 }
 
-pub(crate) fn selected(_selection: &model::Ref) -> bool {
-    false
+pub fn selected_for(selection: &model::Ref, route: Route) -> bool {
+    route == Route::Acp
+        && matches!(selection.provider_id.0.as_str(), Some(PROVIDER_ID | "agy"))
+        && selection.id.as_str() != Some("headless")
+}
+
+pub(crate) fn selected(selection: &model::Ref) -> bool {
+    selected_for(selection, Route::Acp)
 }
 
 #[derive(Clone)]
@@ -917,11 +947,29 @@ mod tests {
     }
 
     #[test]
-    fn canonical_provider_never_selects_the_preserved_acp_adapter() {
-        assert!(!selected(&model_ref("gemini-4-neon", Some("high"))));
+    fn route_selection_switches_between_acp_and_oauth() {
+        assert_eq!(Route::default(), Route::Acp);
+        assert_eq!(Route::parse("acp"), Some(Route::Acp));
+        assert_eq!(Route::parse("oauth"), Some(Route::OAuth));
+        assert_eq!(Route::parse("other"), None);
+        assert_eq!(Route::Acp.as_str(), "acp");
+        assert_eq!(Route::OAuth.as_str(), "oauth");
+
+        let model = model_ref("gemini-4-neon", Some("high"));
+        assert!(selected_for(&model, Route::Acp));
+        assert!(!selected_for(&model, Route::OAuth));
+        assert!(selected(&model));
+
+        let headless = model_ref("headless", None);
+        assert!(!selected_for(&headless, Route::Acp));
+        assert!(!selected_for(&headless, Route::OAuth));
+        assert!(!selected(&headless));
+
         let mut legacy = model_ref("gemini-4-neon", Some("high"));
         legacy.provider_id = provider::Id("agy".into());
-        assert!(!selected(&legacy));
+        assert!(selected_for(&legacy, Route::Acp));
+        assert!(!selected_for(&legacy, Route::OAuth));
+        assert!(selected(&legacy));
     }
 
     #[test]

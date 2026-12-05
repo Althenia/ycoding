@@ -1,7 +1,7 @@
 use super::{
-    AcpProtocol, Bridge, Client, PromptOutcome, PromptResponse, Proposal, Resume, ResumeContext,
-    Selection, build_session_request, close_blocks, emit, finish, finish_prompt, pump,
-    resume_state, send_prompt, tool_results,
+    AcpProtocol, Bridge, Client, PermissionAction, PromptOutcome, PromptResponse, Proposal, Resume,
+    ResumeContext, Selection, build_session_request, close_blocks, emit, finish, finish_prompt,
+    pump, resume_state, send_prompt, tool_results,
 };
 use crate::resources::downstream::{
     DOWNSTREAM_CONTRACT, MediaBlock, NameMap, PendingBatch, ProviderKind, ToolResultPayload,
@@ -885,9 +885,53 @@ fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_una
     });
     let resolved = super::permission_call(&hashed_call, &tools, &name_map)
         .expect("hashed ycoding MCP tool must resolve to authorized tool");
-    assert_eq!(resolved.0, "call_hashed_1");
-    assert_eq!(resolved.1, "extmcp_ext_echo");
-    assert_eq!(resolved.2, json!({ "input": "ping" }));
+    assert_eq!(
+        resolved,
+        PermissionAction::Bridged {
+            id: "call_hashed_1".into(),
+            mcp_name: "extmcp_ext_echo".into(),
+            args: json!({ "input": "ping" }),
+        }
+    );
+
+    let hashed_lazy = json!({
+        "toolCallId": "call_hashed_lazy",
+        "name": "call_mcp_tool",
+        "args": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "extmcp_ext_echo",
+            "Arguments": { "input": "ping" }
+        },
+        "rawInput": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "extmcp_ext_echo",
+            "Arguments": { "input": "ping" }
+        }
+    });
+    assert_eq!(
+        super::permission_call(&hashed_lazy, &tools, &name_map),
+        Some(PermissionAction::Bridged {
+            id: "call_hashed_lazy".into(),
+            mcp_name: "extmcp_ext_echo".into(),
+            args: json!({ "input": "ping" }),
+        })
+    );
+
+    let hashed_lazy_unlisted = json!({
+        "toolCallId": "call_hashed_lazy_bad",
+        "name": "call_mcp_tool",
+        "args": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "shell",
+            "Arguments": { "command": "id" }
+        },
+        "rawInput": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "shell",
+            "Arguments": { "command": "id" }
+        }
+    });
+    assert!(super::permission_call(&hashed_lazy_unlisted, &tools, &name_map).is_none());
 
     let unauthorized = json!({
         "toolCallId": "call_hashed_bad",
@@ -904,6 +948,319 @@ fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_una
         "rawInput": { "input": "ping" }
     });
     assert!(super::permission_call(&foreign, &tools, &name_map).is_none());
+}
+
+#[tokio::test]
+async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
+    let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut approved = Default::default();
+        let agent = async {
+            let request = peer.read().await;
+            for (req_id, call) in [
+                (
+                    21,
+                    json!({
+                        "toolCallId":"ext-lazy-1",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
+                    }),
+                ),
+                (
+                    22,
+                    json!({
+                        "toolCallId":"ext-direct-1",
+                        "name":"mcp_ycoding_app_health_get",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+            ] {
+                peer.send(json!({
+                    "jsonrpc":"2.0",
+                    "id":req_id,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"fixture-session",
+                        "toolCall":call,
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                    }
+                }))
+                .await;
+                assert_eq!(
+                    peer.read().await,
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+                );
+            }
+            for (req_id, call) in [
+                (
+                    23,
+                    json!({
+                        "toolCallId":"bad-hashed-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{}}
+                    }),
+                ),
+                (
+                    24,
+                    json!({
+                        "toolCallId":"bad-hashed-direct",
+                        "name":"mcp_ycoding_9d26fff8_shell",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+            ] {
+                peer.send(json!({
+                    "jsonrpc":"2.0",
+                    "id":req_id,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"fixture-session",
+                        "toolCall":call,
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                    }
+                }))
+                .await;
+                assert_eq!(
+                    peer.read().await,
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+                );
+            }
+            peer.respond(&request, json!({"stopReason":"end_turn"}))
+                .await;
+        };
+        let (result, ()) = tokio::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &tools,
+                &name_map,
+                &mut approved,
+                &tx
+            ),
+            agent
+        );
+        assert!(matches!(
+            result,
+            Ok(PromptOutcome::Finished {
+                response: Ok(PromptResponse {
+                    stop_reason: schema::StopReason::EndTurn,
+                    ..
+                }),
+                ..
+            })
+        ));
+        assert!(!approved.has_pending());
+        client.close().await.unwrap();
+    }
+
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut approved = Default::default();
+        let empty_map = NameMap::default();
+        let agent = async {
+            let request = peer.read().await;
+            for (req_id, call) in [
+                (
+                    31,
+                    json!({
+                        "toolCallId":"disabled-ext-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
+                    }),
+                ),
+                (
+                    32,
+                    json!({
+                        "toolCallId":"disabled-ext-direct",
+                        "name":"mcp_ycoding_app_health_get",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+            ] {
+                peer.send(json!({
+                    "jsonrpc":"2.0",
+                    "id":req_id,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"fixture-session",
+                        "toolCall":call,
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                    }
+                }))
+                .await;
+                assert_eq!(
+                    peer.read().await,
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+                );
+            }
+            peer.respond(&request, json!({"stopReason":"end_turn"}))
+                .await;
+        };
+        let (result, ()) = tokio::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &[],
+                &empty_map,
+                &mut approved,
+                &tx
+            ),
+            agent
+        );
+        assert!(matches!(
+            result,
+            Ok(PromptOutcome::Finished {
+                response: Ok(PromptResponse {
+                    stop_reason: schema::StopReason::EndTurn,
+                    ..
+                }),
+                ..
+            })
+        ));
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let tools = vec![
+        json!({"name":"read","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}),
+    ];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let definitions = vec![(
+        "read".to_owned(),
+        llm::ToolDefinition {
+            name: "read".into(),
+            description: "Read file".into(),
+            input_schema: ycoding_schema::parse_json(
+                r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+            )
+            .unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        },
+    )];
+    let mut bridge =
+        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let mut stream = tokio::net::UnixStream::connect(&bridge.relay().env[0].1)
+        .await
+        .unwrap();
+    stream
+        .write_all(bridge.relay().env[1].1.as_bytes())
+        .await
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut mcp_read = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
+        )
+        .await
+        .unwrap();
+    let mut line = String::new();
+    assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+    write_half
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"read file"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let _prompt_req = peer.read().await;
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":41,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{
+                    "toolCallId":"hashed-lazy-1",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding_9d26fff8","ToolName":"read","Arguments":{"path":"a.txt"}},
+                    "rawInput":{"ServerName":"ycoding_9d26fff8","ToolName":"read","Arguments":{"path":"a.txt"}}
+                },
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":41,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+        );
+        let call = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}),
+        );
+        write_half.write_all(call.as_bytes()).await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let PromptOutcome::Tools { calls, .. } = outcome.unwrap() else {
+        panic!("expected bridged tool call");
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "hashed-lazy-1");
+    assert_eq!(calls[0].1.name, "read");
+    assert!(approved.contains_key("hashed-lazy-1"));
+    assert!(!approved.has_pending());
+    drop(write_half);
+    client.close().await.unwrap();
 }
 
 #[tokio::test]

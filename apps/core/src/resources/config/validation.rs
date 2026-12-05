@@ -232,6 +232,7 @@ const PROVIDER: Shape = Shape::Object(&[
     optional("name", Shape::String),
     optional("env", STRINGS),
     optional("package", Shape::String),
+    optional("route", Shape::Enum(&["acp", "oauth"])),
     optional("settings", JSON_RECORD),
     optional("headers", HEADERS),
     optional("body", JSON_RECORD),
@@ -1275,5 +1276,60 @@ fn remove(value: &mut JsonValue, path: &[PathSegment]) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::decode_document;
+    use ycoding_schema::{JsonValue, LosslessString};
+
+    #[test]
+    fn provider_route_accepts_acp_and_oauth() {
+        for route in ["acp", "oauth"] {
+            let text = format!(r#"{{"providers":{{"antigravity":{{"route":"{route}"}}}}}}"#);
+            let decoded = decode_document(&text, "ycoding.json");
+            assert!(
+                decoded.diagnostics.is_empty(),
+                "{route}: {:?}",
+                decoded.diagnostics
+            );
+            let Some(JsonValue::Object(root)) = decoded.info else {
+                panic!("expected decoded root object");
+            };
+            let Some(JsonValue::Object(providers)) = root.get(&LosslessString::from("providers"))
+            else {
+                panic!("expected providers object");
+            };
+            let Some(JsonValue::Object(antigravity)) =
+                providers.get(&LosslessString::from("antigravity"))
+            else {
+                panic!("expected antigravity provider object");
+            };
+            assert_eq!(
+                antigravity.get(&LosslessString::from("route")),
+                Some(&JsonValue::String(route.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn provider_route_rejects_invalid_value() {
+        let decoded = decode_document(
+            r#"{"providers":{"antigravity":{"route":"invalid"}}}"#,
+            "ycoding.json",
+        );
+        assert_eq!(decoded.diagnostics.len(), 1);
+        assert_eq!(
+            decoded.diagnostics[0].reason.0.as_str(),
+            Some("invalid-values")
+        );
+        assert_eq!(
+            decoded.diagnostics[0]
+                .json_path
+                .as_ref()
+                .and_then(LosslessString::as_str),
+            Some("$.providers.antigravity")
+        );
     }
 }

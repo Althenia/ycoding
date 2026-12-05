@@ -18,7 +18,7 @@ pub struct AntigravityHost {
     sandbox: sandbox::Mode,
 }
 
-pub(super) use antigravity::{acp::Run, selected};
+pub(super) use antigravity::acp::Run;
 
 impl Local {
     pub fn with_antigravity(mut self, host: Option<Arc<AntigravityHost>>) -> Self {
@@ -32,14 +32,21 @@ impl Local {
         self.0.antigravity.clone()
     }
 
+    pub(super) fn uses_antigravity_acp(&self, selection: &schema::Ref) -> bool {
+        self.0
+            .services
+            .models
+            .catalog()
+            .uses_antigravity_acp(selection)
+    }
+
     pub(super) async fn validate_antigravity(&self, selection: &schema::Ref) -> Result<(), Error> {
-        if selection.provider_id.0.as_str() != Some("agy")
-            && !self
-                .0
-                .services
-                .models
-                .catalog()
-                .provider_policy_allows(&selection.provider_id)
+        if selection.provider_id.0.as_str() == Some("agy") {
+            return Err(model_error(antigravity::Error::ReselectionRequired));
+        }
+        let catalog = self.0.services.models.catalog();
+        if !catalog.uses_antigravity_acp(selection)
+            || !catalog.provider_policy_allows(&selection.provider_id)
         {
             return Err(model_error(antigravity::Error::ModelUnavailable));
         }
@@ -75,12 +82,12 @@ impl Local {
         selection: &schema::Ref,
         context: &Context,
     ) -> Result<i64, Error> {
-        if !self
-            .0
-            .services
-            .models
-            .catalog()
-            .provider_policy_allows(&selection.provider_id)
+        if selection.provider_id.0.as_str() == Some("agy") {
+            return Err(model_error(antigravity::Error::ReselectionRequired));
+        }
+        let catalog = self.0.services.models.catalog();
+        if !catalog.uses_antigravity_acp(selection)
+            || !catalog.provider_policy_allows(&selection.provider_id)
         {
             return Err(model_error(antigravity::Error::ModelUnavailable));
         }
@@ -128,12 +135,9 @@ impl Local {
         if selection.provider_id.0.as_str() == Some("agy") {
             return Err(resolve_error(antigravity::Error::ReselectionRequired));
         }
-        if !self
-            .0
-            .services
-            .models
-            .catalog()
-            .provider_policy_allows(&selection.provider_id)
+        let catalog = self.0.services.models.catalog();
+        if !catalog.uses_antigravity_acp(selection)
+            || !catalog.provider_policy_allows(&selection.provider_id)
         {
             return Err(resolve_error(antigravity::Error::ModelUnavailable));
         }

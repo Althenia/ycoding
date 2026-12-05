@@ -651,6 +651,7 @@ The field reference below expands the overview. `unset` means the field is optio
 | `.oauth.client_id`, `.client_secret`, `.scope`, `.redirect_uri`                                                              | string                                                                                                          | unset                           | OAuth client fields.                                                                                                                                                              |
 | `.oauth.callback_port`                                                                                                       | integer `1..65535`                                                                                              | unset                           | Local OAuth callback port.                                                                                                                                                        |
 | `providers.<id>.name`, `.package`                                                                                            | string                                                                                                          | unset                           | Provider identity/implementation override.                                                                                                                                        |
+| `providers.<id>.route`                                                                                                       | `acp` \| `oauth` (for `antigravity`)                                                                            | `acp` (for `antigravity`)       | Execution route for `antigravity`: local signed-in `agy acp` with `ycoding*` MCP tools (`acp`) or direct Google Interactions OAuth (`oauth`).                                     |
 | `providers.<id>.env`                                                                                                         | string[]                                                                                                        | unset                           | Credential variable names; never place credential values in config.                                                                                                               |
 | `providers.<id>.settings`, `.headers`, `.body`                                                                               | JSON record, string record, JSON record                                                                         | unset                           | Provider request overlays.                                                                                                                                                        |
 | `providers.<id>.catalog.source`                                                                                              | `openai-models`                                                                                                 | unset                           | Optional model catalog discovery for a configured provider.                                                                                                                       |
@@ -1236,6 +1237,7 @@ Provider entries support:
 - `name`;
 - credential environment names in `env`;
 - package override in `package`;
+- route selection in `route` (`"acp"` or `"oauth"` for `antigravity`);
 - request `settings`, `headers`, and `body` overlays;
 - named `models`.
 
@@ -1252,11 +1254,24 @@ behavior. The dialog highlights the selected catalog source and API type with a 
 
 ### Provider profiles
 
-In the Rust TUI, choose **Antigravity** in **Connect a service**. Antigravity is a direct provider backed by Google Interactions `POST /v1beta/interactions:createPerUserQuota`; it does not launch `agy`, ACP, or an API-key route. Sign-in uses Google OAuth authorization code flow with loopback PKCE and a device-bound DPoP P-256 key. Refresh keeps the DPoP key and latest nonce inside the encrypted credential, retries a fresh nonce and server clock correction at most once each, and requires sign-in again after the refresh grant expires or is revoked.
+`providers.antigravity.route` selects how the `antigravity` provider runs in `ycoding.json` or `ycoding.jsonc`:
+
+```json
+{
+  "providers": {
+    "antigravity": {
+      "route": "acp"
+    }
+  }
+}
+```
+
+- `"acp"` (default) launches the local signed-in official `agy` CLI over ACP (`agy acp`) in an isolated mode-`0700` workspace with `toolPermission: "strict"`, denying native tools and exposing all `ycoding*` MCP tools under YCoding's permissions and guardrails. It requires an active Google AI Pro or Ultra subscription reported by `agy`, with personal credit fallback disabled.
+- `"oauth"` switches `antigravity` to the direct Google Interactions route (`POST /v1beta/interactions:createPerUserQuota`) without invoking `agy`. In the Rust TUI, connect a named profile by choosing **Antigravity** in **Connect a service**. Sign-in uses Google OAuth authorization code flow with loopback PKCE and a device-bound DPoP P-256 key. Refresh keeps the DPoP key and latest nonce inside the encrypted credential, retries a fresh nonce and server clock correction at most once each, and requires sign-in again after the refresh grant expires or is revoked.
 
 The fixed plan catalog contains `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, and `gemini-3.5-flash-lite`, with the reasoning levels offered by each model. Plan requests report zero usage cost and never fall back to `GOOGLE_GENERATIVE_AI_API_KEY`, `GEMINI_API_KEY`, or another provider credential. Select the separate `google` provider to use a Gemini API key.
 
-Antigravity support requires all four OpenClaw identity values. Empty, partial, or control-character values fail closed, and values are never logged:
+The direct `"oauth"` route requires all four OpenClaw identity values. Empty, partial, or control-character values fail closed, and values are never logged:
 
 - `YCODING_ANTIGRAVITY_CLIENT_ID`
 - `YCODING_ANTIGRAVITY_CLIENT_SECRET`

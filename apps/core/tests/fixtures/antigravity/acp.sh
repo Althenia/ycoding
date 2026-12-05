@@ -7,7 +7,7 @@ fi
   [ "$3" = acp ] && [ "$4" = --sandbox ] && [ "$5" = --disable-telemetry ] &&
   [ "$6" = --include-default-customizations=false ] || exit 9
 case "$2" in
-*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)"]'*) ;;
+*'"modelProvider":""'*'"useG1Credits":false'*'"toolPermission":"strict"'*'"deny":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
 *) exit 9 ;;
 esac
 marker_dir=$(dirname "$0")

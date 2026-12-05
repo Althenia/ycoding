@@ -152,6 +152,23 @@ impl Configuration {
             .next_back()
             .map_or(600, |value| value as u64)
     }
+    pub fn antigravity_route(&self) -> crate::tools::builtin::antigravity::Route {
+        self.values("providers")
+            .filter_map(|value| match value {
+                JsonValue::Object(providers) => match providers.get(&"antigravity".into()) {
+                    Some(JsonValue::Object(provider)) => match provider.get(&"route".into()) {
+                        Some(JsonValue::String(route)) => route
+                            .as_str()
+                            .and_then(crate::tools::builtin::antigravity::Route::parse),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_default()
+    }
     pub fn model_context_window_tokens(&self) -> i64 {
         self.entries
             .iter()
@@ -475,4 +492,90 @@ fn read_text(path: &Path) -> std::io::Result<String> {
         String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
             .into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Configuration, LoadOptions, Roots, Source};
+    use crate::tools::builtin::antigravity::Route;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use ycoding_schema::parse_json;
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ycoding-config-route-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn load(&self, documents: &[&str]) -> Configuration {
+            let sources = documents
+                .iter()
+                .enumerate()
+                .map(|(index, text)| Source {
+                    origin: format!("layer-{index}"),
+                    info: parse_json(text).unwrap(),
+                })
+                .collect();
+            Configuration::load_with_sources(
+                LoadOptions {
+                    directory: self.0.clone(),
+                    roots: Roots::development(&self.0).unwrap(),
+                    project: false,
+                    file: None,
+                    content: None,
+                    env: BTreeMap::new(),
+                },
+                sources,
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn antigravity_route_defaults_to_acp_and_follows_last_wins_precedence() {
+        let fixture = Fixture::new();
+
+        let empty = fixture.load(&[]);
+        assert!(empty.diagnostics.is_empty());
+        assert_eq!(empty.antigravity_route(), Route::Acp);
+
+        let oauth = fixture.load(&[r#"{"providers":{"antigravity":{"route":"oauth"}}}"#]);
+        assert!(oauth.diagnostics.is_empty());
+        assert_eq!(oauth.antigravity_route(), Route::OAuth);
+
+        let acp_overrides_oauth = fixture.load(&[
+            r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
+            r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
+        ]);
+        assert!(acp_overrides_oauth.diagnostics.is_empty());
+        assert_eq!(acp_overrides_oauth.antigravity_route(), Route::Acp);
+
+        let layered = fixture.load(&[
+            r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
+            r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
+            r#"{"providers":{"antigravity":{"name":"Antigravity"}}}"#,
+        ]);
+        assert!(layered.diagnostics.is_empty());
+        assert_eq!(layered.antigravity_route(), Route::OAuth);
+    }
 }

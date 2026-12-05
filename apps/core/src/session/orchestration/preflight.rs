@@ -140,7 +140,10 @@ impl Preflight {
                 ))
             })?;
         let catalog = self.models.catalog();
-        if antigravity::selected(&selection) {
+        if catalog.uses_antigravity_acp(&selection) {
+            if selection.provider_id.0.as_str() == Some("agy") {
+                return Err(invalid(antigravity::Error::ReselectionRequired.to_string()));
+            }
             if !catalog.provider_policy_allows(&selection.provider_id) {
                 return Err(invalid(antigravity::Error::ModelUnavailable.to_string()));
             }
@@ -333,16 +336,24 @@ impl ModelSwitch {
         }
     }
 
+    pub(super) fn uses_antigravity_acp(&self, target: &ycoding_schema::model::Ref) -> bool {
+        self.models.catalog().uses_antigravity_acp(target)
+    }
+
     pub(super) async fn resolve_antigravity(
         &self,
         child: &session::Info,
         target: &ycoding_schema::model::Ref,
         prior: Option<&ResolvedSwitch>,
     ) -> Result<ResolvedSwitch, Error> {
-        if !self
-            .models
-            .catalog()
-            .provider_policy_allows(&target.provider_id)
+        if target.provider_id.0.as_str() == Some("agy") {
+            return Err(Error::ModelResolution(
+                antigravity::Error::ReselectionRequired.to_string(),
+            ));
+        }
+        let catalog = self.models.catalog();
+        if !catalog.uses_antigravity_acp(target)
+            || !catalog.provider_policy_allows(&target.provider_id)
         {
             return Err(Error::ModelResolution(
                 antigravity::Error::ModelUnavailable.to_string(),

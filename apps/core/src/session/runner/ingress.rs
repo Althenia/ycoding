@@ -91,7 +91,7 @@ impl Local {
                 .and_then(|object| object.optional("model"))
                 .map_err(|_| error("session.create", "Session model is invalid"))?;
         if let Some(selection) = selection.as_ref().filter(|selection| {
-            selection.provider_id.is_retired() && !antigravity::selected(selection)
+            selection.provider_id.is_retired() && !self.uses_antigravity_acp(selection)
         }) {
             return Err(super::model_resolution_error(
                 selection,
@@ -101,7 +101,7 @@ impl Local {
         }
         if let Some(selection) = selection
             .as_ref()
-            .filter(|selection| antigravity::selected(selection))
+            .filter(|selection| self.uses_antigravity_acp(selection))
         {
             self.validate_antigravity(selection).await?;
         }
@@ -364,7 +364,7 @@ impl Local {
                     admission.validate(&self.0.services.store, Some(id))?;
                 }
                 let current = self.require_session(id)?;
-                let external = antigravity::selected(target);
+                let external = self.uses_antigravity_acp(target);
                 if target.provider_id.is_retired() && !external {
                     return Err(super::model_resolution_error(
                         target,
@@ -649,7 +649,7 @@ impl Local {
             .clone()
             .or_else(|| self.0.services.models.catalog().default_selection(&saved))
             .ok_or_else(|| conflict("Selected model unavailable".into()))?;
-        let context = if antigravity::selected(&selected) {
+        let context = if self.uses_antigravity_acp(&selected) {
             let agents = self.0.services.agents.snapshot();
             let agent = agents
                 .resolve(session.agent.as_ref())

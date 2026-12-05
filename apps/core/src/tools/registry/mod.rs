@@ -485,8 +485,7 @@ impl Registry {
         expose_code_tools: bool,
         external: bool,
     ) -> Materialization {
-        let (mut direct, codemode) = self.select(permissions);
-        let mut codemode = codemode;
+        let (mut direct, mut codemode, execute_allowed) = self.select_entries(permissions);
         if external {
             direct.retain(|_, entry| entry.tool.external_support() == ExternalSupport::Session);
             codemode.retain(|_, entry| entry.tool.external_support() == ExternalSupport::Session);
@@ -498,7 +497,7 @@ impl Registry {
                     .map(|(name, entry)| (name.clone(), entry.clone())),
             );
         }
-        if !codemode.is_empty() {
+        if execute_allowed && !codemode.is_empty() {
             direct.insert(
                 "execute".into(),
                 Entry {
@@ -544,6 +543,16 @@ impl Registry {
         &self,
         permissions: &[permission::Rule],
     ) -> (BTreeMap<String, Entry>, BTreeMap<String, Entry>) {
+        let (direct, mut codemode, execute_allowed) = self.select_entries(permissions);
+        if !execute_allowed {
+            codemode.clear();
+        }
+        (direct, codemode)
+    }
+    fn select_entries(
+        &self,
+        permissions: &[permission::Rule],
+    ) -> (BTreeMap<String, Entry>, BTreeMap<String, Entry>, bool) {
         let local = self.local.lock().unwrap_or_else(|error| error.into_inner());
         let disabled_tools = self
             .disabled_tools
@@ -576,12 +585,9 @@ impl Registry {
                 direct.insert(name.clone(), entry.clone());
             }
         }
-        if wholly_disabled("execute", permissions)
-            || capabilities.is_some_and(|policy| !policy.allows_tool(&"execute".into()))
-        {
-            codemode.clear();
-        }
-        (direct, codemode)
+        let execute_allowed = !wholly_disabled("execute", permissions)
+            && !capabilities.is_some_and(|policy| !policy.allows_tool(&"execute".into()));
+        (direct, codemode, execute_allowed)
     }
 }
 
@@ -648,4 +654,102 @@ pub fn wholly_disabled(action: &str, rules: &[permission::Rule]) -> bool {
         .is_some_and(|rule| {
             rule.resource.as_str() == Some("*") && rule.effect.0.as_str() == Some("deny")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DynamicTool, Options, Registry};
+    use std::sync::Arc;
+    use ycoding_ai::llm::ToolOutput;
+    use ycoding_schema::{JsonValue, permission};
+
+    fn test_registry() -> Registry {
+        Registry::new(
+            Arc::new(crate::resources::tool_output_store::Store::new(
+                &crate::resources::config::Roots::development(
+                    &std::env::temp_dir().join("ycoding-registry-provider-expose-test"),
+                )
+                .unwrap(),
+            )),
+            None,
+            Default::default(),
+            Arc::new(|left, right| left.cmp(right)),
+        )
+    }
+
+    fn stub_tool() -> Arc<DynamicTool> {
+        Arc::new(DynamicTool::new(
+            "stub",
+            JsonValue::Null,
+            None,
+            None,
+            |_, _| {
+                Box::pin(async {
+                    Ok(ToolOutput {
+                        structured: JsonValue::Null,
+                        content: vec![],
+                    })
+                })
+            },
+        ))
+    }
+
+    fn deny_rule(action: &str) -> permission::Rule {
+        permission::Rule {
+            action: action.into(),
+            resource: "*".into(),
+            effect: permission::Effect("deny".into()),
+        }
+    }
+
+    #[test]
+    fn expose_code_tools_preserves_ycoding_app_codemode_tools_when_execute_is_denied() {
+        let registry = test_registry();
+        let _direct = registry
+            .register(vec![("read".into(), stub_tool())], Options::direct())
+            .unwrap();
+        let _app = registry
+            .register(
+                vec![("health_get".into(), stub_tool())],
+                Options {
+                    namespace: Some("ycoding_app".into()),
+                    codemode: true,
+                },
+            )
+            .unwrap();
+
+        let deny_execute = [deny_rule("execute")];
+        let provider = registry.materialize_for_provider(&deny_execute, true);
+        let provider_names: Vec<&str> = provider
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert!(provider_names.contains(&"read"));
+        assert!(provider_names.contains(&"ycoding_app_health_get"));
+        assert!(!provider_names.contains(&"execute"));
+        assert!(provider.direct.contains_key("ycoding_app_health_get"));
+        assert!(!provider.direct.contains_key("execute"));
+
+        let default = registry.materialize(&deny_execute);
+        let default_names: Vec<&str> = default
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert!(default_names.contains(&"read"));
+        assert!(!default_names.contains(&"ycoding_app_health_get"));
+        assert!(!default_names.contains(&"execute"));
+
+        let deny_both = [deny_rule("execute"), deny_rule("ycoding_app_health_get")];
+        let filtered = registry.materialize_for_provider(&deny_both, true);
+        let filtered_names: Vec<&str> = filtered
+            .definitions
+            .iter()
+            .filter_map(|def| def.name.as_str())
+            .collect();
+        assert!(filtered_names.contains(&"read"));
+        assert!(!filtered_names.contains(&"ycoding_app_health_get"));
+        assert!(!filtered_names.contains(&"execute"));
+    }
 }

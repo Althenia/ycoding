@@ -5,6 +5,7 @@ use crate::{
 };
 use ycoding_core::{
     resources::generate,
+    tools::builtin::antigravity,
     ycoding_schema::{DomainDecode, location, model, provider},
 };
 use ycoding_protocol::v5;
@@ -92,6 +93,50 @@ async fn ready(
         })
 }
 
+fn antigravity_failure(error: antigravity::Error) -> Failure {
+    let service = match error {
+        antigravity::Error::MissingExecutable => "antigravity.missing",
+        antigravity::Error::EmptyCatalog => "antigravity.empty",
+        antigravity::Error::InvalidCatalogLocation => "antigravity.home_directory",
+        antigravity::Error::TimedOut => "antigravity.timeout",
+        antigravity::Error::OutputLimit => "antigravity.output_limit",
+        antigravity::Error::InvalidCatalog => "antigravity.invalid_listing",
+        antigravity::Error::ExecutionFailed => "antigravity.process_error",
+        antigravity::Error::CatalogUnavailable => "antigravity.cli_failure",
+        antigravity::Error::AuthenticationRequired => "antigravity.authentication_required",
+        antigravity::Error::SubscriptionRequired => "antigravity.subscription_required",
+        _ => "antigravity.unavailable",
+    };
+    Failure::ServiceUnavailable {
+        service,
+        message: error.to_string(),
+    }
+}
+
+async fn discover_antigravity(
+    source: Option<&antigravity::CatalogSource>,
+    catalog: &ycoding_core::resources::catalog::Catalog,
+) -> Option<std::sync::Arc<antigravity::LinkedCatalog>> {
+    if catalog.antigravity_route() != antigravity::Route::Acp {
+        return None;
+    }
+    let source = source?;
+    if !source.permitted(catalog) {
+        return None;
+    }
+    source.discover().await
+}
+
+fn antigravity_model_matches(info: &model::Info, selection: &model::Ref) -> bool {
+    if info.id != selection.id || selection.profile.is_some() {
+        return false;
+    }
+    match &selection.variant {
+        Some(variant) => info.variants.iter().any(|item| &item.id == variant),
+        None => info.enabled,
+    }
+}
+
 async fn provider_get(
     invocation: Invocation,
     request: v5::ProviderGetRequest,
@@ -99,6 +144,23 @@ async fn provider_get(
     let (location, services) = services(&invocation, &request.query)?;
     let id: provider::Id = convert::identifier(&request.params.provider_id)?;
     let catalog = services.models.catalog();
+    if id.0.as_str() == Some(antigravity::PROVIDER_ID)
+        && catalog.antigravity_route() == antigravity::Route::Acp
+    {
+        if !catalog.provider_permitted(&id) {
+            return Err(Failure::ProviderNotFound(id.0.clone()));
+        }
+        let source = invocation
+            .core()?
+            .antigravity
+            .as_ref()
+            .ok_or_else(|| antigravity_failure(antigravity::Error::MissingExecutable))?;
+        let linked = source.connect().await.map_err(antigravity_failure)?;
+        return Ok(v5::ProviderGetResult {
+            location: convert::location_info(&location),
+            data: catalog_convert::provider(&linked.provider())?,
+        });
+    }
     let provider = catalog
         .provider(&id)
         .ok_or_else(|| Failure::ProviderNotFound(id.0.clone()))?;
@@ -142,17 +204,20 @@ async fn provider_list(
     request: v5::ProviderListRequest,
 ) -> Result<v5::ProviderListResult, Failure> {
     let (location, services) = services(&invocation, &request.query)?;
-    let saved = invocation
-        .core()?
+    let core = invocation.core()?;
+    let saved = core
         .credentials
         .all()
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = services.models.catalog();
-    let items = catalog
+    let mut items = catalog
         .available_providers(&saved)
         .into_iter()
         .map(catalog_convert::provider)
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await {
+        items.push(catalog_convert::provider(&linked.provider())?);
+    }
     Ok(v5::ProviderListResult {
         location: convert::location_info(&location),
         data: v5::ProviderListResultData { items },
@@ -170,6 +235,13 @@ async fn provider_refresh(
             service: "provider.refresh",
             message: "Catalog refresh failed".into(),
         })?;
+    let catalog = services.models.catalog();
+    if catalog.antigravity_route() == antigravity::Route::Acp
+        && let Some(source) = invocation.core()?.antigravity.as_ref()
+        && source.permitted(&catalog)
+    {
+        let _ = source.connect().await;
+    }
     Ok(v5::ProviderRefreshResult { data: v5::Empty {} })
 }
 
@@ -178,13 +250,18 @@ async fn model_list(
     request: v5::ModelListRequest,
 ) -> Result<v5::ModelListResult, Failure> {
     let (location, services) = services(&invocation, &request.query)?;
-    let saved = invocation
-        .core()?
+    let core = invocation.core()?;
+    let saved = core
         .credentials
         .all()
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = services.models.catalog();
-    let models = catalog.available(&saved);
+    let mut models = catalog.available(&saved);
+    if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
+        && let Ok(discovered) = linked.models()
+    {
+        models.extend(discovered);
+    }
     Ok(v5::ModelListResult {
         location: convert::location_info(&location),
         data: v5::ModelListResultData {
@@ -239,29 +316,39 @@ async fn model_default(
     )
     .await?;
     let (_, catalogs) = services(&invocation, &request.query)?;
-    let saved = invocation
-        .core()?
+    let core = invocation.core()?;
+    let saved = core
         .credentials
         .all()
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
-    let selected = catalogs
-        .models
-        .catalog()
-        .default_model(&saved)
-        .map(|info| {
-            let selection = catalogs
-                .models
-                .catalog()
-                .default_selection(&saved)
-                .unwrap_or(model::Ref {
+    let catalog = catalogs.models.catalog();
+    let selected = if let Some(selection) = catalog.configured_default()
+        && catalog.uses_antigravity_acp(selection)
+    {
+        if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
+            && let Ok(models) = linked.models()
+            && let Some(info) = models
+                .into_iter()
+                .find(|info| antigravity_model_matches(info, selection))
+        {
+            Some(catalog_convert::model_default(&info, selection)?)
+        } else {
+            None
+        }
+    } else {
+        catalog
+            .default_model(&saved)
+            .map(|info| {
+                let selection = catalog.default_selection(&saved).unwrap_or(model::Ref {
                     id: info.id.clone(),
                     provider_id: info.provider_id.clone(),
                     profile: None,
                     variant: None,
                 });
-            catalog_convert::model_default(&info, &selection)
-        })
-        .transpose()?;
+                catalog_convert::model_default(&info, &selection)
+            })
+            .transpose()?
+    };
     Ok(v5::ModelDefaultResult {
         location: convert::location_info(&location),
         data: v5::ModelDefaultResultData {

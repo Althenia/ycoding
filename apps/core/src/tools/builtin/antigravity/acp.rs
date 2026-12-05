@@ -13,7 +13,7 @@ use std::{
 use ycoding_ai::llm;
 use ycoding_schema::model;
 
-const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)"],"ask":["mcp(ycoding/*)"]}}"#;
+const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"toolPermission":"strict","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)"],"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]}}"#;
 
 #[derive(Clone)]
 pub(crate) struct Host {

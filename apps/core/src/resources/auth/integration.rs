@@ -99,6 +99,12 @@ impl Draft {
             {
                 continue;
             }
+            if catalog.antigravity_route() == crate::tools::builtin::antigravity::Route::Acp
+                && record.provider.id.0.as_str()
+                    == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
+            {
+                continue;
+            }
             if crate::resources::model::family(&record.provider.package).is_err()
                 && !record.models.iter().any(|model| {
                     model
@@ -1737,4 +1743,35 @@ fn materialized(state: &State, before: Option<u64>) -> Draft {
         transform(&mut draft);
     }
     draft
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Draft;
+    use crate::{
+        resources::catalog::Catalog,
+        tools::builtin::antigravity::{PROVIDER_ID, Route},
+    };
+    use ycoding_schema::integration;
+
+    #[test]
+    fn register_endpoints_skips_antigravity_in_acp_mode_and_registers_in_oauth_mode() {
+        let mut catalog = Catalog::new(Vec::new());
+
+        let mut acp_draft = Draft::default();
+        acp_draft.register_endpoints(&catalog);
+        assert!(acp_draft.get(&PROVIDER_ID.into()).is_none());
+
+        catalog.set_antigravity_route(Route::OAuth);
+        let mut oauth_draft = Draft::default();
+        oauth_draft.register_endpoints(&catalog);
+        let reference = oauth_draft.get(&PROVIDER_ID.into()).unwrap();
+        assert_eq!(reference.name.as_str(), Some("Antigravity"));
+        assert!(
+            !oauth_draft
+                .methods(&PROVIDER_ID.into())
+                .iter()
+                .any(|method| matches!(method, integration::Method::Key(_)))
+        );
+    }
 }

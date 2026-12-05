@@ -667,7 +667,7 @@ pub(crate) fn compose_system_prompt(
                 "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents."
             }
             ProviderKind::Antigravity => {
-                "All YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` or via `call_mcp_tool` with `ServerName: \"ycoding\"`. Never attempt to invoke Antigravity native tools, native skills, or native subagents."
+                "All YCoding tools (including `ycoding_app_*` tools when present) are exposed on the `ycoding` MCP server (and any configured `ycoding*` MCP servers such as `ycoding_app`) and may be invoked as `mcp_ycoding_<name>` or via `call_mcp_tool`. Never attempt to invoke Antigravity native tools, native skills, or native subagents."
             }
         };
         sections.push(invocation.to_owned());
@@ -1112,6 +1112,29 @@ mod tests {
             false,
         );
         assert_eq!(twice.matches(DOWNSTREAM_CONTRACT).count(), 1);
+
+        let antigravity = compose_system_prompt(
+            ProviderKind::Antigravity,
+            &["Workspace instructions".into()],
+            &[
+                "read",
+                "ycoding_app_health_get",
+                "subagent",
+                "subagent_control",
+                "subagent_report",
+                "skill",
+            ],
+            false,
+        );
+        assert!(antigravity.contains(DOWNSTREAM_CONTRACT));
+        assert!(antigravity.contains("ycoding_app_*"));
+        assert!(antigravity.contains("ycoding*"));
+        assert!(antigravity.contains("mcp_ycoding_<name>"));
+        assert!(antigravity.contains("call_mcp_tool"));
+        assert!(antigravity.contains("mcp_ycoding_subagent"));
+        assert!(antigravity.contains("mcp_ycoding_subagent_control"));
+        assert!(antigravity.contains("mcp_ycoding_subagent_report"));
+        assert!(antigravity.contains("mcp_ycoding_skill"));
     }
 
     #[test]

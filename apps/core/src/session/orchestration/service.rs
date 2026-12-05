@@ -478,7 +478,7 @@ impl Service {
         let _selection = boundary.selection(input.child_id);
         self.switchable(input.parent_id, input.child_id)?;
         let expected_binding = self.sessions.profile_binding(input.child_id)?;
-        let external = crate::tools::builtin::antigravity::selected(input.model);
+        let external = input.resolver.uses_antigravity_acp(input.model);
         let resolved = if external {
             None
         } else {
@@ -540,7 +540,7 @@ impl Service {
                 });
             }
         }
-        let committed = if crate::tools::builtin::antigravity::selected(input.model) {
+        let committed = if input.resolver.uses_antigravity_acp(input.model) {
             input
                 .resolver
                 .resolve_antigravity(&session, input.model, Some(resolved))

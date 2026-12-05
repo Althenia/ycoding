@@ -43,6 +43,7 @@ pub struct Catalog {
     generated: Vec<Generated>,
     policy: Policy,
     context_window_tokens: i64,
+    antigravity_route: crate::tools::builtin::antigravity::Route,
 }
 #[derive(Clone)]
 struct Generated {
@@ -226,8 +227,22 @@ impl Catalog {
         catalog.configure(&documents)?;
         Ok(catalog)
     }
+    pub fn antigravity_route(&self) -> crate::tools::builtin::antigravity::Route {
+        self.antigravity_route
+    }
+    pub fn uses_antigravity_acp(&self, selection: &model::Ref) -> bool {
+        crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
+    }
+    pub fn set_antigravity_route(&mut self, route: crate::tools::builtin::antigravity::Route) {
+        self.antigravity_route = route;
+        self.updated();
+    }
+    fn hides_antigravity_oauth(&self, id: &provider::Id) -> bool {
+        self.antigravity_route == crate::tools::builtin::antigravity::Route::Acp
+            && id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
+    }
     pub fn provider(&self, id: &provider::Id) -> Option<&provider::Info> {
-        if id.is_retired() {
+        if id.is_retired() || self.hides_antigravity_oauth(id) {
             return None;
         }
         self.providers
@@ -318,6 +333,9 @@ impl Catalog {
             .map(|a| a.models.as_slice())
     }
     pub fn provider_runnable(&self, id: &provider::Id) -> bool {
+        if self.hides_antigravity_oauth(id) {
+            return false;
+        }
         let package_allowed = |package| self.package_runnable(id, package);
         self.provider_permitted(id)
             && self
@@ -408,8 +426,10 @@ impl Catalog {
 
     pub(crate) fn provider_policy_allows(&self, id: &provider::Id) -> bool {
         !self
-            .provider(id)
-            .is_some_and(|provider| provider.disabled == Some(true))
+            .providers
+            .iter()
+            .find(|p| &p.provider.id == id)
+            .is_some_and(|p| p.provider.disabled == Some(true))
             && !self.denied.contains(id)
             && self
                 .policy
@@ -423,7 +443,7 @@ impl Catalog {
         profile: Option<&model::ProfileName>,
         saved: &[credential::Info],
     ) -> Option<model::Info> {
-        if provider.is_retired() {
+        if provider.is_retired() || self.hides_antigravity_oauth(provider) {
             return None;
         }
         let record = self.providers.iter().find(|p| &p.provider.id == provider)?;
@@ -584,7 +604,10 @@ impl Catalog {
         let mut models = self
             .providers
             .iter()
-            .filter(|record| !record.provider.id.is_retired())
+            .filter(|record| {
+                !record.provider.id.is_retired()
+                    && !self.hides_antigravity_oauth(&record.provider.id)
+            })
             .flat_map(|record| {
                 let mut models = record.models.clone();
                 for credential in saved {
@@ -655,7 +678,7 @@ impl Catalog {
         })
     }
     pub fn small(&self, provider: &provider::Id, now: f64) -> Option<model::Info> {
-        if !self.provider_permitted(provider) {
+        if !self.provider_permitted(provider) || self.hides_antigravity_oauth(provider) {
             return None;
         }
         if provider.0 == "azure".into() || provider.0 == "azure-cognitive-services".into() {
@@ -730,6 +753,7 @@ impl Catalog {
     }
     pub fn configure(&mut self, documents: &[JsonValue]) -> Result<(), models_dev::Error> {
         let mut configured = self.clone();
+        configured.antigravity_route = crate::tools::builtin::antigravity::Route::Acp;
         let context_window_tokens = configured.effective_context_window_tokens();
         for record in &mut configured.providers {
             cap_context_window(&mut record.models, context_window_tokens);
@@ -778,6 +802,13 @@ impl Catalog {
                 let provider_id = provider::Id(id.clone());
                 if provider_id.is_retired_route() {
                     continue;
+                }
+                if provider_id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
+                    && let Some(route) = field(item, "route")
+                        .and_then(models_dev::text)
+                        .and_then(crate::tools::builtin::antigravity::Route::parse)
+                {
+                    configured.antigravity_route = route;
                 }
                 if !configured
                     .providers
@@ -1266,4 +1297,107 @@ fn lowercase(value: &LosslessString) -> LosslessString {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Catalog;
+    use crate::tools::builtin::antigravity::{PROVIDER_ID, Route};
+    use ycoding_schema::{model, parse_json, provider};
+
+    fn antigravity_ref(id: &str) -> model::Ref {
+        model::Ref {
+            provider_id: provider::Id(PROVIDER_ID.into()),
+            id: id.into(),
+            variant: None,
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn antigravity_defaults_to_acp_hiding_oauth_while_preserving_policy_checks() {
+        let mut catalog = Catalog::new(Vec::new());
+        let antigravity = provider::Id(PROVIDER_ID.into());
+        catalog.set_connected(PROVIDER_ID.into(), true);
+
+        assert_eq!(catalog.antigravity_route(), Route::Acp);
+        assert!(catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
+        assert!(!catalog.uses_antigravity_acp(&antigravity_ref("headless")));
+        assert!(catalog.provider(&antigravity).is_none());
+        assert!(!catalog.provider_runnable(&antigravity));
+        assert!(
+            catalog
+                .get(&antigravity, &"gemini-4-neon".into(), None, &[])
+                .is_none()
+        );
+        assert!(catalog.all(&[]).is_empty());
+        assert!(catalog.available_providers(&[]).is_empty());
+        assert!(catalog.available(&[]).is_empty());
+        assert!(catalog.default_model(&[]).is_none());
+        assert!(catalog.default_selection(&[]).is_none());
+
+        assert!(catalog.provider_policy_allows(&antigravity));
+        catalog.set_disabled(&antigravity, true);
+        assert!(!catalog.provider_policy_allows(&antigravity));
+        catalog.set_disabled(&antigravity, false);
+        assert!(catalog.provider_policy_allows(&antigravity));
+        catalog
+            .configure(&[parse_json(
+                r#"{"experimental":{"policies":[{"action":"provider.use","resource":"antigravity","effect":"deny"}]}}"#,
+            )
+            .unwrap()])
+            .unwrap();
+        assert!(!catalog.provider_policy_allows(&antigravity));
+    }
+
+    #[test]
+    fn antigravity_route_switches_between_acp_and_oauth_without_corrupting_builtin() {
+        let mut catalog = Catalog::new(Vec::new());
+        let antigravity = provider::Id(PROVIDER_ID.into());
+        catalog.set_connected(PROVIDER_ID.into(), true);
+
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"acp"}}}"#).unwrap()])
+            .unwrap();
+        assert_eq!(catalog.antigravity_route(), Route::Acp);
+        assert!(catalog.provider(&antigravity).is_none());
+
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"antigravity":{"route":"oauth"}}}"#).unwrap()])
+            .unwrap();
+        assert_eq!(catalog.antigravity_route(), Route::OAuth);
+        assert!(!catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
+        let info = catalog.provider(&antigravity).unwrap();
+        assert_eq!(info.name.as_str(), Some("Antigravity"));
+        assert_eq!(
+            info.package.as_str(),
+            Some(ycoding_ai::google_interactions::PACKAGE)
+        );
+        assert_eq!(
+            info.integration_id
+                .as_ref()
+                .and_then(|id| id.as_lossless().as_str()),
+            Some(PROVIDER_ID)
+        );
+        assert!(catalog.provider_runnable(&antigravity));
+        assert!(
+            catalog
+                .get(&antigravity, &"gemini-4-neon".into(), None, &[])
+                .is_some()
+        );
+        assert_eq!(catalog.available_providers(&[]).len(), 1);
+        assert!(!catalog.available(&[]).is_empty());
+
+        catalog.set_antigravity_route(Route::Acp);
+        assert_eq!(catalog.antigravity_route(), Route::Acp);
+        assert!(catalog.provider(&antigravity).is_none());
+        assert!(!catalog.provider_runnable(&antigravity));
+        assert!(catalog.available_providers(&[]).is_empty());
+        assert!(catalog.available(&[]).is_empty());
+
+        catalog.set_antigravity_route(Route::OAuth);
+        assert_eq!(catalog.antigravity_route(), Route::OAuth);
+        catalog.configure(&[]).unwrap();
+        assert_eq!(catalog.antigravity_route(), Route::Acp);
+    }
 }

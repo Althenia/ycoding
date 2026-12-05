@@ -1498,7 +1498,10 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
             Some(selected.clone())
         );
     }
-    assert!(!fixture.0.join("launches").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("launches")).unwrap(),
+        "launched\n"
+    );
     assert!(events.try_recv().is_err());
     let wait = std::time::Duration::from_secs(5);
     for (current, decision, input) in [
@@ -1526,7 +1529,10 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
         let pending = permissions.list();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].action.as_str(), Some("shell"));
-        assert!(!fixture.0.join("launches").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("launches")).unwrap(),
+            "launched\n"
+        );
         permissions
             .reply(&pending[0].id, permission::Reply(decision.into()), None)
             .unwrap();
@@ -1538,7 +1544,10 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
             assert_eq!(asked.type_, "guardrail.asked");
             let reviews = guardrails.list_ordered();
             assert_eq!(reviews.len(), 1);
-            assert!(!fixture.0.join("launches").exists());
+            assert_eq!(
+                std::fs::read_to_string(fixture.0.join("launches")).unwrap(),
+                "launched\n"
+            );
             guardrails
                 .reply(current, &reviews[0].1.id, guardrail::Reply::Once)
                 .unwrap();
@@ -1551,7 +1560,7 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
     }
     assert_eq!(
         std::fs::read_to_string(fixture.0.join("launches")).unwrap(),
-        "launched\n"
+        "launched\nlaunched\n"
     );
     assert!(fixture.0.join("variant").is_file());
     assert!(fixture.0.join("instructions").is_file());

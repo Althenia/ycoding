@@ -210,12 +210,19 @@ fn catalog(connect: &Connect) -> Vec<&Value> {
                 .iter()
                 .find(|integration| integration["id"] == *id)
         })
-        .filter(|integration| !methods(integration).is_empty())
+        .filter(|integration| {
+            if integration["id"] == "antigravity" {
+                !oauth(integration).is_empty()
+            } else {
+                !methods(integration).is_empty()
+            }
+        })
         .collect()
 }
 
 enum Service<'a> {
     Integration(&'a Value),
+    Antigravity,
     Custom,
 }
 
@@ -232,20 +239,39 @@ fn google(connect: &Connect) -> Option<&Value> {
 }
 
 fn services(connect: &Connect) -> Vec<Service<'_>> {
-    let mut services: Vec<_> = catalog(connect)
-        .into_iter()
-        .map(Service::Integration)
-        .collect();
+    let entries = catalog(connect);
+    let has_antigravity_oauth = entries
+        .iter()
+        .any(|integration| integration["id"] == "antigravity");
+    let mut services: Vec<_> = entries.into_iter().map(Service::Integration).collect();
+    if !has_antigravity_oauth {
+        services.push(Service::Antigravity);
+    }
     services.push(Service::Custom);
     services
 }
 
-fn list_items(services: &[Service<'_>], _cli_connected: bool) -> Vec<Item> {
+fn list_items(services: &[Service<'_>], cli_connected: bool) -> Vec<Item> {
     services
         .iter()
         .map(|service| {
             let integration = match service {
                 Service::Integration(integration) => integration,
+                Service::Antigravity => {
+                    let mut row = item("Antigravity")
+                        .footer(if cli_connected {
+                            "Linked · agy"
+                        } else {
+                            "Not linked"
+                        })
+                        .state(Some(if cli_connected {
+                            Glyph::Connected
+                        } else {
+                            Glyph::Disabled
+                        }));
+                    row.keywords = "agy".into();
+                    return row;
+                }
                 Service::Custom => {
                     return item(CUSTOM).describe("Configure an OpenAI-compatible provider");
                 }
@@ -537,6 +563,15 @@ fn advance(
                 Outcome::Submit(index) => {
                     let integration = match services[index] {
                         Service::Integration(integration) => integration.clone(),
+                        Service::Antigravity => {
+                            return (
+                                Some(Stage::AntigravityMethods {
+                                    services: list,
+                                    methods: List::default(),
+                                }),
+                                Next::None,
+                            );
+                        }
                         Service::Custom => {
                             toast(
                                 app,
@@ -1049,6 +1084,13 @@ pub(crate) fn settle(app: &mut App, response: Response) {
                         .filter(|provider| provider["id"] == "antigravity"),
                 );
                 connected(app, "antigravity");
+                if let Modal::Models {
+                    stage: crate::model::Stage::Provider { loading, .. },
+                    ..
+                } = &mut app.modal
+                {
+                    *loading = false;
+                }
                 return;
             }
             let unlinked = matches!(
@@ -1240,6 +1282,33 @@ mod tests {
             method_items(&connect.integrations[0])[0].title,
             "Google AI Ultra plan"
         );
+    }
+
+    #[test]
+    fn antigravity_uses_the_acp_service_flow_without_oauth_method() {
+        let connect = Connect {
+            ids: Some(vec!["antigravity".into()]),
+            integrations: vec![json!({
+                "id": "antigravity",
+                "name": "Antigravity",
+                "methods": [{"type": "key"}],
+                "connections": [{"type": "credential", "label": "legacy-personal"}]
+            })],
+            ..Connect::default()
+        };
+        let services = services(&connect);
+        assert!(matches!(
+            services.as_slice(),
+            [Service::Antigravity, Service::Custom]
+        ));
+        let disconnected = list_items(&services, false);
+        assert_eq!(disconnected[0].title, "Antigravity");
+        assert_eq!(disconnected[0].keywords, "agy");
+        assert_eq!(disconnected[0].footer, "Not linked");
+        assert_eq!(disconnected[0].state, Some(Glyph::Disabled));
+        let connected = list_items(&services, true);
+        assert_eq!(connected[0].footer, "Linked · agy");
+        assert_eq!(connected[0].state, Some(Glyph::Connected));
     }
 
     #[test]

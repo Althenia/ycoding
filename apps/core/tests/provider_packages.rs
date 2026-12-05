@@ -160,6 +160,13 @@ async fn google_api_key_and_antigravity_plan_are_separate_provider_integrations(
     ))
     .unwrap();
     let mut catalog = catalog::Catalog::new(catalog::models_dev::normalize(&source).unwrap());
+    let antigravity = provider::Id("antigravity".into());
+    assert_eq!(
+        catalog.antigravity_route(),
+        ycoding_core::tools::builtin::antigravity::Route::Acp
+    );
+    assert!(!catalog.provider_runnable(&antigravity));
+    catalog.set_antigravity_route(ycoding_core::tools::builtin::antigravity::Route::OAuth);
     let google = provider::Id("google".into());
     assert!(catalog.integrations().iter().any(|mapping| {
         mapping.provider_id == google && mapping.integration_id.as_lossless() == &google.0
@@ -198,7 +205,6 @@ async fn google_api_key_and_antigravity_plan_are_separate_provider_integrations(
                 integration::Method::Key(_) | integration::Method::Env(_)
             ))
     );
-    let antigravity = provider::Id("antigravity".into());
     assert!(catalog.provider_runnable(&antigravity));
     let plan = model::with_variant(
         catalog
