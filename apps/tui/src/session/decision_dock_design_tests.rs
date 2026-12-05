@@ -111,6 +111,110 @@ fn find(rows: &[String], text: &str) -> usize {
 }
 
 #[test]
+fn decision_buttons_pack_and_focus_independently() {
+    use decision::Kind::*;
+    let size = (110, 48);
+    for (kind, item, labels) in [
+        (
+            Question,
+            question(json!({"question":"Which note?"})),
+            ["Reply", "Reject question"],
+        ),
+        (
+            Guardrail,
+            json!({"id":"grq_panel","action":"inspect","reason":"Outside the workspace","hardReview":true}),
+            ["Deny", "Allow once"],
+        ),
+        (
+            Permission,
+            json!({"id":"per_panel","action":"read","resources":["notes/sample.md"],"save":["notes/*"]}),
+            ["Deny", "Allow once"],
+        ),
+    ] {
+        let mut app = open(kind, item, size);
+        let pending = rows(&draw(&app, size));
+        let first = format!("[  {}]", labels[0]);
+        let second = format!("[  {}]", labels[1]);
+        let y = find(&pending, &first);
+        assert_eq!(y, find(&pending, &second));
+        app.edit(Key::Tab, size);
+        let focused = draw(&app, size);
+        let screen = rows(&focused);
+        let first = format!("[▸ {}]", labels[0]);
+        let column = |text: &str| {
+            let at = screen[y]
+                .find(text)
+                .unwrap_or_else(|| panic!("{text} is not on row {y}:\n{}", screen.join("\n")));
+            screen[y][..at].chars().count()
+        };
+        let (x, next) = (column(&first), column(&second));
+        assert_eq!(next, x + first.chars().count() + 1);
+        assert_ne!(
+            focused[(x as u16, y as u16)].bg,
+            focused[(next as u16, y as u16)].bg
+        );
+        assert!(matches!(
+            app.edit(
+                Key::Click {
+                    row: y,
+                    col: next - 1
+                },
+                size
+            ),
+            Action::None
+        ));
+        assert!(rows(&draw(&app, size))[y].contains(&first));
+        assert!(matches!(
+            app.edit(Key::Click { row: y, col: next }, size),
+            Action::None
+        ));
+        let focused_second = format!("[▸ {}]", labels[1]);
+        assert!(rows(&draw(&app, size))[y].contains(&focused_second));
+        app.edit(Key::BackTab, size);
+        assert!(rows(&draw(&app, size))[y].contains(&first));
+        let panel = crate::review_dialog::layout(&app, size).dialog.panel;
+        assert!(panel.lines.len() <= 13);
+        assert!(find(&pending, "Transcript stays above") < panel.y);
+    }
+}
+
+#[test]
+fn narrow_decisions_preserve_wrapped_details_and_action_scope() {
+    let size = (24, 16);
+    let mut app = open(
+        decision::Kind::Permission,
+        json!({"id":"per_narrow","action":"read","resources":["scope/first","scope/last"],"save":["scope/*"]}),
+        size,
+    );
+    for _ in 0..3 {
+        assert!(matches!(app.edit(Key::Tab, size), Action::None));
+    }
+    let focused = rows(&draw(&app, size)).join("\n");
+    assert!(focused.contains("[▸ Allow for this]"), "{focused}");
+    assert!(focused.contains("[  Session       ]"), "{focused}");
+    assert!(focused.contains("Enter confirm"), "{focused}");
+    let mut seen = String::new();
+    for _ in 0..40 {
+        seen.push_str(&rows(&draw(&app, size)).join("\n"));
+        assert!(matches!(app.edit(Key::PageDown, size), Action::None));
+    }
+    for text in [
+        "scope/first",
+        "scope/last",
+        "scope/*",
+        "per_narrow",
+        "Permission · allow",
+    ] {
+        assert!(seen.contains(text), "missing {text}");
+    }
+    let Action::Control(_, call, _) = app.edit(Key::Enter, size) else {
+        panic!("focused permission should produce the existing typed action");
+    };
+    assert_eq!(call.operation, "session.permission.reply");
+    assert_eq!(call.request["payload"]["reply"], "always");
+}
+
+#[test]
 fn live_permission_dock_separates_context_actions_and_shortcuts() {
     let buffer = render_decision(
         decision::Kind::Permission,
@@ -211,16 +315,10 @@ fn selected_reply_uses_readable_ink_in_the_default_light_theme() {
 
 #[test]
 fn ask_dock_shares_the_subagents_dock_frame_and_keeps_the_transcript_visible() {
-    for (size, rows_expected) in [((160, 48), 26), ((80, 24), 12), ((160, 16), 7)] {
+    for (size, rows_expected) in [((160, 48), 13), ((80, 24), 12), ((160, 16), 7)] {
         let app = open(decision::Kind::Form, long_form(), size);
         let panel = crate::review_dialog::layout(&app, size).dialog.panel;
         assert_eq!(panel.lines.len(), rows_expected, "{size:?} dock rows");
-        if size.1 >= 48 {
-            let mut tabbed = session();
-            tabbed.composer.tab = Some(crate::composer::Tab::Subagents);
-            let subagents = crate::composer::panel(&tabbed, panel.width, size.1, 0).0;
-            assert_eq!(panel.lines.len(), subagents.len(), "Subagents dock rows");
-        }
         assert_eq!(
             panel.y + panel.lines.len(),
             size.1 - 3,
@@ -306,11 +404,13 @@ fn long_question_reads_in_sections_with_its_options_visible() {
             })
             .count();
         assert_eq!(hints, 1, "{size:?} one hint row:\n{text}");
+        assert!(dock[order[8]].contains("Enter confirm"), "{text}");
+        assert!(dock.len() <= 13, "{size:?} {} rows:\n{text}", dock.len());
         if size.1 >= 48 {
-            assert!(!dock[choice - 1].contains("The bug"), "{text}");
-            assert!(dock[choice + 1].trim().is_empty(), "{text}");
-            assert!(dock[order[8] - 1].trim().is_empty(), "{text}");
-            assert!(order[8] < dock.len() - 1, "{text}");
+            assert!(
+                dock[order[8] + 1..].iter().all(|row| row.trim().is_empty()),
+                "{text}"
+            );
         }
     }
 }
@@ -473,36 +573,42 @@ fn moving_between_choices_keeps_the_description_position() {
 }
 
 #[test]
-fn tall_ask_dock_separates_choices_from_actions() {
+fn decision_panel_stays_within_thirteen_rows_with_buttons_below_choices() {
     let item = question(json!({"question":"Which folder?","options":choices(&["notes","docs"])}));
-    for (size, separated) in [((160, 48), true), ((80, 24), false)] {
+    for size in [(160, 48), (80, 24)] {
         let app = open(decision::Kind::Question, item.clone(), size);
         let panel = crate::review_dialog::layout(&app, size).dialog.panel;
+        assert!(
+            panel.lines.len() <= 13,
+            "{size:?} {} rows",
+            panel.lines.len()
+        );
         let dock: Vec<String> = rows(&draw(&app, size))[panel.y..panel.y + panel.lines.len()]
             .iter()
             .map(|row| row.chars().take(panel.width).collect())
             .collect();
         let other = find(&dock, "[ ] Other");
         let reply = find(&dock, "Reply");
-        assert_eq!(
-            reply - other,
-            1 + usize::from(separated),
-            "{size:?} rows between the last choice and the first action:\n{}",
+        assert!(reply > other, "{}", dock.join("\n"));
+        assert!(
+            find(&dock, "Enter confirm") > reply,
+            "{size:?}:\n{}",
             dock.join("\n")
         );
-        if separated {
-            assert!(dock[other + 1].trim().is_empty(), "{}", dock.join("\n"));
-        }
     }
     let permission = json!({"id":"per_tall","action":"read","resources":["notes/a"]});
     let app = open(decision::Kind::Permission, permission, (160, 48));
     let panel = crate::review_dialog::layout(&app, (160, 48)).dialog.panel;
     let rendered = rows(&draw(&app, (160, 48)));
     let dock = &rendered[panel.y..panel.y + panel.lines.len()];
-    assert_eq!(
-        find(dock, "Deny") - find(dock, "Permission · allow or deny"),
-        2,
-        "{}",
+    assert!(panel.lines.len() <= 13, "{}", dock.join("\n"));
+    let label = find(dock, "Permission · allow or deny");
+    let deny = find(dock, "[  Deny]");
+    assert!(label < deny, "{}", dock.join("\n"));
+    assert_eq!(deny, find(dock, "[  Allow once]"), "{}", dock.join("\n"));
+    assert!(
+        find(dock, "notes/a") < label,
+        "the resource is visible above the choice label:\n{}",
         dock.join("\n")
     );
 }

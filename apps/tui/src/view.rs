@@ -2702,8 +2702,8 @@ pub(crate) fn decision_dock(app: &App, (width, height): (usize, usize)) -> Optio
     let rail_cols = placement.map_or(0, |placement| crate::rail::columns(placement, width));
     let bottom = height - FOOTER_ROWS;
     let body = bottom - HEADER_ROWS;
-    let height = crate::review_dialog::dock_rows(height)
-        .min((body * 2 / 3).max(body.saturating_sub(1).min(7)));
+    let height =
+        crate::review_dialog::MAX_ROWS.min((body * 2 / 3).max(body.saturating_sub(1).min(7)));
     Some(DecisionDock {
         width: session_main_width(width, placement, rail_cols),
         top: bottom - height,

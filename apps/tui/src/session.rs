@@ -3191,6 +3191,15 @@ impl App {
                 if outside || view::legacy_dialog_close_hit(self, dimensions, row, col) {
                     Key::Escape
                 } else if matches!(self.modal, Modal::Decision)
+                    && let Some(index) =
+                        crate::review_dialog::layout(self, dimensions).action_at(row, col)
+                {
+                    if let Some(draft) = self.decision_draft.as_mut() {
+                        draft.selected = Some(index);
+                        draft.feedback = None;
+                    }
+                    return Action::None;
+                } else if matches!(self.modal, Modal::Decision)
                     && let Some(choice) =
                         crate::review_dialog::choice_at(self, dimensions, row, col)
                 {

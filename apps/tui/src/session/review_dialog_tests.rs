@@ -451,8 +451,8 @@ fn team_review_keeps_each_pending_answer_draft_when_switching_rows() {
 fn decision_dock_keeps_session_chrome_and_transcript_visible() {
     use decision::Kind::*;
     let size = (192, 51);
-    let panel_top = 22;
     let footer_start = 48;
+    let panel_top = footer_start - crate::review_dialog::MAX_ROWS;
     let main = size.0 - crate::rail::columns(crate::rail::Placement::Docked, size.0);
     let question = json!({"id":"qst_sample","sessionID":"ses_review","questions":[{"question":"Which label?","options":[{"label":"sample","description":"Use the sample label"}]}]});
     let form = json!({"id":"frm_sample","sessionID":"ses_review","title":"Questions","fields":[{"key":"label","type":"string","required":true}]});
@@ -803,7 +803,7 @@ fn live_and_deferred_requests_render_their_typed_choices_and_preserve_scope() {
         (
             Review,
             review("permission", permission),
-            "notes/*",
+            "notes/a",
             "Allow for this Session",
             "session.review.decide",
         ),
@@ -910,7 +910,7 @@ fn option_focus_and_answer_caret_remain_visible_while_paging_and_resizing() {
             assert_eq!((panel.x, panel.width), (0, size.0));
             assert_eq!(panel.y + panel.lines.len(), size.1 - 3);
         } else {
-            assert!(panel.width <= 98 && panel.lines.len() <= 26);
+            assert!(panel.width <= 98 && panel.lines.len() <= 13);
             assert!(panel.x > 0 && panel.y > 0);
         }
         assert!(
@@ -935,17 +935,31 @@ fn click_selects_exact_action_and_escape_restores_request_even_after_reordering(
         )
         .unwrap(),
     );
-    let dialog = crate::review_dialog::layout(&app, size).dialog;
-    let &(row, index) = dialog.options.last().unwrap();
+    let index = app
+        .decision_draft
+        .as_ref()
+        .unwrap()
+        .request
+        .actions
+        .iter()
+        .position(|action| *action == "Cancel request")
+        .unwrap();
+    let (row, col) = view::frame(&app, size)
+        .lines
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.text
+                .find("[  Cancel request]")
+                .map(|at| (row, terminal::cell_width(&line.text[..at])))
+        })
+        .expect("the Cancel request button is painted");
     for key in [
-        Key::Click {
-            row: dialog.panel.y + row,
-            col: dialog.panel.x + 4,
-        },
+        Key::Click { row, col: col + 4 },
         Key::Wheel {
             up: false,
-            row: dialog.panel.y + row,
-            col: dialog.panel.x + 4,
+            row,
+            col: col + 4,
         },
     ] {
         assert!(matches!(app.edit(key, size), Action::None));

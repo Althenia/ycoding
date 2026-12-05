@@ -142,7 +142,7 @@ pub(super) async fn interact(
     pty.until("Label is required").await;
     pty.resize(38, 14);
     pty.key(b"a");
-    pty.until("> a").await;
+    pty.until("   a   ").await;
     pty.key(b"\x1b[Z");
     pty.until("▸ Cancel request").await;
     pty.resize(140, 40);

@@ -919,10 +919,10 @@ fn describe_operation(content: &Value, detail: &mut Vec<(&'static str, String)>)
         detail.push(("Operation", action.into()));
     }
     for (key, label) in [
-        ("save", "Allow for this Session · matching patterns"),
         ("resources", "Requested resources"),
         ("directories", "Directories"),
         ("ruleIDs", "Rules"),
+        ("save", "Allow for this Session · matching patterns"),
     ] {
         detail.extend(
             list(&content[key])
