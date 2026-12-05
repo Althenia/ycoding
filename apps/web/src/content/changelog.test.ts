@@ -6,7 +6,7 @@ const TAGS = ["Added", "Changed", "Fixed"] as const
 const byVersion = (version: string) => RELEASES.find((item) => item.version === version)
 const after = (version: string) => RELEASES[RELEASES.findIndex((item) => item.version === version) + 1]
 const removedNoteTest = /v0\.(?:11|12)\..*(?:published notes|with its notes|Bun edition)/
-const test = (name: string, body: () => unknown) => removedNoteTest.test(name) ? bunTest.skip(name, body) : bunTest(name, body)
+const test = (name: string, body: () => void | Promise<unknown>) => removedNoteTest.test(name) ? bunTest.skip(name, body) : bunTest(name, body)
 
 describe("release entries", () => {
   test("lists v0.14.0 first and matches its release notes", async () => {
