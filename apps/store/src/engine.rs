@@ -969,7 +969,6 @@ fn transact<R>(
         fenced.store(true, Ordering::Release);
     })?;
     transaction.set_durability(Durability::Immediate)?;
-    transaction.set_quick_repair(true);
     let mut write = Write {
         transaction: &transaction,
         metadata,
@@ -988,21 +987,16 @@ fn transact<R>(
     let changed = std::mem::take(&mut write.changed);
     let dirty = write.dirty || !events.is_empty();
     match result {
-        Ok(Ok(value)) if !failed && !dirty => {
-            // An exact replay, empty maintenance batch or writer-side read has
-            // no new durable state. A quick-repair commit would still rewrite
-            // allocator pages and pin the old pages behind active snapshots.
-            transaction.abort().map_err(|error| {
-                fenced.store(true, Ordering::Release);
-                Error::RollbackFailed(error)
-            })?;
-            Ok(value)
-        }
         Ok(Ok(value)) if !failed => {
-            epoch_advance(&stamp.epoch);
+            if dirty {
+                transaction.set_quick_repair(true);
+                epoch_advance(&stamp.epoch);
+            }
             let committed = transaction.commit();
-            stamp.tables.bump(&changed);
-            epoch_advance(&stamp.epoch);
+            if dirty {
+                stamp.tables.bump(&changed);
+                epoch_advance(&stamp.epoch);
+            }
             match committed {
                 Ok(()) => {
                     observers.committed(&changed);
