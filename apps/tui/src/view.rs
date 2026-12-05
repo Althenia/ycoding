@@ -1481,19 +1481,30 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                 "No captured changes",
                 "↑↓ navigate · Enter view diff · Ctrl+R retry · Esc back",
             ),
-            Modal::Decisions(selected) => (
-                "Pending decisions",
-                app.live_decisions()
-                    .map(|item| item.title.clone())
-                    .collect(),
-                selected,
-                if app.fresh {
+            Modal::Decisions(selected) => {
+                let options: Vec<_> = app
+                    .live_decisions()
+                    .map(|item| crate::dialog::CompactOption {
+                        title: item.title.clone(),
+                        description: item.list_preview(),
+                        value: None,
+                        detail: None,
+                    })
+                    .collect();
+                let empty = if app.fresh {
                     "No pending requests"
                 } else {
                     "Waiting for current request state"
-                },
-                "↑↓ select · Enter inspect · Ctrl+R refresh · Esc close",
-            ),
+                };
+                return Some(crate::dialog::compact_panel(
+                    "Pending decisions",
+                    &options,
+                    selected,
+                    empty,
+                    &["↑↓ select · Enter inspect · Ctrl+R refresh · Esc close".into()],
+                    size,
+                ));
+            }
             Modal::Pending(_) => (
                 "Pending inputs",
                 app.transcript

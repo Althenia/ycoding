@@ -694,17 +694,33 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
             let rows = 3
                 .min(room.saturating_sub(usize::from(!part.is_empty())))
                 .max(1);
-            let (values, at) = editor.view(content.max(1), rows);
             let (start, choice) = listed
                 .other
                 .map_or((0, None), |(row, choice)| (row, Some(choice)));
-            focus = start + at.1;
-            caret = Some(at.0);
-            for (offset, text) in values.into_iter().enumerate() {
+            if editor.text().is_empty() {
+                let placeholder = draft
+                    .structured
+                    .as_ref()
+                    .map_or("Type answer…", |field| field.placeholder());
+                focus = start;
+                caret = Some(0);
                 part.insert(
-                    start + offset,
-                    (band(&text, style(TEXT, chrome::BAND, false)), choice),
+                    start,
+                    (
+                        band(placeholder, style(SUBDUED, chrome::BAND, false)),
+                        choice,
+                    ),
                 );
+            } else {
+                let (values, at) = editor.view(content.max(1), rows);
+                focus = start + at.1;
+                caret = Some(at.0);
+                for (offset, text) in values.into_iter().enumerate() {
+                    part.insert(
+                        start + offset,
+                        (band(&text, style(TEXT, chrome::BAND, false)), choice),
+                    );
+                }
             }
         }
         let window = room.min(part.len());
@@ -767,8 +783,8 @@ pub(crate) fn layout(app: &App, size: (usize, usize)) -> Layout {
                     .is_some();
             let hints: Vec<_> = if editable {
                 [
-                    (!actions.is_empty()).then_some(("Tab", "action", 1)),
                     Some(("Enter", "confirm", 0)),
+                    (!actions.is_empty()).then_some(("Tab", "action", 1)),
                     choosing.then_some(("↑↓", "option", 2)),
                     choosing.then_some(("Space", "select", 3)),
                     (fields > 1).then_some(("^N/^P", "field", 4)),

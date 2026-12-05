@@ -500,6 +500,17 @@ impl Structured {
         self.visible().len()
     }
 
+    pub(crate) fn placeholder(&self) -> &'static str {
+        let Some(item) = self.fields.get(self.index) else {
+            return "Type answer…";
+        };
+        match field(item, "type").filter(|_| self.form) {
+            Some("number") => "Type number…",
+            Some("integer") => "Type whole number…",
+            _ => "Type answer…",
+        }
+    }
+
     pub(crate) fn editor(&self) -> Option<&Editor> {
         if self.custom() && self.option == self.options().len() {
             self.editors.get(self.index)
@@ -701,6 +712,35 @@ impl Pending {
     pub(crate) fn review_key(&self) -> Option<(&str, &str)> {
         self.is_review()
             .then_some((&self.identity.id, &self.identity.owner))
+    }
+
+    pub(crate) fn list_preview(&self) -> Option<String> {
+        let raw = ["Command", "Resources", "Question", "Reason"]
+            .into_iter()
+            .find_map(|wanted| {
+                self.detail
+                    .iter()
+                    .find(|(label, _)| *label == wanted)
+                    .map(|(_, value)| value.as_str())
+            })
+            .or_else(|| {
+                let content = if self.is_review() {
+                    &self.source["payload"]
+                } else {
+                    &self.source
+                };
+                list(&content["fields"])
+                    .first()
+                    .and_then(|first| field(first, "title").or_else(|| field(first, "key")))
+                    .or_else(|| {
+                        list(&content["questions"])
+                            .first()
+                            .and_then(|q| field(q, "header").or_else(|| field(q, "question")))
+                    })
+                    .or_else(|| field(content, "action"))
+            })?;
+        let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!compact.is_empty() && compact != self.title).then_some(compact)
     }
 
     pub(crate) fn review_preview(&self) -> (&str, &str) {
