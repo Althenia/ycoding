@@ -468,6 +468,8 @@ A phase is marked completed only after the observed stage returns; a started pha
 
 ## Module ownership
 
+The `packages/` paths in this table and in [Verification](#verification) name the module split of the TypeScript edition, which is not in this workspace. The native implementation is `apps/core/src/cca` (policy and executor), `apps/core/src/dots` (access, authority, enrollment, Noise, computer and decisions) and `apps/runtime/src/dots/carrier` (relay, rendezvous, executor RPC and operator); [the Dots guide](../apps/core/src/dots/AGENTS.md) maps each module.
+
 | Module | Owes |
 | --- | --- |
 | `packages/cli/src/remote-control/cca-executor-registration.ts` | Flora executor enrollment; `executor_id` parsing and secret-safe summaries |

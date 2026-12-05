@@ -125,7 +125,7 @@ Example:
 
 Missing environment variables become an empty string. A missing `{file:...}` reference fails configuration loading for that Location and is shown as a configuration error.
 
-The configuration JSON Schema is generated from the runtime-owned `Config.Info` Schema during the public web build. Its public endpoint is [`https://ycoding.althenia.app/ycoding.schema.json`](https://ycoding.althenia.app/ycoding.schema.json). Publish the built web assets before using the endpoint.
+The configuration JSON Schema is the checked-in file `script/ycoding.schema.json`, which `script/build-web-assets.ts` copies into the public web build. Its public endpoint is [`https://ycoding.althenia.app/ycoding.schema.json`](https://ycoding.althenia.app/ycoding.schema.json). Publish the built web assets before using the endpoint.
 
 After deployment, use the endpoint in `ycoding.jsonc` for editor validation:
 

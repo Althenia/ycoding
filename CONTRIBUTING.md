@@ -68,6 +68,8 @@ Install JavaScript dependencies with `bun install` in each new worktree before r
 | Browser extensions and Meeting | `extensions/` | [Browser extension](./docs/browser-extension.md) |
 | Release tooling | `script/`, `.github/workflows` | [Release targets](./docs/releases/README.md) |
 
+Every crate, and each folder with its own rules, carries an `AGENTS.md` that says what the folder owns, its layout, the rules specific to it, how to change it and which checks to run. Read the nearest one before you edit: for example [`apps/core/AGENTS.md`](./apps/core/AGENTS.md), [`apps/runtime/AGENTS.md`](./apps/runtime/AGENTS.md), [`apps/tui/AGENTS.md`](./apps/tui/AGENTS.md), [`protocol/AGENTS.md`](./protocol/AGENTS.md), [`infra/cloudflare/AGENTS.md`](./infra/cloudflare/AGENTS.md), [`script/AGENTS.md`](./script/AGENTS.md) and [`docs/AGENTS.md`](./docs/AGENTS.md). A folder guide adds to this file and the root [`AGENTS.md`](./AGENTS.md) and never replaces them.
+
 Dependencies point one way: Schema, then Store, AI and JSONC, then Core, then Runtime. Clients depend on Protocol, MoQ and Schema, never on Core or Runtime. `python3 script/rust-workspace-check.py` fails when Schema, Protocol, Store, AI, Core or Runtime gains or loses a workspace dependency.
 
 ## Making a change

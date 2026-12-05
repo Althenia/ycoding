@@ -1,0 +1,44 @@
+# Coordination guide
+
+`coordination` is the local Project engine: one Master Session, member root Sessions, recorded ownership, the Board, member notifications and native delegated decisions. It must never grant a Session authority that a deny, a ceiling or the Master's family restriction withholds, and never become a second scheduler for Session execution. Behavior is specified in [specs/coordination.md](../../../../specs/coordination.md) and [Local coordination](../../../../docs/runtime.md#local-coordination).
+
+## Owns
+
+- Membership, roles and the ownership calculation (`service.rs`, `authority.rs`).
+- The `project` tool's runtime: `create`, `attach`, `assign`, `release`, `remove`, `send`, `answer`, `escalate`, `interrupt`, `inspect`, `list`, `model` (`runtime.rs`; the tool definition is `../tools/builtin/project.rs`).
+- The Board and its tasks (`runtime/board.rs`), delegated routine decisions and the escalation chain (`decisions.rs`, `decision_context.rs`), and the `ycoding/coordination-voice` role text (`instructions.rs`).
+
+It does not own Session execution (`../session`), subagent tasks (`../session/orchestration`), permission evaluation (`../tools/policy`) or the wire shapes (`apps/schema/src/coordination.rs`, `protocol/ycoding/v5/coordination.proto`).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `service.rs` | `Service`, `Role` (`Master`, `Supervisor`, `Executor`), `Access`, pause and activation. |
+| `authority.rs` | Coordinator scope lookup through ancestors and `execution_rules`. |
+| `runtime.rs`, `runtime/board.rs`, `runtime/types.rs` | Control operations, send gate, ownership fence, notification routing; task journal and dispatch; types. |
+| `decisions.rs`, `decision_context.rs`, `instructions.rs` | Routine eligibility and escalation records; decision context; role instructions. |
+
+## Rules
+
+- Every Session in the Master's family is a coordinator: `execution_rules` denies its `edit` and every `shell` command `read_only_shell` does not recognize, before configured rules and every autonomy mode. Members and their descendants keep normal rules.
+- A live owner is the Master or an unarchived managed subagent the current Master launched whose task is not `cancelling`, `cancelled`, `failed` or `lost`; a stale owner is released and its items go to the Master. Controls, transfers and delivery share one process-local ownership fence.
+- Notifications reach only the member's live recorded owner. Unowned routine events write to no transcript and wake nobody; material items escalate to the Master as `project_escalation` input.
+- A plain `send` is refused at once when the member has a pending request, the Project is inactive or the concurrency limit is full. Only `taskTitle` or `dependsOnTaskIDs` queues a Board task. There are no lease controls.
+- `answer` settles a routine request in every autonomy mode, but a deny, a ceiling and an explicit-decision or hard request still need their own authority. Failed answers escalate owner, then Master, then the human, with at most four recorded reasons.
+- Only the Master creates, attaches, assigns, releases or removes members. Startup recovery admits no second input and replays nothing; the only pause reason set is `interrupted`.
+
+## Changing it
+
+1. Reproduce in `tests/coordination_<area>.rs`: `owner_chain` (ownership), `admission` (admission and restart), `decisions`, `scheduling` (tasks).
+2. A wire-shape change starts in `apps/schema/src/coordination.rs` and `protocol/ycoding/v5/coordination.proto`, then the bindings and the spec.
+3. Update the runtime section, [Execution ownership](../../../../docs/architecture.md#execution-ownership) and keep `instructions.rs` consistent with the ownership calculation.
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-core --test coordination --test coordination_owner_chain --test coordination_admission --test coordination_decisions
+cargo test --locked -p ycoding-core --test coordination_scheduling --test coordination_member_family --test coordination_member_autonomy --test project_tool_visibility
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-core --all-targets -- -D warnings
+```

@@ -1,0 +1,42 @@
+# ACP guide
+
+The Agent Client Protocol host for downstream provider processes (`claude-agent-acp` and `agy acp`): it spawns the process, speaks ACP over its stdio, and turns one ACP prompt into a `ycoding-ai` language attempt. It must never widen YCoding authority: tool calls reach YCoding only through the private `ycoding` MCP bridge, and the host owns no Session state.
+
+## Owns
+
+- Process launch, ownership and shutdown (`process.rs`), the JSON-RPC client (`client.rs`), session setup and capacity discovery (`mod.rs`), and the prompt loop (`language.rs`).
+- The answers to ACP `session/request_permission` (`allow_once` or `reject_once`).
+
+Not here: the bridge contract and tool name mapping (`../downstream/`), the MCP server the provider connects to (`../provider_mcp.rs`, `../provider_mcp/`), Claude sign-in and the SDK route (`../auth/claude/`), the Antigravity launch, settings and tier checks (`apps/core/src/tools/builtin/antigravity.rs` and its folder), and route selection (`apps/core/src/session/runner/antigravity.rs`).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `mod.rs` | `Spawn`, `Selection`, `Host`, `Connected`, `Error`; discovery of models, Claude capacities and session options |
+| `process.rs` | `Process::spawn` in its own process group; group-wide shutdown |
+| `client.rs` | JSON-RPC peer: incoming notifications and requests, prompt responses, cancellation |
+| `language.rs` | `Conversation`, prompt pump, tool-result resume, `permission_call`, update handling |
+| `conformance.rs` | In-process fake-agent tests for the prompt loop (`#[cfg(test)]`, mounted from `language.rs`) |
+
+## Rules
+
+- The module is Unix-only in practice. Most of `language.rs` and `client.rs` is `#[cfg(unix)]`, and the integration tests start with `#![cfg(unix)]`. Keep new code under the same gates.
+- A permission request is answered with the one-time option only. A bridged `ycoding` call is approved only when it is well formed (`toolCallId`, `args` equal to `rawInput`) and its tool name maps to exactly one tool on the Step's advertised list; a malformed or unmatched bridged call, or any request when no YCoding tools are advertised, is rejected. Calls that are not bridged `ycoding` MCP calls pass through (the provider runs them itself) and are not recorded by YCoding. This is the documented authority gap on the Antigravity route ([Provider routes](../../../../../docs/acp-agent-backends-plan.md#antigravity-actions-outside-ycoding-policy)). Do not describe or extend it as sandboxing.
+- Only message chunks, thought chunks and usage updates become output. Every other session update, including native tool-call updates, is ignored; never synthesize YCoding tool events from them.
+- A downstream process is owned: it is started in its own process group with `kill_on_drop`, and `Process::shutdown` stops the whole group (TERM, then kill after 500 ms) within a 5 second bound. Never leave it running after the attempt that started it.
+- The downstream agent owns its inner loop. Nothing here may add a second prompt loop, replay a provider attempt, or let the provider dispatch YCoding tools without going through the runner.
+- Keep `ycoding` (Claude) and `mcp_ycoding_` (Antigravity) tool-name prefixes and the downstream contract text in `../downstream/mod.rs`; do not duplicate them here.
+- Errors shown to users are the fixed `Error` strings in `mod.rs`; never include the downstream process output, credentials or environment in an error.
+
+## Changing it
+
+1. Write the failing test first. Prompt-loop and permission behavior goes in `conformance.rs` (fake agent over duplex streams) or `apps/core/tests/acp_runner.rs`; Antigravity launch and settings in `antigravity_contract.rs` and `antigravity_runner_contract.rs`; Claude route in `claude_code.rs`.
+2. A change to what the provider may do on a route is a policy change: update [Architecture § who performs inference](../../../../../docs/architecture.md#who-performs-inference-and-who-runs-tools), `docs/acp-agent-backends-plan.md` and `docs/provider-efficiency.md` in the same change.
+3. Keep the `ycoding` bridge behavior in sync with `../downstream/mod.rs` and `../provider_mcp.rs`.
+
+## Checks
+
+- `cargo test --locked -p ycoding-core --test acp_runner --test antigravity_contract --test antigravity_runner_contract --test claude_code`
+- `cargo test --locked -p ycoding-core --lib resources::acp::`
+- `cargo fmt --all -- --check` and `cargo clippy --locked -p ycoding-core --all-targets -- -D warnings`.

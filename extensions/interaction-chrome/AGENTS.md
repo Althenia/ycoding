@@ -1,0 +1,57 @@
+# Interaction Chrome extension guide
+
+`extensions/interaction-chrome` is the Manifest V3 extension that the macOS package loads unpacked as `ycoding-chrome-extension`. It connects one Chrome profile to the local YCoding service, shows approval and Stop controls, and executes the Interaction tool's typed requests against the exact tab the person approved. It must never decide what to control, widen a grant, or touch a tab, group or window outside the approved target.
+
+## Owns
+
+- Profile pairing from the browser side: random profile ID, match code, stored credential, reconnect and `4401`/`4409` close handling ([Connect Chrome](../../docs/browser-extension.md#connect-chrome), [`specs/interaction.md`](../../specs/interaction.md)).
+- Tab inventory, attach, observe, perform, preview, run, resume and detach for one granted tab, plus the favicon, badge and `YCoding control` group markers.
+- The popup, the 340px mini panel and their visual rules in [`DESIGN.md`](./DESIGN.md).
+
+It does not own consent, grants, permissions or enrollment authority (the signed macOS helper and `apps/core/src/platform/interaction`), the stored profile digests (`apps/runtime`), or the older `browser.*` bridge ([`../chrome`](../chrome/AGENTS.md)).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `manifest.json` | Permissions (`alarms`, `debugger`, `storage`, `tabs`, `tabGroups`), `http://127.0.0.1/*` only, `incognito: not_allowed`, CSP with `connect-src ws://127.0.0.1:*`. |
+| `service-worker.js` | Socket to `/api/interaction/chrome/connect` on the loopback service, pairing and match code, reconnect alarm and backoff, Chrome event listeners, request routing, the `safeCodes` error vocabulary. |
+| `controller.js` | Grant lifecycle: approval, leases, pause, resume, stop, revocation; `ChromeFault` codes; `storedLink` validation. |
+| `kernel.js` | Every debugger command and tab-group mutation; the `scriptMethods` allowlist; marker and group commands. |
+| `page.js` | Functions injected into the page: marker `MARK`, accessibility tree projection, preview frames. |
+| `script.js` | Session Script/Code runs in a hardened isolated world of the granted tab. |
+| `redact.js` | Text redaction applied before a capture or log leaves the browser. |
+| `popup.*`, `panel.*` | Popup and mini panel; each stylesheet embeds its `@font-face` data. |
+| `icons/` | `idle-*` and `active-*` PNGs, derived from `assets/brand/ycoding-icon.svg` per `DESIGN.md` rule I4. |
+| `*.d.ts` | Types for `page.js`, `redact.js` and `script.js`. |
+| `test/` | Bun tests for each module, plus one real-Chrome integration test. |
+
+## Rules
+
+- Pairing and approval are separate. A stored credential restores only the link; no grant, debugger attachment, group, capture or preview survives a reconnect, and the service asks again.
+- A run's debugger commands are limited to `scriptMethods` in `kernel.js` and to the granted tab's top-level target. Do not add a `Target`, `Browser`, `Storage`, `Network`, navigation, screenshot or input method to that set; the isolation list in [Control in Chrome](../../docs/browser-extension.md#control-in-chrome) is the contract.
+- Stop revokes action admission before it waits for Chrome cleanup. Cleanup is confirmed (favicon, badge, group) or reported as not confirmed; never report success on an unconfirmed detach.
+- Never move a tab out of a user-owned group, activate a tab, focus a window or raise Chrome. A JavaScript dialog pauses control and is answered only by the person.
+- Error codes sent to the service come from `safeCodes` in `service-worker.js`; any other failure becomes `unavailable`. Send no page text, URL queries or credentials in an error.
+- The popup shows the match code and local address before Connect; secondary help stays keyboard reachable. Visual values live in `DESIGN.md` first, then in CSS, and `test/design-md.test.js` enforces both directions.
+- `service-worker.js` is bundled by `script/chrome-extension.ts` from its imports. A new static file (HTML, CSS, icon) must be added to `interactionExtensionFiles` in `script/release-layout.ts`, which `script/install.test.ts` asserts against the installed folder.
+- The wire to the service is defined in `specs/interaction.md` and `apps/core/src/platform/interaction`; change both sides in one change.
+
+## Changing it
+
+1. Add the failing case first. Grant, pause, stop and marker behavior goes in `test/interaction-chrome-controller.test.js` (fake `chrome` API, no browser); injected page functions in `test/script.test.js`; popup states in `test/popup.test.js`; redaction in `test/redact.test.js`.
+2. Page-visible cleanup, favicon restoration or anything that needs a real tab goes in `test/favicon-cleanup.integration.test.js`.
+3. Edit `DESIGN.md` before any visible change; update `docs/browser-extension.md` for behavior the person sees and `specs/interaction.md` for the wire.
+4. Mirror a wire or error-code change in `apps/core/src/platform/interaction` and its tests (`apps/core/tests/interaction_chrome.rs`, `apps/runtime/tests/interaction_socket.rs`, `interaction_wire.rs`).
+
+## Checks
+
+```sh
+bun test --cwd extensions/interaction-chrome ./test/interaction-chrome-controller.test.js ./test/script.test.js ./test/popup.test.js ./test/redact.test.js ./test/design-md.test.js
+browser="$(bun script/chrome-for-testing.ts .cache/chrome-for-testing)"
+YCODING_TEST_ISOLATED_BROWSER_CHROME="$browser" bun test --cwd extensions/interaction-chrome ./test/favicon-cleanup.integration.test.js
+bun run lint
+python3 ~/.agents/skills/daedalus/scripts/design_md.py lint extensions/interaction-chrome/DESIGN.md --strict
+```
+
+CI runs only `interaction-chrome-controller.test.js` ([`test.yml`](../../.github/workflows/test.yml)). The integration test needs the pinned Chrome for Testing build and starts local servers; run it locally. Native tab-strip pixels and Chrome's debugger infobar stay manual checks.

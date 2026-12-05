@@ -25,6 +25,10 @@ When sources disagree, the higher entry wins:
 
 Treat a user-supplied path, symbol, line number, cause or behavior claim as a hypothesis and check it against the checkout. When a premise is false, say so once with the evidence and continue on the corrected premise. Never present an assumption, a planned command or an unrun test as a result. Preserve unrelated changes in the working tree.
 
+## Folder guides
+
+Every crate and each folder with its own rules has an `AGENTS.md` beside its source. Read the nearest one before you edit a file: it names what the folder owns, its layout, its folder-specific rules, how to change it and its checks. A folder guide adds to this file and never relaxes it. When a change alters what a folder owns, its layout or its checks, update that folder's guide in the same change ([contributing](./CONTRIBUTING.md#where-things-live)).
+
 ## Boundaries
 
 - Dependencies point one way: `schema` ← `store`, `ai`, `jsonc` ← `core` ← `runtime`; `client` depends on `protocol`, `moq` and `schema`; `tui`, `desktop` and `native-executor` depend on `client`. No client crate depends on Core or Runtime. `python3 script/rust-workspace-check.py` checks the Schema, Protocol, Store, AI, Core and Runtime edges ([dependency direction](./docs/architecture.md#dependency-direction)).
