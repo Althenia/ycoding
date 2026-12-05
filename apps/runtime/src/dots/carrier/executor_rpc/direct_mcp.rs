@@ -91,11 +91,10 @@ impl Runtime {
         environment_id: String,
     ) -> Arc<dyn DirectMcpEndpoint> {
         let dot_events = self.dot_events.clone().or_else(|| {
-            self.environment
-                .services
-                .core
-                .as_ref()
-                .map(|core| DotEventRouter::local(core.events.clone(), self.sessions.clone()))
+            self.environment.services.core.as_ref().map(|core| {
+                DotEventRouter::local(core.events.clone(), self.sessions.clone())
+                    .with_locations(core.locations.clone(), core.orchestration.clone())
+            })
         });
         Arc::new(Endpoint {
             executor,
@@ -740,12 +739,16 @@ pub(crate) struct LocalDirectTools {
 
 impl LocalDirectTools {
     pub(crate) fn all_definitions() -> Vec<ToolDefinition> {
+        Self::definitions_for(false)
+    }
+
+    fn definitions_for(has_dot_delivery: bool) -> Vec<ToolDefinition> {
         let mut tools = mcp::DirectControls::definitions();
         let mut names = tools
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<BTreeSet<_>>();
-        let extra = extra_definitions(false);
+        let extra = extra_definitions(has_dot_delivery);
         for tool in extra {
             if names.insert(tool.name.clone()) {
                 tools.push(tool);
@@ -762,11 +765,10 @@ impl LocalDirectTools {
     ) -> Self {
         let controls = mcp::DirectControls::new(dispatcher.clone(), environment.clone());
         let dot_events = dot_events.or_else(|| {
-            environment
-                .services
-                .core
-                .as_ref()
-                .map(|core| DotEventRouter::local(core.events.clone(), core.sessions.clone()))
+            environment.services.core.as_ref().map(|core| {
+                DotEventRouter::local(core.events.clone(), core.sessions.clone())
+                    .with_locations(core.locations.clone(), core.orchestration.clone())
+            })
         });
         Self {
             dispatcher,
@@ -1010,7 +1012,11 @@ impl DirectTools for LocalDirectTools {
     }
 
     fn list(&self) -> DirectFuture<'_, Result<JsonValue, ()>> {
-        Box::pin(async move { Ok(direct_catalog(Self::all_definitions())) })
+        let has_dot_delivery = self
+            .dot_events
+            .as_ref()
+            .is_some_and(DotEventRouter::has_dot_delivery);
+        Box::pin(async move { Ok(direct_catalog(Self::definitions_for(has_dot_delivery))) })
     }
 
     fn call<'a>(
@@ -3111,6 +3117,73 @@ mod tests {
                 "external session_tools_list must not recursively expose ycoding_app"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn local_direct_tools_list_gates_events_wait_on_dot_delivery() {
+            struct DummyMessenger;
+            impl dot_events::DotMessenger for DummyMessenger {
+                fn call<'a>(
+                    &'a self,
+                    _: ycoding_core::dots::conversation::Operation,
+                    _: JsonValue,
+                ) -> dot_events::MessengerFuture<'a, Result<JsonValue, String>> {
+                    Box::pin(async { Ok(ObjectEncoder::new().finish()) })
+                }
+            }
+            let production = production_fixture("{}", "{}");
+            let client = production.client();
+            let sessions = production.sessions();
+            let feed = ycoding_core::event_feed::Feed::attach(&client);
+            let host = HostFixture::new().await;
+            let router = DotEventRouter::with_messenger(
+                feed,
+                sessions,
+                Some(Arc::new(DummyMessenger)),
+                Some(host.host.clone()),
+            );
+            let dispatcher = Arc::new(crate::Dispatcher::new(Vec::new()));
+            let environment = Arc::new(crate::Environment {
+                services: crate::Services {
+                    identity: crate::services::Identity {
+                        version: "test".into(),
+                        pid: 1,
+                        source_epoch: "epoch".into(),
+                    },
+                    auth: crate::LocalAuth::disabled(),
+                    cors: Vec::new(),
+                    budgets: Default::default(),
+                    core: None,
+                },
+                urls: Vec::new(),
+                subscriptions: Default::default(),
+                uploads: Default::default(),
+            });
+            let local = LocalDirectTools::new(dispatcher, environment, Some(router.clone()));
+            let listed_enabled = local.list().await.unwrap();
+            let JsonValue::Array(tools_enabled) = listed_enabled else {
+                panic!("expected tool catalog array");
+            };
+            assert!(
+                !tools_enabled
+                    .iter()
+                    .any(|tool| field(tool, "name").and_then(text) == Some("events_wait")),
+                "events_wait must be hidden when Dot delivery is active"
+            );
+
+            let rev = host.access.get().unwrap().revision;
+            host.access.set(false, rev).await.unwrap();
+            let listed_disabled = local.list().await.unwrap();
+            let JsonValue::Array(tools_disabled) = listed_disabled else {
+                panic!("expected tool catalog array");
+            };
+            assert!(
+                tools_disabled
+                    .iter()
+                    .any(|tool| field(tool, "name").and_then(text) == Some("events_wait")),
+                "events_wait must be exposed when Dot delivery is inactive"
+            );
+            router.shutdown().await;
         }
     }
 }

@@ -116,6 +116,7 @@ fn parameter(field: &Field, text: &str, name: &str) -> io::Result<Value> {
             target: field.target,
             oneof: field.oneof,
             literal: field.literal,
+            constraints: field.constraints,
         };
         return Ok(Value::Array(vec![parameter(&single, text, name)?]));
     }

@@ -99,6 +99,44 @@ fn parent_thread_id(summary: &JsonValue) -> Option<&str> {
         })
 }
 
+fn is_subagent_source(source: &JsonValue) -> bool {
+    match source {
+        JsonValue::String(value) => value
+            .as_str()
+            .is_some_and(|value| value.starts_with("subAgent")),
+        JsonValue::Object(fields) => fields.get(&LosslessString::from("subAgent")).is_some(),
+        _ => false,
+    }
+}
+
+fn is_subagent(thread: &JsonValue) -> bool {
+    parent_thread_id(thread).is_some() || is_subagent_source(field(thread, "source"))
+}
+
+fn is_aeon(thread: &JsonValue) -> bool {
+    string(thread, "threadStartKind") == Some("aeon")
+        || string(thread, "threadSource") == Some("aeon")
+}
+
+fn use_add_user_message(resume_reply: &JsonValue, summary: Option<&JsonValue>) -> bool {
+    if summary.is_some_and(is_subagent) {
+        return false;
+    }
+    let thread = field(resume_reply, "thread");
+    if matches!(thread, JsonValue::Object(_)) {
+        return !is_subagent(thread) && is_aeon(thread);
+    }
+    match summary {
+        Some(summary) => is_aeon(summary),
+        None => true,
+    }
+}
+
+struct Member {
+    owner: rest::Context,
+    summary: Option<JsonValue>,
+}
+
 fn outcome(key: &str, value: &str) -> JsonValue {
     ObjectEncoder::new().field(key, value).finish()
 }
@@ -291,24 +329,61 @@ impl Work {
             .map_err(|_| Error::new(Problem::Connection))?
     }
 
-    async fn member(&self, thread: &str) -> Result<rest::Context, Error> {
+    async fn member(&self, thread: &str) -> Result<Member, Error> {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let owner = self.context().await?;
-            let members = self.rest.members(&owner).await?;
-            if members.iter().any(|id| id == thread) {
-                return Ok(owner);
+            let primary = self.context().await?;
+            let primary_members = self.rest.members(&primary).await?;
+            if primary_members.iter().any(|id| id == thread) {
+                return Ok(Member {
+                    owner: primary,
+                    summary: None,
+                });
+            }
+            let secondary = primary
+                .active
+                .iter()
+                .filter(|id| id.as_str() != primary.dot.as_str())
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut dots = vec![(primary, primary_members)];
+            for dot in secondary {
+                let candidate = self.rest.dot_context(&dots[0].0, dot).await?;
+                if candidate.root.as_deref() == Some(thread) {
+                    return Ok(Member {
+                        owner: candidate,
+                        summary: None,
+                    });
+                }
+                let members = self.rest.members(&candidate).await?;
+                if members.iter().any(|id| id == thread) {
+                    return Ok(Member {
+                        owner: candidate,
+                        summary: None,
+                    });
+                }
+                dots.push((candidate, members));
             }
             let mut visited = BTreeSet::from([thread.to_owned()]);
             let mut current = thread.to_owned();
+            let mut first_summary = None;
             for _ in 0..8 {
-                let Some(summary) = self.rest.thread_summary(&owner, &current).await? else {
+                let Some(summary) = self.rest.thread_summary(&dots[0].0, &current).await? else {
                     return Err(Error::new(Problem::ThreadUnavailable));
                 };
+                if first_summary.is_none() {
+                    first_summary = Some(summary.clone());
+                }
                 let Some(parent) = parent_thread_id(&summary) else {
                     return Err(Error::new(Problem::ThreadUnavailable));
                 };
-                if members.iter().any(|id| id == parent) {
-                    return Ok(owner);
+                if let Some(index) = dots
+                    .iter()
+                    .position(|(_, members)| members.iter().any(|id| id == parent))
+                {
+                    return Ok(Member {
+                        owner: dots.swap_remove(index).0,
+                        summary: first_summary,
+                    });
                 }
                 if !visited.insert(parent.to_owned()) {
                     return Err(Error::new(Problem::ThreadUnavailable));
@@ -465,7 +540,8 @@ impl Work {
                 .finish());
         }
         let thread = projection::identity(field(params, "threadID"))?;
-        let owner = self.member(&thread).await?;
+        let member = self.member(&thread).await?;
+        let owner = member.owner;
         if &owner.configuration != expected {
             return Err(Error::new(Problem::Configuration));
         }
@@ -520,7 +596,10 @@ impl Work {
                     )
                     .finish())
             }
-            Operation::Send => self.send(&owner, &thread, input).await,
+            Operation::Send => {
+                self.send(&owner, &thread, member.summary.as_ref(), input)
+                    .await
+            }
             Operation::Interrupt => {
                 let turn = projection::identity(field(input, "turnID"))?;
                 let reply = self
@@ -625,7 +704,11 @@ impl Work {
             .finish())
     }
 
-    async fn unarchive(&self, configuration: &Configuration, thread: &str) -> Result<bool, Error> {
+    async fn unarchive(
+        &self,
+        configuration: &Configuration,
+        thread: &str,
+    ) -> Result<Option<JsonValue>, Error> {
         let reply = self
             .durable
             .request(
@@ -636,20 +719,22 @@ impl Work {
             )
             .await;
         if matches!(reply, Reply::Unknown) {
-            return Ok(false);
+            return Ok(None);
         }
         reply.result()?;
-        self.durable
+        let resumed = self
+            .durable
             .watch(configuration, thread, true)
             .await
             .result()?;
-        Ok(true)
+        Ok(Some(resumed))
     }
 
     async fn send(
         &self,
         owner: &rest::Context,
         thread: &str,
+        summary: Option<&JsonValue>,
         input: &JsonValue,
     ) -> Result<JsonValue, Error> {
         let text = match field(input, "text") {
@@ -748,44 +833,55 @@ impl Work {
         let configuration = &owner.configuration;
         let subscription = self.durable.watch(configuration, thread, false).await;
         let mut unarchived = false;
-        if subscription.archived() {
+        let resume_reply = if subscription.archived() {
             unarchived = true;
-            if !self.unarchive(configuration, thread).await? {
+            let Some(resumed) = self.unarchive(configuration, thread).await? else {
                 return Ok(outcome("admission", "unknown"));
-            }
+            };
+            resumed
         } else {
-            subscription.result()?;
-        }
-        let params = ObjectEncoder::new()
+            subscription.result()?
+        };
+        let add_user_message = use_add_user_message(&resume_reply, summary);
+        let method = if add_user_message {
+            "turn/addUserMessage"
+        } else {
+            "turn/start"
+        };
+        let items = vec![
+            ObjectEncoder::new()
+                .field("type", "text")
+                .field("text", text)
+                .field("text_elements", &Vec::<JsonValue>::new())
+                .finish(),
+        ];
+        let mut params = ObjectEncoder::new()
             .field("threadId", thread)
-            .field(
-                "input",
-                &vec![
-                    ObjectEncoder::new()
-                        .field("type", "text")
-                        .field("text", text)
-                        .field("text_elements", &Vec::<JsonValue>::new())
-                        .finish(),
-                ],
-            )
+            .field("input", &items)
             .field("clientUserMessageId", message.as_str())
-            .field("messageThreadId", durable::request_id()?.as_str())
-            .optional(
-                "mode",
-                &(mode == "queue").then(|| LosslessString::from("queue")),
-            )
-            .finish();
+            .field("approvalPolicy", "never")
+            .field("approvalsReviewer", "user")
+            .field("permissions", ":danger-full-access");
+        if add_user_message {
+            params = params
+                .field("messageThreadId", durable::request_id()?.as_str())
+                .optional(
+                    "mode",
+                    &(mode == "queue").then(|| LosslessString::from("queue")),
+                );
+        }
+        let params = params.finish();
         let mut reply = self
             .durable
-            .request(configuration, "turn/addUserMessage", params.clone(), 120)
+            .request(configuration, method, params.clone(), 120)
             .await;
         if reply.archived() && !unarchived {
-            if !self.unarchive(configuration, thread).await? {
+            if self.unarchive(configuration, thread).await?.is_none() {
                 return Ok(outcome("admission", "unknown"));
             }
             reply = self
                 .durable
-                .request(configuration, "turn/addUserMessage", params, 120)
+                .request(configuration, method, params, 120)
                 .await;
         }
         if matches!(reply, Reply::Unknown) {
@@ -793,9 +889,15 @@ impl Work {
         }
         let reply = reply.result()?;
         let turn = projection::identity(field(field(&reply, "turn"), "id")).ok();
-        let admission = string(&reply, "admissionOutcome")
-            .filter(|value| ["started", "steered", "duplicate"].contains(value))
-            .unwrap_or("unknown");
+        let admission = if add_user_message {
+            string(&reply, "admissionOutcome")
+                .filter(|value| ["started", "steered", "duplicate"].contains(value))
+                .unwrap_or("unknown")
+        } else if turn.is_some() {
+            "started"
+        } else {
+            "unknown"
+        };
         Ok(ObjectEncoder::new()
             .field("admission", admission)
             .optional("turnID", &turn.map(LosslessString::from))

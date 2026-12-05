@@ -92,6 +92,55 @@ fn metadata_names_every_field_and_oneof_of_a_message() {
 }
 
 #[test]
+fn metadata_exposes_protobuf_field_constraints() {
+    let query = domain_json::message("ycoding.v5.SessionSubagentListQuery").unwrap();
+    let limit = query
+        .fields
+        .iter()
+        .find(|field| field.name == "limit")
+        .unwrap();
+    assert_eq!(
+        limit.constraints,
+        Some(ycoding_protocol::Constraints {
+            integer_min: Some(1),
+            integer_max: Some(10),
+            ..Default::default()
+        })
+    );
+    let cursor = query
+        .fields
+        .iter()
+        .find(|field| field.name == "cursor")
+        .unwrap();
+    assert_eq!(cursor.constraints, None);
+
+    let snapshot = domain_json::message("ycoding.v5.SessionSnapshotQuery").unwrap();
+    let before = snapshot
+        .fields
+        .iter()
+        .find(|field| field.name == "before")
+        .unwrap();
+    assert_eq!(
+        before.constraints,
+        Some(ycoding_protocol::Constraints {
+            utf16_min: Some(1),
+            utf16_max: Some(256),
+            ..Default::default()
+        })
+    );
+
+    let ids = domain_json::message("ycoding.v5.UsageAccounting_PromptInput_inputIDs").unwrap();
+    assert_eq!(
+        ids.fields[0].constraints,
+        Some(ycoding_protocol::Constraints {
+            count_min: Some(1),
+            count_max: Some(100),
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
 fn enumerations_carry_canonical_domain_labels() {
     let reply = domain_json::enumeration("ycoding.v5.Permission_Reply").unwrap();
     let values = reply

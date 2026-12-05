@@ -123,19 +123,43 @@ pub(super) fn validate_direct(
         let session = get(arguments, "sessionID").and_then(text);
         let input = request_input(spec, get(arguments, "input"))?;
         let input = inject(spec, defaults(spec, input), session)?;
-        domain_json::encode(&descriptor.request_type, &input, REQUEST_BYTES)
-            .map_err(|error| Problem::Invalid(error.0.into()))?;
+        domain_json::encode(&descriptor.request_type, &input, REQUEST_BYTES).map_err(|error| {
+            Problem::Invalid(encode_error(&descriptor.request_type, &input, error))
+        })?;
         Ok(())
     };
-    validate().map_err(|problem| {
-        ycoding_core::tools::registry::Failure::message(match problem {
-            Problem::Invalid(message) | Problem::Engine(_, message) => message,
-            Problem::Declared(r#type, value) => {
-                format!("{}: {}", r#type, stringify_json(&value))
+    validate().map_err(|problem| match problem {
+        Problem::Invalid(message) => {
+            let text = format!("Invalid arguments for {}: {message}", spec.tool.name);
+            ycoding_core::tools::registry::Failure::Tool {
+                message: text.clone(),
+                error: Some(session_error::Error {
+                    r#type: "tool.invalid_arguments".into(),
+                    message: text.into(),
+                }),
             }
-            Problem::Cancelled => "Tool validation was cancelled".into(),
-            Problem::Unknown => "Tool validation failed".into(),
-        })
+        }
+        Problem::Engine(code, message) => ycoding_core::tools::registry::Failure::Tool {
+            message: message.clone(),
+            error: Some(session_error::Error {
+                r#type: format!("tool.{code}").into(),
+                message: message.into(),
+            }),
+        },
+        Problem::Declared(kind, value) => {
+            let text = stringify_json(&value);
+            ycoding_core::tools::registry::Failure::Tool {
+                message: format!("{kind}: {text}"),
+                error: Some(session_error::Error {
+                    r#type: kind.into(),
+                    message: text.into(),
+                }),
+            }
+        }
+        Problem::Cancelled => ycoding_core::tools::registry::Failure::Cancelled,
+        Problem::Unknown => {
+            ycoding_core::tools::registry::Failure::message("Tool validation failed")
+        }
     })
 }
 
@@ -183,7 +207,7 @@ async fn execute_direct(
     let input = request_input(spec, get(arguments, "input"))?;
     let input = inject(spec, defaults(spec, input), session)?;
     let payload = domain_json::encode(&descriptor.request_type, &input, REQUEST_BYTES)
-        .map_err(|error| Problem::Invalid(error.0.into()))?;
+        .map_err(|error| Problem::Invalid(encode_error(&descriptor.request_type, &input, error)))?;
     let target = match (spec.scope, session) {
         (Scope::Session | Scope::OptionalSession, Some(id)) => {
             v5::scope::Target::Session(id.to_owned())
@@ -280,7 +304,7 @@ async fn execute(cx: &Context, spec: &Spec, arguments: &JsonValue) -> Result<Jso
         ));
     }
     let payload = domain_json::encode(&descriptor.request_type, &input, REQUEST_BYTES)
-        .map_err(|error| Problem::Invalid(error.0.into()))?;
+        .map_err(|error| Problem::Invalid(encode_error(&descriptor.request_type, &input, error)))?;
     let target = match (spec.scope, session) {
         (Scope::Session | Scope::OptionalSession, Some(id)) => {
             v5::scope::Target::Session(id.to_owned())
@@ -919,6 +943,101 @@ mod directory_tests {
         assert!(admitted_direct_directory(true, &home, &root.0.join("missing")).is_err());
         assert!(admitted_direct_directory(true, &home, &file).is_err());
     }
+
+    #[test]
+    fn validate_direct_reports_invalid_arguments_with_tool_and_constraint_context() {
+        let subagent_list =
+            catalog::direct_spec("session_subagent_list").expect("session_subagent_list spec");
+        for valid_limit in [1.0, 10.0] {
+            let input = object([
+                ("sessionID", string("ses_parent_1")),
+                (
+                    "input",
+                    object([("query", object([("limit", JsonValue::Number(valid_limit))]))]),
+                ),
+            ]);
+            assert!(
+                validate_direct(subagent_list, &input).is_ok(),
+                "limit {valid_limit} should be accepted"
+            );
+        }
+        for invalid_limit in [0.0, 20.0] {
+            let input = object([
+                ("sessionID", string("ses_parent_1")),
+                (
+                    "input",
+                    object([(
+                        "query",
+                        object([("limit", JsonValue::Number(invalid_limit))]),
+                    )]),
+                ),
+            ]);
+            let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
+                validate_direct(subagent_list, &input)
+            else {
+                panic!("out-of-range limit {invalid_limit} must fail validation");
+            };
+            let error = error.expect("validation failure must carry structured error");
+            assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
+            assert_eq!(error.message.as_str(), Some(message.as_str()));
+            assert!(
+                message.contains("session_subagent_list"),
+                "missing tool name in: {message}"
+            );
+            assert!(
+                message.contains("limit"),
+                "missing field name in: {message}"
+            );
+            assert!(
+                message.contains("1") && message.contains("10"),
+                "missing constraint bounds in: {message}"
+            );
+        }
+
+        let snapshot = catalog::direct_spec("session_snapshot").expect("session_snapshot spec");
+        let empty_before = object([
+            ("sessionID", string("ses_parent_1")),
+            (
+                "input",
+                object([("query", object([("before", string(""))]))]),
+            ),
+        ]);
+        let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
+            validate_direct(snapshot, &empty_before)
+        else {
+            panic!("empty before cursor must fail validation");
+        };
+        let error = error.expect("text constraint failure must carry structured error");
+        assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
+        assert!(
+            message.contains("session_snapshot") && message.contains("before"),
+            "missing tool or field in: {message}"
+        );
+
+        let prompt_costs =
+            catalog::direct_spec("session_prompt_costs").expect("session_prompt_costs spec");
+        let empty_ids = object([
+            ("sessionID", string("ses_parent_1")),
+            (
+                "input",
+                object([("query", object([("inputIDs", JsonValue::Array(vec![]))]))]),
+            ),
+        ]);
+        let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
+            validate_direct(prompt_costs, &empty_ids)
+        else {
+            panic!("empty inputIDs must fail validation");
+        };
+        let error = error.expect("count constraint failure must carry structured error");
+        assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
+        assert!(
+            message.contains("session_prompt_costs")
+                && message.contains("inputIDs")
+                && message.contains("1")
+                && message.contains("100"),
+            "missing tool, field, or bounds in: {message}"
+        );
+    }
 }
 
 pub(super) fn complete(value: JsonValue) -> Result<JsonValue, Problem> {
@@ -1078,4 +1197,202 @@ fn object_domain<const N: usize>(entries: [(&str, Domain); N]) -> Domain {
 
 fn units(value: &str) -> Vec<u16> {
     value.encode_utf16().collect()
+}
+
+fn encode_error(type_name: &str, value: &Domain, error: domain_json::Error) -> String {
+    if matches!(
+        error.0,
+        "integer constraint" | "text constraint" | "count constraint" | "collection limit"
+    ) && let Some(detail) = find_constraint_violation(type_name, value, "")
+    {
+        return detail;
+    }
+    error.0.to_owned()
+}
+
+fn find_constraint_violation(type_name: &str, value: &Domain, path: &str) -> Option<String> {
+    if type_name == "ycoding.v5.LosslessString" || type_name == "ycoding.v5.Value" {
+        return None;
+    }
+    let message = domain_json::message(type_name)?;
+    if let [field] = message.fields
+        && field.repeated
+    {
+        if field.name == "entries" && field.kind == 11 {
+            let Domain::Object(entries) = value else {
+                return None;
+            };
+            if let Some(detail) = check_count_constraint(field, entries.len(), path) {
+                return Some(detail);
+            }
+            let entry_value = domain_json::message(field.target)?
+                .fields
+                .iter()
+                .find(|item| item.name == "value")?;
+            for (key, item) in entries {
+                let entry_path = format!("{path}.{}", String::from_utf16_lossy(key));
+                if let Some(detail) = check_scalar_constraint(entry_value, item, &entry_path) {
+                    return Some(detail);
+                }
+            }
+            return None;
+        }
+        let Domain::List(items) = value else {
+            return None;
+        };
+        if let Some(detail) = check_count_constraint(field, items.len(), path) {
+            return Some(detail);
+        }
+        for (index, item) in items.iter().enumerate() {
+            if let Some(detail) = check_scalar_constraint(field, item, &format!("{path}[{index}]"))
+            {
+                return Some(detail);
+            }
+        }
+        return None;
+    }
+    if message.oneofs.len() == 1 && message.fields.iter().all(|field| field.oneof.is_some()) {
+        return None;
+    }
+    let Domain::Object(entries) = value else {
+        return None;
+    };
+    for field in message.fields {
+        let field_path = if path.is_empty() {
+            format!("input.{}", field.name)
+        } else {
+            format!("{path}.{}", field.name)
+        };
+        let key = units(field.name);
+        let Some((_, item)) = entries.iter().find(|(name, _)| *name == key) else {
+            if field.repeated
+                && let Some(detail) = check_count_constraint(field, 0, &field_path)
+            {
+                return Some(detail);
+            }
+            continue;
+        };
+        if field.repeated {
+            let Domain::List(items) = item else {
+                continue;
+            };
+            if let Some(detail) = check_count_constraint(field, items.len(), &field_path) {
+                return Some(detail);
+            }
+            for (index, element) in items.iter().enumerate() {
+                if let Some(detail) =
+                    check_scalar_constraint(field, element, &format!("{field_path}[{index}]"))
+                {
+                    return Some(detail);
+                }
+            }
+            continue;
+        }
+        if let Some(detail) = check_scalar_constraint(field, item, &field_path) {
+            return Some(detail);
+        }
+    }
+    None
+}
+
+fn check_scalar_constraint(
+    field: &domain_json::Field,
+    value: &Domain,
+    path: &str,
+) -> Option<String> {
+    match field.kind {
+        3 | 4 | 5 | 13 => {
+            let (Some(constraints), Domain::Number(number)) = (field.constraints, value) else {
+                return None;
+            };
+            let integer = *number as i128;
+            if constraints.integer_min.is_some_and(|min| integer < min)
+                || constraints.integer_max.is_some_and(|max| integer > max)
+            {
+                return Some(format!(
+                    "{path} must be an integer {} (got {integer})",
+                    describe_bounds(constraints.integer_min, constraints.integer_max)
+                ));
+            }
+            None
+        }
+        9 | 11 if field.kind == 9 || field.target == "ycoding.v5.LosslessString" => {
+            let (Some(constraints), Domain::Text(units)) = (field.constraints, value) else {
+                return None;
+            };
+            let utf16_len = units.len() as u64;
+            if out_of_bounds(utf16_len, constraints.utf16_min, constraints.utf16_max) {
+                return Some(format!(
+                    "{path} length must be {} (got {utf16_len})",
+                    describe_bounds(constraints.utf16_min, constraints.utf16_max)
+                ));
+            }
+            let points: Vec<_> = char::decode_utf16(units.iter().copied())
+                .map(|item| item.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect();
+            let codepoints = points.len() as u64;
+            if out_of_bounds(
+                codepoints,
+                constraints.codepoints_min,
+                constraints.codepoints_max,
+            ) {
+                return Some(format!(
+                    "{path} code point length must be {} (got {codepoints})",
+                    describe_bounds(constraints.codepoints_min, constraints.codepoints_max)
+                ));
+            }
+            let utf8_bytes: u64 = points.iter().map(|ch| ch.len_utf8() as u64).sum();
+            if out_of_bounds(
+                utf8_bytes,
+                constraints.utf8_bytes_min,
+                constraints.utf8_bytes_max,
+            ) {
+                return Some(format!(
+                    "{path} UTF-8 byte length must be {} (got {utf8_bytes})",
+                    describe_bounds(constraints.utf8_bytes_min, constraints.utf8_bytes_max)
+                ));
+            }
+            None
+        }
+        12 => {
+            let (Some(constraints), Domain::Bytes(bytes)) = (field.constraints, value) else {
+                return None;
+            };
+            let len = bytes.len() as u64;
+            if out_of_bounds(len, constraints.count_min, constraints.count_max) {
+                return Some(format!(
+                    "{path} byte length must be {} (got {len})",
+                    describe_bounds(constraints.count_min, constraints.count_max)
+                ));
+            }
+            None
+        }
+        11 => find_constraint_violation(field.target, value, path),
+        _ => None,
+    }
+}
+
+fn check_count_constraint(field: &domain_json::Field, count: usize, path: &str) -> Option<String> {
+    let constraints = field.constraints?;
+    let count = count as u64;
+    if out_of_bounds(count, constraints.count_min, constraints.count_max) {
+        return Some(format!(
+            "{path} item count must be {} (got {count})",
+            describe_bounds(constraints.count_min, constraints.count_max)
+        ));
+    }
+    None
+}
+
+fn out_of_bounds(value: u64, min: Option<u64>, max: Option<u64>) -> bool {
+    min.is_some_and(|min| value < min) || max.is_some_and(|max| value > max)
+}
+
+fn describe_bounds<T: std::fmt::Display>(min: Option<T>, max: Option<T>) -> String {
+    match (min, max) {
+        (Some(min), Some(max)) => format!("between {min} and {max}"),
+        (Some(min), None) => format!("at least {min}"),
+        (None, Some(max)) => format!("at most {max}"),
+        (None, None) => "within allowed bounds".into(),
+    }
 }

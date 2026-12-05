@@ -29,6 +29,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         canonical.push(0);
         canonical.extend(fs::read(file)?);
     }
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=operation_generation.rs");
     println!("cargo:rerun-if-changed=src/contract_hash.rs");
     let hash = contract_hash::sha256(&canonical)
         .iter()
@@ -191,13 +193,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(out.join("rules.rs"), rules)?;
     fs::write(
         out.join("domain_metadata.rs"),
-        domain_metadata(&fs::read(out.join("contract.bin"))?)?,
+        domain_metadata(&fs::read(out.join("contract.bin"))?, &constraints)?,
     )?;
     config.compile_fds(set)?;
     Ok(())
 }
 
-fn domain_metadata(contract: &[u8]) -> Result<String, String> {
+const EMPTY_CONSTRAINTS: &str = "Some(Constraints { integer_min: None, integer_max: None, utf16_min: None, utf16_max: None, codepoints_min: None, codepoints_max: None, utf8_bytes_min: None, utf8_bytes_max: None, count_min: None, count_max: None })";
+
+fn domain_metadata(
+    contract: &[u8],
+    constraints: &std::collections::HashMap<String, operation_generation::FieldMetadata>,
+) -> Result<String, String> {
     let mut messages = Vec::new();
     let mut enums = Vec::new();
     for file in wire_fields(contract)?
@@ -217,12 +224,18 @@ fn domain_metadata(contract: &[u8]) -> Result<String, String> {
             let mut fields = Vec::new();
             for field in message.iter().filter(|field| field.0 == 2) {
                 let field = wire_fields(field.2)?;
+                let tag = wire_number(&field, 3)?;
+                let rule = constraints
+                    .get(&format!("{name}.{tag}"))
+                    .map(|field| field.rule.as_str())
+                    .filter(|rule| *rule != EMPTY_CONSTRAINTS)
+                    .unwrap_or("None");
                 fields.push((
-                    wire_number(&field, 3)?,
+                    tag,
                     format!(
-                        "Field {{ name: {:?}, tag: {}, kind: {}, required: {}, repeated: {}, target: {:?}, oneof: {:?}, literal: {:?} }},",
+                        "Field {{ name: {:?}, tag: {}, kind: {}, required: {}, repeated: {}, target: {:?}, oneof: {:?}, literal: {:?}, constraints: {} }},",
                         wire_text(&field, 1)?.unwrap_or_default(),
-                        wire_number(&field, 3)?,
+                        tag,
                         wire_number(&field, 5)?,
                         wire_number(&field, 4)? == 2,
                         wire_number(&field, 4)? == 3,
@@ -232,6 +245,7 @@ fn domain_metadata(contract: &[u8]) -> Result<String, String> {
                             .find(|item| item.0 == 9 && item.1 == 0)
                             .map(|item| item.3 as u32),
                         wire_option(&field, 8, 51002)?,
+                        rule,
                     ),
                 ));
             }

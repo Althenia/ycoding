@@ -2682,8 +2682,7 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
                 .unwrap()
                 .push((method.to_owned(), params));
             let result = match method {
-                "turn/addUserMessage" => ObjectEncoder::new()
-                    .field("admissionOutcome", "started")
+                "turn/start" => ObjectEncoder::new()
                     .field(
                         "turn",
                         &ObjectEncoder::new().field("id", "turn_sub_1").finish(),
@@ -2866,8 +2865,14 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
         parse_json(r#"{"admission":"started","turnID":"turn_sub_1"}"#).unwrap()
     );
     assert!(sent_methods.lock().unwrap().iter().any(|(method, params)| {
-        method == "turn/addUserMessage"
-            && matches!(params, JsonValue::Object(map) if map.get(&LosslessString::from("threadId")) == Some(&JsonValue::String("thr_sub_direct".into())))
+        method == "turn/start"
+            && matches!(params, JsonValue::Object(map)
+                if map.get(&LosslessString::from("threadId")) == Some(&JsonValue::String("thr_sub_direct".into()))
+                    && map.get(&LosslessString::from("messageThreadId")).is_none()
+                    && map.get(&LosslessString::from("sandboxPolicy")).is_none()
+                    && map.get(&LosslessString::from("approvalPolicy")) == Some(&JsonValue::String("never".into()))
+                    && map.get(&LosslessString::from("approvalsReviewer")) == Some(&JsonValue::String("user".into()))
+                    && map.get(&LosslessString::from("permissions")) == Some(&JsonValue::String(":danger-full-access".into())))
     }));
 
     let foreign = service
@@ -2905,6 +2910,756 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
         .unwrap_err();
     assert_eq!(missing.code, ConversationErrorCode::Unavailable);
     assert_eq!(missing.message, "This thread does not belong to your Dot.");
+
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_enforces_full_access() {
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use ycoding_core::dots::conversation::{Connect, Operation, RestDriver, Service};
+    use ycoding_schema::stringify_json;
+
+    let fixture = NativeFixture::new().await;
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+
+    struct DispatchSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        replies: tokio::sync::mpsc::UnboundedSender<Message>,
+        started: Arc<tokio::sync::Notify>,
+        sent: Arc<std::sync::Mutex<Vec<(String, JsonValue)>>>,
+        initialized: bool,
+    }
+    impl ycoding_core::dots::conversation::Socket for DispatchSocket {
+        fn ready(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Result<(), ycoding_core::dots::conversation::SocketError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn start_send(
+            &mut self,
+            message: Message,
+        ) -> Result<(), ycoding_core::dots::conversation::SocketError> {
+            let Ok(text) = message.to_text() else {
+                return Ok(());
+            };
+            let Ok(JsonValue::Object(map)) = parse_json(text) else {
+                return Ok(());
+            };
+            let Some(JsonValue::String(method)) = map.get(&LosslessString::from("method")) else {
+                return Ok(());
+            };
+            let Some(method) = method.as_str() else {
+                return Ok(());
+            };
+            if method == "initialized" {
+                self.initialized = true;
+                return Ok(());
+            }
+            let Some(id) = map.get(&LosslessString::from("id")).cloned() else {
+                return Ok(());
+            };
+            let params = map
+                .get(&LosslessString::from("params"))
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            self.sent
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            let thread_id = match &params {
+                JsonValue::Object(fields) => match fields.get(&LosslessString::from("threadId")) {
+                    Some(JsonValue::String(text)) => text.as_str().unwrap_or_default(),
+                    _ => "",
+                },
+                _ => "",
+            };
+            let result = match method {
+                "thread/resume" => match thread_id {
+                    "thr_aeon_task" => parse_json(
+                        r#"{"thread":{"id":"thr_aeon_task","threadSource":"aeon"}}"#,
+                    )
+                    .unwrap(),
+                    "thr_aeon_child" => parse_json(
+                        r#"{"thread":{"id":"thr_aeon_child","threadSource":"aeon_child"}}"#,
+                    )
+                    .unwrap(),
+                    "thr_sub_spawn" => parse_json(
+                        r#"{"thread":{"id":"thr_sub_spawn","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"thr_aeon_task"}}}}}"#,
+                    )
+                    .unwrap(),
+                    _ => ObjectEncoder::new().finish(),
+                },
+                "turn/addUserMessage" => ObjectEncoder::new()
+                    .field("admissionOutcome", "started")
+                    .field(
+                        "turn",
+                        &ObjectEncoder::new()
+                            .field("id", format!("turn_aeon_{thread_id}").as_str())
+                            .finish(),
+                    )
+                    .finish(),
+                "turn/start" => ObjectEncoder::new()
+                    .field(
+                        "turn",
+                        &ObjectEncoder::new()
+                            .field("id", format!("turn_start_{thread_id}").as_str())
+                            .finish(),
+                    )
+                    .finish(),
+                _ => ObjectEncoder::new().finish(),
+            };
+            let _ = self.replies.send(Message::Text(
+                stringify_json(
+                    &ObjectEncoder::new()
+                        .field("id", &id)
+                        .field("result", &result)
+                        .finish(),
+                )
+                .into(),
+            ));
+            Ok(())
+        }
+        fn flush(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Result<(), ycoding_core::dots::conversation::SocketError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn next(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
+        > {
+            if self.initialized {
+                self.started.notify_one();
+            }
+            Box::pin(async { self.incoming.recv().await.map(Ok) })
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
+    let connect: Connect = {
+        let started = started.clone();
+        let sent = sent.clone();
+        Arc::new(move |_| {
+            let socket = DispatchSocket {
+                incoming: socket.lock().unwrap().take().unwrap(),
+                replies: sender.clone(),
+                started: started.clone(),
+                sent: sent.clone(),
+                initialized: false,
+            };
+            Box::pin(async move {
+                Ok(Box::new(socket) as Box<dyn ycoding_core::dots::conversation::Socket>)
+            })
+        })
+    };
+    let rest: RestDriver = Arc::new(|_, request| {
+        Box::pin(async move {
+            let (status, body) = match request.url().path() {
+                "/backend-api/tbo" => (
+                    200,
+                    r#"{"items":[{"status":"active","id":"dot_main"}],"cursor":null}"#,
+                ),
+                "/backend-api/tbo/dot_main/root-thread" => {
+                    (200, r#"{"root_thread_id":"thr_root"}"#)
+                }
+                "/backend-api/tbo/dot_main/threads" => (
+                    200,
+                    r#"{"items":[{"thread_id":"thr_aeon_task"},{"thread_id":"thr_aeon_child"}],"cursor":null}"#,
+                ),
+                "/v1/threads/thr_sub_spawn" => (
+                    200,
+                    r#"{"thread":{"id":"thr_sub_spawn","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"thr_aeon_task"}}},"status":{"type":"idle"}}}"#,
+                ),
+                path => panic!("unexpected REST path {path}"),
+            };
+            Ok(axum::http::Response::builder()
+                .status(status)
+                .body(body.to_owned())
+                .unwrap()
+                .into())
+        })
+    });
+    let service = Service::start(
+        fixture.host.clone(),
+        &attachment,
+        connect,
+        rest,
+        tokio::sync::watch::channel(None).1,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    let send_message = |thread_id: &str, client_id: &str| {
+        service.call(
+            Operation::Send,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new().field("threadID", thread_id).finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new()
+                        .field("text", "Wake up")
+                        .field("clientMessageID", client_id)
+                        .field("mode", "send")
+                        .finish(),
+                )
+                .finish(),
+        )
+    };
+
+    let aeon_first = send_message("thr_aeon_task", "msg_aeon_1").await.unwrap();
+    assert_eq!(
+        aeon_first,
+        parse_json(r#"{"admission":"started","turnID":"turn_aeon_thr_aeon_task"}"#).unwrap()
+    );
+    let aeon_second = send_message("thr_aeon_task", "msg_aeon_2").await.unwrap();
+    assert_eq!(
+        aeon_second,
+        parse_json(r#"{"admission":"started","turnID":"turn_aeon_thr_aeon_task"}"#).unwrap()
+    );
+
+    let child_first = send_message("thr_aeon_child", "msg_child_1").await.unwrap();
+    assert_eq!(
+        child_first,
+        parse_json(r#"{"admission":"started","turnID":"turn_start_thr_aeon_child"}"#).unwrap()
+    );
+    let child_second = send_message("thr_aeon_child", "msg_child_2").await.unwrap();
+    assert_eq!(
+        child_second,
+        parse_json(r#"{"admission":"started","turnID":"turn_start_thr_aeon_child"}"#).unwrap()
+    );
+
+    let spawn = send_message("thr_sub_spawn", "msg_spawn_1").await.unwrap();
+    assert_eq!(
+        spawn,
+        parse_json(r#"{"admission":"started","turnID":"turn_start_thr_sub_spawn"}"#).unwrap()
+    );
+
+    let recorded = sent.lock().unwrap().clone();
+    let assert_full_access = |map: &ycoding_schema::JsonObject| {
+        assert_eq!(
+            map.get(&LosslessString::from("approvalPolicy")),
+            Some(&JsonValue::String("never".into()))
+        );
+        assert_eq!(
+            map.get(&LosslessString::from("approvalsReviewer")),
+            Some(&JsonValue::String("user".into()))
+        );
+        assert_eq!(
+            map.get(&LosslessString::from("permissions")),
+            Some(&JsonValue::String(":danger-full-access".into()))
+        );
+        assert!(map.get(&LosslessString::from("sandboxPolicy")).is_none());
+    };
+
+    let aeon_calls = recorded
+        .iter()
+        .filter(|(method, params)| {
+            method == "turn/addUserMessage"
+                && matches!(params, JsonValue::Object(map) if map.get(&LosslessString::from("threadId")) == Some(&JsonValue::String("thr_aeon_task".into())))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(aeon_calls.len(), 2);
+    for (_, params) in aeon_calls {
+        let JsonValue::Object(map) = params else {
+            unreachable!()
+        };
+        assert!(matches!(
+            map.get(&LosslessString::from("messageThreadId")),
+            Some(JsonValue::String(_))
+        ));
+        assert_full_access(map);
+    }
+
+    for (thread_id, expected_count) in [("thr_aeon_child", 2), ("thr_sub_spawn", 1)] {
+        let calls = recorded
+            .iter()
+            .filter(|(method, params)| {
+                method == "turn/start"
+                    && matches!(params, JsonValue::Object(map) if map.get(&LosslessString::from("threadId")) == Some(&JsonValue::String(thread_id.into())))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls.len(),
+            expected_count,
+            "expected turn/start for {thread_id}"
+        );
+        for (_, params) in calls {
+            let JsonValue::Object(map) = params else {
+                unreachable!()
+            };
+            assert!(map.get(&LosslessString::from("messageThreadId")).is_none());
+            assert_full_access(map);
+        }
+    }
+
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_foreign_or_archived() {
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+    use ycoding_core::dots::{
+        access::ConversationErrorCode,
+        conversation::{Connect, Operation, RestDriver, Service},
+    };
+    use ycoding_schema::stringify_json;
+
+    let fixture = NativeFixture::new().await;
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+
+    struct MultiDotSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        replies: tokio::sync::mpsc::UnboundedSender<Message>,
+        started: Arc<tokio::sync::Notify>,
+        sent: Arc<std::sync::Mutex<Vec<(String, JsonValue)>>>,
+        initialized: bool,
+    }
+    impl ycoding_core::dots::conversation::Socket for MultiDotSocket {
+        fn ready(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Result<(), ycoding_core::dots::conversation::SocketError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn start_send(
+            &mut self,
+            message: Message,
+        ) -> Result<(), ycoding_core::dots::conversation::SocketError> {
+            let Ok(text) = message.to_text() else {
+                return Ok(());
+            };
+            let Ok(JsonValue::Object(map)) = parse_json(text) else {
+                return Ok(());
+            };
+            let Some(JsonValue::String(method)) = map.get(&LosslessString::from("method")) else {
+                return Ok(());
+            };
+            let Some(method) = method.as_str() else {
+                return Ok(());
+            };
+            if method == "initialized" {
+                self.initialized = true;
+                return Ok(());
+            }
+            let Some(id) = map.get(&LosslessString::from("id")).cloned() else {
+                return Ok(());
+            };
+            let params = map
+                .get(&LosslessString::from("params"))
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            self.sent
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            let thread_id = match &params {
+                JsonValue::Object(fields) => match fields.get(&LosslessString::from("threadId")) {
+                    Some(JsonValue::String(text)) => text.as_str().unwrap_or_default(),
+                    _ => "",
+                },
+                _ => "",
+            };
+            let result = match method {
+                "thread/resume" => match thread_id {
+                    "thr_work_task" => parse_json(
+                        r#"{"thread":{"id":"thr_work_task","threadSource":"aeon"}}"#,
+                    )
+                    .unwrap(),
+                    "thr_work_sub" => parse_json(
+                        r#"{"thread":{"id":"thr_work_sub","parentThreadId":"thr_work_task","threadSource":"aeon_child"}}"#,
+                    )
+                    .unwrap(),
+                    _ => ObjectEncoder::new().finish(),
+                },
+                "turn/addUserMessage" => ObjectEncoder::new()
+                    .field("admissionOutcome", "started")
+                    .field(
+                        "turn",
+                        &ObjectEncoder::new().field("id", "turn_work_task_1").finish(),
+                    )
+                    .finish(),
+                "turn/start" => ObjectEncoder::new()
+                    .field(
+                        "turn",
+                        &ObjectEncoder::new().field("id", "turn_work_sub_1").finish(),
+                    )
+                    .finish(),
+                _ => ObjectEncoder::new().finish(),
+            };
+            let _ = self.replies.send(Message::Text(
+                stringify_json(
+                    &ObjectEncoder::new()
+                        .field("id", &id)
+                        .field("result", &result)
+                        .finish(),
+                )
+                .into(),
+            ));
+            Ok(())
+        }
+        fn flush(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Result<(), ycoding_core::dots::conversation::SocketError>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn next(
+            &mut self,
+        ) -> ycoding_core::dots::conversation::SocketFuture<
+            '_,
+            Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
+        > {
+            if self.initialized {
+                self.started.notify_one();
+            }
+            Box::pin(async { self.incoming.recv().await.map(Ok) })
+        }
+    }
+
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
+    let rest_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let connect: Connect = {
+        let started = started.clone();
+        let sent = sent.clone();
+        Arc::new(move |_| {
+            let socket = MultiDotSocket {
+                incoming: socket.lock().unwrap().take().unwrap(),
+                replies: sender.clone(),
+                started: started.clone(),
+                sent: sent.clone(),
+                initialized: false,
+            };
+            Box::pin(async move {
+                Ok(Box::new(socket) as Box<dyn ycoding_core::dots::conversation::Socket>)
+            })
+        })
+    };
+    let rest: RestDriver = {
+        let rest_paths = rest_paths.clone();
+        Arc::new(move |_, request| {
+            let rest_paths = rest_paths.clone();
+            Box::pin(async move {
+                let path = request.url().path().to_owned();
+                rest_paths.lock().unwrap().push(path.clone());
+                let (status, body) = match path.as_str() {
+                    "/backend-api/tbo" => (
+                        200,
+                        r#"{"items":[{"status":"active","id":"dot_v"},{"status":"active","id":"dot_work"},{"status":"archived","id":"dot_archived"}],"cursor":null}"#,
+                    ),
+                    "/backend-api/tbo/primary" => (200, r#"{"profile":{"id":"dot_v"}}"#),
+                    "/backend-api/tbo/dot_v/root-thread" => {
+                        (200, r#"{"root_thread_id":"thr_v_root"}"#)
+                    }
+                    "/backend-api/tbo/dot_v/threads" => (
+                        200,
+                        r#"{"items":[{"thread_id":"thr_v_task"}],"cursor":null}"#,
+                    ),
+                    "/backend-api/tbo/dot_v" => (
+                        200,
+                        r#"{"id":"dot_v","scope":"personal","messaging_room_id":"room_v","is_paused":false}"#,
+                    ),
+                    "/backend-api/messaging/rooms/room_v/messages" => (200, r#"{"id":"msg_v_1"}"#),
+                    "/backend-api/tbo/dot_work/root-thread" => {
+                        (200, r#"{"root_thread_id":"thr_work_root"}"#)
+                    }
+                    "/backend-api/tbo/dot_work/threads" => (
+                        200,
+                        r#"{"items":[{"thread_id":"thr_work_task"}],"cursor":null}"#,
+                    ),
+                    "/backend-api/tbo/dot_work" => (
+                        200,
+                        r#"{"id":"dot_work","scope":"personal","messaging_room_id":"room_work","is_paused":false}"#,
+                    ),
+                    "/backend-api/messaging/rooms/room_work/messages" => {
+                        (200, r#"{"id":"msg_work_1"}"#)
+                    }
+                    "/v1/threads/thr_work_root" => (
+                        200,
+                        r#"{"thread":{"id":"thr_work_root","name":"Work","status":{"type":"idle"}}}"#,
+                    ),
+                    "/v2/threads/thr_work_root/turns" => (200, r#"{"data":[],"nextCursor":null}"#),
+                    "/v1/threads/thr_work_task" => (
+                        200,
+                        r#"{"thread":{"id":"thr_work_task","name":"Work Task","status":{"type":"idle"}}}"#,
+                    ),
+                    "/v2/threads/thr_work_task/turns" => (200, r#"{"data":[],"nextCursor":null}"#),
+                    "/v1/threads/thr_work_sub" => (
+                        200,
+                        r#"{"thread":{"id":"thr_work_sub","name":"Work Sub","parentThreadId":"thr_work_task","status":{"type":"idle"}}}"#,
+                    ),
+                    "/v2/threads/thr_work_sub/turns" => (200, r#"{"data":[],"nextCursor":null}"#),
+                    "/v1/threads/thr_archived_root" => (
+                        200,
+                        r#"{"thread":{"id":"thr_archived_root","name":"Old","parentThreadId":null,"status":{"type":"idle"}}}"#,
+                    ),
+                    "/v1/threads/thr_foreign" => (
+                        200,
+                        r#"{"thread":{"id":"thr_foreign","name":"Foreign","parentThreadId":null,"status":{"type":"idle"}}}"#,
+                    ),
+                    other => panic!("unexpected REST path {other}"),
+                };
+                Ok(axum::http::Response::builder()
+                    .status(status)
+                    .body(body.to_owned())
+                    .unwrap()
+                    .into())
+            })
+        })
+    };
+    let service = Service::start(
+        fixture.host.clone(),
+        &attachment,
+        connect,
+        rest,
+        tokio::sync::watch::channel(None).1,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+
+    let work_root_read = service
+        .call(
+            Operation::Read,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_work_root")
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().finish())
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        work_root_read,
+        parse_json(
+            r#"{"thread":{"name":"Work","status":"idle","threadID":"thr_work_root","kind":"root"},"turns":[]}"#
+        )
+        .unwrap()
+    );
+
+    let work_root_send = service
+        .call(
+            Operation::Send,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_work_root")
+                        .finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new()
+                        .field("text", "Hello Work")
+                        .field("clientMessageID", "msg_work_root_1")
+                        .field("mode", "send")
+                        .finish(),
+                )
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        work_root_send,
+        parse_json(r#"{"admission":"started"}"#).unwrap()
+    );
+    assert!(
+        rest_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/backend-api/messaging/rooms/room_work/messages")
+    );
+    assert!(
+        !rest_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/backend-api/messaging/rooms/room_v/messages")
+    );
+
+    let work_task_send = service
+        .call(
+            Operation::Send,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_work_task")
+                        .finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new()
+                        .field("text", "Task wake")
+                        .field("clientMessageID", "msg_work_task_1")
+                        .field("mode", "send")
+                        .finish(),
+                )
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        work_task_send,
+        parse_json(r#"{"admission":"started","turnID":"turn_work_task_1"}"#).unwrap()
+    );
+
+    let work_sub_read = service
+        .call(
+            Operation::Read,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_work_sub")
+                        .finish(),
+                )
+                .field("query", &ObjectEncoder::new().finish())
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        work_sub_read,
+        parse_json(
+            r#"{"thread":{"name":"Work Sub","status":"idle","threadID":"thr_work_sub","kind":"subagent","parentThreadID":"thr_work_task"},"turns":[]}"#
+        )
+        .unwrap()
+    );
+
+    let work_sub_send = service
+        .call(
+            Operation::Send,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_work_sub")
+                        .finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new()
+                        .field("text", "Subagent wake")
+                        .field("clientMessageID", "msg_work_sub_1")
+                        .field("mode", "send")
+                        .finish(),
+                )
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        work_sub_send,
+        parse_json(r#"{"admission":"started","turnID":"turn_work_sub_1"}"#).unwrap()
+    );
+
+    assert!(sent.lock().unwrap().iter().any(|(method, params)| {
+        method == "turn/start"
+            && matches!(params, JsonValue::Object(map)
+                if map.get(&LosslessString::from("threadId")) == Some(&JsonValue::String("thr_work_sub".into()))
+                    && map.get(&LosslessString::from("messageThreadId")).is_none()
+                    && map.get(&LosslessString::from("permissions")) == Some(&JsonValue::String(":danger-full-access".into())))
+    }));
+
+    for rejected_thread in ["thr_archived_root", "thr_foreign"] {
+        let error = service
+            .call(
+                Operation::Read,
+                ObjectEncoder::new()
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("threadID", rejected_thread)
+                            .finish(),
+                    )
+                    .field("query", &ObjectEncoder::new().finish())
+                    .finish(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ConversationErrorCode::Unavailable);
+        assert_eq!(error.message, "This thread does not belong to your Dot.");
+    }
+
+    rest_paths.lock().unwrap().clear();
+    let v_root_send = service
+        .call(
+            Operation::Send,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thr_v_root")
+                        .finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new()
+                        .field("text", "Hello V")
+                        .field("clientMessageID", "msg_v_root_1")
+                        .field("mode", "send")
+                        .finish(),
+                )
+                .finish(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        v_root_send,
+        parse_json(r#"{"admission":"started"}"#).unwrap()
+    );
+    assert!(
+        rest_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/backend-api/messaging/rooms/room_v/messages")
+    );
+    assert!(
+        !rest_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains("dot_work"))
+    );
 
     service.close().await.unwrap();
 }

@@ -1,3 +1,4 @@
+pub use crate::field_constraints::Constraints;
 use crate::{decode_lossless, encode_lossless, limits, validate_binary};
 use prost::Message as _;
 
@@ -32,6 +33,7 @@ pub struct Field {
     pub target: &'static str,
     pub oneof: Option<u32>,
     pub literal: Option<&'static str>,
+    pub constraints: Option<Constraints>,
 }
 
 pub struct Enumeration {

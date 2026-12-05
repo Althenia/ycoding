@@ -1,4 +1,4 @@
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Constraints {
     pub integer_min: Option<i128>,
     pub integer_max: Option<i128>,

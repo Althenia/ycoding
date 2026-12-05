@@ -12,6 +12,7 @@ pub mod connection;
 pub mod domain_json;
 pub use asset::{Asset, AssetMetadata};
 mod field_constraints;
+pub use field_constraints::Constraints;
 mod validate;
 pub use validate::limits;
 pub use validate::{

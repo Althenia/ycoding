@@ -6,9 +6,11 @@ pub const TYPES: &[&str] = &[
     "guardrail.replied",
     "guardrail.deferred",
     "guardrail.decided",
+    "guardrail.cancelled",
     "permission.asked",
     "permission.replied",
     "permission.deferred",
+    "permission.cancelled",
     "question.asked",
     "question.replied",
     "question.rejected",
@@ -118,7 +120,12 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
                 result.category = identifier(get(data, "action"), true);
             }
         }
-        "guardrail.replied" | "permission.replied" | "question.replied" | "question.rejected"
+        "guardrail.replied"
+        | "guardrail.cancelled"
+        | "permission.replied"
+        | "permission.cancelled"
+        | "question.replied"
+        | "question.rejected"
         | "question.timed_out" => {
             result.name = if kind.starts_with("guardrail.") {
                 Name::GuardrailChanged
@@ -128,12 +135,21 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
                 Name::QuestionChanged
             };
             result.request_id = identifier(get(data, "requestID"), false);
-            result.state = if matches!(kind, "question.rejected" | "question.timed_out") {
+            result.state = if matches!(
+                kind,
+                "guardrail.cancelled"
+                    | "permission.cancelled"
+                    | "question.rejected"
+                    | "question.timed_out"
+            ) {
                 State::Cancelled
             } else {
                 State::Resolved
             };
             result.reason = match kind {
+                "guardrail.cancelled" | "permission.cancelled" => {
+                    identifier(get(data, "reason"), true)
+                }
                 "question.rejected" => Some("rejected".into()),
                 "question.timed_out" => Some("timed_out".into()),
                 "question.replied" => None,
@@ -209,17 +225,21 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
         "session.review.deferred" | "session.review.decided" | "session.review.withdrawn" => {
             let payload = get(data, "payload");
             let origin = get(data, "origin");
+            let review_kind = text(get(data, "kind"));
             result.name = if text(payload.and_then(|value| get(value, "type"))) == Some("form") {
                 Name::FormChanged
             } else {
-                match text(get(data, "kind"))? {
+                match review_kind? {
                     "guardrail" => Name::GuardrailChanged,
                     "permission" => Name::PermissionChanged,
-                    "question" | "subagent_question" => Name::QuestionChanged,
+                    "question" | "subagent_question" | "recovery" => Name::QuestionChanged,
                     "form" => Name::FormChanged,
                     _ => return None,
                 }
             };
+            if review_kind == Some("recovery") {
+                result.category = Some("recovery".into());
+            }
             result.state = match kind {
                 "session.review.deferred" => State::Deferred,
                 "session.review.decided" => State::Resolved,
@@ -232,13 +252,20 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
                     .or_else(|| {
                         identifier(origin.and_then(|value| get(value, "questionID")), false)
                     });
-            result.reason = if kind == "session.review.withdrawn" {
-                identifier(get(data, "reason"), true)
-            } else {
-                identifier(
+            result.reason = match kind {
+                "session.review.deferred" | "session.review.withdrawn" => {
+                    identifier(get(data, "reason"), true)
+                }
+                _ => identifier(
                     get(data, "decision").and_then(|value| get(value, "reply")),
                     true,
                 )
+                .or_else(|| {
+                    identifier(
+                        get(data, "decision").and_then(|value| get(value, "choice")),
+                        true,
+                    )
+                }),
             };
         }
         "session.execution.started" => {}
@@ -273,6 +300,28 @@ pub fn map_event(input: &EventInput) -> Option<Notification> {
                 "failed" => {
                     result.name = Name::Error;
                     result.state = State::Failed;
+                }
+                "question_asked" => {
+                    result.name = Name::QuestionChanged;
+                    result.state = State::Pending;
+                    result.request_id = identifier(
+                        get(change, "question").and_then(|value| get(value, "id")),
+                        false,
+                    );
+                }
+                "question_answered" => {
+                    result.name = Name::QuestionChanged;
+                    result.state = State::Resolved;
+                    result.request_id = identifier(
+                        get(change, "answer").and_then(|value| get(value, "questionID")),
+                        false,
+                    );
+                }
+                "question_timed_out" => {
+                    result.name = Name::QuestionChanged;
+                    result.state = State::Cancelled;
+                    result.request_id = identifier(get(change, "questionID"), false);
+                    result.reason = Some("timed_out".into());
                 }
                 _ => return None,
             }
@@ -467,5 +516,266 @@ impl Service {
             tokio::task::yield_now().await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TYPES, map_event};
+    use crate::mcp_events::EventInput;
+    use ycoding_schema::{
+        mcp_events::{Name, State},
+        parse_json,
+    };
+
+    fn event(event_type: &str, id: &str, data: &str) -> EventInput {
+        EventInput {
+            event_type: event_type.into(),
+            id: id.into(),
+            created: 1_700_000_000_000,
+            data: parse_json(data).expect("valid json"),
+        }
+    }
+
+    #[test]
+    fn maps_permission_and_guardrail_cancellation_events() {
+        assert!(TYPES.contains(&"permission.cancelled"));
+        assert!(TYPES.contains(&"guardrail.cancelled"));
+
+        let permission = map_event(&event(
+            "permission.cancelled",
+            "evt_perm_cancel",
+            r#"{"sessionID":"ses_root","requestID":"per_123"}"#,
+        ))
+        .expect("permission.cancelled notification");
+        assert_eq!(permission.name, Name::PermissionChanged);
+        assert_eq!(permission.state, State::Cancelled);
+        assert_eq!(permission.session_id.as_str(), Some("ses_root"));
+        assert_eq!(
+            permission.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("per_123")
+        );
+        assert_eq!(permission.source_id.as_str(), Some("per_123"));
+        assert_eq!(permission.reason, None);
+
+        let guardrail = map_event(&event(
+            "guardrail.cancelled",
+            "evt_guard_cancel",
+            r#"{"rootSessionID":"ses_root","sessionID":"ses_child","requestID":"grq_456","reason":"expired"}"#,
+        ))
+        .expect("guardrail.cancelled notification");
+        assert_eq!(guardrail.name, Name::GuardrailChanged);
+        assert_eq!(guardrail.state, State::Cancelled);
+        assert_eq!(guardrail.session_id.as_str(), Some("ses_child"));
+        assert_eq!(
+            guardrail.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("grq_456")
+        );
+        assert_eq!(guardrail.source_id.as_str(), Some("grq_456"));
+        assert_eq!(
+            guardrail.reason.as_ref().and_then(|v| v.as_str()),
+            Some("expired")
+        );
+
+        let guardrail_without_reason = map_event(&event(
+            "guardrail.cancelled",
+            "evt_guard_cancel_plain",
+            r#"{"rootSessionID":"ses_root","sessionID":"ses_child","requestID":"grq_789"}"#,
+        ))
+        .expect("guardrail.cancelled without reason notification");
+        assert_eq!(guardrail_without_reason.name, Name::GuardrailChanged);
+        assert_eq!(guardrail_without_reason.state, State::Cancelled);
+        assert_eq!(guardrail_without_reason.reason, None);
+
+        assert!(
+            map_event(&event(
+                "permission.cancelled",
+                "evt_perm_global",
+                r#"{"sessionID":"global","requestID":"per_123"}"#,
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn maps_subagent_task_question_lifecycle_events() {
+        let asked = map_event(&event(
+            "session.task.updated.1",
+            "evt_task_q_asked",
+            r#"{"sessionID":"ses_child","change":{"type":"question_asked","question":{"id":"qst_abc","text":"private-question","time":1}}}"#,
+        ))
+        .expect("question_asked notification");
+        assert_eq!(asked.name, Name::QuestionChanged);
+        assert_eq!(asked.state, State::Pending);
+        assert_eq!(asked.session_id.as_str(), Some("ses_child"));
+        assert_eq!(
+            asked.task_id.as_ref().and_then(|v| v.as_str()),
+            Some("ses_child")
+        );
+        assert_eq!(
+            asked.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("qst_abc")
+        );
+        assert_eq!(asked.source_id.as_str(), Some("qst_abc"));
+        assert_eq!(asked.reason, None);
+
+        let answered = map_event(&event(
+            "session.task.updated.1",
+            "evt_task_q_answered",
+            r#"{"sessionID":"ses_child","change":{"type":"question_answered","answer":{"questionID":"qst_abc","text":"private-answer"}}}"#,
+        ))
+        .expect("question_answered notification");
+        assert_eq!(answered.name, Name::QuestionChanged);
+        assert_eq!(answered.state, State::Resolved);
+        assert_eq!(answered.session_id.as_str(), Some("ses_child"));
+        assert_eq!(
+            answered.task_id.as_ref().and_then(|v| v.as_str()),
+            Some("ses_child")
+        );
+        assert_eq!(
+            answered.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("qst_abc")
+        );
+        assert_eq!(answered.source_id.as_str(), Some("qst_abc"));
+        assert_eq!(answered.reason, None);
+
+        let timed_out = map_event(&event(
+            "session.task.updated.1",
+            "evt_task_q_timeout",
+            r#"{"sessionID":"ses_child","change":{"type":"question_timed_out","questionID":"qst_abc"}}"#,
+        ))
+        .expect("question_timed_out notification");
+        assert_eq!(timed_out.name, Name::QuestionChanged);
+        assert_eq!(timed_out.state, State::Cancelled);
+        assert_eq!(timed_out.session_id.as_str(), Some("ses_child"));
+        assert_eq!(
+            timed_out.task_id.as_ref().and_then(|v| v.as_str()),
+            Some("ses_child")
+        );
+        assert_eq!(
+            timed_out.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("qst_abc")
+        );
+        assert_eq!(timed_out.source_id.as_str(), Some("qst_abc"));
+        assert_eq!(
+            timed_out.reason.as_ref().and_then(|v| v.as_str()),
+            Some("timed_out")
+        );
+    }
+
+    #[test]
+    fn maps_recovery_review_lifecycle_events() {
+        let deferred = map_event(&event(
+            "session.review.deferred.1",
+            "evt_recovery_deferred",
+            r#"{"sessionID":"ses_child","itemID":"rvw_task_restart_1","kind":"recovery","reason":"restart","origin":{"questionID":"qst_restart"},"payload":{"type":"recovery","tools":[{"messageID":"msg_1","callID":"call_1","name":"shell"}]}}"#,
+        ))
+        .expect("recovery deferred notification");
+        assert_eq!(deferred.name, Name::QuestionChanged);
+        assert_eq!(deferred.state, State::Deferred);
+        assert_eq!(deferred.session_id.as_str(), Some("ses_child"));
+        assert_eq!(
+            deferred.item_id.as_ref().and_then(|v| v.as_str()),
+            Some("rvw_task_restart_1")
+        );
+        assert_eq!(
+            deferred.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("qst_restart")
+        );
+        assert_eq!(deferred.source_id.as_str(), Some("qst_restart"));
+        assert_eq!(
+            deferred.category.as_ref().and_then(|v| v.as_str()),
+            Some("recovery")
+        );
+        assert_eq!(
+            deferred.reason.as_ref().and_then(|v| v.as_str()),
+            Some("restart")
+        );
+
+        let decided = map_event(&event(
+            "session.review.decided.1",
+            "evt_recovery_decided",
+            r#"{"sessionID":"ses_child","itemID":"rvw_task_restart_1","kind":"recovery","origin":{"questionID":"qst_restart"},"payload":{"type":"recovery","tools":[]},"decision":{"kind":"recovery","choice":"continue"}}"#,
+        ))
+        .expect("recovery decided notification");
+        assert_eq!(decided.name, Name::QuestionChanged);
+        assert_eq!(decided.state, State::Resolved);
+        assert_eq!(
+            decided.item_id.as_ref().and_then(|v| v.as_str()),
+            Some("rvw_task_restart_1")
+        );
+        assert_eq!(
+            decided.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("qst_restart")
+        );
+        assert_eq!(
+            decided.category.as_ref().and_then(|v| v.as_str()),
+            Some("recovery")
+        );
+        assert_eq!(
+            decided.reason.as_ref().and_then(|v| v.as_str()),
+            Some("continue")
+        );
+
+        let withdrawn = map_event(&event(
+            "session.review.withdrawn.1",
+            "evt_recovery_withdrawn",
+            r#"{"sessionID":"ses_child","itemID":"rvw_task_restart_1","kind":"recovery","origin":{"questionID":"qst_restart"},"payload":{"type":"recovery","tools":[]},"reason":"task_closed"}"#,
+        ))
+        .expect("recovery withdrawn notification");
+        assert_eq!(withdrawn.name, Name::QuestionChanged);
+        assert_eq!(withdrawn.state, State::Cancelled);
+        assert_eq!(
+            withdrawn.category.as_ref().and_then(|v| v.as_str()),
+            Some("recovery")
+        );
+        assert_eq!(
+            withdrawn.reason.as_ref().and_then(|v| v.as_str()),
+            Some("task_closed")
+        );
+    }
+
+    #[test]
+    fn maps_question_tool_form_events_consistently_as_form_changed() {
+        let created = map_event(&event(
+            "form.created",
+            "evt_form_q_created",
+            r#"{"form":{"id":"frm_q1","sessionID":"ses_root","title":"Questions","metadata":{"kind":"question","source":{"messageID":"msg_1","callID":"call_1"}},"fields":[{"key":"q0","type":"string"}]}}"#,
+        ))
+        .expect("form.created notification");
+        assert_eq!(created.name, Name::FormChanged);
+        assert_eq!(created.state, State::Pending);
+        assert_eq!(created.session_id.as_str(), Some("ses_root"));
+        assert_eq!(
+            created.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("frm_q1")
+        );
+        assert_eq!(created.source_id.as_str(), Some("frm_q1"));
+
+        let replied = map_event(&event(
+            "form.replied",
+            "evt_form_q_replied",
+            r#"{"id":"frm_q1","sessionID":"ses_root","answer":{"q0":"yes"}}"#,
+        ))
+        .expect("form.replied notification");
+        assert_eq!(replied.name, Name::FormChanged);
+        assert_eq!(replied.state, State::Resolved);
+        assert_eq!(
+            replied.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("frm_q1")
+        );
+
+        let cancelled = map_event(&event(
+            "form.cancelled",
+            "evt_form_q_cancelled",
+            r#"{"id":"frm_q1","sessionID":"ses_root"}"#,
+        ))
+        .expect("form.cancelled notification");
+        assert_eq!(cancelled.name, Name::FormChanged);
+        assert_eq!(cancelled.state, State::Cancelled);
+        assert_eq!(
+            cancelled.request_id.as_ref().and_then(|v| v.as_str()),
+            Some("frm_q1")
+        );
     }
 }

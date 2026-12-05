@@ -6,7 +6,7 @@ use crate::dots::{
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -884,7 +884,7 @@ async fn connected(
         configuration,
     } = fence;
     let mut calls = BTreeMap::<String, Call>::new();
-    let mut subscribed = BTreeSet::new();
+    let mut subscribed = BTreeMap::<String, JsonValue>::new();
     let mut restored = true;
     for thread in watched.iter() {
         if *stopped.borrow()
@@ -967,7 +967,7 @@ async fn connected(
                             watched.push_back(thread.clone());
                             if watched.len() > 32 { watched.pop_front(); }
                             if force { subscribed.remove(thread); }
-                            if subscribed.contains(thread) { let _ = reply.send(Reply::Result(JsonValue::Null)); continue; }
+                            if let Some(cached) = subscribed.get(thread) { let _ = reply.send(Reply::Result(cached.clone())); continue; }
                             if let Some(call) = calls.values_mut().find(|call| call.subscription.as_ref() == Some(thread)) {
                                 if call.answers.len() < 256 && reply.join() { call.answers.push(reply); } else { let _ = reply.send(Reply::NotSent); }
                                 continue;
@@ -1028,8 +1028,11 @@ async fn connected(
                 let Some(call) = calls.remove(id) else { continue; };
                 let error = field(&value, "error");
                 let reply = if matches!(error, JsonValue::Null) {
-                    if let Some(thread) = call.subscription { subscribed.insert(thread); }
-                    Reply::Result(field(&value, "result").clone())
+                    let result = field(&value, "result");
+                    if let Some(thread) = call.subscription {
+                        subscribed.insert(thread, subscription_snapshot(result));
+                    }
+                    Reply::Result(result.clone())
                 } else {
                     Reply::Rejected(UpstreamRejection {
                         code: match field(error, "code") { JsonValue::Number(code) => Some(*code), _ => None },
@@ -1050,6 +1053,29 @@ async fn connected(
     let mut shared = shared.lock().unwrap_or_else(|error| error.into_inner());
     shared.configuration = None;
     shared.requests.clear();
+}
+
+fn subscription_snapshot(result: &JsonValue) -> JsonValue {
+    let thread = field(result, "thread");
+    if !matches!(thread, JsonValue::Object(_)) {
+        return JsonValue::Null;
+    }
+    let mut encoded = ObjectEncoder::new();
+    for key in [
+        "id",
+        "threadSource",
+        "threadStartKind",
+        "parentThreadId",
+        "source",
+    ] {
+        let value = field(thread, key);
+        if !matches!(value, JsonValue::Null) {
+            encoded = encoded.field(key, value);
+        }
+    }
+    ObjectEncoder::new()
+        .field("thread", &encoded.finish())
+        .finish()
 }
 
 fn server_id(value: &JsonValue) -> Option<String> {

@@ -36,9 +36,10 @@ pub(super) struct Rest {
 
 pub(super) struct Context {
     pub configuration: Configuration,
-    pub credential: ResolvedCredential,
+    pub credential: Arc<ResolvedCredential>,
     pub dot: String,
     pub root: Option<String>,
+    pub active: Vec<String>,
     deadline: Instant,
 }
 
@@ -375,11 +376,12 @@ impl Rest {
             .await
             .map_err(|_| Error::new(Problem::Authentication))?
             .ok_or_else(|| Error::new(Problem::Authentication))?;
-        let mut owner = Context {
+        let owner = Context {
             configuration,
-            credential,
+            credential: Arc::new(credential),
             dot: String::new(),
             root: None,
+            active: Vec::new(),
             deadline,
         };
         let mut active = Vec::new();
@@ -401,7 +403,10 @@ impl Rest {
             }
             for row in rows {
                 if string(row, "status") == Some("active") {
-                    active.push(projection::identity(field(row, "id"))?);
+                    let id = projection::identity(field(row, "id"))?;
+                    if !active.contains(&id) {
+                        active.push(id);
+                    }
                 }
             }
             next = cursor(&body, "cursor")?;
@@ -416,8 +421,8 @@ impl Rest {
         if !complete {
             return Err(malformed());
         }
-        owner.dot = if active.len() == 1 {
-            active.remove(0)
+        let primary = if active.len() == 1 {
+            active[0].clone()
         } else {
             if active.is_empty() {
                 return Err(Error::new(Problem::DotUnavailable));
@@ -432,6 +437,19 @@ impl Rest {
                 return Err(Error::new(Problem::DotUnavailable));
             }
             id
+        };
+        let base = Context { active, ..owner };
+        self.dot_context(&base, primary).await
+    }
+
+    pub async fn dot_context(&self, base: &Context, dot: String) -> Result<Context, Error> {
+        let mut owner = Context {
+            configuration: base.configuration.clone(),
+            credential: base.credential.clone(),
+            dot,
+            root: None,
+            active: base.active.clone(),
+            deadline: base.deadline,
         };
         let root = self
             .get(

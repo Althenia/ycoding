@@ -1820,13 +1820,10 @@ fn message_schema(
                 .unwrap_or(JsonValue::Object(Default::default()));
             object([("type", string("object")), ("additionalProperties", value)])
         } else {
-            object([
-                ("type", string("array")),
-                (
-                    "items",
-                    scalar_schema(field, path, spec, allow_location, stack),
-                ),
-            ])
+            array_schema(
+                field,
+                scalar_schema(field, path, spec, allow_location, stack),
+            )
         }
     } else if message.oneofs.len() == 1 && message.fields.iter().all(|field| field.oneof.is_some())
     {
@@ -1896,7 +1893,7 @@ fn field_schema(
 ) -> JsonValue {
     let item = scalar_schema(field, path, spec, allow_location, stack);
     if field.repeated {
-        return object([("type", string("array")), ("items", item)]);
+        return array_schema(field, item);
     }
     item
 }
@@ -1933,6 +1930,7 @@ fn scalar_schema(
         };
     }
     match field.kind {
+        11 if field.target == "ycoding.v5.LosslessString" => string_schema(field),
         11 => message_schema(field.target, &path, spec, allow_location, stack),
         14 => {
             let values = domain_json::enumeration(field.target)
@@ -1948,21 +1946,65 @@ fn scalar_schema(
                 ("enum", JsonValue::Array(values)),
             ])
         }
-        9 => object([("type", string("string"))]),
+        9 => string_schema(field),
         8 => object([("type", string("boolean"))]),
         1 => object([("type", string("number"))]),
-        4 | 13 => object([
-            ("type", string("integer")),
-            ("minimum", JsonValue::Number(0.0)),
-            ("maximum", JsonValue::Number(9_007_199_254_740_991.0)),
-        ]),
-        3 | 5 => object([
-            ("type", string("integer")),
-            ("minimum", JsonValue::Number(-9_007_199_254_740_991.0)),
-            ("maximum", JsonValue::Number(9_007_199_254_740_991.0)),
-        ]),
+        3 | 4 | 5 | 13 => integer_schema(field),
         _ => JsonValue::Object(Default::default()),
     }
+}
+
+const SAFE_INTEGER: i128 = 9_007_199_254_740_991;
+
+fn integer_schema(field: &domain_json::Field) -> JsonValue {
+    let (mut minimum, mut maximum) = match field.kind {
+        4 => (0, SAFE_INTEGER),
+        5 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        13 => (0, i128::from(u32::MAX)),
+        _ => (-SAFE_INTEGER, SAFE_INTEGER),
+    };
+    if let Some(constraints) = field.constraints {
+        if let Some(bound) = constraints.integer_min {
+            minimum = minimum.max(bound);
+        }
+        if let Some(bound) = constraints.integer_max {
+            maximum = maximum.min(bound);
+        }
+    }
+    object([
+        ("type", string("integer")),
+        ("minimum", JsonValue::Number(minimum as f64)),
+        ("maximum", JsonValue::Number(maximum as f64)),
+    ])
+}
+
+fn string_schema(field: &domain_json::Field) -> JsonValue {
+    let mut schema = ycoding_core::ycoding_schema::JsonObject::new();
+    schema.insert("type".into(), string("string"));
+    if let Some(constraints) = field.constraints {
+        if let Some(min) = constraints.utf16_min {
+            schema.insert("minLength".into(), JsonValue::Number(min as f64));
+        }
+        if let Some(max) = constraints.utf16_max {
+            schema.insert("maxLength".into(), JsonValue::Number(max as f64));
+        }
+    }
+    JsonValue::Object(schema)
+}
+
+fn array_schema(field: &domain_json::Field, item: JsonValue) -> JsonValue {
+    let mut schema = ycoding_core::ycoding_schema::JsonObject::new();
+    schema.insert("type".into(), string("array"));
+    schema.insert("items".into(), item);
+    if let Some(constraints) = field.constraints {
+        if let Some(min) = constraints.count_min {
+            schema.insert("minItems".into(), JsonValue::Number(min as f64));
+        }
+        if let Some(max) = constraints.count_max {
+            schema.insert("maxItems".into(), JsonValue::Number(max as f64));
+        }
+    }
+    JsonValue::Object(schema)
 }
 
 fn join(path: &str, name: &str) -> String {
@@ -2066,4 +2108,294 @@ pub(super) fn listing() -> JsonValue {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{direct_spec, spec};
+    use crate::connector::mcp::json::get;
+    use ycoding_core::ycoding_schema::JsonValue;
+
+    fn at<'a>(mut value: &'a JsonValue, path: &[&str]) -> Option<&'a JsonValue> {
+        for segment in path {
+            value = get(value, segment)?;
+        }
+        Some(value)
+    }
+
+    #[test]
+    fn schema_emits_protobuf_integer_text_and_count_constraints() {
+        let subagent_list = spec("session_subagent_list").expect("session_subagent_list spec");
+        assert_eq!(
+            at(
+                &subagent_list.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "limit",
+                    "minimum"
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &subagent_list.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "limit",
+                    "maximum"
+                ],
+            ),
+            Some(&JsonValue::Number(10.0))
+        );
+
+        let snapshot = spec("session_snapshot").expect("session_snapshot spec");
+        assert_eq!(
+            at(
+                &snapshot.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "limit",
+                    "minimum"
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &snapshot.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "limit",
+                    "maximum"
+                ],
+            ),
+            Some(&JsonValue::Number(200.0))
+        );
+        assert_eq!(
+            at(
+                &snapshot.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "before",
+                    "minLength"
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &snapshot.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "before",
+                    "maxLength"
+                ],
+            ),
+            Some(&JsonValue::Number(256.0))
+        );
+
+        let thread_read = direct_spec("dots_thread_read").expect("dots_thread_read direct spec");
+        assert_eq!(
+            at(
+                &thread_read.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "limit",
+                    "minimum"
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &thread_read.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "limit",
+                    "maximum"
+                ],
+            ),
+            Some(&JsonValue::Number(50.0))
+        );
+        assert_eq!(
+            at(
+                &thread_read.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "cursor",
+                    "minLength"
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &thread_read.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "cursor",
+                    "maxLength"
+                ],
+            ),
+            Some(&JsonValue::Number(4096.0))
+        );
+
+        let prompt_costs = spec("session_prompt_costs").expect("session_prompt_costs spec");
+        assert_eq!(
+            at(
+                &prompt_costs.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "inputIDs",
+                    "minItems",
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &prompt_costs.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "query",
+                    "properties",
+                    "inputIDs",
+                    "maxItems",
+                ],
+            ),
+            Some(&JsonValue::Number(100.0))
+        );
+
+        let thread_respond =
+            direct_spec("dots_thread_respond").expect("dots_thread_respond direct spec");
+        assert_eq!(
+            at(
+                &thread_respond.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "payload",
+                    "properties",
+                    "answers",
+                    "additionalProperties",
+                    "minItems",
+                ],
+            ),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            at(
+                &thread_respond.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "payload",
+                    "properties",
+                    "answers",
+                    "additionalProperties",
+                    "maxItems",
+                ],
+            ),
+            Some(&JsonValue::Number(16.0))
+        );
+        assert_eq!(
+            at(
+                &thread_respond.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "payload",
+                    "properties",
+                    "answers",
+                    "additionalProperties",
+                    "items",
+                    "maxLength",
+                ],
+            ),
+            Some(&JsonValue::Number(4000.0))
+        );
+
+        let permission_reply =
+            spec("session_permission_reply").expect("session_permission_reply spec");
+        assert_eq!(
+            at(
+                &permission_reply.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "params",
+                    "properties",
+                    "requestID",
+                    "pattern",
+                ],
+            ),
+            Some(&JsonValue::String("^per_[A-Za-z0-9_-]+$".into()))
+        );
+        assert_eq!(
+            at(
+                &permission_reply.schema,
+                &[
+                    "properties",
+                    "input",
+                    "properties",
+                    "params",
+                    "properties",
+                    "requestID",
+                    "maxLength",
+                ],
+            ),
+            Some(&JsonValue::Number(128.0))
+        );
+    }
 }

@@ -691,7 +691,8 @@ impl Services {
                             conversation.clone(),
                             settings.sessions.clone(),
                             host.clone(),
-                        );
+                        )
+                        .with_locations(settings.locations.clone(), settings.orchestration.clone());
                         Ok(Self {
                             access,
                             host,
