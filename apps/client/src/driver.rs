@@ -281,24 +281,21 @@ async fn run(
         result = driver.drive(&mut carrier, &mut commands, &wake, &stop) => result,
     };
     commands.close();
+    let failed = result.is_err();
     let close = driver.finish(result.err());
-    if let Some(close) = close {
-        let reason = close.reason();
-        tokio::select! {
-            biased;
-            _ = stop.wait() => {},
-            _ = timeout(Duration::from_secs(1), carrier.close(close.code, reason.as_ref())) => {},
-        }
-        return;
-    }
-    if *stop.lock() {
-        let reason = stop
-            .reason
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let _ = timeout(Duration::from_secs(1), carrier.close(NORMAL_CLOSE, &reason)).await;
-    }
+    let (code, reason) = match close {
+        Some(close) if failed => (close.code, close.reason().into_owned()),
+        _ if *stop.lock() => (
+            NORMAL_CLOSE,
+            stop.reason
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        ),
+        Some(close) => (close.code, close.reason().into_owned()),
+        None => return,
+    };
+    let _ = timeout(Duration::from_secs(1), carrier.close(code, &reason)).await;
 }
 
 impl Driver {

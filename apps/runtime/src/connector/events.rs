@@ -307,8 +307,10 @@ impl Driver {
                 if !self.enqueue_observed(&session, &item)? {
                     break;
                 }
-                self.events.pending.get_mut(&session).unwrap().pop_front();
-                self.events.pending_count -= 1;
+                if let Some(pending) = self.events.pending.get_mut(&session) {
+                    pending.pop_front();
+                    self.events.pending_count -= 1;
+                }
             }
             if self
                 .events
@@ -369,26 +371,40 @@ impl Driver {
     }
 
     fn enqueue_observed(&mut self, session: &str, item: &Item) -> Result<bool, Error> {
-        let Some(id) = self.events.identities.get(session) else {
+        let Some(id) = self.events.identities.get(session).cloned() else {
             return Ok(true);
         };
-        if !self.events.ready.contains(id) {
+        if !self.events.ready.contains(&id) {
             return Ok(false);
         }
-        let source_epoch = &self.events.environment.services.identity.source_epoch;
-        let Some(record) = crate::connection::event_streams::event_record(
+        let source_epoch = self
+            .events
+            .environment
+            .services
+            .identity
+            .source_epoch
+            .clone();
+        let record = match crate::connection::event_streams::event_record(
             item,
             &source_epoch.as_str().into(),
             self.events.environment.services.core.as_ref(),
-        )
-        .map_err(super::protocol_error)?
-        else {
-            return Ok(true);
+        ) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(true),
+            Err(error) => {
+                tracing::warn!(
+                    subscription = %id,
+                    event_type = crate::connection::event_streams::item_type(item),
+                    reason = error.0,
+                    "remote event stream ended because an event has no wire shape"
+                );
+                return self.retire_interest(session);
+            }
         };
         match self.machine.enqueue_event(
             record,
             EventMetadata {
-                subscription_id: id.clone(),
+                subscription_id: id,
                 scope: v5::Scope {
                     target: Some(v5::scope::Target::Session(session.into())),
                 },
@@ -402,6 +418,34 @@ impl Driver {
             Err(ProtocolError::Limit) => Ok(false),
             Err(error) => Err(super::protocol_error(error)),
         }
+    }
+
+    fn retire_interest(&mut self, session: &str) -> Result<bool, Error> {
+        let Some(id) = self.events.identities.get(session).cloned() else {
+            return Ok(true);
+        };
+        let body = v5::frame::Body::StreamEnd(v5::StreamEnd {
+            subscription_id: id.clone(),
+        });
+        match self.machine.enqueue(
+            body.clone(),
+            self.reserve(v5::LedgerClass::Event, body),
+            self.now(),
+        ) {
+            Ok(()) => {}
+            Err(ProtocolError::Limit) => return Ok(false),
+            Err(error) => return Err(super::protocol_error(error)),
+        }
+        self.events.identities.remove(session);
+        self.events.ready.remove(&id);
+        if let Some(pending) = self.events.pending.remove(session) {
+            self.events.pending_count -= pending.len();
+        }
+        self.events
+            .environment
+            .subscriptions
+            .remove(&self.epoch, &id);
+        Ok(true)
     }
 
     fn feed_logs(&mut self) -> Result<(), Error> {
@@ -444,11 +488,16 @@ impl Driver {
             {
                 return Err(Error::Transport);
             }
-            let page = core
-                .sessions
-                .log(&log.session, log.after, 128)
-                .map_err(|_| Error::Transport)?;
+            let Ok(page) = core.sessions.log(&log.session, log.after, 128) else {
+                tracing::warn!(
+                    subscription = %id,
+                    "remote event stream ended because its Session log could not be read"
+                );
+                ended.push(id.clone());
+                continue;
+            };
             let mut records = Vec::new();
+            let mut retired = false;
             for entry in &page.events {
                 let versioned = format!(
                     "{}.{}",
@@ -459,8 +508,19 @@ impl Driver {
                     records.push((Some(entry.seq), None));
                     continue;
                 }
-                let record = crate::log::record(entry, &log.session, &epoch.as_str().into())
-                    .map_err(|_| Error::Incompatible)?;
+                let record = match crate::log::record(entry, &log.session, &epoch.as_str().into()) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        tracing::warn!(
+                            subscription = %id,
+                            event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
+                            reason = error.0,
+                            "remote event stream ended because an event has no wire shape"
+                        );
+                        retired = true;
+                        break;
+                    }
+                };
                 records.push((
                     Some(entry.seq),
                     Some(v5::EventRecord {
@@ -477,6 +537,10 @@ impl Driver {
                         },
                     }),
                 ));
+            }
+            if retired {
+                ended.push(id.clone());
+                continue;
             }
             if page.events.len() < 128 {
                 records.push((
@@ -529,7 +593,7 @@ impl Driver {
                             }
                         }
                     }
-                    Err(ProtocolError::Limit) => return Ok(()),
+                    Err(ProtocolError::Limit) => break,
                     Err(error) => return Err(super::protocol_error(error)),
                 }
             }
@@ -926,6 +990,94 @@ mod tests {
             fixture.driver.feed_events(),
             Err(Error::Transport)
         ));
+    }
+
+    fn next_body(driver: &mut Driver) -> v5::frame::Body {
+        let now = driver.now();
+        let prepared = driver
+            .machine
+            .prepare_handoff(now)
+            .expect("frame must be queued");
+        let body = prepared.frame().body.clone().expect("frame body expected");
+        let bytes = prepared.frame().encoded_len() as u64;
+        driver.machine.handoff(prepared, bytes, now).unwrap();
+        body
+    }
+
+    fn unrepresentable_durable_item(session: &str, id: &str, seq: i64) -> Item {
+        Item {
+            position: seq as u64,
+            payload: Payload::Durable(ycoding_core::ycoding_store::session::Event {
+                id: id.into(),
+                aggregate_id: session.into(),
+                seq,
+                created: 42,
+                type_: "session.future.99".into(),
+                data: parse_json(&format!(r#"{{"sessionID":"{session}"}}"#)).unwrap(),
+            }),
+        }
+    }
+
+    #[test]
+    fn unrepresentable_observed_event_ends_only_its_interest_and_keeps_sibling_delivering() {
+        if !isolated(
+            "unrepresentable_observed_event_ends_only_its_interest_and_keeps_sibling_delivering",
+        ) {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        let bad = unrepresentable_durable_item("ses_a", "evt_future_a", 1);
+        assert!(fixture.driver.enqueue_observed("ses_a", &bad).unwrap());
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert!(!fixture.driver.events.ready.contains("sub_a"));
+        assert_eq!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: "sub_a".into(),
+            })
+        );
+        publish(&fixture.feed, "ses_a", "a_ignored_after_end", "ignored");
+        publish(&fixture.feed, "ses_b", "b_after_a_ended", "still live");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_after_a_ended".into()])
+        );
+    }
+
+    #[test]
+    fn queued_unrepresentable_event_retires_pending_interest_without_breaking_sibling() {
+        if !isolated(
+            "queued_unrepresentable_event_retires_pending_interest_without_breaking_sibling",
+        ) {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        fixture.driver.events.pending.insert(
+            "ses_a".into(),
+            VecDeque::from([Arc::new(unrepresentable_durable_item(
+                "ses_a",
+                "evt_pending_future_a",
+                1,
+            ))]),
+        );
+        fixture.driver.events.pending_count = 1;
+        fixture.driver.events.ready.insert("sub_a".into());
+        publish(&fixture.feed, "ses_b", "b_while_a_retires", "still live");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(fixture.driver.events.pending_count, 0);
+        assert!(!fixture.driver.events.pending.contains_key("ses_a"));
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert_eq!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: "sub_a".into(),
+            })
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_while_a_retires".into()])
+        );
     }
 
     #[test]

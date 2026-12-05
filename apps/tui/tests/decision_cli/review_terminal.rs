@@ -186,7 +186,7 @@ pub(super) async fn saved_session(
         ],
     );
     if fail {
-        pty.until("session.snapshot was not available · Ctrl+R")
+        pty.until("session.snapshot failed: The runtime rejected the operation")
             .await;
         let screen = pty.screen.screen().contents();
         assert!(!screen.contains("synthetic private detail"));
@@ -200,7 +200,8 @@ pub(super) async fn saved_session(
     pty.until("Approval: Auto").await;
     pty.until("defer off").await;
     if fail {
-        pty.until("session.active was not available · Ctrl+R").await;
+        pty.until("session.active failed: The runtime rejected the operation")
+            .await;
     } else {
         pty.until("Last reported").await;
         pty.until("Synchronizing session…").await;

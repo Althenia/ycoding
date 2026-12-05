@@ -33,6 +33,8 @@ It does not own the `.proto` sources (`protocol/ycoding/v5`, see its [guide](../
 - The Rust `Connection` and the TypeScript one in `apps/shared/src/protocol/v5/connection` implement the same contract for native peers and for the browser and relay Worker. Change connection semantics in both, and keep `CONTRACT_DIGEST` in `apps/shared/src/protocol/generated/v5/contract.ts` equal to the Rust digest.
 - The machine takes caller time in milliseconds and caller-measured byte reservations. Keep it free of clocks, sockets and allocation policy that a binding owns.
 - Late `BulkStart` frames for cancelled requests are dropped and credited like `BulkPiece` and `BulkEnd` without closing the connection, and incoming `Ping` frames defer their `Pong` until tiny-ledger room frees instead of stalling heartbeat.
+- A close category describes the peer's frames or the connection's own state. A binding never closes with `Malformed` for its own encoding, storage or conversion fault; it settles the request or ends the stream instead ([Connections and streams](../../AGENTS.md#connections-and-streams)).
+- Pacing belongs to the machine: queued requests and credits leave within the peer's advertised rate and windows. A `Limit` close is the receiver's last defense, so a binding never sends around the queue.
 - Revision-5 changes stay additive: keep operation IDs, names, field tags and types ([wire compatibility](../../specs/wire-operation-inventory.md#remote-v5-compatibility)). A change to the protocol is a public-contract change ([Boundaries](../../AGENTS.md#boundaries)).
 
 ## Changing it

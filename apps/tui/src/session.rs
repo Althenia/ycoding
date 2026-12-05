@@ -6990,7 +6990,7 @@ async fn read_classified(
         } else {
             io::ErrorKind::Other
         };
-        io::Error::new(kind, format!("{operation} was not available"))
+        io::Error::new(kind, format!("{operation} failed: {error}"))
     })?;
     wire::decode(result)
 }
@@ -8111,7 +8111,7 @@ async fn connected(
                         initial.changed().await.map_err(|_| io::Error::other("initial autonomy unavailable"))?;
                     }
                     let initial = initial.borrow().clone().expect("initial autonomy ready").map_err(io::Error::other)?;
-                    client.call("session.wait", Scope::Session(id.clone()), wire::encode(json!({"params":{"sessionID":id}}))).await.map_err(|_|io::Error::other("session wait unavailable"))?;
+                    client.call("session.wait", Scope::Session(id.clone()), wire::encode(json!({"params":{"sessionID":id}}))).await.map_err(|error| io::Error::other(format!("session.wait failed: {error}")))?;
                     let params = json!({"params":{"sessionID":id}});
                     let (session, final_state, subagents) = tokio::try_join!(
                         wire::read(&client,"session.get",Scope::Session(id.clone()),params.clone()),

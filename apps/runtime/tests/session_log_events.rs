@@ -461,18 +461,22 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unknown_durable_events_close_both_wire_streams_instead_of_advancing_silently() {
+async fn unknown_durable_events_end_only_their_streams_without_advancing_or_closing_the_connection()
+{
     let _serial = SERIAL.lock().await;
     tokio::time::timeout(Duration::from_secs(30), async {
         let id = "ses_wire_future";
+        let sibling = "ses_wire_future_sibling";
         seed(id).await;
+        seed(sibling).await;
         let server = start(
             support::services(LocalAuth::disabled(), true),
             standard().unwrap(),
         )
         .await;
         let mut live = Client::open(server.address(), &[]).await.unwrap();
-        subscribe(&mut live, id, false, None, true).await;
+        let live_sub = subscribe(&mut live, id, false, None, true).await;
+        let sibling_sub = subscribe(&mut live, sibling, false, None, true).await;
         let mut replay = Client::open(server.address(), &[]).await.unwrap();
         let replay_sub = subscribe(&mut replay, id, true, None, true).await;
         until(&mut replay, |client| {
@@ -488,15 +492,29 @@ async fn unknown_durable_events_close_both_wire_streams_instead_of_advancing_sil
             data: ObjectEncoder::new().field("sessionID", id).finish(),
         })
         .await;
-        while live.close.is_none() {
-            live.step().await;
-        }
-        assert_eq!(live.close.as_ref().unwrap().0, 1002);
-        while replay.close.is_none() {
-            replay.step().await;
-        }
-        assert_eq!(replay.close.as_ref().unwrap().0, 1002);
-        assert!(replay.batches.is_empty());
+        until(&mut live, |client| client.ended.contains(&live_sub)).await;
+        until(&mut replay, |client| client.ended.contains(&replay_sub)).await;
+        assert!(records(&replay, &replay_sub).is_empty());
+        append(NewEvent {
+            id: "evt_sibling_after_future".into(),
+            aggregate_id: sibling.into(),
+            created: 43,
+            type_: "session.renamed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", sibling)
+                .field("title", "Sibling")
+                .finish(),
+        })
+        .await;
+        until(&mut live, |client| {
+            records(client, &sibling_sub)
+                .iter()
+                .any(|record| record.event_id == "evt_sibling_after_future")
+        })
+        .await;
+        assert!(!live.ended.contains(&sibling_sub));
+        assert_eq!(live.close, None);
+        assert_eq!(replay.close, None);
         server.shutdown().await.unwrap();
     })
     .await

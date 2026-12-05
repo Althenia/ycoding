@@ -603,7 +603,7 @@ pub(crate) async fn refresh_provider_catalog(
         )
         .await
         .map_err(|_| std::io::Error::other(format!("{operation} timed out")))?
-        .map_err(|_| std::io::Error::other(format!("{operation} was not available")))?;
+        .map_err(|error| std::io::Error::other(format!("{operation} failed: {error}")))?;
         let mut result = crate::wire::decode(result)?;
         result["data"]
             .as_array_mut()

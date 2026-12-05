@@ -31,6 +31,7 @@ The wire contract is [`specs/moq-transport.md`](../../specs/moq-transport.md); t
 - One object is exactly one complete encoded v5 Frame. Never reorder, coalesce, drop, replay or add a queue limit; v5 credits and reservations bound delivery.
 - Reject any other MoQ version, namespace, track, control message or subscription filter exactly as the spec lists. An unknown control message or parameter closes a moq-net session, so send only the listed messages.
 - A clean FIN, a stream reset, a missing object ID or a second group or subgroup is a carrier failure, not a normal end.
+- The carrier gives no per-subscription isolation. Every v5 Frame shares one subgroup stream, so a carrier failure ends every stream and request on the connection. Never fail the carrier for a v5-level fault; isolation belongs to v5 subscriptions and requests ([Connections and streams](../../AGENTS.md#connections-and-streams)).
 - The QMux session config disables the idle timeout and RTT probing (`websocket.rs`); the v5 heartbeat owns liveness.
 - Do not retain the live group. The carrier streams objects off the subgroup and releases them after handoff; a library that caches the live group cannot carry a v5 connection.
 - Keep the TypeScript carrier in `apps/shared/src/protocol/v5/moq.ts` and the relay's wire in `infra/cloudflare/src/relay/moq-attachment-wire.ts` in step with every wire change here.

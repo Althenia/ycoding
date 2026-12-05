@@ -117,6 +117,7 @@ async fn supervise(
 ) -> Result<(), Error> {
     let mut intent = control.subscribe();
     let mut attempt = 0u32;
+    let mut lost = None;
     let mut lease = None;
     let mut tasks = DispatchTasks {
         jobs: Vec::new(),
@@ -137,6 +138,7 @@ async fn supervise(
         }
         if !current.enabled {
             lease = None;
+            lost = None;
             tokio::select! { _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
             continue;
         }
@@ -166,7 +168,7 @@ async fn supervise(
             }
         }
         control.publish(current.generation, State::Connecting, None);
-        let lifetime = ConnectionLifetime::default();
+        let lifetime = ConnectionLifetime::new(attempt, lost);
         let result = tokio::select! {
             result = connect(&settings, &control, current, environment.clone(), dispatcher.clone(), &mut tasks, &lifetime) => result,
             _ = intent.changed() => { attempt = 0; continue; },
@@ -178,7 +180,18 @@ async fn supervise(
         {
             attempt = 0;
         }
-        tracing::debug!(?result, "remote connection attempt ended");
+        let established_ms = lifetime
+            .established_for()
+            .map(|duration| duration.as_millis() as u64);
+        if established_ms.is_some() {
+            lost = Some(Instant::now());
+        }
+        tracing::info!(
+            attempt,
+            cause = cause(&result),
+            established_ms,
+            "remote connection attempt ended"
+        );
         reap(&mut tasks.jobs).await?;
         let terminal = match result {
             Err(Error::Unauthorized | Error::Forbidden) => Some(
@@ -199,6 +212,11 @@ async fn supervise(
             _ => None,
         };
         if let Some(message) = terminal {
+            tracing::info!(
+                cause = cause(&result),
+                "remote reconnect suppressed until the connection setting changes"
+            );
+            lost = None;
             control.publish(current.generation, State::Error, Some(message));
             tokio::select! { _ = intent.changed() => { attempt = 0; }, _ = stopped.changed() => break }
             continue;
@@ -222,9 +240,11 @@ async fn supervise(
                 },
             )
         };
-        tracing::debug!(
+        tracing::info!(
+            attempt,
+            cause = cause(&result),
             delay_ms = delay.as_millis() as u64,
-            "remote connection retry scheduled"
+            "remote reconnect scheduled"
         );
         attempt = attempt.saturating_add(1).min(30);
         control.publish(current.generation, State::Connecting, Some(message));
@@ -342,21 +362,69 @@ struct Driver {
     notifications: notifications::Notifications,
 }
 
-#[derive(Default)]
-struct ConnectionLifetime(std::sync::Mutex<Option<Instant>>);
+struct ConnectionLifetime {
+    opened: std::sync::Mutex<Option<Instant>>,
+    attempt: u32,
+    lost: Option<Instant>,
+}
 
 impl ConnectionLifetime {
-    fn established(&self) {
-        if let Ok(mut established) = self.0.lock() {
-            established.get_or_insert_with(Instant::now);
+    fn new(attempt: u32, lost: Option<Instant>) -> Self {
+        Self {
+            opened: std::sync::Mutex::new(None),
+            attempt,
+            lost,
         }
     }
 
+    fn established(&self) {
+        let Ok(mut opened) = self.opened.lock() else {
+            return;
+        };
+        if opened.is_some() {
+            return;
+        }
+        *opened = Some(Instant::now());
+        tracing::info!(
+            attempt = self.attempt,
+            recovered_after_ms = self.lost.map(|lost| lost.elapsed().as_millis() as u64),
+            "remote connection established"
+        );
+    }
+
     fn established_for(&self) -> Option<Duration> {
-        self.0
+        self.opened
             .lock()
             .ok()
-            .and_then(|established| established.map(|opened| opened.elapsed()))
+            .and_then(|opened| opened.map(|opened| opened.elapsed()))
+    }
+}
+
+fn cause(result: &Result<(), Error>) -> &'static str {
+    match result {
+        Ok(()) => "ended",
+        Err(Error::Setup) => "setup",
+        Err(Error::NotEnrolled) => "not_enrolled",
+        Err(Error::EnrollmentStore) => "enrollment_store",
+        Err(Error::Unauthorized) => "unauthorized",
+        Err(Error::Forbidden) => "forbidden",
+        Err(Error::Preference) => "preference",
+        Err(Error::Transport) => "transport",
+        Err(Error::Incompatible) => "incompatible",
+        Err(Error::Conflict) => "conflict",
+        Err(Error::Shutdown) => "shutdown",
+        Err(Error::Connection(failure)) => match failure {
+            ConnectionFailure::Credentials => "credentials",
+            ConnectionFailure::CredentialRenewal => "credential_renewal",
+            ConnectionFailure::UpgradeTimedOut => "upgrade_timeout",
+            ConnectionFailure::UpgradeRefused(_) => "upgrade_refused",
+            ConnectionFailure::Tls => "tls",
+            ConnectionFailure::Open => "open",
+            ConnectionFailure::Read(_) => "read",
+            ConnectionFailure::Write => "write",
+            ConnectionFailure::Closed { .. } => "closed_by_relay",
+            ConnectionFailure::EndedWithoutClose { .. } => "ended_without_close",
+        },
     }
 }
 

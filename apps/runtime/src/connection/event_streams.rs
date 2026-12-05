@@ -1,5 +1,5 @@
 use super::{Driver, Progress};
-use crate::{convert, ephemeral, event_subscribe, log};
+use crate::{convert, ephemeral, event_subscribe, log, message::Unrepresentable};
 use prost::{Message, Name};
 use std::sync::Arc;
 use ycoding_core::event_feed::{Item, Payload, Subscriber};
@@ -23,9 +23,9 @@ pub(super) struct Stream {
     held: Option<Arc<Item>>,
 }
 
-fn public_event(item: v5::SessionLogItem) -> Result<v5::PublicEvent, ProtocolError> {
+fn public_event(item: v5::SessionLogItem) -> Result<v5::PublicEvent, Unrepresentable> {
     use v5::session_log_item::Kind;
-    let kind = match item.kind.ok_or(ProtocolError::Malformed)? {
+    let kind = match item.kind.ok_or(Unrepresentable("log item"))? {
         Kind::Value1(event) => v5::public_event::Kind::SessionCreated(event),
         Kind::Value2(event) => v5::public_event::Kind::SessionAgentSelected(event),
         Kind::Value3(event) => v5::public_event::Kind::SessionModelSelected(event),
@@ -75,7 +75,7 @@ fn public_event(item: v5::SessionLogItem) -> Result<v5::PublicEvent, ProtocolErr
         Kind::Value49(event) => v5::public_event::Kind::SessionRevertStaged(event),
         Kind::Value50(event) => v5::public_event::Kind::SessionRevertCleared(event),
         Kind::Value51(event) => v5::public_event::Kind::SessionRevertCommitted(event),
-        Kind::Value52(_) => return Err(ProtocolError::Malformed),
+        Kind::Value52(_) => return Err(Unrepresentable("log synced")),
         Kind::Value53(event) => v5::public_event::Kind::SessionGuardrailDismissed(event),
         Kind::Value54(event) => v5::public_event::Kind::SessionGuardrailEscalated(event),
         Kind::Value55(event) => v5::public_event::Kind::SessionGuardrailDecided(event),
@@ -226,13 +226,8 @@ impl Driver {
         }
     }
 
-    fn overflow_stream(&mut self, position: usize) -> Progress {
+    fn retire_stream(&mut self, position: usize) -> Progress {
         let sub_id = self.streams[position].sub_id.clone();
-        tracing::info!(
-            connection = %self.epoch,
-            subscription = %sub_id,
-            "event stream ended because its subscriber overflowed"
-        );
         let stream = &mut self.streams[position];
         stream.subscriber = None;
         stream.held = None;
@@ -288,7 +283,14 @@ impl Driver {
                 {
                     Some(Ok(Some(item))) => item,
                     Some(Ok(None)) | None => return Progress::Live,
-                    Some(Err(_)) => return self.overflow_stream(position),
+                    Some(Err(_)) => {
+                        tracing::info!(
+                            connection = %self.epoch,
+                            subscription = %sub_id,
+                            "event stream ended because its subscriber overflowed"
+                        );
+                        return self.retire_stream(position);
+                    }
                 },
             };
             let record = match event_record(
@@ -298,7 +300,16 @@ impl Driver {
             ) {
                 Ok(Some(record)) => record,
                 Ok(None) => continue,
-                Err(error) => return Progress::Failed(error),
+                Err(error) => {
+                    tracing::warn!(
+                        connection = %self.epoch,
+                        subscription = %sub_id,
+                        event_type = item_type(&item),
+                        reason = error.0,
+                        "event stream ended because an event has no wire shape"
+                    );
+                    return self.retire_stream(position);
+                }
             };
             match self.enqueue_record(&scope, &sub_id, record) {
                 Ok(()) => {}
@@ -312,50 +323,47 @@ impl Driver {
     }
 }
 
+pub(crate) fn item_type(item: &Item) -> &str {
+    match &item.payload {
+        Payload::Durable(event) => event.type_.as_str().unwrap_or("unreadable"),
+        Payload::Ephemeral(event) => event.data.name(),
+    }
+}
+
 pub(crate) fn event_record(
     item: &Item,
     source_epoch: &LosslessString,
     core: Option<&crate::Core>,
-) -> Result<Option<v5::EventRecord>, ProtocolError> {
+) -> Result<Option<v5::EventRecord>, Unrepresentable> {
     let event = match &item.payload {
         Payload::Durable(event) => event,
         Payload::Ephemeral(event) => {
             return ephemeral::record(event, source_epoch)
                 .map(Some)
-                .map_err(|_| ProtocolError::Malformed);
+                .map_err(|_| Unrepresentable("ephemeral event"));
         }
     };
     let Some(type_) = event.type_.as_str() else {
-        return Err(ProtocolError::Malformed);
+        return Err(Unrepresentable("event type"));
     };
     if !type_.starts_with("session.") || log::excluded(type_) {
         return Ok(None);
     }
     let session = session::Id::decode(&JsonValue::String(event.aggregate_id.clone()))
-        .map_err(|_| ProtocolError::Malformed)?;
-    let mut entry = Entry::from_event(event)
-        .inspect_err(|_| tracing::warn!(position = item.position, "feed event is not decodable"))
-        .map_err(|_| ProtocolError::Malformed)?;
+        .map_err(|_| Unrepresentable("aggregate"))?;
+    let mut entry = Entry::from_event(event).map_err(|_| Unrepresentable("event data"))?;
     if type_ == "session.shell.started.1" {
-        let core = core.ok_or(ProtocolError::Malformed)?;
+        let core = core.ok_or(Unrepresentable("shell metadata"))?;
         if let Some((owner, session_message::Info::Shell(shell))) = core
             .sessions
             .message(&session_message::Id::from_event(&entry.event.0.id))
-            .map_err(|_| ProtocolError::Malformed)?
+            .map_err(|_| Unrepresentable("shell metadata"))?
             && owner == session
         {
             entry.event.0.metadata = shell.metadata;
         }
     }
-    let record = log::record(&entry, &session, source_epoch)
-        .inspect_err(|error| {
-            tracing::debug!(
-                event_type = ?event.type_.as_str(),
-                reason = error.0,
-                "feed event has no v5 wire shape"
-            );
-        })
-        .map_err(|_| ProtocolError::Malformed)?;
+    let record = log::record(&entry, &session, source_epoch)?;
     Ok(Some(v5::EventRecord {
         event_id: record.event_id,
         created_ms: record.created_ms,
@@ -363,7 +371,7 @@ pub(crate) fn event_record(
             aggregate_id: event
                 .aggregate_id
                 .to_utf8()
-                .map_err(|_| ProtocolError::Malformed)?,
+                .map_err(|_| Unrepresentable("aggregate"))?,
             sequence: record.seq,
             version: record.version,
         }),
@@ -540,7 +548,7 @@ mod tests {
             public_event(v5::SessionLogItem {
                 kind: Some(Log::Value52(Default::default()))
             }),
-            Err(ProtocolError::Malformed)
+            Err(Unrepresentable("log synced"))
         ));
     }
 }

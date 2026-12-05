@@ -86,6 +86,18 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 - Never expose provider credentials, credential IDs, account emails, raw response headers or raw usage payloads through the protocol, logs, events or client state.
 - State plainly which side executes tools on a provider route. On the ACP routes the downstream agent owns its inner loop ([provider routes](./docs/architecture.md#who-performs-inference-and-who-runs-tools)).
 
+### Connections and streams
+
+- MoQ does not isolate failures here. Each direction carries every v5 Frame as objects of one subgroup stream ([session mapping](./specs/moq-transport.md#session-mapping)), so closing a connection ends every subscription and settles every in-flight request on it. Fault isolation belongs to the v5 layer: subscriptions, requests and their settlements.
+- End the narrowest scope that failed. A fault in one event, one subscription's queue or one request settles that request with a typed failure or ends that stream with `StreamEnd`; the connection and its other streams keep running. Close a connection only for transport loss, a protocol violation in the peer's own frames, an authentication, epoch or source change, a fault in state the whole connection shares, or shutdown.
+- Never blame the peer for a local fault. An event the runtime cannot encode is a runtime defect: log its type and fixed reason, end its stream, and never close with `1002 malformed`. The Remote connector never turns it into `Incompatible`, which stops the connector until the user turns it on again.
+- A stream that ends on a fault never advances past the item it could not deliver. The client resubscribes on the same connection and resynchronizes from a snapshot ([reconnect](./docs/architecture.md#trace-a-reconnect)).
+- Every durable event Core writes has a v5 wire shape. A change to an event payload in `apps/schema` or `apps/core` updates `apps/runtime/src/log.rs` in the same change, with a test that converts an event built by the canonical domain encoder, not only a hand-written legacy fixture.
+- Senders stay within the peer's advertised budgets for requests, credits and windows and queue the rest. A receiver's `limit` close is a last defense, not flow control. Reconnect and resynchronization reads must fit the request budget.
+- A client shows the failure it observed (connection closed with its code and reason, request refused with its type, stream ended), never only that something "was not available".
+- Every connection close and stream end logs its initiator, its close code or fixed cause label and its uptime, without payloads, credentials or Session content.
+- Prove a change to this layer under repeated use, not one reconnect: a regression test shows the faulty stream ends alone while a sibling stream on the same connection keeps delivering, and a reconnect burst stays connected.
+
 ### Clients
 
 - The TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, discards durable events at or below the watermark, and resynchronizes after a gap ([transcript history](./docs/runtime.md#transcript-history)).

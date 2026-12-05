@@ -67,7 +67,7 @@ pub(crate) async fn read(
     let result = tokio::time::timeout(READ_TIMEOUT, client.call(operation, scope, encode(request)))
         .await
         .map_err(|_| io::Error::other(format!("{operation} timed out")))?
-        .map_err(|_| io::Error::other(format!("{operation} was not available")))?;
+        .map_err(|error| io::Error::other(format!("{operation} failed: {error}")))?;
     decode(result)
 }
 

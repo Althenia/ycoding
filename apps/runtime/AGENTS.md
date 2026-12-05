@@ -41,6 +41,8 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 - `event.subscribe` uses a strict feed queue: an overflowing stream ends alone and the client resynchronizes. Do not make it lossy or unbounded.
 - `connection.rs` buffers completed RPC responses in FIFO order when `NORMAL_QUEUE_BYTES` is full instead of closing `1002`, cleans up streams unsubscribed before acceptance without emitting `StreamEnd`, and retries finite `session.log` `emit_synced` and `StreamEnd` across `Limit` backpressure.
 - `log.rs` defaults missing `session.created.2` `scope` to `bound` (`1`), decodes both modern `source` (`tool` and `external`) and legacy `parentAssistantMessageID`/`toolCallID` fields on `session.task.updated.1` (`launched`), handles `supervising`, and decodes `guardrail::Source` through `Source::decode`.
+- `connection/event_streams.rs::event_record` and `log::record` return `Unrepresentable` for an item with no wire shape. The driver ends only that stream with `StreamEnd` and logs `event stream ended because an event has no wire shape`; it never closes the connection for it. `ProtocolError` closes are for the peer's frames and for state the whole connection shares ([Connections and streams](../../AGENTS.md#connections-and-streams)).
+- A new or changed durable event payload in Core gets its `log.rs` mapping in the same change, tested with an event produced by the canonical domain encoder.
 - Do not log or return credentials, passwords, raw provider payloads or headers.
 
 ## Changing it

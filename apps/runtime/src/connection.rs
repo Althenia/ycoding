@@ -199,8 +199,11 @@ pub(crate) async fn run(
         if let Some(close) = driver.close.take() {
             tracing::info!(
                 connection = %driver.epoch,
+                initiator = "local",
                 code = close.code,
                 reason = %close.reason(),
+                uptime_ms = driver.started.elapsed().as_millis() as u64,
+                streams = driver.subs.len() + driver.streams.len(),
                 "closing v5 connection"
             );
             carrier.close(close.code, close.reason().as_ref()).await;
@@ -214,9 +217,20 @@ pub(crate) async fn run(
             incoming = carrier.recv() => match incoming {
                 Incoming::Frame(bytes) => driver.receive(&bytes),
                 Incoming::Oversized(length) => driver.reject(length),
-                Incoming::Failed => driver.fail(ProtocolError::Malformed),
+                Incoming::Failed => {
+                    tracing::info!(connection = %driver.epoch, cause = "carrier_failed", "v5 carrier failed");
+                    driver.fail(ProtocolError::Malformed)
+                }
                 Incoming::Closed { code, reason } => {
-                    tracing::info!(connection = %driver.epoch, ?code, ?reason, "v5 peer closed the connection");
+                    tracing::info!(
+                        connection = %driver.epoch,
+                        initiator = "peer",
+                        ?code,
+                        ?reason,
+                        uptime_ms = driver.started.elapsed().as_millis() as u64,
+                        streams = driver.subs.len() + driver.streams.len(),
+                        "v5 peer closed the connection"
+                    );
                     break;
                 }
             },
@@ -718,7 +732,14 @@ impl Driver {
             }) => {
                 return self.end_sub(position);
             }
-            Err(_) => return Progress::Failed(ProtocolError::Closed),
+            Err(_) => {
+                tracing::warn!(
+                    connection = %self.epoch,
+                    subscription = %sub_id,
+                    "event stream ended because its Session log could not be read"
+                );
+                return self.end_sub(position);
+            }
         };
         for entry in &page.events {
             let versioned = format!(
@@ -733,8 +754,14 @@ impl Driver {
             let record = match log::record(entry, &session, &self.source_epoch()) {
                 Ok(record) => record,
                 Err(error) => {
-                    tracing::warn!(event_type = ?entry.event.0.event_type.as_str(), reason = error.0, "rejecting unrepresentable session log event");
-                    return Progress::Failed(ProtocolError::Malformed);
+                    tracing::warn!(
+                        connection = %self.epoch,
+                        subscription = %sub_id,
+                        event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
+                        reason = error.0,
+                        "event stream ended because an event has no wire shape"
+                    );
+                    return self.end_sub(position);
                 }
             };
             match self.emit(&scope, &sub_id, &record) {

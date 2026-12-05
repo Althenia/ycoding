@@ -384,12 +384,14 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
         ),
     };
     let body = Value::Object(data);
-    domain_json::encode(
-        &descriptor.request_type,
-        &crate::wire::encode(body.clone()),
-        ycoding_protocol::limits::INLINE_BODY_BYTES as usize,
-    )
-    .map_err(|e| error(format!("Invalid request: {}", e.0)))?;
+    if canonical != "event.subscribe" {
+        domain_json::encode(
+            &descriptor.request_type,
+            &crate::wire::encode(body.clone()),
+            ycoding_protocol::limits::INLINE_BODY_BYTES as usize,
+        )
+        .map_err(|e| error(format!("Invalid request: {}", e.0)))?;
+    }
     Ok(Invocation::Request(Request {
         server: matches.get_one::<String>("server").cloned(),
         standalone: matches.get_flag("standalone"),
@@ -626,5 +628,14 @@ mod tests {
             };
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn event_subscribe_parses_global_scope_for_streaming() {
+        let subscribed = request(&["event.subscribe", "--server", "http://127.0.0.1:1234"]);
+        assert_eq!(subscribed.operation, "event.subscribe");
+        assert_eq!(subscribed.scope, Scope::Global);
+        assert!(subscribed.stream);
+        assert_eq!(subscribed.body, json!({"scope": {"global": {}}}));
     }
 }
