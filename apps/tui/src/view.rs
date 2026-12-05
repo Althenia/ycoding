@@ -1585,6 +1585,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Chrome(_)
             | Modal::SessionMemory(_)
             | Modal::Sessions(_)
+            | Modal::DotThreads(_)
             | Modal::ConfirmYolo(..)
             | Modal::ConfirmDefaultYolo(..)
     );
@@ -1645,6 +1646,7 @@ pub(crate) fn picker_panel(app: &App, size: (usize, usize)) -> Option<crate::dia
         Modal::Agents(select) => Some(agents_panel(app, select, size)),
         Modal::Models { .. } => crate::model::panel(app, size),
         Modal::Sessions(select) => Some(crate::switcher::panel(app, select, size)),
+        Modal::DotThreads(select) => Some(crate::dot_thread::list_panel(app, select, size)),
         _ => None,
     }
 }
@@ -2266,6 +2268,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Swarm(_)
         | Modal::Workspaces(_)
         | Modal::Sessions(_)
+        | Modal::DotThreads(_)
         | Modal::ConfirmYolo(..)
         | Modal::ConfirmDefaultYolo(..)
         | Modal::SessionMemory(_) => {}
@@ -2308,6 +2311,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Usage(_)
             | Modal::Scrap
             | Modal::Sessions(_)
+            | Modal::DotThreads(_)
             | Modal::ConfirmYolo(..)
             | Modal::ConfirmDefaultYolo(..)
             | Modal::Approval(_)

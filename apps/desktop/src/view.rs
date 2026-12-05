@@ -11,6 +11,7 @@ impl PageLabel for Page {
         match self {
             Self::Chat => "Chat",
             Self::Sessions => "Sessions",
+            Self::DotThreads => "Dot threads",
             Self::Team => "Team",
             Self::Projects => "Projects",
             Self::Workspaces => "Workspaces",
@@ -562,6 +563,30 @@ pub fn visible_dot_threads(state: &State, revision: u64) -> Vec<&crate::ui::DotT
         .iter()
         .filter(|thread| thread.matches_search(&state.dot_threads_search))
         .collect()
+}
+
+pub fn grouped_dot_threads(state: &State, revision: u64) -> crate::dot_thread::DotThreadGroups<'_> {
+    crate::dot_thread::group_threads(
+        visible_dot_threads(state, revision),
+        &state.pinned_dot_threads,
+        &state.archived_dot_threads,
+    )
+}
+
+pub fn dot_thread_pin_label(title: &str, pinned: bool) -> String {
+    if pinned {
+        format!("Unpin {}", safe_text(title))
+    } else {
+        format!("Pin {}", safe_text(title))
+    }
+}
+
+pub fn dot_thread_archive_label(title: &str, archived: bool) -> String {
+    if archived {
+        format!("Unarchive {}", safe_text(title))
+    } else {
+        format!("Archive {}", safe_text(title))
+    }
 }
 
 pub fn unavailable<T>(read: &Read<AtRevision<T>>, item: &str) -> String {

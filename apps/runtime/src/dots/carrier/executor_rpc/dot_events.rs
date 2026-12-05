@@ -500,7 +500,7 @@ impl DotEventRouter {
             return None;
         }
         let outcome = match name {
-            "events_list" => self.tool_list(arguments, context),
+            "events_list" => self.tool_list(arguments, context).await,
             "events_subscriptions" => self.tool_subscriptions(arguments),
             "events_subscribe" => self.tool_subscribe(arguments, context, native_events).await,
             "events_unsubscribe" => self.tool_unsubscribe(arguments, native_events).await,
@@ -510,7 +510,7 @@ impl DotEventRouter {
         Some(direct_outcome(outcome))
     }
 
-    fn tool_list(&self, arguments: &JsonValue, context: &StdioContext) -> external::Outcome {
+    async fn tool_list(&self, arguments: &JsonValue, context: &StdioContext) -> external::Outcome {
         if let Err(message) = check_object_keys(arguments, &[]) {
             return invalid(message);
         }
@@ -528,6 +528,25 @@ impl DotEventRouter {
             .map(|mode| JsonValue::String(mode.into()))
             .collect::<Vec<_>>();
         let subscriptions = self.list_subscriptions();
+        let (root_thread_id, threads) = match self.0.messenger.as_ref() {
+            Some(messenger) => match messenger
+                .call(
+                    conversation::Operation::Threads,
+                    ObjectEncoder::new().finish(),
+                )
+                .await
+            {
+                Ok(listed) => (
+                    text(get(&listed, "rootThreadID")).map(LosslessString::from),
+                    match get(&listed, "threads") {
+                        Some(JsonValue::Array(items)) => Some(items.clone()),
+                        _ => None,
+                    },
+                ),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
         completed(
             ObjectEncoder::new()
                 .field("events", &events)
@@ -536,6 +555,8 @@ impl DotEventRouter {
                     "currentThreadID",
                     &context.thread_id.as_deref().map(LosslessString::from),
                 )
+                .optional("rootThreadID", &root_thread_id)
+                .optional("threads", &threads)
                 .field("subscriptions", &subscriptions)
                 .finish(),
         )

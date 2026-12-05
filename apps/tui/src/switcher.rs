@@ -33,8 +33,6 @@ const HINTS: [(&str, &str); 4] = [
     ("session_rename", "rename"),
 ];
 
-const UNNAMED_DOT_TAIL: usize = 5;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DotThreadSummary {
     pub thread_id: String,
@@ -70,38 +68,36 @@ impl DotThreadSummary {
         "Dot"
     }
 
-    pub(crate) fn description(&self, now: u64) -> String {
-        let mut parts = vec![self.badge().to_owned()];
-        if let Some(updated_at) = self.updated_at {
-            let updated_ms = if updated_at < 100_000_000_000 {
+    pub(crate) fn updated_ms(&self) -> Option<u64> {
+        self.updated_at.map(|updated_at| {
+            if updated_at < 100_000_000_000 {
                 updated_at.saturating_mul(1000)
             } else {
                 updated_at
-            };
-            parts.push(relative(updated_ms, now));
+            }
+        })
+    }
+
+    pub(crate) fn relative_updated(&self, now: u64) -> Option<String> {
+        self.updated_ms().map(|ms| relative(ms, now))
+    }
+
+    pub(crate) fn description(&self, now: u64) -> String {
+        let mut parts = vec![self.badge().to_owned()];
+        if let Some(when) = self.relative_updated(now) {
+            parts.push(when);
         }
         parts.join(" · ")
     }
 }
 
-fn short_thread_id(id: &str) -> String {
+pub(crate) fn short_thread_id(id: &str) -> String {
     let count = id.chars().count();
     if count <= 12 {
         return id.to_owned();
     }
     let prefix: String = id.chars().take(8).collect();
     format!("{prefix}…")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Chosen {
-    Session(String),
-    DotThread(DotThreadSummary),
-}
-
-enum Entry<'a> {
-    Session(&'a Value, &'static str),
-    DotThread(&'a DotThreadSummary),
 }
 
 #[derive(Default)]
@@ -117,6 +113,8 @@ pub(crate) struct State {
     waiting: BTreeSet<String>,
     running: BTreeSet<String>,
     pub dot_threads: Vec<DotThreadSummary>,
+    pub dot_threads_loading: bool,
+    pub dot_threads_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,9 +157,13 @@ pub(crate) enum Next {
 pub(crate) fn open(app: &mut App) {
     app.modal = Modal::Sessions(Select::default());
     let dot_threads = std::mem::take(&mut app.switcher.dot_threads);
+    let dot_threads_loading = app.switcher.dot_threads_loading;
+    let dot_threads_error = app.switcher.dot_threads_error.take();
     app.switcher = State {
         search_serial: app.switcher.search_serial,
         dot_threads,
+        dot_threads_loading,
+        dot_threads_error,
         ..State::default()
     };
     focus(app);
@@ -190,12 +192,9 @@ fn place(app: &mut App, wanted: impl Fn(&str) -> bool) {
     let Modal::Sessions(select) = &app.modal else {
         return;
     };
-    let at = entries(app, &select.filter.text())
+    let at = sessions(app, &select.filter.text())
         .iter()
-        .position(|entry| match entry {
-            Entry::Session(session, _) => field(session, "id").is_some_and(&wanted),
-            Entry::DotThread(_) => false,
-        })
+        .position(|(session, _)| field(session, "id").is_some_and(&wanted))
         .unwrap_or_default();
     if let Modal::Sessions(select) = &mut app.modal {
         select.selected = at;
@@ -210,63 +209,46 @@ fn selected(app: &App) -> Option<String> {
     if !app.switcher.placed {
         return None;
     }
-    match chosen(app, &select.filter.text(), select.selected)? {
-        Chosen::Session(id) => Some(id),
-        Chosen::DotThread(_) => None,
-    }
+    chosen(app, &select.filter.text(), select.selected)
 }
 
 pub(crate) fn options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
-    entries(app, filter)
+    sessions(app, filter)
         .into_iter()
-        .map(|entry| match entry {
-            Entry::Session(session, category) => {
-                let updated = relative(session["time"]["updated"].as_u64().unwrap_or(now), now);
-                let id = field(session, "id");
-                let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
-                SelectOption {
-                    title: if deleting {
-                        format!("Press {} again to confirm", shortcut(app, "session_delete"))
-                    } else {
-                        title(session).to_owned()
-                    },
-                    description: Some(session_description(session, &updated)),
-                    category: category.into(),
-                    keywords: String::new(),
-                    footer: field(&session["location"], "directory")
-                        .filter(|directory| *directory != app.location.directory)
-                        .map(|directory| {
-                            let name = std::path::Path::new(directory)
-                                .file_name()
-                                .map_or_else(|| directory.into(), |name| name.to_string_lossy());
-                            dialog::truncate(&name, 20)
-                        })
-                        .unwrap_or_default(),
-                    status: false,
-                    current: app.dot_thread.is_none() && id == app.id.as_deref(),
-                }
-            }
-            Entry::DotThread(thread) => SelectOption {
-                title: thread.display_title(),
-                description: Some(thread.description(now)),
-                category: "Dot threads".into(),
+        .map(|(session, category)| {
+            let updated = relative(session["time"]["updated"].as_u64().unwrap_or(now), now);
+            let id = field(session, "id");
+            let deleting = id.is_some() && app.switcher.deleting.as_deref() == id;
+            SelectOption {
+                title: if deleting {
+                    format!("Press {} again to confirm", shortcut(app, "session_delete"))
+                } else {
+                    title(session).to_owned()
+                },
+                description: Some(session_description(session, &updated)),
+                category: category.into(),
                 keywords: String::new(),
-                footer: String::new(),
+                footer: field(&session["location"], "directory")
+                    .filter(|directory| *directory != app.location.directory)
+                    .map(|directory| {
+                        let name = std::path::Path::new(directory)
+                            .file_name()
+                            .map_or_else(|| directory.into(), |name| name.to_string_lossy());
+                        dialog::truncate(&name, 20)
+                    })
+                    .unwrap_or_default(),
                 status: false,
-                current: app
-                    .dot_thread
-                    .as_ref()
-                    .is_some_and(|active| active.thread_id() == thread.thread_id),
-            },
+                current: app.dot_thread.is_none() && id == app.id.as_deref(),
+            }
         })
         .collect()
 }
 
-pub(crate) fn chosen(app: &App, filter: &str, index: usize) -> Option<Chosen> {
-    match entries(app, filter).get(index)? {
-        Entry::Session(session, _) => field(session, "id").map(|id| Chosen::Session(id.to_owned())),
-        Entry::DotThread(thread) => Some(Chosen::DotThread((*thread).clone())),
-    }
+pub(crate) fn chosen(app: &App, filter: &str, index: usize) -> Option<String> {
+    sessions(app, filter)
+        .get(index)
+        .and_then(|(session, _)| field(session, "id"))
+        .map(str::to_owned)
 }
 
 pub(crate) fn parse_dot_threads(value: &Value) -> Vec<DotThreadSummary> {
@@ -310,91 +292,6 @@ pub(crate) fn parse_dot_threads(value: &Value) -> Vec<DotThreadSummary> {
         });
     }
     threads
-}
-
-fn dot_threads<'a>(app: &'a App, filter: &str) -> Vec<&'a DotThreadSummary> {
-    let query = filter.trim().to_lowercase();
-    let tier = |thread: &DotThreadSummary| -> u8 {
-        if thread.kind == "root" {
-            return 0;
-        }
-        let named = thread
-            .name
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        let active = thread.status.as_deref() == Some("active");
-        match (named, active) {
-            (true, true) => 1,
-            (true, false) => 2,
-            (false, true) => 3,
-            (false, false) => 4,
-        }
-    };
-    let mut items: Vec<_> = app
-        .switcher
-        .dot_threads
-        .iter()
-        .filter(|thread| {
-            if query.is_empty() {
-                return true;
-            }
-            thread.display_title().to_lowercase().contains(&query)
-                || thread.thread_id.to_lowercase().contains(&query)
-                || thread
-                    .preview
-                    .as_deref()
-                    .is_some_and(|preview| preview.to_lowercase().contains(&query))
-        })
-        .collect();
-    items.sort_by(|a, b| {
-        tier(a)
-            .cmp(&tier(b))
-            .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
-            .then_with(|| a.thread_id.cmp(&b.thread_id))
-    });
-    if !query.is_empty() {
-        return items;
-    }
-    let mut unnamed = 0usize;
-    items.retain(|thread| {
-        if tier(thread) < 4 {
-            return true;
-        }
-        if unnamed < UNNAMED_DOT_TAIL {
-            unnamed += 1;
-            return true;
-        }
-        false
-    });
-    items
-}
-
-fn entries<'a>(app: &'a App, filter: &str) -> Vec<Entry<'a>> {
-    let local = sessions(app, filter);
-    let dots = dot_threads(app, filter);
-    if dots.is_empty() {
-        return local
-            .into_iter()
-            .map(|(session, category)| Entry::Session(session, category))
-            .collect();
-    }
-    let split = local
-        .iter()
-        .position(|(_, category)| *category == "Recent")
-        .unwrap_or(local.len());
-    let mut out = Vec::with_capacity(local.len() + dots.len());
-    out.extend(
-        local[..split]
-            .iter()
-            .map(|(session, category)| Entry::Session(session, category)),
-    );
-    out.extend(dots.into_iter().map(Entry::DotThread));
-    out.extend(
-        local[split..]
-            .iter()
-            .map(|(session, category)| Entry::Session(session, category)),
-    );
-    out
 }
 
 fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'static str)> {
@@ -496,11 +393,9 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         return Next::None;
     };
     let filter = select.filter.text().clone();
-    let (target, dot_selected) = match entries(app, &filter).get(select.selected) {
-        Some(Entry::Session(session, _)) => (Some((*session).clone()), false),
-        Some(Entry::DotThread(_)) => (None, true),
-        None => (None, false),
-    };
+    let target = sessions(app, &filter)
+        .get(select.selected)
+        .map(|(session, _)| (*session).clone());
     let deleting = app.switcher.deleting.take();
     let id = target
         .as_ref()
@@ -512,16 +407,6 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             "session_archive" | "session_pin_toggle" | "session_delete" | "session_rename"
         )
     });
-    if action.is_some() && dot_selected {
-        toast(
-            app,
-            Variant::Info,
-            None,
-            "Cloud Dot threads cannot be archived, pinned, deleted, or renamed locally",
-            4000,
-        );
-        return Next::None;
-    }
     match (action, target, id) {
         (Some("session_delete"), Some(_), Some(id)) => {
             app.switcher.deleting = Some(id.clone());
@@ -961,14 +846,11 @@ fn decorate(
     size: (usize, usize),
     now: u64,
 ) {
-    let listed = entries(app, &select.filter.text());
+    let listed = sessions(app, &select.filter.text());
     let slots = crate::navigate::slots(
         &listed
             .iter()
-            .filter_map(|entry| match entry {
-                Entry::Session(session, "Pinned") => Some((*session).clone()),
-                _ => None,
-            })
+            .filter_map(|(session, category)| (*category == "Pinned").then(|| (*session).clone()))
             .collect::<Vec<_>>(),
     );
     let mut rows = vec![None];
@@ -994,55 +876,38 @@ fn decorate(
         let Some(target) = panel.lines.get_mut(dialog::LIST_TOP + line) else {
             continue;
         };
-        let Some(entry) = listed.get(index) else {
+        let Some((session, _)) = listed.get(index) else {
             continue;
         };
         let active = index == select.selected;
         let width = panel.width;
-        let gutter = match entry {
-            Entry::DotThread(thread) => {
-                if thread.status.as_deref() == Some("active") {
-                    let frames = &crate::projects::SPINNER;
-                    let glyph = if app.settings.animations() {
-                        frames[(now / 80 % frames.len() as u64) as usize]
-                    } else {
-                        frames[0]
-                    };
-                    Some((glyph, if active { FOCUSED_TEXT } else { SUBDUED }))
-                } else {
-                    None
+        let id = field(session, "id").unwrap_or_default();
+        if app.switcher.deleting.as_deref() == Some(id) {
+            paint(target, width, |_, cell| {
+                cell.0.background_color = Some(ERROR);
+                if cell.1.trim().is_empty() {
+                    return;
                 }
-            }
-            Entry::Session(session, _) => {
-                let id = field(session, "id").unwrap_or_default();
-                if app.switcher.deleting.as_deref() == Some(id) {
-                    paint(target, width, |_, cell| {
-                        cell.0.background_color = Some(ERROR);
-                        if cell.1.trim().is_empty() {
-                            return;
-                        }
-                        cell.0.foreground_color = Some(DESTRUCTIVE_TEXT);
-                        cell.0.attributes.set(Attribute::Bold);
-                    });
-                    continue;
-                }
-                if waiting(app, session) {
-                    Some(("?", if active { FOCUSED_TEXT } else { WARNING }))
-                } else if running(app, session) {
-                    let frames = &crate::projects::SPINNER;
-                    let glyph = if app.settings.animations() {
-                        frames[(now / 80 % frames.len() as u64) as usize]
-                    } else {
-                        frames[0]
-                    };
-                    Some((glyph, if active { FOCUSED_TEXT } else { SUBDUED }))
-                } else {
-                    slots
-                        .iter()
-                        .position(|slot| slot == id)
-                        .map(|slot| (["1", "2", "3", "4", "5", "6", "7", "8", "9"][slot], SLOT))
-                }
-            }
+                cell.0.foreground_color = Some(DESTRUCTIVE_TEXT);
+                cell.0.attributes.set(Attribute::Bold);
+            });
+            continue;
+        }
+        let gutter = if waiting(app, session) {
+            Some(("?", if active { FOCUSED_TEXT } else { WARNING }))
+        } else if running(app, session) {
+            let frames = &crate::projects::SPINNER;
+            let glyph = if app.settings.animations() {
+                frames[(now / 80 % frames.len() as u64) as usize]
+            } else {
+                frames[0]
+            };
+            Some((glyph, if active { FOCUSED_TEXT } else { SUBDUED }))
+        } else {
+            slots
+                .iter()
+                .position(|slot| slot == id)
+                .map(|slot| (["1", "2", "3", "4", "5", "6", "7", "8", "9"][slot], SLOT))
         };
         let Some((glyph, ink)) = gutter else {
             continue;
@@ -1058,7 +923,11 @@ fn decorate(
     }
 }
 
-fn paint(line: &mut Line, width: usize, mut edit: impl FnMut(usize, &mut (ContentStyle, String))) {
+pub(crate) fn paint(
+    line: &mut Line,
+    width: usize,
+    mut edit: impl FnMut(usize, &mut (ContentStyle, String)),
+) {
     let mut cells = terminal::cells(line, width);
     for (column, cell) in cells.iter_mut().enumerate() {
         edit(column, cell);
@@ -1163,7 +1032,7 @@ fn session_description(session: &Value, updated: &str) -> String {
     parts.join(" · ")
 }
 
-fn relative(updated: u64, now: u64) -> String {
+pub(crate) fn relative(updated: u64, now: u64) -> String {
     let minutes = now.saturating_sub(updated) / 60_000;
     if minutes < 60 {
         return format!("{minutes} min ago");
@@ -1474,7 +1343,7 @@ mod tests {
     }
 
     #[test]
-    fn dot_threads_appear_sorted_with_badges_and_seconds_timestamps() {
+    fn switch_session_keeps_local_sessions_separate_from_cloud_dot_threads() {
         let now_secs = 1_796_400_620u64;
         let now_ms = now_secs * 1000;
         let payload = json!({
@@ -1482,12 +1351,6 @@ mod tests {
                 "dotID": "dot_1",
                 "rootThreadID": "thr_root",
                 "threads": [
-                    {
-                        "threadID": "thr_unnamed_old",
-                        "kind": "task",
-                        "status": "idle",
-                        "updatedAt": now_secs - 3600
-                    },
                     {
                         "threadID": "thr_smoke",
                         "kind": "task",
@@ -1500,20 +1363,13 @@ mod tests {
                         "kind": "root",
                         "status": "idle",
                         "updatedAt": now_secs - 300
-                    },
-                    {
-                        "threadID": "thr_renewal",
-                        "kind": "task",
-                        "name": "Renewal Notice report summary design",
-                        "status": "idle",
-                        "updatedAt": now_secs - 180
                     }
                 ],
                 "tasks": []
             }
         });
         let parsed = parse_dot_threads(&payload);
-        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed.len(), 2);
 
         let mut app = crate::browse::sample();
         app.transcript.clock = Some(now_ms);
@@ -1531,85 +1387,9 @@ mod tests {
         );
 
         let opts = options(&app, "", now_ms);
-        let dot_opts: Vec<_> = opts
-            .iter()
-            .filter(|opt| opt.category == "Dot threads")
-            .collect();
-        assert_eq!(dot_opts.len(), 4);
-        assert_eq!(dot_opts[0].title, "Dot root");
-        assert_eq!(
-            dot_opts[0].description.as_deref(),
-            Some("Dot · root · 5 min ago")
-        );
-        assert_eq!(dot_opts[1].title, "Fresh V native smoke test");
-        assert_eq!(
-            dot_opts[1].description.as_deref(),
-            Some("Dot · active · 2 min ago")
-        );
-        assert_eq!(dot_opts[2].title, "Renewal Notice report summary design");
-        assert_eq!(dot_opts[2].description.as_deref(), Some("Dot · 3 min ago"));
-        assert!(dot_opts[3].title.starts_with("Dot thread "));
-        assert_eq!(dot_opts[3].description.as_deref(), Some("Dot · 1 hr ago"));
-
-        let chosen_smoke = chosen(&app, "", 1);
-        assert!(matches!(
-            chosen_smoke,
-            Some(Chosen::DotThread(ref summary)) if summary.thread_id == "thr_smoke"
-        ));
-
-        let filtered = options(&app, "smoke", now_ms);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].title, "Fresh V native smoke test");
-        assert_eq!(filtered[0].category, "Dot threads");
-
-        apply(
-            &mut app,
-            Outcome::Activity(Activity {
-                dot_threads: Some(Vec::new()),
-                ..Default::default()
-            }),
-        );
-        let after_unavailable = options(&app, "", now_ms);
-        assert!(
-            !after_unavailable
-                .iter()
-                .any(|opt| opt.category == "Dot threads")
-        );
-        assert!(
-            after_unavailable
-                .iter()
-                .any(|opt| opt.title == "Local work")
-        );
-    }
-
-    #[test]
-    fn dot_thread_rows_guard_local_mutations_without_changing_local_state() {
-        let now_ms = 1_796_400_620_000u64;
-        let mut app = crate::browse::sample();
-        app.transcript.clock = Some(now_ms);
-        app.switcher.dot_threads = vec![DotThreadSummary {
-            thread_id: "thr_smoke".into(),
-            kind: "task".into(),
-            name: Some("Fresh V native smoke test".into()),
-            preview: None,
-            status: Some("active".into()),
-            updated_at: Some(1_796_400_500),
-        }];
-        open(&mut app);
-        let size = (110, 40);
-        for action_key in [
-            Key::Ctrl('a'),
-            Key::Ctrl('f'),
-            Key::Ctrl('d'),
-            Key::Ctrl('r'),
-        ] {
-            let next = key(&mut app, action_key, size);
-            assert!(matches!(next, Next::None));
-            assert!(app.switcher.deleting.is_none());
-            assert!(app.switcher.archiving.is_none());
-            assert!(app.switcher.renaming.is_none());
-            assert!(matches!(app.modal, Modal::Sessions(_)));
-        }
-        assert!(app.actions.toast.is_some());
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].title, "Local work");
+        assert!(!opts.iter().any(|opt| opt.category == "Dot threads"));
+        assert_eq!(chosen(&app, "", 0).as_deref(), Some("ses_local"));
     }
 }

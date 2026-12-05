@@ -82,6 +82,10 @@ impl DotProjects {
                 self.tool_member_delete(arguments, dispatcher, environment, lifecycle)
                     .await
             }
+            "project_delete" => {
+                self.tool_project_delete(arguments, dispatcher, environment, lifecycle)
+                    .await
+            }
             _ => return None,
         };
         Some(direct_outcome(outcome))
@@ -749,6 +753,92 @@ impl DotProjects {
             Err(outcome) => outcome,
         }
     }
+
+    async fn tool_project_delete(
+        &self,
+        arguments: &JsonValue,
+        dispatcher: &Arc<Dispatcher>,
+        environment: &Arc<Environment>,
+        lifecycle: Option<Lifecycle>,
+    ) -> external::Outcome {
+        if let Err(message) =
+            check_object_keys(arguments, &["requestID", "groupID", "archiveMembers"])
+        {
+            return invalid(message);
+        }
+        let Some(request_id) = required_id(arguments, "requestID") else {
+            return invalid("requestID must be nonempty text (1-256 characters)");
+        };
+        let archive_members = match get(arguments, "archiveMembers") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::Bool(flag)) => *flag,
+            _ => return invalid("archiveMembers must be a boolean"),
+        };
+        match self.cached("project_delete", &request_id, arguments) {
+            Ok(Some(saved)) => return completed(saved),
+            Ok(None) => {}
+            Err(outcome) => return outcome,
+        }
+        let result = async {
+            let core = environment
+                .services
+                .core
+                .as_ref()
+                .ok_or_else(|| failed("tool.unavailable", "Core is not ready"))?;
+            let group_id = get(arguments, "groupID")
+                .ok_or_else(|| invalid("missing groupID"))
+                .and_then(|value| {
+                    coordination::GroupId::decode(value)
+                        .map_err(|_| invalid("groupID must name a valid Project"))
+                })?;
+            let group = core
+                .coordination
+                .get(&group_id)
+                .map_err(coordination_failure)?;
+            core.coordination
+                .delete(&group_id)
+                .await
+                .map_err(coordination_failure)?;
+            let mut archived = Vec::new();
+            if archive_members {
+                let mut targets = vec![group.master_session_id.clone()];
+                for member in &group.member_session_ids {
+                    if !targets.contains(member) {
+                        targets.push(member.clone());
+                    }
+                }
+                for (index, target) in targets.into_iter().enumerate() {
+                    let archived_ok = match &lifecycle {
+                        Some(lifecycle) => lifecycle.archive(&target).await.is_ok(),
+                        None => archive_session_local(
+                            dispatcher,
+                            environment,
+                            &format!("{request_id}-archive-{index}"),
+                            &target,
+                        )
+                        .await
+                        .is_ok(),
+                    };
+                    if archived_ok {
+                        archived.push(target);
+                    }
+                }
+            }
+            Ok(ObjectEncoder::new()
+                .field("groupID", &group_id)
+                .field("deleted", &true)
+                .field("archivedSessionIDs", &archived)
+                .finish())
+        }
+        .await;
+        match result {
+            Ok(value) => {
+                self.remember("project_delete", &request_id, arguments, &value);
+                completed(value)
+            }
+            Err(outcome) => outcome,
+        }
+    }
 }
 
 pub fn matches_tool(name: &str) -> bool {
@@ -758,6 +848,7 @@ pub fn matches_tool(name: &str) -> bool {
             | "project_promote_master"
             | "project_member_create"
             | "project_member_delete"
+            | "project_delete"
     )
 }
 
@@ -846,6 +937,22 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     ("sessionID", session_schema()),
                 ],
                 ["requestID", "groupID", "sessionID"],
+            ),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        },
+        ToolDefinition {
+            name: "project_delete".into(),
+            description: "Delete a Project coordination group while preserving Session history, optionally archiving its master and member root Sessions.".into(),
+            input_schema: record(
+                [
+                    ("requestID", text_schema(256)),
+                    ("groupID", group_schema()),
+                    ("archiveMembers", bool_schema()),
+                ],
+                ["requestID", "groupID"],
             ),
             output_schema: None,
             cache: None,
@@ -988,6 +1095,55 @@ async fn remove_session_local(
             _ => Err(failed(
                 "tool.unavailable",
                 "Session removal returned no result",
+            )),
+        },
+        crate::Settled::Bulk(_) | crate::Settled::Asset { .. } => Ok(()),
+    }
+}
+
+async fn archive_session_local(
+    dispatcher: &Arc<Dispatcher>,
+    environment: &Arc<Environment>,
+    request_id: &str,
+    session_id: &session::Id,
+) -> Result<(), external::Outcome> {
+    let descriptor = OPERATIONS
+        .iter()
+        .find(|entry| entry.diagnostic_name == "session.archive")
+        .ok_or_else(|| failed("tool.unavailable", "session.archive is unavailable"))?;
+    let sid = session_id
+        .as_lossless()
+        .as_str()
+        .ok_or_else(|| invalid("sessionID must be valid UTF-8"))?;
+    let request = v5::SessionArchiveRequest {
+        params: v5::SessionArchiveRequestParams {
+            session_id: convert::text(sid),
+        },
+    };
+    let settled = dispatcher
+        .invoke(
+            environment.clone(),
+            "local-direct-mcp".into(),
+            v5::Request {
+                request_id: request_id.to_owned(),
+                operation_id: descriptor.operation_id,
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Session(sid.to_owned())),
+                },
+                payload: request.encode_to_vec(),
+            },
+        )
+        .await
+        .ok_or_else(|| failed("tool.unavailable", "session.archive is unavailable"))?;
+    match settled {
+        crate::Settled::Result(result) => match result.outcome {
+            Some(v5::result::Outcome::Success(_)) => Ok(()),
+            Some(v5::result::Outcome::Error(error)) => {
+                Err(failed(error.type_name.as_str(), "Session archive failed"))
+            }
+            _ => Err(failed(
+                "tool.unavailable",
+                "Session archive returned no result",
             )),
         },
         crate::Settled::Bulk(_) | crate::Settled::Asset { .. } => Ok(()),
@@ -1580,6 +1736,43 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "deleted member session must be permanently removed"
+        );
+
+        let project_deleted = harness
+            .call_ok(
+                "project_delete",
+                ObjectEncoder::new()
+                    .field("requestID", "req-project-delete-1")
+                    .field("groupID", group_id.as_str())
+                    .field("archiveMembers", &true)
+                    .finish(),
+                &ctx,
+            )
+            .await;
+        assert_eq!(
+            get(&project_deleted, "deleted"),
+            Some(&JsonValue::Bool(true))
+        );
+        let group_parsed = coordination::GroupId::new(group_id.as_str()).unwrap();
+        assert!(
+            harness
+                .environment
+                .services
+                .core
+                .as_ref()
+                .unwrap()
+                .coordination
+                .get(&group_parsed)
+                .is_err(),
+            "deleted project must no longer exist"
+        );
+        let archived_master = sessions
+            .get(&session::Id::new(member_sid.as_str()).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            archived_master.time.archived.is_some(),
+            "archiveMembers: true must archive remaining master session while keeping history"
         );
 
         harness.dot_events.shutdown().await;

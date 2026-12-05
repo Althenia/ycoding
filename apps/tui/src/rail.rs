@@ -294,6 +294,104 @@ impl Builder {
     }
 }
 
+pub(crate) struct DotRailInfo<'a> {
+    pub title: &'a str,
+    pub kind: &'a str,
+    pub status: &'a str,
+    pub status_color: Color,
+    pub thread_id: &'a str,
+    pub updated: Option<&'a str>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub turns: usize,
+    pub messages: usize,
+    pub activities: usize,
+    pub active_turn: bool,
+    pub requests: &'a [String],
+}
+
+pub(crate) fn render_dot(info: &DotRailInfo<'_>, cols: usize, rail: f64, rows: usize) -> Rendered {
+    let mut builder = Builder {
+        cols,
+        rail,
+        label_pad: 1,
+        rows: Vec::new(),
+        targets: Vec::new(),
+    };
+    builder.blank();
+    builder.header(Section::Session, "DOT THREAD", Some(info.kind), true);
+    builder.blank();
+    builder.text(info.title, TEXT, true, cols.saturating_sub(7));
+    builder.blank();
+    builder.row("Status", info.status, info.status_color);
+    builder.row(
+        "Pinned",
+        if info.pinned { "yes" } else { "no" },
+        if info.pinned { SUCCESS } else { SUBDUED },
+    );
+    builder.row(
+        "Archived",
+        if info.archived { "yes" } else { "no" },
+        if info.archived { WARNING } else { SUBDUED },
+    );
+    if let Some(updated) = info.updated {
+        builder.row("Updated", updated, TEXT);
+    }
+    builder.row("Thread", info.thread_id, SUBDUED);
+    builder.blank();
+
+    let turn_summary = if info.turns == 1 {
+        "1 turn".to_owned()
+    } else {
+        format!("{} turns", info.turns)
+    };
+    builder.header(Section::Context, "ACTIVITY", Some(&turn_summary), true);
+    builder.blank();
+    builder.row("Messages", &info.messages.to_string(), TEXT);
+    builder.row("Tools", &info.activities.to_string(), TEXT);
+    builder.row(
+        "Turn",
+        if info.active_turn { "running" } else { "idle" },
+        if info.active_turn { INFO } else { SUBDUED },
+    );
+    builder.blank();
+
+    let req_summary = if info.requests.is_empty() {
+        "0 pending".to_owned()
+    } else {
+        format!("{} pending", info.requests.len())
+    };
+    builder.banner(
+        Section::Todo,
+        "REQUESTS",
+        Some(&req_summary),
+        !info.requests.is_empty(),
+        !info.requests.is_empty(),
+    );
+    if !info.requests.is_empty() {
+        builder.blank();
+        for heading in info.requests {
+            builder.text(heading, WARNING, false, cols.saturating_sub(7));
+        }
+        builder.blank();
+    }
+
+    let mut lines = builder
+        .rows
+        .into_iter()
+        .take(rows)
+        .map(Canvas::line)
+        .collect::<Vec<_>>();
+    while lines.len() < rows {
+        lines.push(Canvas::new(cols).line());
+    }
+    Rendered {
+        lines,
+        targets: Vec::new(),
+        max_scroll: 0,
+    }
+}
+
 pub(crate) fn render(app: &App, cols: usize, rail: f64, rows: usize) -> Rendered {
     let mut builder = Builder {
         cols,

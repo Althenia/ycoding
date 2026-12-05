@@ -340,6 +340,10 @@ enum Job {
         session_id: String,
         outcome: Result<(), WorkspaceError>,
     },
+    DotThreadsLoaded {
+        revision: u64,
+        outcome: Result<AtRevision<Vec<crate::dot_thread::DotThreadSummary>>, WorkspaceError>,
+    },
     DotThreadLoaded {
         token: u64,
         revision: u64,
@@ -508,7 +512,9 @@ async fn run(
     let mut preferences = match Preferences::load(&preferences_path) {
         Ok(preferences) => {
             update(&snapshot, |state| {
-                state.settings = ui_settings(&preferences)
+                state.settings = ui_settings(&preferences);
+                state.pinned_dot_threads = preferences.pinned_dot_threads.clone();
+                state.archived_dot_threads = preferences.archived_dot_threads.clone();
             });
             begin_connection(
                 &mut jobs,
@@ -727,7 +733,8 @@ async fn run(
                         });
                         pending_reads.page = true;
                         pending_reads.transcript_history |= page == ui::Page::Chat;
-                        pending_reads.rail |= page == ui::Page::Sessions;
+                        pending_reads.rail |=
+                            matches!(page, ui::Page::Sessions | ui::Page::DotThreads);
                     }
                     Intent::Usage(control) => {
                         use crate::usage::Control;
@@ -797,8 +804,7 @@ async fn run(
                     }
                     Intent::FindSessions(search) => {
                         view.cancel_refresh(&mut pending_reads);
-                        view.search = search.clone();
-                        update(&snapshot, |state| state.dot_threads_search = search);
+                        view.search = search;
                         cursor = None;
                         pending_reads.rail = true;
                     }
@@ -1156,6 +1162,80 @@ async fn run(
                             }
                         });
                         spawn_dot_thread_load(&workspace, &snapshot, &mut view, &mut jobs, revision, thread_id);
+                    }
+                    Intent::RefreshDotThreads => {
+                        let Some(revision) = workspace.revision() else { continue; };
+                        let directory = active_dot_directory(&lock(&snapshot));
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .dot_threads(revision, directory.as_deref())
+                                .await;
+                            Job::DotThreadsLoaded { revision, outcome }
+                        });
+                    }
+                    Intent::SearchDotThreads(search) => {
+                        update(&snapshot, |state| state.dot_threads_search = search);
+                    }
+                    Intent::PinDotThread { thread_id, pinned } => {
+                        if !preferences.set_dot_thread_pinned(&thread_id, pinned) {
+                            continue;
+                        }
+                        match Preferences::save_dot_threads(
+                            &preferences_path,
+                            &preferences.pinned_dot_threads,
+                            &preferences.archived_dot_threads,
+                        ) {
+                            Ok(saved) => {
+                                preferences = saved;
+                                update(&snapshot, |state| {
+                                    state.preferences_error = None;
+                                    state.pinned_dot_threads =
+                                        preferences.pinned_dot_threads.clone();
+                                    state.archived_dot_threads =
+                                        preferences.archived_dot_threads.clone();
+                                });
+                            }
+                            Err(error) => {
+                                update(&snapshot, |state| {
+                                    state.preferences_error = Some(error.to_string());
+                                    state.pinned_dot_threads =
+                                        preferences.pinned_dot_threads.clone();
+                                    state.archived_dot_threads =
+                                        preferences.archived_dot_threads.clone();
+                                });
+                            }
+                        }
+                    }
+                    Intent::ArchiveDotThread { thread_id, archived } => {
+                        if !preferences.set_dot_thread_archived(&thread_id, archived) {
+                            continue;
+                        }
+                        match Preferences::save_dot_threads(
+                            &preferences_path,
+                            &preferences.pinned_dot_threads,
+                            &preferences.archived_dot_threads,
+                        ) {
+                            Ok(saved) => {
+                                preferences = saved;
+                                update(&snapshot, |state| {
+                                    state.preferences_error = None;
+                                    state.pinned_dot_threads =
+                                        preferences.pinned_dot_threads.clone();
+                                    state.archived_dot_threads =
+                                        preferences.archived_dot_threads.clone();
+                                });
+                            }
+                            Err(error) => {
+                                update(&snapshot, |state| {
+                                    state.preferences_error = Some(error.to_string());
+                                    state.pinned_dot_threads =
+                                        preferences.pinned_dot_threads.clone();
+                                    state.archived_dot_threads =
+                                        preferences.archived_dot_threads.clone();
+                                });
+                            }
+                        }
                     }
                     Intent::SendDotThreadMessage { thread_id, text } => {
                         let Some(revision) = workspace.revision() else { continue; };
@@ -1918,6 +1998,30 @@ async fn run(
                                 if let Err(error) = outcome { state.notice = Some(error.to_string()); }
                             });
                             pending_reads.chat = true;
+                        }
+                    }
+                    Some(Ok(Job::DotThreadsLoaded { revision, outcome })) => {
+                        if workspace.revision() == Some(revision) {
+                            publish(&workspace, &snapshot, revision, |state| match outcome {
+                                Ok(threads) if threads.revision == revision => {
+                                    if let Some(active) = &mut state.dot_thread
+                                        && active.revision == revision
+                                        && let Some(updated) = threads
+                                            .value
+                                            .iter()
+                                            .find(|item| item.thread_id == active.thread_id)
+                                    {
+                                        active.thread = Some(updated.clone());
+                                    }
+                                    state.dot_threads = ui::Read::Ready(ui::AtRevision {
+                                        revision: threads.revision,
+                                        value: threads.value,
+                                    });
+                                }
+                                _ => {
+                                    state.dot_threads = ui::Read::Unavailable;
+                                }
+                            });
                         }
                     }
                     Some(Ok(Job::DotThreadLoaded {
@@ -3500,7 +3604,6 @@ async fn refresh_with_usage(
             dot_threads_future,
         );
         publish(&workspace, &snapshot, request.revision, |state| {
-            state.dot_threads_search = request.search.clone();
             if let Some(dot_threads) = dot_threads {
                 match dot_threads {
                     Ok(threads) if threads.revision == request.revision => {
@@ -3814,7 +3917,7 @@ async fn refresh_with_usage(
         if !request.reads.page
             || matches!(
                 request.page,
-                ui::Page::Chat | ui::Page::Sessions | ui::Page::Settings
+                ui::Page::Chat | ui::Page::Sessions | ui::Page::DotThreads | ui::Page::Settings
             )
         {
             return;
@@ -10748,13 +10851,28 @@ mod workspace_page_tests {
             })
         });
 
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-dot-lifecycle-{}-{}",
+            std::process::id(),
+            new_id("t").unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let preferences_path = fixture.0.join("preferences.json");
+
         let app = DesktopApplication::start(
             Arc::new(Backend),
             Arc::new(Factory(Arc::new(Transport {
                 script: script.clone(),
                 connected: AtomicBool::new(false),
             }))),
-            PathBuf::from("/dev/null/preferences"),
+            preferences_path,
             Some("/work".into()),
         )
         .unwrap();
@@ -10908,8 +11026,42 @@ mod workspace_page_tests {
         app.submit(Intent::OpenDotThread("thr_smoke".into()))
             .unwrap();
         wait(Box::new(|state| state.dot_thread.is_some())).await;
+        app.submit(Intent::PinDotThread {
+            thread_id: "thr_smoke".into(),
+            pinned: true,
+        })
+        .unwrap();
+        let pinned = wait(Box::new(|state| {
+            state.pinned_dot_threads == vec!["thr_smoke".to_owned()]
+        }))
+        .await;
+        assert!(pinned.archived_dot_threads.is_empty());
+
+        app.submit(Intent::ArchiveDotThread {
+            thread_id: "thr_smoke".into(),
+            archived: true,
+        })
+        .unwrap();
+        let archived = wait(Box::new(|state| {
+            state.archived_dot_threads == vec!["thr_smoke".to_owned()]
+        }))
+        .await;
+        assert!(archived.pinned_dot_threads.is_empty());
+
+        app.submit(Intent::SearchDotThreads("smoke".into()))
+            .unwrap();
+        wait(Box::new(|state| state.dot_threads_search == "smoke")).await;
+        app.submit(Intent::FindSessions("local".into())).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(app.snapshot().dot_threads_search, "smoke");
+
+        app.submit(Intent::RefreshDotThreads).unwrap();
         app.submit(Intent::NewChat).unwrap();
         wait(Box::new(|state| state.dot_thread.is_none())).await;
         app.shutdown();
+
+        let reloaded_prefs = Preferences::load(&fixture.0.join("preferences.json")).unwrap();
+        assert_eq!(reloaded_prefs.archived_dot_threads, vec!["thr_smoke"]);
+        assert!(reloaded_prefs.pinned_dot_threads.is_empty());
     }
 }

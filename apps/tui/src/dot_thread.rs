@@ -1,11 +1,17 @@
 use crate::{
+    actions::{Variant, toast},
     chrome::{
-        self, BACKGROUND, BAND, CHROME, DESTRUCTIVE_TEXT, ERROR, INFO, LABEL, SUBDUED, SUCCESS,
-        TEXT, WARNING,
+        self, BAND, CHROME, DESTRUCTIVE_TEXT, DRAFT, ERROR, INFO, LABEL, PLACEHOLDER, SUBDUED,
+        SUCCESS, TEXT, WARNING,
     },
-    dialog::{FOCUSED, FOCUSED_TEXT, PANEL, style},
-    session::App,
-    switcher::DotThreadSummary,
+    dialog::{
+        self, FOCUSED, FOCUSED_TEXT, Layout, PANEL, Panel, Select, SelectOption, View, style,
+    },
+    launch::VERSION,
+    message::{self, Receipt},
+    rail::{self, DotRailInfo},
+    session::{App, Modal},
+    switcher::{DotThreadSummary, paint, parse_dot_threads, short_thread_id},
     terminal::{self, Editor, Frame, Ink, Key, Line},
     wire::{self, field},
 };
@@ -14,6 +20,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::timeout;
 use ycoding_client::{Client, Error, Location, Scope};
+
+const LIST_TITLE: &str = "Dot threads";
+const UNNAMED_DOT_TAIL: usize = 5;
 
 const APPROVAL_ACTIONS: [(&str, &str, bool); 4] = [
     ("accept", "Accept", false),
@@ -100,6 +109,7 @@ pub(crate) struct ReadPayload {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
+    ListThreads,
     Load {
         thread_id: String,
         serial: u64,
@@ -152,6 +162,7 @@ pub(crate) enum RespondOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
+    Listed(Result<Vec<DotThreadSummary>, String>),
     Loaded {
         thread_id: String,
         serial: u64,
@@ -187,6 +198,13 @@ pub(crate) enum Next {
     None,
     Op(Op),
     Exit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListNext {
+    None,
+    Refresh,
+    Open(DotThreadSummary),
 }
 
 pub(crate) struct State {
@@ -280,6 +298,394 @@ pub(crate) fn open(app: &mut App, summary: DotThreadSummary) -> Op {
     let thread_id = summary.thread_id.clone();
     app.dot_thread = Some(State::new(summary, serial));
     Op::Load { thread_id, serial }
+}
+
+pub(crate) fn open_list(app: &mut App) -> Op {
+    app.modal = Modal::DotThreads(Select::default());
+    app.switcher.dot_threads_loading = true;
+    app.switcher.dot_threads_error = None;
+    if let Some(current) = app
+        .dot_thread
+        .as_ref()
+        .map(|state| state.thread_id().to_owned())
+    {
+        let index = listed_threads(app, "")
+            .iter()
+            .position(|(thread, _)| thread.thread_id == current)
+            .unwrap_or_default();
+        if let Modal::DotThreads(select) = &mut app.modal {
+            select.selected = index;
+        }
+    }
+    Op::ListThreads
+}
+
+fn listed_threads<'a>(app: &'a App, filter: &str) -> Vec<(&'a DotThreadSummary, &'static str)> {
+    let query = filter.trim().to_lowercase();
+    let tier = |thread: &DotThreadSummary| -> u8 {
+        if thread.kind == "root" {
+            return 0;
+        }
+        let named = thread
+            .name
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let active = thread.status.as_deref() == Some("active");
+        match (named, active) {
+            (true, true) => 1,
+            (true, false) => 2,
+            (false, true) => 3,
+            (false, false) => 4,
+        }
+    };
+    let matches = |thread: &DotThreadSummary| -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        thread.display_title().to_lowercase().contains(&query)
+            || thread.thread_id.to_lowercase().contains(&query)
+            || thread
+                .preview
+                .as_deref()
+                .is_some_and(|preview| preview.to_lowercase().contains(&query))
+    };
+
+    let mut pinned = Vec::new();
+    let mut recent = Vec::new();
+    let mut archived = Vec::new();
+    for thread in &app.switcher.dot_threads {
+        if !matches(thread) {
+            continue;
+        }
+        if app.settings.dot_thread_archived(&thread.thread_id) {
+            archived.push(thread);
+        } else if let Some(at) = app.settings.dot_thread_pinned_at(&thread.thread_id) {
+            pinned.push((at, thread));
+        } else {
+            recent.push(thread);
+        }
+    }
+    pinned.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.thread_id.cmp(&b.1.thread_id))
+    });
+    let sort_unpinned = |items: &mut Vec<&DotThreadSummary>| {
+        items.sort_by(|a, b| {
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+    };
+    sort_unpinned(&mut recent);
+    sort_unpinned(&mut archived);
+    if query.is_empty() {
+        let mut unnamed = 0usize;
+        recent.retain(|thread| {
+            if tier(thread) < 4 {
+                return true;
+            }
+            if unnamed < UNNAMED_DOT_TAIL {
+                unnamed += 1;
+                return true;
+            }
+            false
+        });
+    }
+
+    let mut out = Vec::with_capacity(pinned.len() + recent.len() + archived.len());
+    out.extend(pinned.into_iter().map(|(_, thread)| (thread, "Pinned")));
+    out.extend(recent.into_iter().map(|thread| (thread, "Recent")));
+    out.extend(archived.into_iter().map(|thread| (thread, "Archived")));
+    out
+}
+
+pub(crate) fn list_options(app: &App, filter: &str, now: u64) -> Vec<SelectOption> {
+    listed_threads(app, filter)
+        .into_iter()
+        .map(|(thread, category)| {
+            let mut desc = thread.description(now);
+            if category == "Archived" {
+                desc = format!("Archived · {desc}");
+            }
+            SelectOption {
+                title: thread.display_title(),
+                description: Some(desc),
+                category: category.into(),
+                keywords: String::new(),
+                footer: String::new(),
+                status: false,
+                current: app
+                    .dot_thread
+                    .as_ref()
+                    .is_some_and(|active| active.thread_id() == thread.thread_id),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
+    let now = app.presentation_time();
+    let filter = select.filter.text();
+    let options = list_options(app, &filter, now);
+    let view = View::new(&options, "", &[]);
+    let mut panel = dialog::select_panel(LIST_TITLE, select, &options, &view, size, Layout::Dialog);
+    let width = panel.width;
+    let blank = || dialog::row(width, Vec::new());
+    let room = dialog::bounded_height(size.1, panel.lines.len() + 4);
+    if options.is_empty() {
+        let message = if app.switcher.dot_threads_loading {
+            "Loading Dot threads…".to_owned()
+        } else if let Some(error) = &app.switcher.dot_threads_error {
+            format!("Unavailable: {}", terminal::safe(error))
+        } else if !filter.trim().is_empty() {
+            "No matching Dot threads".to_owned()
+        } else {
+            "No Dot threads available — enable Dots via /dots or press Ctrl+R".to_owned()
+        };
+        panel.lines.truncate(dialog::LIST_TOP);
+        panel.lines.extend([
+            blank(),
+            dialog::row(
+                width,
+                vec![(
+                    4,
+                    terminal::trim_cells(&message, width.saturating_sub(8)),
+                    style(SUBDUED, PANEL, false),
+                )],
+            ),
+            blank(),
+        ]);
+    } else {
+        let listed = listed_threads(app, &filter);
+        let mut rows = vec![None];
+        for (at, category) in view.categories.iter().enumerate() {
+            rows.extend(if at == 0 {
+                [None; 2].as_slice()
+            } else {
+                [None; 3].as_slice()
+            });
+            rows.extend(
+                view.order
+                    .iter()
+                    .copied()
+                    .filter(|index| options[*index].category == *category)
+                    .map(Some),
+            );
+        }
+        let viewport = dialog::viewport(Layout::Dialog, size, &view);
+        for line in 0..viewport {
+            let Some(Some(index)) = rows.get(select.offset + line).copied() else {
+                continue;
+            };
+            let Some(target) = panel.lines.get_mut(dialog::LIST_TOP + line) else {
+                continue;
+            };
+            let Some((thread, category)) = listed.get(index) else {
+                continue;
+            };
+            let active = index == select.selected;
+            let gutter = if thread.status.as_deref() == Some("active") {
+                let frames = &crate::projects::SPINNER;
+                let glyph = if app.settings.animations() {
+                    frames[(now / 80 % frames.len() as u64) as usize]
+                } else {
+                    frames[0]
+                };
+                Some((glyph, if active { FOCUSED_TEXT } else { INFO }))
+            } else if *category == "Pinned" {
+                Some(("★", if active { FOCUSED_TEXT } else { SUCCESS }))
+            } else if *category == "Archived" {
+                Some(("○", if active { FOCUSED_TEXT } else { LABEL }))
+            } else {
+                None
+            };
+            let Some((glyph, ink)) = gutter else {
+                continue;
+            };
+            paint(target, width, |column, cell| {
+                if column != 3 {
+                    return;
+                }
+                cell.1 = glyph.into();
+                cell.0.foreground_color = Some(ink);
+                cell.0.attributes = ContentStyle::default().attributes;
+            });
+        }
+    }
+    let key_color = if options.is_empty() { SUBDUED } else { TEXT };
+    let mut hint_cells = Vec::new();
+    let mut at = 6;
+    for (shortcut, label) in [
+        ("ctrl+f", "pin/unpin"),
+        ("ctrl+a", "archive/unarchive"),
+        ("ctrl+r", "refresh"),
+    ] {
+        let next = at + terminal::cell_width(shortcut) + 1;
+        hint_cells.push((at, shortcut.into(), style(key_color, PANEL, false)));
+        hint_cells.push((next, label.into(), style(SUBDUED, PANEL, false)));
+        at = next + terminal::cell_width(label) + 2;
+    }
+    panel
+        .lines
+        .extend([dialog::row(width, hint_cells), blank(), blank()]);
+    panel.lines.truncate(room);
+    panel.centered(size)
+}
+
+pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNext {
+    let Modal::DotThreads(select) = &app.modal else {
+        return ListNext::None;
+    };
+    let filter = select.filter.text();
+    let selected_thread = listed_threads(app, &filter)
+        .get(select.selected)
+        .map(|(thread, _)| (*thread).clone());
+    match key {
+        Key::Ctrl('r') => {
+            app.switcher.dot_threads_loading = true;
+            app.switcher.dot_threads_error = None;
+            return ListNext::Refresh;
+        }
+        Key::Ctrl('f') => {
+            let Some(thread) = selected_thread else {
+                return ListNext::None;
+            };
+            let now = app.presentation_time();
+            match app.settings.toggle_dot_thread_pin(&thread.thread_id, now) {
+                Ok(pinned) => {
+                    toast(
+                        app,
+                        Variant::Info,
+                        None,
+                        if pinned {
+                            "Pinned Dot thread"
+                        } else {
+                            "Unpinned Dot thread"
+                        },
+                        2500,
+                    );
+                    keep_list_selection(app, &thread.thread_id);
+                }
+                Err(error) => {
+                    toast(
+                        app,
+                        Variant::Error,
+                        None,
+                        &format!("Could not update pin: {error}"),
+                        4000,
+                    );
+                }
+            }
+            return ListNext::None;
+        }
+        Key::Ctrl('a') => {
+            let Some(thread) = selected_thread else {
+                return ListNext::None;
+            };
+            let now = app.presentation_time();
+            match app
+                .settings
+                .toggle_dot_thread_archive(&thread.thread_id, now)
+            {
+                Ok(archived) => {
+                    toast(
+                        app,
+                        Variant::Info,
+                        None,
+                        if archived {
+                            "Archived Dot thread"
+                        } else {
+                            "Unarchived Dot thread"
+                        },
+                        2500,
+                    );
+                    keep_list_selection(app, &thread.thread_id);
+                }
+                Err(error) => {
+                    toast(
+                        app,
+                        Variant::Error,
+                        None,
+                        &format!("Could not update archive: {error}"),
+                        4000,
+                    );
+                }
+            }
+            return ListNext::None;
+        }
+        _ => {}
+    }
+
+    let now = app.presentation_time();
+    let options = list_options(app, &filter, now);
+    let view = View::new(&options, "", &[]);
+    let viewport = dialog::viewport(Layout::Dialog, size, &view);
+    let Modal::DotThreads(select) = &mut app.modal else {
+        return ListNext::None;
+    };
+    match select.bound_key(key, &app.keymap, &view, viewport) {
+        dialog::Outcome::Close => {
+            app.modal = Modal::None;
+            ListNext::None
+        }
+        dialog::Outcome::Submit(index) => {
+            let filter = select.filter.text();
+            let chosen = listed_threads(app, &filter)
+                .get(index)
+                .map(|(thread, _)| (*thread).clone());
+            match chosen {
+                Some(summary) => {
+                    app.modal = Modal::None;
+                    ListNext::Open(summary)
+                }
+                None => ListNext::None,
+            }
+        }
+        dialog::Outcome::None => ListNext::None,
+    }
+}
+
+fn keep_list_selection(app: &mut App, thread_id: &str) {
+    let Modal::DotThreads(select) = &app.modal else {
+        return;
+    };
+    let filter = select.filter.text();
+    let index = listed_threads(app, &filter)
+        .iter()
+        .position(|(thread, _)| thread.thread_id == thread_id)
+        .unwrap_or_default();
+    if let Modal::DotThreads(select) = &mut app.modal {
+        select.selected = index;
+    }
+}
+
+pub(crate) fn list_click(
+    app: &mut App,
+    size: (usize, usize),
+    (row, col): (usize, usize),
+) -> Option<Key> {
+    let Modal::DotThreads(select) = &app.modal else {
+        return None;
+    };
+    let now = app.presentation_time();
+    let options = list_options(app, &select.filter.text(), now);
+    let view = View::new(&options, "", &[]);
+    let panel = list_panel(app, select, size);
+    if !(panel.x..panel.x + panel.width).contains(&col)
+        || !(panel.y..panel.y + panel.lines.len()).contains(&row)
+    {
+        return None;
+    }
+    let index = select.hit(
+        &view,
+        row - panel.y,
+        dialog::viewport(Layout::Dialog, size, &view),
+    )?;
+    if let Modal::DotThreads(select) = &mut app.modal {
+        select.selected = index;
+    }
+    Some(Key::Enter)
 }
 
 fn new_client_message_id() -> String {
@@ -455,6 +861,62 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let thread_id = state.summary.thread_id.clone();
     let serial = state.serial;
     match key {
+        Key::Ctrl('f') => {
+            let now = app.presentation_time();
+            match app.settings.toggle_dot_thread_pin(&thread_id, now) {
+                Ok(pinned) => {
+                    toast(
+                        app,
+                        Variant::Info,
+                        None,
+                        if pinned {
+                            "Pinned Dot thread"
+                        } else {
+                            "Unpinned Dot thread"
+                        },
+                        2500,
+                    );
+                }
+                Err(error) => {
+                    toast(
+                        app,
+                        Variant::Error,
+                        None,
+                        &format!("Could not update pin: {error}"),
+                        4000,
+                    );
+                }
+            }
+            return Next::None;
+        }
+        Key::Ctrl('a') => {
+            let now = app.presentation_time();
+            match app.settings.toggle_dot_thread_archive(&thread_id, now) {
+                Ok(archived) => {
+                    toast(
+                        app,
+                        Variant::Info,
+                        None,
+                        if archived {
+                            "Archived Dot thread"
+                        } else {
+                            "Unarchived Dot thread"
+                        },
+                        2500,
+                    );
+                }
+                Err(error) => {
+                    toast(
+                        app,
+                        Variant::Error,
+                        None,
+                        &format!("Could not update archive: {error}"),
+                        4000,
+                    );
+                }
+            }
+            return Next::None;
+        }
         Key::Ctrl('r') => {
             state.loading = true;
             state.unknown_send = false;
@@ -693,6 +1155,18 @@ fn load_question_editor(state: &mut State, question: &Question) {
 
 pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Outcome {
     match op {
+        Op::ListThreads => {
+            let result = wire::read(
+                client,
+                "dots.threads",
+                Scope::Location(location.clone()),
+                json!({}),
+            )
+            .await
+            .map(|value| parse_dot_threads(&value))
+            .map_err(|error| error.to_string());
+            Outcome::Listed(result)
+        }
         Op::Load { thread_id, serial } => {
             let (read, requests) = tokio::join!(
                 wire::read(
@@ -895,8 +1369,22 @@ fn server_message(type_name: &str, payload: ycoding_client::Domain) -> String {
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<Op> {
+    if let Outcome::Listed(result) = outcome {
+        app.switcher.dot_threads_loading = false;
+        match result {
+            Ok(threads) => {
+                app.switcher.dot_threads = threads;
+                app.switcher.dot_threads_error = None;
+            }
+            Err(error) => {
+                app.switcher.dot_threads_error = Some(error);
+            }
+        }
+        return None;
+    }
     let state = app.dot_thread.as_mut()?;
     match outcome {
+        Outcome::Listed(_) => unreachable!(),
         Outcome::Loaded {
             thread_id,
             serial,
@@ -1058,21 +1546,61 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             cursor: None,
         };
     };
-    let inset = if width >= 12 { 3 } else { 1 };
-    let content_width = width.saturating_sub(inset * 2).max(1);
     let now = app.presentation_time();
-    let header = render_header(app, state, width, now);
-    let footer = render_footer(state, width);
-    let request_dock = render_request_dock(state, width, inset, content_width, height);
-    let banner = render_banner(state, width, inset, content_width);
+    let pinned = app
+        .settings
+        .dot_thread_pinned_at(state.thread_id())
+        .is_some();
+    let archived = app.settings.dot_thread_archived(state.thread_id());
+    let (status_label, status_color, spinner) = dot_status(app, state, now);
+
+    let header = render_header(
+        state,
+        width,
+        pinned,
+        archived,
+        &status_label,
+        status_color,
+        spinner,
+    );
+    let footer = render_footer(state, width, pinned, archived);
+
+    let sidebar_visible = app.rail.open || (!app.rail.hidden && width >= 120);
+    let placement = sidebar_visible.then_some(if width >= 120 {
+        rail::Placement::Docked
+    } else {
+        rail::Placement::Overlay
+    });
+    let rail_cols = placement.map_or(0, |place| rail::columns(place, width));
+    let main = match placement {
+        Some(rail::Placement::Docked) => width.saturating_sub(rail_cols),
+        _ => width,
+    };
+    let inset = if main >= 12 { 3 } else { 1 };
+    let content_width = main.saturating_sub(inset * 2).max(1);
+    let msg_width = main.saturating_sub(4).max(1);
+
+    let request_dock = render_request_dock(state, main, inset, content_width, height);
+    let banner = render_banner(state, main, inset, content_width);
 
     let header_rows = header.len();
     let footer_rows = footer.len();
-    let composer_rows = if height >= 14 { 4 } else { 2 };
+    let composer_rows = if height >= 14 { 5 } else { 2 };
     let fixed_bottom = request_dock.lines.len() + banner.len() + 1 + composer_rows + footer_rows;
     let transcript_rows = height.saturating_sub(header_rows + fixed_bottom);
 
-    let all_transcript = render_transcript(state, width, inset, content_width);
+    let theme = crate::history::theme(app);
+    let still = app.transcript.still || !app.settings.animations();
+    let all_transcript = render_transcript(
+        state,
+        main,
+        inset,
+        content_width,
+        msg_width,
+        theme,
+        now,
+        still,
+    );
     let max_scroll = all_transcript.len().saturating_sub(transcript_rows);
     let scroll = state.scroll.min(max_scroll);
     let start = max_scroll.saturating_sub(scroll);
@@ -1083,7 +1611,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         lines.push(line);
     }
     while lines.len() < header_rows + transcript_rows {
-        lines.push(chrome::empty(width));
+        lines.push(chrome::empty(main));
     }
 
     let request_top = lines.len();
@@ -1095,14 +1623,48 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     } else if !state.requests.is_empty() || state.unknown_send {
         WARNING
     } else {
-        SUBDUED
+        ERROR
     };
-    lines.push(chrome::rule(width, rule_color));
+    lines.push(chrome::rule(main, rule_color));
 
     let composer_top = lines.len();
     let (composer_lines, composer_caret) =
-        render_composer(state, width, inset, content_width, composer_rows);
+        render_composer(state, main, inset, content_width, composer_rows);
     lines.extend(composer_lines);
+
+    if let Some(place) = placement {
+        let body_rows = lines.len().saturating_sub(header_rows);
+        let updated_text = state.summary.relative_updated(now);
+        let short_id = short_thread_id(state.thread_id());
+        let (messages, activities) = count_transcript_stats(&state.turns);
+        let req_headings: Vec<String> = state.requests.iter().map(request_heading).collect();
+        let info = DotRailInfo {
+            title: &state.summary.display_title(),
+            kind: &state.summary.kind,
+            status: &status_label,
+            status_color,
+            thread_id: &short_id,
+            updated: updated_text.as_deref(),
+            pinned,
+            archived,
+            turns: state.turns.len(),
+            messages,
+            activities,
+            active_turn: state.active_turn_id().is_some(),
+            requests: &req_headings,
+        };
+        let rendered_rail = rail::render_dot(&info, rail_cols, rail::width(width), body_rows);
+        for (index, rail_line) in rendered_rail.lines.into_iter().enumerate() {
+            let row_idx = header_rows + index;
+            if let Some(line) = lines.get_mut(row_idx) {
+                *line = match place {
+                    rail::Placement::Docked => rail::join(line.clone(), rail_line, main),
+                    rail::Placement::Overlay => rail::cover(line, width, rail_line, rail_cols),
+                };
+            }
+        }
+    }
+
     lines.extend(footer);
     lines.truncate(height);
     while lines.len() < height {
@@ -1111,11 +1673,11 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
 
     let cursor = if let Some((col, row)) = request_dock.cursor {
         let abs_row = request_top + row;
-        (abs_row < height).then_some((col.min(width.saturating_sub(1)) as u16, abs_row as u16))
+        (abs_row < height).then_some((col.min(main.saturating_sub(1)) as u16, abs_row as u16))
     } else if state.requests.is_empty() {
         composer_caret.and_then(|(col, row)| {
             let abs_row = composer_top + row;
-            (abs_row < height).then_some((col.min(width.saturating_sub(1)) as u16, abs_row as u16))
+            (abs_row < height).then_some((col.min(main.saturating_sub(1)) as u16, abs_row as u16))
         })
     } else {
         None
@@ -1128,22 +1690,17 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     }
 }
 
-fn render_header(app: &App, state: &State, width: usize, now: u64) -> Vec<Line> {
-    let chrome_style = |fg, bold| style(fg, CHROME, bold);
-    let (status_label, status_color, spinner) = if !app.online {
-        ("Disconnected".to_owned(), WARNING, None)
+fn dot_status(app: &App, state: &State, now: u64) -> (String, Color, Option<&'static str>) {
+    if !app.online {
+        ("disconnected".to_owned(), WARNING, None)
     } else if state.read_error.is_some() {
-        ("Read error · Ctrl+R".to_owned(), WARNING, None)
+        ("read error · Ctrl+R".to_owned(), WARNING, None)
     } else if state.interrupting {
-        ("Interrupting…".to_owned(), WARNING, None)
+        ("interrupting…".to_owned(), WARNING, None)
     } else if state.sending.is_some() {
-        ("Sending…".to_owned(), INFO, None)
+        ("sending…".to_owned(), INFO, None)
     } else if !state.requests.is_empty() {
-        (
-            format!("{} pending request", state.requests.len()),
-            WARNING,
-            None,
-        )
+        (format!("{} pending", state.requests.len()), WARNING, None)
     } else if state.active_turn_id().is_some() {
         let frames = &crate::projects::SPINNER;
         let glyph = if app.settings.animations() {
@@ -1151,49 +1708,70 @@ fn render_header(app: &App, state: &State, width: usize, now: u64) -> Vec<Line> 
         } else {
             frames[0]
         };
-        ("Running".to_owned(), INFO, Some(glyph))
+        ("running".to_owned(), INFO, Some(glyph))
     } else if state.loading {
-        ("Loading…".to_owned(), SUBDUED, None)
+        ("loading…".to_owned(), SUBDUED, None)
     } else {
         let label = state
             .summary
             .status
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(chrome::titlecase)
-            .unwrap_or_else(|| "Ready".into());
-        (label, SUCCESS, None)
-    };
-    let hint = "Ctrl+R refresh";
-    let right_text = if width >= 72 {
-        format!("{status_label}  ·  {hint}")
-    } else {
-        status_label
-    };
+            .filter(|s| !s.is_empty() && *s != "idle")
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| "ready".into());
+        let color = if label == "error" { ERROR } else { SUCCESS };
+        (label, color, None)
+    }
+}
+
+fn render_header(
+    state: &State,
+    width: usize,
+    pinned: bool,
+    archived: bool,
+    status_label: &str,
+    status_color: Color,
+    spinner: Option<&'static str>,
+) -> Vec<Line> {
+    let chrome_style = |fg, bold| style(fg, CHROME, bold);
     let spinner_width = spinner.map_or(0, |glyph| terminal::cell_width(glyph) + 1);
-    let right_width = terminal::cell_width(&right_text) + spinner_width;
-    let badge = state.summary.badge();
-    let left_prefix_width = 1 + 2 + 1 + terminal::cell_width(badge) + 3;
-    let title_budget = width.saturating_sub(left_prefix_width + right_width + 5);
+    let right_width = terminal::cell_width(status_label) + spinner_width;
+
+    let version = format!("v{VERSION}");
+    let mut meta_parts = vec![state.summary.badge().to_owned()];
+    if pinned {
+        meta_parts.push("pinned".into());
+    }
+    if archived {
+        meta_parts.push("archived".into());
+    }
+    let meta = meta_parts.join(" · ");
+
+    let left_fixed =
+        1 + 2 + 1 + terminal::cell_width(&version) + 2 + terminal::cell_width(&meta) + 3;
+    let title_budget = width.saturating_sub(left_fixed + right_width + 4);
     let title = terminal::trim_cells(
         &terminal::safe(&state.summary.display_title()),
         title_budget,
     );
-    let used_left = left_prefix_width + terminal::cell_width(&title);
-    let gap = width.saturating_sub(used_left + right_width + 2).max(1);
+    let used_left = left_fixed + terminal::cell_width(&title);
+    let gap = width.saturating_sub(used_left + right_width + 3).max(1);
+
     let mut spans = vec![
         (chrome_style(TEXT, false), " ".into()),
         (chrome_style(SUCCESS, false), "▌▐".into()),
         (chrome_style(TEXT, false), " ".into()),
-        (chrome_style(INFO, true), badge.into()),
+        (chrome_style(TEXT, false), version),
+        (chrome_style(SUBDUED, false), "  ".into()),
+        (chrome_style(INFO, false), meta),
         (chrome_style(LABEL, false), " · ".into()),
-        (chrome_style(TEXT, true), title),
+        (chrome_style(TEXT, false), title),
         (chrome_style(TEXT, false), " ".repeat(gap)),
     ];
     if let Some(glyph) = spinner {
         spans.push((chrome_style(status_color, false), format!("{glyph} ")));
     }
-    spans.push((chrome_style(status_color, false), right_text));
+    spans.push((chrome_style(status_color, false), status_label.to_owned()));
     vec![
         chrome::line(Vec::new(), width, CHROME),
         chrome::line(spans, width, CHROME),
@@ -1201,27 +1779,171 @@ fn render_header(app: &App, state: &State, width: usize, now: u64) -> Vec<Line> 
     ]
 }
 
-fn render_footer(state: &State, width: usize) -> Vec<Line> {
-    let hints = if !state.requests.is_empty() {
-        "Tab/←→ action · Enter confirm · ⌃r refresh · ⌃x l sessions · ⌃p commands"
+fn render_footer(state: &State, width: usize, pinned: bool, archived: bool) -> Vec<Line> {
+    let chrome_style = |fg, bold| style(fg, CHROME, bold);
+    let mut left_spans = vec![
+        (chrome_style(TEXT, false), "   ".into()),
+        (chrome_style(SUBDUED, false), "dot".into()),
+        (chrome_style(SUBDUED, false), "  ".into()),
+        (chrome_style(SUBDUED, false), state.summary.kind.clone()),
+    ];
+    if pinned {
+        left_spans.push((chrome_style(SUBDUED, false), "  ".into()));
+        left_spans.push((style(DESTRUCTIVE_TEXT, SUCCESS, false), " pinned ".into()));
+    }
+    if archived {
+        left_spans.push((chrome_style(SUBDUED, false), "  ".into()));
+        left_spans.push((style(DESTRUCTIVE_TEXT, WARNING, false), " archived ".into()));
+    }
+    let left_width: usize = left_spans
+        .iter()
+        .map(|(_, text)| terminal::cell_width(text))
+        .sum();
+
+    let all_hints: Vec<(&str, &str)> = if !state.requests.is_empty() {
+        vec![
+            ("Tab", "action"),
+            ("Enter", "confirm"),
+            ("⌃r", "refresh"),
+            ("⌃x k", "threads"),
+            ("⌃p", "commands"),
+        ]
     } else if state.active_turn_id().is_some() {
-        "Esc/⌃g interrupt · ⌃r refresh · PgUp/PgDn scroll · ⌃x l sessions · ⌃p commands"
+        vec![
+            ("Esc", "interrupt"),
+            ("⌃r", "refresh"),
+            ("⌃x k", "threads"),
+            ("⌃p", "commands"),
+        ]
     } else {
-        "Enter send · ⌃j newline · ⌃r refresh · Esc back · ⌃x l sessions · ⌃p commands"
+        vec![
+            ("⌃f", if pinned { "unpin" } else { "pin" }),
+            ("⌃a", if archived { "unarchive" } else { "archive" }),
+            ("⌃r", "refresh"),
+            ("⌃x k", "threads"),
+            ("⌃p", "commands"),
+        ]
     };
-    let label = format!(
-        "   Dot · {}   {}",
-        state.summary.kind,
-        terminal::trim_cells(hints, width.saturating_sub(18))
-    );
+
+    let available_right = width.saturating_sub(left_width + 5);
+    let mut chosen = Vec::new();
+    let mut right_width = 0usize;
+    for pair in all_hints.into_iter().rev() {
+        let entry_width = terminal::cell_width(pair.0)
+            + 1
+            + terminal::cell_width(pair.1)
+            + if chosen.is_empty() { 0 } else { 2 };
+        if right_width + entry_width > available_right && !chosen.is_empty() {
+            break;
+        }
+        right_width += entry_width;
+        chosen.push(pair);
+    }
+    chosen.reverse();
+
+    let gap = width.saturating_sub(left_width + right_width + 3).max(1);
+    left_spans.push((chrome_style(TEXT, false), " ".repeat(gap)));
+    for (index, (key, label)) in chosen.into_iter().enumerate() {
+        if index > 0 {
+            left_spans.push((chrome_style(SUBDUED, false), "  ".into()));
+        }
+        left_spans.push((chrome_style(TEXT, false), key.into()));
+        left_spans.push((chrome_style(SUBDUED, false), format!(" {label}")));
+    }
+
     vec![
         chrome::line(Vec::new(), width, CHROME),
-        chrome::line(vec![(style(SUBDUED, CHROME, false), label)], width, CHROME),
+        chrome::line(left_spans, width, CHROME),
         chrome::line(Vec::new(), width, CHROME),
     ]
 }
 
-fn render_transcript(state: &State, width: usize, inset: usize, content_width: usize) -> Vec<Line> {
+fn count_transcript_stats(turns: &[Turn]) -> (usize, usize) {
+    let mut messages = 0usize;
+    let mut activities = 0usize;
+    for turn in turns {
+        for item in &turn.items {
+            match item {
+                TurnItem::UserMessage { .. } | TurnItem::AgentMessage { .. } => messages += 1,
+                TurnItem::CommandExecution { .. } | TurnItem::FileChange { .. } => activities += 1,
+                TurnItem::Other { item_type, .. } => {
+                    if !is_tool_output_kind(item_type) {
+                        activities += 1;
+                    }
+                }
+            }
+        }
+    }
+    (messages, activities)
+}
+
+fn is_tool_output_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "functionCallOutput" | "mcpToolCallOutput" | "customToolCallOutput" | "toolOutput"
+    )
+}
+
+fn activity_bucket(kind: &str) -> (&'static str, String) {
+    match kind {
+        "mcpToolCall" => ("mcp", "MCP tool".into()),
+        "functionCall" | "dynamicToolCall" | "customToolCall" => ("tool", "Tool call".into()),
+        "reasoning" => ("reasoning", "Reasoning".into()),
+        "webSearch" => ("search", "Web search".into()),
+        "plan" | "planUpdate" => ("plan", "Plan update".into()),
+        "viewImageToolCall" => ("image", "View image".into()),
+        other => ("other", humanize_identifier(other)),
+    }
+}
+
+fn humanize_identifier(raw: &str) -> String {
+    let clean = terminal::safe(raw);
+    if clean.is_empty() {
+        return "Activity".into();
+    }
+    let mut out = String::with_capacity(clean.len() + 4);
+    for (index, ch) in clean.chars().enumerate() {
+        if ch == '_' || ch == '-' {
+            out.push(' ');
+            continue;
+        }
+        if index > 0 && ch.is_uppercase() && !out.ends_with(' ') {
+            out.push(' ');
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        if index == 0 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn pluralized_activity(bucket: &str, singular: &str, count: usize) -> (String, String) {
+    if count <= 1 {
+        return (singular.to_owned(), String::new());
+    }
+    match bucket {
+        "mcp" => ("MCP tools".into(), format!("{count} calls")),
+        "tool" => ("Tool calls".into(), format!("{count} calls")),
+        "reasoning" => ("Reasoning".into(), format!("{count} steps")),
+        "search" => ("Web searches".into(), format!("{count} queries")),
+        _ => (singular.to_owned(), format!("×{count}")),
+    }
+}
+
+fn render_transcript(
+    state: &State,
+    width: usize,
+    inset: usize,
+    content_width: usize,
+    msg_width: usize,
+    theme: &str,
+    now: u64,
+    still: bool,
+) -> Vec<Line> {
     let mut lines = Vec::new();
     if state.turns.is_empty() {
         lines.push(chrome::empty(width));
@@ -1248,96 +1970,151 @@ fn render_transcript(state: &State, width: usize, inset: usize, content_width: u
         return lines;
     }
 
+    let user_receipt = Receipt {
+        label: "✓✓".into(),
+        color: INFO,
+        retry: false,
+    };
+
     for turn in &state.turns {
-        for item in &turn.items {
+        let turn_active = turn.status == "inProgress";
+        let last_agent = turn
+            .items
+            .iter()
+            .rposition(|item| matches!(item, TurnItem::AgentMessage { .. }));
+        let mut pending_other: Option<(&'static str, String, usize)> = None;
+        let flush_other = |pending: &mut Option<(&'static str, String, usize)>,
+                           lines: &mut Vec<Line>| {
+            let Some((bucket, singular, count)) = pending.take() else {
+                return;
+            };
+            let (label, detail) = pluralized_activity(bucket, &singular, count);
+            let status = if turn_active {
+                ("running", INFO)
+            } else {
+                ("completed", SUBDUED)
+            };
+            let marker = if turn_active {
+                ("..", INFO)
+            } else {
+                ("✓", SUCCESS)
+            };
+            lines.extend(message::dot_activity(
+                marker, &label, &detail, status, msg_width, now, still,
+            ));
+        };
+
+        for (index, item) in turn.items.iter().enumerate() {
             match item {
-                TurnItem::UserMessage { text, .. } => {
-                    lines.push(chrome::empty(width));
-                    lines.push(canvas_spans(
-                        width,
-                        inset,
-                        vec![(style(INFO, BACKGROUND, true), "┃ You".into())],
-                    ));
-                    for paragraph in text.split('\n') {
-                        let safe = terminal::safe(paragraph);
-                        let wrapped = if safe.is_empty() {
-                            vec![String::new()]
-                        } else {
-                            crate::projects::wrap(&safe, content_width.saturating_sub(2).max(1))
-                        };
-                        for row in wrapped {
-                            lines.push(canvas_spans(
-                                width,
-                                inset,
-                                vec![
-                                    (style(INFO, BACKGROUND, false), "┃ ".into()),
-                                    (style(TEXT, BACKGROUND, false), row),
-                                ],
-                            ));
+                TurnItem::Other { item_type, .. } => {
+                    if is_tool_output_kind(item_type) {
+                        if pending_other.is_none() {
+                            pending_other = Some(("tool", "Tool output".into(), 1));
+                        }
+                        continue;
+                    }
+                    let (bucket, singular) = activity_bucket(item_type);
+                    match &mut pending_other {
+                        Some((current_bucket, _, count)) if *current_bucket == bucket => {
+                            *count += 1;
+                        }
+                        _ => {
+                            flush_other(&mut pending_other, &mut lines);
+                            pending_other = Some((bucket, singular, 1));
                         }
                     }
                 }
-                TurnItem::AgentMessage { text, .. } => {
-                    lines.push(chrome::empty(width));
-                    lines.push(canvas_spans(
-                        width,
-                        inset,
-                        vec![(style(SUCCESS, BACKGROUND, true), "Dot".into())],
+                TurnItem::UserMessage { text, .. } => {
+                    flush_other(&mut pending_other, &mut lines);
+                    lines.extend(message::user(
+                        text,
+                        &[],
+                        &[],
+                        &user_receipt,
+                        true,
+                        msg_width,
+                        theme,
                     ));
-                    for paragraph in text.split('\n') {
-                        let safe = terminal::safe(paragraph);
-                        let wrapped = if safe.is_empty() {
-                            vec![String::new()]
+                }
+                TurnItem::AgentMessage { text, .. } => {
+                    flush_other(&mut pending_other, &mut lines);
+                    let footer = (Some(index) == last_agent).then(|| {
+                        if turn_active {
+                            "Dot · running".to_owned()
                         } else {
-                            crate::projects::wrap(&safe, content_width)
-                        };
-                        for row in wrapped {
-                            lines.push(chrome::body(&row, TEXT, inset, width));
+                            format!("Dot · {}", turn.status)
                         }
-                    }
+                    });
+                    lines.extend(message::dot_assistant(
+                        text,
+                        footer.as_deref(),
+                        msg_width,
+                        theme,
+                    ));
                 }
                 TurnItem::CommandExecution {
                     command, exit_code, ..
                 } => {
-                    let (badge, color) = match exit_code {
-                        Some(0) => ("✓ exit 0".to_owned(), SUCCESS),
-                        Some(code) => (format!("✗ exit {code}"), ERROR),
-                        None => ("⋯ running".to_owned(), SUBDUED),
+                    flush_other(&mut pending_other, &mut lines);
+                    let (marker, status) = match exit_code {
+                        Some(0) => (("✓", SUCCESS), ("exit 0".to_owned(), SUCCESS)),
+                        Some(code) => (("✗", ERROR), (format!("exit {code}"), ERROR)),
+                        None => (("..", INFO), ("running".to_owned(), INFO)),
                     };
-                    let cmd = terminal::trim_cells(
+                    lines.extend(message::dot_activity(
+                        marker,
+                        "Shell",
                         &terminal::safe(command),
-                        content_width.saturating_sub(badge.len() + 4),
-                    );
-                    lines.push(canvas_spans(
-                        width,
-                        inset,
-                        vec![
-                            (style(LABEL, BACKGROUND, false), "$ ".into()),
-                            (style(TEXT, BACKGROUND, false), cmd),
-                            (style(SUBDUED, BACKGROUND, false), "  ".into()),
-                            (style(color, BACKGROUND, false), badge),
-                        ],
+                        (&status.0, status.1),
+                        msg_width,
+                        now,
+                        still,
                     ));
                 }
                 TurnItem::FileChange { paths, .. } => {
-                    let joined = terminal::safe(&paths.join(", "));
-                    let summary = format!("Files changed ({}): {joined}", paths.len());
-                    for row in crate::projects::wrap(&summary, content_width) {
-                        lines.push(chrome::body(&row, SUBDUED, inset, width));
-                    }
-                }
-                TurnItem::Other { item_type, .. } => {
-                    let label = format!("· {}", terminal::safe(item_type));
-                    lines.push(chrome::body(&label, LABEL, inset, width));
+                    flush_other(&mut pending_other, &mut lines);
+                    let label = if paths.len() == 1 {
+                        "Captured changes · 1 file".to_owned()
+                    } else {
+                        format!("Captured changes · {} files", paths.len())
+                    };
+                    let detail = terminal::safe(&paths.join(", "));
+                    lines.extend(message::dot_activity(
+                        ("✓", SUCCESS),
+                        &label,
+                        &detail,
+                        ("changed", SUBDUED),
+                        msg_width,
+                        now,
+                        still,
+                    ));
                 }
             }
         }
-        if turn.status == "inProgress" {
-            lines.push(chrome::body("⋯ Turn in progress", INFO, inset, width));
+        flush_other(&mut pending_other, &mut lines);
+        if turn_active {
+            lines.extend(message::dot_activity(
+                ("..", INFO),
+                "Dot",
+                "Turn in progress",
+                ("running", INFO),
+                msg_width,
+                now,
+                still,
+            ));
         }
     }
     lines.push(chrome::empty(width));
     lines
+}
+
+fn request_heading(request: &PendingRequest) -> String {
+    match &request.kind {
+        RequestKind::CommandApproval { .. } => "Command approval".into(),
+        RequestKind::FileChangeApproval { .. } => "File change approval".into(),
+        RequestKind::UserInput { .. } => "Input requested".into(),
+        RequestKind::Other(kind) => humanize_identifier(kind),
+    }
 }
 
 struct RequestDock {
@@ -1360,22 +2137,18 @@ fn render_request_dock(
     };
     let mut lines = Vec::new();
     let mut cursor = None;
-    let heading = match &request.kind {
-        RequestKind::CommandApproval { .. } => "Command approval",
-        RequestKind::FileChangeApproval { .. } => "File change approval",
-        RequestKind::UserInput { .. } => "Input requested",
-        RequestKind::Other(kind) => kind.as_str(),
-    };
+    let heading = request_heading(request);
     let count = if state.requests.len() > 1 {
-        format!(" (1/{})", state.requests.len())
+        format!(" ({}/{})", 1, state.requests.len())
     } else {
         String::new()
     };
-    let badge = " PENDING REQUEST ";
+    let badge = " LIVE REQUEST ";
     let title = format!("{heading}{count}");
     let gap = content_width
         .saturating_sub(terminal::cell_width(&title) + terminal::cell_width(badge))
         .max(1);
+    lines.push(panel_line(width, inset, "", PANEL, false));
     lines.push(panel_spans(
         width,
         inset,
@@ -1385,6 +2158,7 @@ fn render_request_dock(
             (style(TEXT, BAND, false), badge.into()),
         ],
     ));
+    lines.push(panel_line(width, inset, "", PANEL, false));
 
     match &request.kind {
         RequestKind::CommandApproval {
@@ -1413,7 +2187,15 @@ fn render_request_dock(
                     lines.push(panel_line(width, inset, &row, SUBDUED, false));
                 }
             }
+            lines.push(panel_line(width, inset, "", PANEL, false));
             lines.push(panel_actions_row(width, inset, state.request_action));
+            lines.push(panel_line(
+                width,
+                inset,
+                "Enter confirm   Tab action   ⌃r refresh",
+                SUBDUED,
+                false,
+            ));
         }
         RequestKind::FileChangeApproval { reason } => {
             if let Some(reason) = reason {
@@ -1421,7 +2203,15 @@ fn render_request_dock(
                     lines.push(panel_line(width, inset, &row, SUBDUED, false));
                 }
             }
+            lines.push(panel_line(width, inset, "", PANEL, false));
             lines.push(panel_actions_row(width, inset, state.request_action));
+            lines.push(panel_line(
+                width,
+                inset,
+                "Enter confirm   Tab action   ⌃r refresh",
+                SUBDUED,
+                false,
+            ));
         }
         RequestKind::UserInput { questions } => {
             if let Some(question) =
@@ -1443,6 +2233,7 @@ fn render_request_dock(
                 for row in crate::projects::wrap(&prompt_heading, content_width) {
                     lines.push(panel_line(width, inset, &row, TEXT, false));
                 }
+                lines.push(panel_line(width, inset, "", PANEL, false));
                 let selected_saved = state.question_answers.get(&question.question_id);
                 for (index, option) in question.options.iter().enumerate() {
                     let focused = state.option_index == index;
@@ -1509,10 +2300,11 @@ fn render_request_dock(
                 if custom_focused {
                     cursor = Some((inset + 9 + caret_col, row_index));
                 }
+                lines.push(panel_line(width, inset, "", PANEL, false));
                 lines.push(panel_line(
                     width,
                     inset,
-                    "↑↓ option · Space select · Enter send answer · ^N/^P question",
+                    "Enter send   ↑↓ option   Space select   ^N/^P field",
                     SUBDUED,
                     false,
                 ));
@@ -1593,31 +2385,35 @@ fn render_composer(
     content_width: usize,
     rows: usize,
 ) -> (Vec<Line>, Option<(usize, usize)>) {
-    let (draft_lines, (caret_col, caret_row)) = state.composer.view(content_width, rows);
+    let lead = usize::from(rows >= 4);
+    let editor_rows = rows.saturating_sub(lead).max(1);
+    let (draft_lines, (caret_col, caret_row)) = state.composer.view(content_width, editor_rows);
     let empty = state.composer.text().is_empty();
     let mut lines = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let text = if empty && row == 0 {
-            terminal::trim_cells(
-                "Message Dot thread… (Enter send · Ctrl+J newline)",
-                content_width,
-            )
+    if lead > 0 {
+        lines.push(chrome::empty(width));
+    }
+    for row in 0..editor_rows {
+        if empty && row == 0 {
+            lines.push(chrome::body(
+                &terminal::trim_cells("Message Dot thread…", content_width),
+                PLACEHOLDER,
+                inset,
+                width,
+            ));
+        } else if let Some(text) = draft_lines.get(row) {
+            lines.push(chrome::body(text, DRAFT, inset, width));
         } else {
-            draft_lines.get(row).cloned().unwrap_or_default()
-        };
-        let color = if empty && row == 0 { SUBDUED } else { TEXT };
-        lines.push(panel_line(width, inset, &text, color, false));
+            lines.push(chrome::empty(width));
+        }
     }
     (
         lines,
-        Some((inset + caret_col, caret_row.min(rows.saturating_sub(1)))),
+        Some((
+            inset + caret_col,
+            lead + caret_row.min(editor_rows.saturating_sub(1)),
+        )),
     )
-}
-
-fn canvas_spans(width: usize, inset: usize, mut content: Vec<(ContentStyle, String)>) -> Line {
-    let mut spans = vec![(style(TEXT, BACKGROUND, false), " ".repeat(inset))];
-    spans.append(&mut content);
-    chrome::line(spans, width, BACKGROUND)
 }
 
 fn panel_spans(width: usize, inset: usize, mut content: Vec<(ContentStyle, String)>) -> Line {
@@ -1685,7 +2481,10 @@ mod tests {
                             {"type": "commandExecution", "itemID": "i2", "command": "cargo test --quiet", "exitCode": 0},
                             {"type": "fileChange", "itemID": "i3", "paths": ["apps/tui/src/switcher.rs"]},
                             {"type": "other", "itemID": "i4", "itemType": "reasoning"},
-                            {"type": "agentMessage", "itemID": "i5", "text": "All smoke checks passed."}
+                            {"type": "other", "itemID": "i4b", "itemType": "mcpToolCall"},
+                            {"type": "other", "itemID": "i4c", "itemType": "mcpToolCall"},
+                            {"type": "other", "itemID": "i4d", "itemType": "functionCallOutput"},
+                            {"type": "agentMessage", "itemID": "i5", "text": "**Pass.** All `smoke` checks passed."}
                         ]
                     }
                 ]
@@ -1700,19 +2499,121 @@ mod tests {
                 requests: Ok(Vec::new()),
             },
         );
-        let rendered = frame(&app, (100, 30));
+        let rendered = frame(&app, (140, 36));
         let content = text(&rendered);
         assert!(content.contains("Fresh V native smoke test"), "{content}");
-        assert!(content.contains("Dot"), "{content}");
+        assert!(content.contains("DOT"), "{content}");
+        assert!(content.contains("DOT THREAD"), "{content}");
+        assert!(content.contains("ACTIVITY"), "{content}");
         assert!(content.contains("Run the smoke check"), "{content}");
+        assert!(content.contains("✓✓"), "{content}");
         assert!(content.contains("cargo test --quiet"), "{content}");
         assert!(content.contains("apps/tui/src/switcher.rs"), "{content}");
-        assert!(content.contains("reasoning"), "{content}");
-        assert!(content.contains("All smoke checks passed."), "{content}");
+        assert!(content.contains("Reasoning"), "{content}");
+        assert!(content.contains("MCP tools"), "{content}");
+        assert!(content.contains("2 calls"), "{content}");
+        assert!(!content.contains("mcpToolCall"), "{content}");
+        assert!(!content.contains("functionCallOutput"), "{content}");
+        assert!(content.contains("Pass."), "{content}");
+        assert!(!content.contains("**Pass.**"), "{content}");
+        assert!(content.contains("smoke"), "{content}");
+        assert!(!content.contains("`smoke`"), "{content}");
         assert!(
             content.contains("Ctrl+R") || content.contains("⌃r"),
             "{content}"
         );
+    }
+
+    #[test]
+    fn dot_threads_dialog_separates_pins_and_archives_cloud_threads() {
+        let now_secs = 1_796_400_620u64;
+        let now_ms = now_secs * 1000;
+        let mut app = crate::browse::sample();
+        app.transcript.clock = Some(now_ms);
+        let op = open_list(&mut app);
+        assert_eq!(op, Op::ListThreads);
+        apply(
+            &mut app,
+            Outcome::Listed(Ok(vec![
+                DotThreadSummary {
+                    thread_id: "thr_root".into(),
+                    kind: "root".into(),
+                    name: None,
+                    preview: None,
+                    status: Some("idle".into()),
+                    updated_at: Some(now_secs - 300),
+                },
+                DotThreadSummary {
+                    thread_id: "thr_smoke".into(),
+                    kind: "task".into(),
+                    name: Some("Fresh V native smoke test".into()),
+                    preview: None,
+                    status: Some("active".into()),
+                    updated_at: Some(now_secs - 60),
+                },
+                DotThreadSummary {
+                    thread_id: "thr_old".into(),
+                    kind: "task".into(),
+                    name: Some("Old audit".into()),
+                    preview: None,
+                    status: Some("idle".into()),
+                    updated_at: Some(now_secs - 3600),
+                },
+            ])),
+        );
+
+        let initial = list_options(&app, "", now_ms);
+        assert_eq!(initial.len(), 3);
+        assert_eq!(initial[0].title, "Dot root");
+        assert_eq!(initial[0].category, "Recent");
+        assert_eq!(initial[1].title, "Fresh V native smoke test");
+
+        let size = (110, 40);
+        assert_eq!(list_key(&mut app, Key::Down, size), ListNext::None);
+        assert_eq!(list_key(&mut app, Key::Ctrl('f'), size), ListNext::None);
+        let after_pin = list_options(&app, "", now_ms);
+        assert_eq!(after_pin[0].title, "Fresh V native smoke test");
+        assert_eq!(after_pin[0].category, "Pinned");
+
+        assert_eq!(list_key(&mut app, Key::Ctrl('a'), size), ListNext::None);
+        let after_archive = list_options(&app, "", now_ms);
+        let archived = after_archive
+            .iter()
+            .find(|opt| opt.title == "Fresh V native smoke test")
+            .unwrap();
+        assert_eq!(archived.category, "Archived");
+        assert!(
+            archived
+                .description
+                .as_deref()
+                .is_some_and(|d| d.starts_with("Archived · "))
+        );
+
+        assert_eq!(list_key(&mut app, Key::Ctrl('a'), size), ListNext::None);
+        let after_unarchive = list_options(&app, "", now_ms);
+        assert_eq!(after_unarchive[0].title, "Fresh V native smoke test");
+        assert_eq!(after_unarchive[0].category, "Pinned");
+
+        let Modal::DotThreads(select) = &app.modal else {
+            panic!("expected dot threads modal");
+        };
+        let panel = list_panel(&app, select, size);
+        let panel_text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(panel_text.contains("Dot threads"), "{panel_text}");
+        assert!(panel_text.contains("Pinned"), "{panel_text}");
+        assert!(panel_text.contains("ctrl+f"), "{panel_text}");
+        assert!(panel_text.contains("ctrl+a"), "{panel_text}");
+
+        assert!(matches!(
+            list_key(&mut app, Key::Enter, size),
+            ListNext::Open(ref summary) if summary.thread_id == "thr_smoke"
+        ));
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]

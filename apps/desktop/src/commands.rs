@@ -174,6 +174,7 @@ fn common(name: &str, args: &str) -> Option<Effect> {
         "docs" => Effect::Documentation,
         "new" => intent(Intent::NewChat),
         "sessions" => intent(Intent::Show(Page::Sessions)),
+        "dot-threads" => intent(Intent::Show(Page::DotThreads)),
         "projects" => intent(Intent::Show(Page::Projects)),
         "workspaces" => intent(Intent::Show(Page::Workspaces)),
         "usage" => intent(Intent::Show(Page::Usage)),

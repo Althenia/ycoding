@@ -67,6 +67,7 @@ pub enum Page {
     #[default]
     Chat,
     Sessions,
+    DotThreads,
     Team,
     Projects,
     Workspaces,
@@ -102,6 +103,8 @@ pub struct State {
     pub sessions: Read<AtRevision<SessionPage>>,
     pub dot_threads: Read<AtRevision<Vec<DotThreadSummary>>>,
     pub dot_threads_search: String,
+    pub pinned_dot_threads: Vec<String>,
+    pub archived_dot_threads: Vec<String>,
     pub dot_thread: Option<DotThreadView>,
     pub chat: Chat,
     pub review_answer_result: Option<ChildAnswerResult>,
@@ -1478,6 +1481,16 @@ pub enum Intent {
     },
     OpenDotThread(String),
     RefreshDotThread,
+    RefreshDotThreads,
+    SearchDotThreads(String),
+    PinDotThread {
+        thread_id: String,
+        pinned: bool,
+    },
+    ArchiveDotThread {
+        thread_id: String,
+        archived: bool,
+    },
     SendDotThreadMessage {
         thread_id: String,
         text: String,

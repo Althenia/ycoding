@@ -8,6 +8,8 @@ use url::Url;
 
 const ENDPOINT_BYTES: usize = 4096;
 const PREFERENCES_BYTES: u64 = 8192;
+const PREFERENCES_MAX_BYTES: u64 = 65536;
+const MAX_DOT_THREAD_PREFS: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SharedOrigin(Url);
@@ -95,22 +97,48 @@ pub enum PreferenceError {
 pub struct Preferences {
     pub mode: Option<Mode>,
     pub shared_endpoint: Option<SharedOrigin>,
+    pub pinned_dot_threads: Vec<String>,
+    pub archived_dot_threads: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Saved {
-    mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<Mode>,
     #[serde(
         default,
         deserialize_with = "present_string",
         skip_serializing_if = "Option::is_none"
     )]
     shared_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pinned_dot_threads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archived_dot_threads: Vec<String>,
 }
 
 fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+fn normalize_dot_thread_ids(
+    ids: &[String],
+    error: PreferenceError,
+) -> Result<Vec<String>, PreferenceError> {
+    let mut normalized = Vec::with_capacity(ids.len().min(MAX_DOT_THREAD_PREFS));
+    for id in ids {
+        if !crate::dot_thread::valid_thread_id(id) {
+            return Err(error);
+        }
+        if !normalized.contains(id) {
+            if normalized.len() >= MAX_DOT_THREAD_PREFS {
+                break;
+            }
+            normalized.push(id.clone());
+        }
+    }
+    Ok(normalized)
 }
 
 impl Preferences {
@@ -123,8 +151,44 @@ impl Preferences {
         }
     }
 
+    pub fn set_dot_thread_pinned(&mut self, thread_id: &str, pinned: bool) -> bool {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return false;
+        }
+        if pinned {
+            self.archived_dot_threads.retain(|id| id != thread_id);
+            if !self.pinned_dot_threads.iter().any(|id| id == thread_id)
+                && self.pinned_dot_threads.len() < MAX_DOT_THREAD_PREFS
+            {
+                self.pinned_dot_threads.push(thread_id.to_owned());
+            }
+        } else {
+            self.pinned_dot_threads.retain(|id| id != thread_id);
+        }
+        true
+    }
+
+    pub fn set_dot_thread_archived(&mut self, thread_id: &str, archived: bool) -> bool {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return false;
+        }
+        if archived {
+            self.pinned_dot_threads.retain(|id| id != thread_id);
+            if !self.archived_dot_threads.iter().any(|id| id == thread_id)
+                && self.archived_dot_threads.len() < MAX_DOT_THREAD_PREFS
+            {
+                self.archived_dot_threads.push(thread_id.to_owned());
+            }
+        } else {
+            self.archived_dot_threads.retain(|id| id != thread_id);
+        }
+        true
+    }
+
     pub fn load(path: &Path) -> Result<Self, PreferenceError> {
-        let Some(bytes) = read_bounded(path).map_err(|()| PreferenceError::Read)? else {
+        let Some(bytes) =
+            read_with_limit(path, PREFERENCES_MAX_BYTES).map_err(|()| PreferenceError::Read)?
+        else {
             return Ok(Self::default());
         };
         let saved: Saved = serde_json::from_slice(&bytes).map_err(|_| PreferenceError::Read)?;
@@ -132,9 +196,16 @@ impl Preferences {
             Some(endpoint) => SharedOrigin::parse(&endpoint).map_err(|_| PreferenceError::Read)?,
             None => None,
         };
+        let archived_dot_threads =
+            normalize_dot_thread_ids(&saved.archived_dot_threads, PreferenceError::Read)?;
+        let mut pinned_dot_threads =
+            normalize_dot_thread_ids(&saved.pinned_dot_threads, PreferenceError::Read)?;
+        pinned_dot_threads.retain(|id| !archived_dot_threads.contains(id));
         Ok(Self {
-            mode: Some(saved.mode),
+            mode: saved.mode,
             shared_endpoint,
+            pinned_dot_threads,
+            archived_dot_threads,
         })
     }
 
@@ -144,19 +215,51 @@ impl Preferences {
             Selection::Own => previous.shared_endpoint,
             Selection::Shared(endpoint) => endpoint.clone(),
         };
+        let next = Self {
+            mode: Some(selection.mode()),
+            shared_endpoint,
+            pinned_dot_threads: previous.pinned_dot_threads,
+            archived_dot_threads: previous.archived_dot_threads,
+        };
+        next.write(path)?;
+        Ok(next)
+    }
+
+    pub fn save_dot_threads(
+        path: &Path,
+        pinned: &[String],
+        archived: &[String],
+    ) -> Result<Self, PreferenceError> {
+        let previous = Self::load(path)?;
+        let archived_dot_threads = normalize_dot_thread_ids(archived, PreferenceError::Save)?;
+        let mut pinned_dot_threads = normalize_dot_thread_ids(pinned, PreferenceError::Save)?;
+        pinned_dot_threads.retain(|id| !archived_dot_threads.contains(id));
+        let next = Self {
+            mode: previous.mode,
+            shared_endpoint: previous.shared_endpoint,
+            pinned_dot_threads,
+            archived_dot_threads,
+        };
+        next.write(path)?;
+        Ok(next)
+    }
+
+    fn write(&self, path: &Path) -> Result<(), PreferenceError> {
         let saved = Saved {
-            mode: selection.mode(),
-            shared_endpoint: shared_endpoint
+            mode: self.mode,
+            shared_endpoint: self
+                .shared_endpoint
                 .as_ref()
                 .map(|origin| origin.url().to_string()),
+            pinned_dot_threads: self.pinned_dot_threads.clone(),
+            archived_dot_threads: self.archived_dot_threads.clone(),
         };
         let mut bytes = serde_json::to_vec(&saved).map_err(|_| PreferenceError::Save)?;
         bytes.push(b'\n');
-        write_atomic(path, &bytes, "backend-preferences").map_err(|()| PreferenceError::Save)?;
-        Ok(Self {
-            mode: Some(saved.mode),
-            shared_endpoint,
-        })
+        if bytes.len() as u64 > PREFERENCES_MAX_BYTES {
+            return Err(PreferenceError::Save);
+        }
+        write_atomic(path, &bytes, "backend-preferences").map_err(|()| PreferenceError::Save)
     }
 }
 
@@ -604,6 +707,65 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), invalid);
         assert_eq!(Preferences::load(&fixture.0), Err(PreferenceError::Read));
+    }
+
+    #[test]
+    fn dot_thread_pin_and_archive_preferences_persist_and_stay_backwards_compatible() {
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-desktop-dot-prefs-test-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(directory);
+        let path = fixture.0.join("preferences.json");
+
+        fs::write(&path, br#"{"mode":"own"}"#).unwrap();
+        let legacy = Preferences::load(&path).unwrap();
+        assert_eq!(legacy.mode, Some(Mode::Own));
+        assert!(legacy.pinned_dot_threads.is_empty());
+        assert!(legacy.archived_dot_threads.is_empty());
+
+        let mut prefs = legacy;
+        assert!(prefs.set_dot_thread_pinned("thr_second", true));
+        assert!(prefs.set_dot_thread_pinned("thr_first", true));
+        assert!(prefs.set_dot_thread_archived("thr_old", true));
+        assert!(!prefs.set_dot_thread_pinned("bad id", true));
+        let saved = Preferences::save_dot_threads(
+            &path,
+            &prefs.pinned_dot_threads,
+            &prefs.archived_dot_threads,
+        )
+        .unwrap();
+        assert_eq!(saved.mode, Some(Mode::Own));
+        assert_eq!(saved.pinned_dot_threads, ["thr_second", "thr_first"]);
+        assert_eq!(saved.archived_dot_threads, ["thr_old"]);
+
+        let reloaded = Preferences::load(&path).unwrap();
+        assert_eq!(reloaded, saved);
+
+        let shared = Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+        let after_mode_save = Preferences::save(&path, &shared).unwrap();
+        assert_eq!(
+            after_mode_save.pinned_dot_threads,
+            ["thr_second", "thr_first"]
+        );
+        assert_eq!(after_mode_save.archived_dot_threads, ["thr_old"]);
+
+        let mut toggled = after_mode_save;
+        assert!(toggled.set_dot_thread_archived("thr_second", true));
+        assert_eq!(toggled.pinned_dot_threads, ["thr_first"]);
+        assert_eq!(toggled.archived_dot_threads, ["thr_old", "thr_second"]);
+        assert!(toggled.set_dot_thread_pinned("thr_old", true));
+        assert_eq!(toggled.pinned_dot_threads, ["thr_first", "thr_old"]);
+        assert_eq!(toggled.archived_dot_threads, ["thr_second"]);
     }
 
     #[test]

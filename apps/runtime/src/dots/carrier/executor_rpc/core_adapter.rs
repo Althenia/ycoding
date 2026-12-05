@@ -950,12 +950,25 @@ impl ExecutorHandler for CoreHandler {
                     )));
                 }
                 let session_notifier = locked(&self.notifiers).get(&ctx.session_id).cloned();
+                let env_thread_id = ["CODEX_THREAD_ID", "DOT_THREAD_ID", "OPENAI_THREAD_ID"]
+                    .into_iter()
+                    .find_map(|key| {
+                        params
+                            .env
+                            .iter()
+                            .find(|(name, _)| name.as_str() == Some(key))
+                            .map(|(_, value)| value)
+                    })
+                    .and_then(|value| value.to_utf8().ok())
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty() && value.len() <= 256);
                 let stdio_context = StdioContext {
                     thread_id: params
                         .metadata
                         .as_ref()
                         .and_then(|metadata| metadata.thread_id.clone())
-                        .filter(|thread_id| !thread_id.trim().is_empty()),
+                        .filter(|thread_id| !thread_id.trim().is_empty())
+                        .or(env_thread_id),
                     cwd: params
                         .cwd
                         .to_utf8()

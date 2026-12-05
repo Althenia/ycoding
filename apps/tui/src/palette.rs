@@ -62,6 +62,7 @@ pub(crate) enum Command {
     Scrap,
     FrontendRoute(usize, usize),
     Dots,
+    DotThreads,
     KeepAwake,
     RemoteToggle,
     Docs,
@@ -1026,6 +1027,14 @@ const ENTRIES: &[Entry] = &[
         "Services",
         &["dots"],
         "",
+        Scope::Always,
+    ),
+    entry(
+        Command::DotThreads,
+        "Dot threads",
+        "Dots",
+        &["dot-threads", "dots-threads", "dot"],
+        "⌃x k",
         Scope::Always,
     ),
     entry(

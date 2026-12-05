@@ -241,6 +241,7 @@ pub(crate) enum Modal {
         detail: Option<usize>,
     },
     Sessions(crate::dialog::Select),
+    DotThreads(crate::dialog::Select),
     Decisions(usize),
     Decision,
     Pending(usize),
@@ -3251,6 +3252,7 @@ impl App {
                         | Modal::Agents(_)
                         | Modal::Models { .. }
                         | Modal::Sessions(_)
+                        | Modal::DotThreads(_)
                 ) =>
             {
                 let Some(panel) = view::picker_panel(self, dimensions) else {
@@ -3501,6 +3503,12 @@ impl App {
                         None => Action::None,
                     };
                 }
+                if matches!(self.modal, Modal::DotThreads(_)) {
+                    return match crate::dot_thread::list_click(self, dimensions, (row, col)) {
+                        Some(key) => self.edit(key, dimensions),
+                        None => Action::None,
+                    };
+                }
                 if let Modal::Commands(select) = &self.modal {
                     let (x, y, width, _) = crate::dialog::palette_geometry(dimensions);
                     if !(x..x + width).contains(&col) || row < y {
@@ -3621,6 +3629,13 @@ impl App {
                 if commands.contains(&"session_list") {
                     return self.run(Command::Sessions, dimensions.0);
                 }
+                if commands.contains(&"dot_thread_list") {
+                    return self.run(Command::DotThreads, dimensions.0);
+                }
+                if commands.contains(&"sidebar_toggle") {
+                    crate::rail::toggle(self, dimensions.0);
+                    return Action::None;
+                }
                 return match crate::dot_thread::key(self, key, dimensions) {
                     crate::dot_thread::Next::None => Action::None,
                     crate::dot_thread::Next::Op(op) => Action::DotThread(op),
@@ -3692,6 +3707,9 @@ impl App {
             }
             if commands.contains(&"session_list") {
                 return self.run(Command::Sessions, dimensions.0);
+            }
+            if commands.contains(&"dot_thread_list") {
+                return self.run(Command::DotThreads, dimensions.0);
             }
             return match crate::dot_thread::key(self, key, dimensions) {
                 crate::dot_thread::Next::None => Action::None,
@@ -3827,21 +3845,24 @@ impl App {
                         && !self.receipt.as_ref().is_some_and(|item| {
                             matches!(item.state, SendState::Uncertain | SendState::NeedWake)
                         })
-                        && let Some(picked) =
+                        && let Some(id) =
                             crate::switcher::chosen(self, &select.filter.text(), index)
                     {
-                        return match picked {
-                            crate::switcher::Chosen::Session(id) => {
-                                self.dot_thread = None;
-                                Action::Switch(id)
-                            }
-                            crate::switcher::Chosen::DotThread(summary) => {
-                                self.modal = Modal::None;
-                                Action::DotThread(crate::dot_thread::open(self, summary))
-                            }
-                        };
+                        self.dot_thread = None;
+                        return Action::Switch(id);
                     }
                     Action::None
+                }
+            };
+        }
+        if matches!(self.modal, Modal::DotThreads(_)) {
+            return match crate::dot_thread::list_key(self, key, dimensions) {
+                crate::dot_thread::ListNext::None => Action::None,
+                crate::dot_thread::ListNext::Refresh => {
+                    Action::DotThread(crate::dot_thread::Op::ListThreads)
+                }
+                crate::dot_thread::ListNext::Open(summary) => {
+                    Action::DotThread(crate::dot_thread::open(self, summary))
                 }
             };
         }
@@ -3914,6 +3935,7 @@ impl App {
             Modal::Commands(_)
             | Modal::Agents(_)
             | Modal::Sessions(_)
+            | Modal::DotThreads(_)
             | Modal::Mcp(_)
             | Modal::Service(_)
             | Modal::Projects(_)
@@ -4558,6 +4580,7 @@ impl App {
                 "model_list" => self.open_models(),
                 "agent_list" => self.open_agents(),
                 "session_list" => self.run(Command::Sessions, dimensions.0),
+                "dot_thread_list" => self.run(Command::DotThreads, dimensions.0),
                 "help_show" => self.run(Command::Help, dimensions.0),
                 "status_view" if idle || leader => self.run(Command::Status, dimensions.0),
                 "session_new" if idle => Action::Landing,
@@ -5134,6 +5157,7 @@ impl App {
                 crate::switcher::open(self);
                 Action::List
             }
+            Command::DotThreads => Action::DotThread(crate::dot_thread::open_list(self)),
             Command::New => Action::Landing,
             Command::Reviews => {
                 self.modal = Modal::Decisions(0);

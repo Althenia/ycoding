@@ -259,7 +259,7 @@ const CONVERSATION_SCROLL_CLEARANCE: f32 = 6.;
 pub(crate) const CONVERSATION_OUTER_MAX: f32 =
     1024. + 2. * CONVERSATION_INLINE_GUTTER + CONVERSATION_SCROLL_CLEARANCE;
 
-fn conversation_inset() -> Div {
+pub(crate) fn conversation_inset() -> Div {
     let inset = CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET;
     div()
         .w_full()
@@ -564,11 +564,358 @@ pub(crate) fn dot_thread_badge(
         .child("Dot")
 }
 
-pub fn dot_thread_turns(
-    dot: &ui::DotThreadView,
+pub(crate) fn dot_status_badge(
+    id: &str,
+    status: &str,
     palette: crate::presentation::ShellPalette,
 ) -> Stateful<Div> {
-    let mut list = div()
+    let owned = id.to_owned();
+    let (bg, border, ink) = match status {
+        "Active" => (palette.current, palette.green_graphic, palette.current_ink),
+        "Waiting on approval" | "Waiting on input" => {
+            (palette.raised, palette.amber_graphic, palette.ink)
+        }
+        "Error" => (palette.raised, palette.coral_graphic, palette.ink),
+        _ => (palette.raised, palette.subtle, palette.secondary_ink),
+    };
+    div()
+        .scene_probe(&owned)
+        .debug_selector({
+            let selector = owned.clone();
+            move || selector.clone()
+        })
+        .id(owned)
+        .flex_none()
+        .self_center()
+        .px_2()
+        .py(px(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(border))
+        .bg(rgb(bg))
+        .text_size(px(12.))
+        .text_color(rgb(ink))
+        .child(status.to_owned())
+}
+
+pub fn dot_thread_turns(
+    dot: &ui::DotThreadView,
+    theme: &'static str,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let mut track = div()
+        .scene_probe("conversation-track")
+        .debug_selector(|| "conversation-track".into())
+        .flex()
+        .flex_col()
+        .gap_3()
+        .w_full()
+        .min_w_0()
+        .py_2();
+    if dot.loading && dot.turns.is_empty() {
+        track = track.child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
+                .child("Loading Dot thread…"),
+        );
+    } else if dot.turns.is_empty() {
+        track = track.child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
+                .child("No turns in this Dot thread yet."),
+        );
+    } else {
+        for turn in &dot.turns {
+            let mut turn_box = div()
+                .id(format!("dot-turn-{}", turn.turn_id))
+                .debug_selector({
+                    let id = format!("dot-turn-{}", turn.turn_id);
+                    move || id.clone()
+                })
+                .flex()
+                .flex_col()
+                .gap_2()
+                .w_full()
+                .min_w_0();
+            for row in crate::dot_thread::turn_rows(&turn.items) {
+                match row {
+                    crate::dot_thread::DotTurnRow::UserMessage {
+                        item_id,
+                        text,
+                        truncated,
+                    } => {
+                        let safe = crate::view::safe_text(text);
+                        let mut bubble = div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .max_w(px(680.))
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(rgb(palette.current))
+                            .text_color(rgb(palette.current_ink))
+                            .child(markdown_evidence(
+                                &format!("dot-user-md-{item_id}"),
+                                &safe,
+                                theme,
+                                "User table",
+                            ));
+                        if truncated {
+                            bubble = bubble.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child("Truncated"),
+                            );
+                        }
+                        turn_box = turn_box
+                            .child(div().flex().justify_end().w_full().min_w_0().child(bubble));
+                    }
+                    crate::dot_thread::DotTurnRow::AgentMessage {
+                        item_id,
+                        text,
+                        truncated,
+                    } => {
+                        let safe = crate::view::safe_text(text);
+                        let mut message = div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div().flex().items_center().gap_2().child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.secondary_ink))
+                                        .child("Dot"),
+                                ),
+                            )
+                            .child(div().w_full().min_w_0().text_color(rgb(palette.ink)).child(
+                                markdown_evidence(
+                                    &format!("dot-agent-md-{item_id}"),
+                                    &safe,
+                                    theme,
+                                    "Dot table",
+                                ),
+                            ));
+                        if truncated {
+                            message = message.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child("Message truncated"),
+                            );
+                        }
+                        turn_box = turn_box.child(message);
+                    }
+                    crate::dot_thread::DotTurnRow::CommandExecution {
+                        item_id,
+                        command,
+                        exit_code,
+                    } => {
+                        let failed = exit_code.is_some_and(|code| code != 0);
+                        let (status_text, border_color, status_ink) = match exit_code {
+                            Some(0) => (
+                                "Succeeded · exit 0".to_owned(),
+                                palette.subtle,
+                                palette.current_ink,
+                            ),
+                            Some(code) => (
+                                format!("Failed · exit {code}"),
+                                palette.coral_graphic,
+                                palette.coral_graphic,
+                            ),
+                            None => ("Running".to_owned(), palette.subtle, palette.secondary_ink),
+                        };
+                        turn_box = turn_box.child(
+                            div()
+                                .id(format!("dot-item-{item_id}"))
+                                .debug_selector({
+                                    let id = format!("dot-item-{item_id}");
+                                    move || id.clone()
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(6.))
+                                .bg(rgb(palette.raised))
+                                .border_1()
+                                .border_color(rgb(border_color))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_size(px(12.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.secondary_ink))
+                                                .child("⌘")
+                                                .child("Command"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(if failed {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(rgb(status_ink))
+                                                .child(status_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.ink))
+                                        .child(crate::view::safe_text(command)),
+                                ),
+                        );
+                    }
+                    crate::dot_thread::DotTurnRow::FileChange { item_id, paths } => {
+                        let count_label = match paths.len() {
+                            0 => "No paths reported".to_owned(),
+                            1 => "1 file".to_owned(),
+                            count => format!("{count} files"),
+                        };
+                        let mut card = div()
+                            .id(format!("dot-item-{item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{item_id}");
+                                move || id.clone()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(rgb(palette.raised))
+                            .border_1()
+                            .border_color(rgb(palette.subtle))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(12.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.secondary_ink))
+                                            .child("✎")
+                                            .child("File changes"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette.secondary_ink))
+                                            .child(count_label),
+                                    ),
+                            );
+                        if !paths.is_empty() {
+                            let mut list = div().flex().flex_col().gap(px(2.)).min_w_0();
+                            for path in paths {
+                                list = list.child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.ink))
+                                        .child(crate::view::safe_text(path)),
+                                );
+                            }
+                            card = card.child(list);
+                        }
+                        turn_box = turn_box.child(card);
+                    }
+                    crate::dot_thread::DotTurnRow::ActivityGroup {
+                        first_item_id,
+                        label,
+                        reasoning,
+                        glyph,
+                        ..
+                    } => {
+                        let mut activity = div()
+                            .id(format!("dot-item-{first_item_id}"))
+                            .scene_probe(&format!("dot-activity-{first_item_id}"))
+                            .debug_selector({
+                                let id = format!("dot-item-{first_item_id}");
+                                move || id.clone()
+                            })
+                            .role(Role::Group)
+                            .aria_label(label.clone())
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(rgb(palette.raised))
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink));
+                        activity = if reasoning {
+                            activity.child(reasoning_icon())
+                        } else {
+                            activity.child(div().flex_none().child(glyph))
+                        };
+                        turn_box = turn_box.child(activity.child(label));
+                    }
+                }
+            }
+            if let Some(status) = turn
+                .status
+                .as_deref()
+                .filter(|status| *status != "completed")
+            {
+                let label = crate::dot_thread::turn_status_label(status);
+                turn_box = turn_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("•")
+                        .child(label),
+                );
+            }
+            track = track.child(turn_box);
+        }
+    }
+    div()
         .id("dot-thread-turns")
         .scene_probe("dot-thread-turns")
         .debug_selector(|| "dot-thread-turns".into())
@@ -579,184 +926,232 @@ pub fn dot_thread_turns(
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .gap_3()
+        .overflow_y_scroll()
+        .child(conversation_inset().child(track))
+}
+
+pub fn dot_threads_rail(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    palette: crate::presentation::ShellPalette,
+) -> impl IntoElement {
+    let mut panel = div()
+        .id("dot-threads-rail")
+        .scene_probe("dot-threads-rail")
+        .debug_selector(|| "dot-threads-rail".into())
+        .role(Role::Group)
+        .aria_label("Dot threads")
+        .flex()
+        .flex_col()
+        .gap_2()
+        .min_h_0()
+        .flex_1()
         .overflow_y_scroll();
-    if dot.loading && dot.turns.is_empty() {
-        return list.child("Loading Dot thread…");
-    }
-    if dot.turns.is_empty() {
-        return list.child("No turns in this Dot thread yet.");
-    }
-    for turn in &dot.turns {
-        let mut turn_box = div()
-            .id(format!("dot-turn-{}", turn.turn_id))
-            .debug_selector({
-                let id = format!("dot-turn-{}", turn.turn_id);
-                move || id.clone()
-            })
-            .flex()
-            .flex_col()
-            .gap_2()
-            .min_w_0();
-        for item in &turn.items {
-            match item {
-                ui::DotTurnItem::UserMessage {
-                    item_id,
-                    text,
-                    truncated,
-                } => {
-                    let body = if *truncated {
-                        format!("{}\n[Truncated]", crate::view::safe_text(text))
-                    } else {
-                        crate::view::safe_text(text)
-                    };
-                    turn_box = turn_box.child(
-                        div().flex().justify_end().min_w_0().child(
-                            div()
-                                .id(format!("dot-item-{item_id}"))
-                                .debug_selector({
-                                    let id = format!("dot-item-{item_id}");
-                                    move || id.clone()
-                                })
-                                .max_w(px(720.))
-                                .px_3()
-                                .py_2()
-                                .rounded(px(8.))
-                                .bg(rgb(palette.current))
-                                .text_color(rgb(palette.current_ink))
-                                .child(body),
-                        ),
-                    );
-                }
-                ui::DotTurnItem::AgentMessage {
-                    item_id,
-                    text,
-                    truncated,
-                } => {
-                    let body = if *truncated {
-                        format!("{}\n[Truncated]", crate::view::safe_text(text))
-                    } else {
-                        crate::view::safe_text(text)
-                    };
-                    turn_box = turn_box.child(
-                        div()
-                            .id(format!("dot-item-{item_id}"))
-                            .debug_selector({
-                                let id = format!("dot-item-{item_id}");
-                                move || id.clone()
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.secondary_ink))
-                                    .child("Dot"),
-                            )
-                            .child(div().text_color(rgb(palette.ink)).child(body)),
-                    );
-                }
-                ui::DotTurnItem::CommandExecution {
-                    item_id,
-                    command,
-                    exit_code,
-                } => {
-                    let status = match exit_code {
-                        Some(code) => format!("Command · exit {code}"),
-                        None => "Command".into(),
-                    };
-                    turn_box = turn_box.child(
-                        div()
-                            .id(format!("dot-item-{item_id}"))
-                            .debug_selector({
-                                let id = format!("dot-item-{item_id}");
-                                move || id.clone()
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .bg(rgb(palette.raised))
-                            .border_1()
-                            .border_color(rgb(palette.subtle))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.secondary_ink))
-                                    .child(status),
-                            )
-                            .child(crate::view::safe_text(command)),
-                    );
-                }
-                ui::DotTurnItem::FileChange { item_id, paths } => {
-                    let summary = if paths.is_empty() {
-                        "File changes".into()
-                    } else {
-                        paths
-                            .iter()
-                            .map(|path| crate::view::safe_text(path))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    turn_box = turn_box.child(
-                        div()
-                            .id(format!("dot-item-{item_id}"))
-                            .debug_selector({
-                                let id = format!("dot-item-{item_id}");
-                                move || id.clone()
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .bg(rgb(palette.raised))
-                            .border_1()
-                            .border_color(rgb(palette.subtle))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(palette.secondary_ink))
-                                    .child("File changes"),
-                            )
-                            .child(summary),
-                    );
-                }
-                ui::DotTurnItem::Other { item_id, item_type } => {
-                    turn_box = turn_box.child(
-                        div()
-                            .id(format!("dot-item-{item_id}"))
-                            .debug_selector({
-                                let id = format!("dot-item-{item_id}");
-                                move || id.clone()
-                            })
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(format!("Activity: {}", crate::view::safe_text(item_type))),
-                    );
-                }
-            }
-        }
-        if let Some(status) = turn
-            .status
-            .as_deref()
-            .filter(|status| *status != "completed")
-        {
-            turn_box = turn_box.child(
+    let Some(revision) = state.connection.revision() else {
+        return panel.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink))
+                .child("Dot threads unavailable."),
+        );
+    };
+    match &state.dot_threads {
+        Read::Unavailable => {
+            return panel.child(
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(palette.secondary_ink))
-                    .child(format!("Turn status: {}", crate::view::safe_text(status))),
+                    .child("Dot threads unavailable. Enable Dots access to browse cloud threads."),
             );
         }
-        list = list.child(turn_box);
+        Read::Loading => {
+            return panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child("Loading Dot threads…"),
+            );
+        }
+        Read::Failed(error) => {
+            return panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.coral_graphic))
+                    .child(crate::view::safe_text(error)),
+            );
+        }
+        Read::Ready(ready) if ready.revision != revision => {
+            return panel.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child("Loading Dot threads…"),
+            );
+        }
+        Read::Ready(_) => {}
     }
-    list
+    let groups = crate::view::grouped_dot_threads(state, revision);
+    if groups.is_empty() {
+        let message = if state.dot_threads_search.trim().is_empty() {
+            "No Dot threads yet."
+        } else {
+            "No Dot threads match your search."
+        };
+        return panel.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(message),
+        );
+    }
+    let sections: [(&str, &str, &[&ui::DotThreadSummary], bool, bool); 3] = [
+        ("pinned", "Pinned", &groups.pinned, true, false),
+        ("active", "Active", &groups.active, false, false),
+        ("archived", "Archived", &groups.archived, false, true),
+    ];
+    for (section_key, heading, threads, is_pinned, is_archived) in sections {
+        if threads.is_empty() {
+            continue;
+        }
+        let section_id = format!("dot-threads-section-{section_key}");
+        let mut group = div()
+            .id(section_id.clone())
+            .scene_probe(&section_id)
+            .debug_selector({
+                let selector = section_id.clone();
+                move || selector.clone()
+            })
+            .role(Role::Group)
+            .aria_label(format!("{heading} Dot threads"))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_1()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(format!("{heading} ({})", threads.len())),
+            );
+        for thread in threads {
+            let thread_id = thread.thread_id.clone();
+            let open = submit.clone();
+            let pin_submit = submit.clone();
+            let archive_submit = submit.clone();
+            let selected = state
+                .dot_thread
+                .as_ref()
+                .is_some_and(|active| active.revision == revision && active.thread_id == thread_id);
+            let title = crate::view::safe_text(thread.title());
+            let status_label = thread.status_label();
+            let label = match status_label {
+                Some(status) => format!("{title}, Dot thread, {status}"),
+                None => format!("{title}, Dot thread"),
+            };
+            let pin_id = thread_id.clone();
+            let archive_id = thread_id.clone();
+            let pin_label = crate::view::dot_thread_pin_label(&title, is_pinned);
+            let archive_label = crate::view::dot_thread_archive_label(&title, is_archived);
+            let mut row = div()
+                .scene_probe(&format!("dot-thread-row-{thread_id}"))
+                .flex()
+                .flex_col()
+                .relative()
+                .min_w_0()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded(gpui::px(6.))
+                .when(selected, |row| {
+                    row.bg(rgb(palette.current))
+                        .text_color(rgb(palette.current_ink))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_2()
+                                .bottom_2()
+                                .w(gpui::px(2.))
+                                .rounded_full()
+                                .bg(rgb(palette.current_ink)),
+                        )
+                })
+                .when(!selected, |row| {
+                    row.hover(move |style| style.bg(rgb(palette.hover)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            action_button(
+                                format!("dot-thread-{thread_id}"),
+                                title.clone(),
+                                label,
+                                Some(selected),
+                                Rc::new(move || open(Intent::OpenDotThread(thread_id.clone()))),
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .child(dot_thread_badge(
+                            &format!("dot-thread-badge-{}", thread.thread_id),
+                            palette,
+                        )),
+                );
+            let mut meta_bar = div().flex().items_center().flex_wrap().gap_1().pl_2();
+            if let Some(status) = status_label {
+                meta_bar = meta_bar.child(dot_status_badge(
+                    &format!("dot-thread-status-{}", thread.thread_id),
+                    status,
+                    palette,
+                ));
+            }
+            meta_bar = meta_bar
+                .child(
+                    action_button(
+                        format!("pin-dot-thread-{}", thread.thread_id),
+                        if is_pinned { "Unpin" } else { "Pin" }.into(),
+                        pin_label,
+                        Some(is_pinned),
+                        Rc::new(move || {
+                            pin_submit(Intent::PinDotThread {
+                                thread_id: pin_id.clone(),
+                                pinned: !is_pinned,
+                            })
+                        }),
+                    )
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink)),
+                )
+                .child(
+                    action_button(
+                        format!("archive-dot-thread-{}", thread.thread_id),
+                        if is_archived { "Unarchive" } else { "Archive" }.into(),
+                        archive_label,
+                        Some(is_archived),
+                        Rc::new(move || {
+                            archive_submit(Intent::ArchiveDotThread {
+                                thread_id: archive_id.clone(),
+                                archived: !is_archived,
+                            })
+                        }),
+                    )
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink)),
+                );
+            row = row.child(meta_bar);
+            group = group.child(row);
+        }
+        panel = panel.child(group);
+    }
+    panel
 }
 
 pub fn session_rail(
@@ -808,74 +1203,7 @@ pub fn session_rail(
         ));
     }
     panel = panel.child(filters);
-    let dot_threads = crate::view::visible_dot_threads(state, revision);
-    if !dot_threads.is_empty() {
-        let mut group = div()
-            .id("dot-threads-group")
-            .scene_probe("dot-threads-group")
-            .debug_selector(|| "dot-threads-group".into())
-            .role(Role::Group)
-            .aria_label("Dot threads")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child("Dot threads");
-        for thread in &dot_threads {
-            let thread_id = thread.thread_id.clone();
-            let open = submit.clone();
-            let selected = state
-                .dot_thread
-                .as_ref()
-                .is_some_and(|active| active.revision == revision && active.thread_id == thread_id);
-            let title = crate::view::safe_text(thread.title());
-            let label = match thread.status_label() {
-                Some(status) => format!("{title}, Dot thread, {status}"),
-                None => format!("{title}, Dot thread"),
-            };
-            let row = div()
-                .scene_probe(&format!("dot-thread-row-{thread_id}"))
-                .flex()
-                .items_center()
-                .relative()
-                .min_w_0()
-                .gap_2()
-                .when(selected, |row| {
-                    row.rounded(gpui::px(6.))
-                        .bg(rgb(palette.current))
-                        .text_color(rgb(palette.current_ink))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_2()
-                                .bottom_2()
-                                .w(gpui::px(2.))
-                                .rounded_full()
-                                .bg(rgb(palette.current_ink)),
-                        )
-                })
-                .child(
-                    action_button(
-                        format!("dot-thread-{thread_id}"),
-                        title,
-                        label,
-                        Some(selected),
-                        Rc::new(move || open(Intent::OpenDotThread(thread_id.clone()))),
-                    )
-                    .flex_1()
-                    .min_w_0(),
-                )
-                .child(dot_thread_badge(
-                    &format!("dot-thread-badge-{}", thread.thread_id),
-                    palette,
-                ));
-            group = group.child(row);
-        }
-        panel = panel.child(group);
-    }
-    if let Some(empty) = rail.empty
-        && (dot_threads.is_empty() || !searched)
-    {
+    if let Some(empty) = rail.empty {
         panel = panel.child(empty);
     }
     for section in rail.sections {

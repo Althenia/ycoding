@@ -911,6 +911,75 @@ pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
     }
 }
 
+pub(crate) fn dot_assistant(
+    text: &str,
+    footer: Option<&str>,
+    width: usize,
+    theme: &str,
+) -> Vec<Line> {
+    let none = BTreeSet::new();
+    let mut frame = Frame {
+        width,
+        lines: Vec::new(),
+        now: 0,
+        still: true,
+        badge: None,
+        message: "",
+        toggled: &none,
+        shells: &[],
+        fill: None,
+        clipped: false,
+        diff_preference: None,
+    };
+    if text.trim().is_empty() {
+        return frame.lines;
+    }
+    frame.blank();
+    frame.row(0, &glyphs("DOT", SUCCESS, true));
+    frame.blank();
+    for row in markdown(text, frame.span(), theme) {
+        frame.row(0, &row);
+    }
+    if let Some(meta) = footer.filter(|meta| !meta.trim().is_empty()) {
+        frame.blank();
+        frame.row(0, &glyphs(meta, SUBDUED, false));
+    }
+    frame.lines
+}
+
+pub(crate) fn dot_activity(
+    marker: (&str, Color),
+    label: &str,
+    detail: &str,
+    status: (&str, Color),
+    width: usize,
+    now: u64,
+    still: bool,
+) -> Vec<Line> {
+    let none = BTreeSet::new();
+    let mut frame = Frame {
+        width,
+        lines: Vec::new(),
+        now,
+        still,
+        badge: None,
+        message: "",
+        toggled: &none,
+        shells: &[],
+        fill: None,
+        clipped: false,
+        diff_preference: None,
+    };
+    let mut text = glyphs(label, TEXT, false);
+    if !detail.is_empty() {
+        text.extend(glyphs("  ", SUBDUED, false));
+        text.extend(glyphs(detail, SUBDUED, false));
+    }
+    let status = glyphs(status.0, status.1, false);
+    frame.activity(marker, &text, &status);
+    frame.lines
+}
+
 pub(crate) fn user(
     text: &str,
     files: &[Value],

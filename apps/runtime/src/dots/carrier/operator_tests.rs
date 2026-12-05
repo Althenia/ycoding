@@ -93,6 +93,7 @@ fn embedded_skill_is_a_compact_native_mcp_workflow() {
     assert!(SKILL.contains("events_wait"));
     assert!(SKILL.contains("dot_session_ensure"));
     assert!(SKILL.contains("project_promote_master"));
+    assert!(SKILL.contains("project_delete"));
 }
 
 #[tokio::test]

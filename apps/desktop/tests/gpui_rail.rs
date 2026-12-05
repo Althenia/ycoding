@@ -149,3 +149,54 @@ fn rail_renders_dots_origin_badge_only_for_dots_executor_sessions(cx: &mut TestA
     assert!(cx.debug_bounds("session-ses_unattr").is_none());
     assert!(cx.debug_bounds("dots-origin-ses_unattr").is_none());
 }
+
+#[gpui::test]
+fn rail_omits_cloud_dot_threads_from_local_sessions_list(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 9,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.sessions = ui::Read::Ready(ui::AtRevision {
+        revision: 9,
+        value: ui::SessionPage {
+            items: vec![ui::SessionRow {
+                id: "ses_local".into(),
+                title: "Local Session".into(),
+                directory: Some("/work/alpha".into()),
+                parent_id: None,
+                origin: None,
+                activity: 30,
+                archived: false,
+                pinned: false,
+                ordinary: true,
+                status_known: true,
+                running: false,
+                waiting: false,
+            }],
+            next: None,
+        },
+    });
+    state.dot_threads = ui::Read::Ready(ui::AtRevision {
+        revision: 9,
+        value: vec![ui::DotThreadSummary {
+            thread_id: "thr_cloud".into(),
+            kind: "task".into(),
+            name: Some("Cloud Dot Thread".into()),
+            preview: None,
+            status: Some("active".into()),
+            updated_at: Some(100),
+        }],
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let filters = Rc::new(RefCell::new(Vec::new()));
+    let (_, cx) = cx.add_window_view(move |_, _| Rail {
+        state,
+        actions,
+        filters,
+    });
+    assert!(cx.debug_bounds("session-ses_local").is_some());
+    assert!(cx.debug_bounds("dot-threads-group").is_none());
+    assert!(cx.debug_bounds("dot-thread-thr_cloud").is_none());
+}

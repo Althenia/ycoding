@@ -214,6 +214,402 @@ pub fn sort_threads(threads: &mut [DotThreadSummary]) {
     threads.sort_by(|left, right| sort_key(left).cmp(&sort_key(right)));
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DotThreadGroups<'a> {
+    pub pinned: Vec<&'a DotThreadSummary>,
+    pub active: Vec<&'a DotThreadSummary>,
+    pub archived: Vec<&'a DotThreadSummary>,
+}
+
+impl<'a> DotThreadGroups<'a> {
+    pub fn is_empty(&self) -> bool {
+        self.pinned.is_empty() && self.active.is_empty() && self.archived.is_empty()
+    }
+}
+
+pub fn group_threads<'a>(
+    threads: impl IntoIterator<Item = &'a DotThreadSummary>,
+    pinned_ids: &[String],
+    archived_ids: &[String],
+) -> DotThreadGroups<'a> {
+    let mut pinned: Vec<(usize, &'a DotThreadSummary)> = Vec::new();
+    let mut active: Vec<&'a DotThreadSummary> = Vec::new();
+    let mut archived: Vec<&'a DotThreadSummary> = Vec::new();
+    for thread in threads {
+        if archived_ids.iter().any(|id| id == &thread.thread_id) {
+            archived.push(thread);
+        } else if let Some(position) = pinned_ids.iter().position(|id| id == &thread.thread_id) {
+            pinned.push((position, thread));
+        } else {
+            active.push(thread);
+        }
+    }
+    pinned.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| sort_key(left.1).cmp(&sort_key(right.1)))
+    });
+    active.sort_by(|left, right| sort_key(left).cmp(&sort_key(right)));
+    archived.sort_by(|left, right| sort_key(left).cmp(&sort_key(right)));
+    DotThreadGroups {
+        pinned: pinned.into_iter().map(|(_, thread)| thread).collect(),
+        active,
+        archived,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DotTurnRow<'a> {
+    UserMessage {
+        item_id: &'a str,
+        text: &'a str,
+        truncated: bool,
+    },
+    AgentMessage {
+        item_id: &'a str,
+        text: &'a str,
+        truncated: bool,
+    },
+    CommandExecution {
+        item_id: &'a str,
+        command: &'a str,
+        exit_code: Option<i64>,
+    },
+    FileChange {
+        item_id: &'a str,
+        paths: &'a [String],
+    },
+    ActivityGroup {
+        first_item_id: &'a str,
+        item_ids: Vec<&'a str>,
+        label: String,
+        reasoning: bool,
+        glyph: &'static str,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ActivityKind {
+    McpToolCall,
+    ToolCall,
+    ToolOutput,
+    Reasoning,
+    WebSearch,
+    ImageGeneration,
+    CodeInterpreter,
+    PlanUpdate,
+    Custom(String),
+}
+
+impl ActivityKind {
+    fn from_item_type(raw: &str) -> Self {
+        let normalized = raw.trim();
+        let compact: String = normalized
+            .chars()
+            .filter(|ch| !matches!(ch, '_' | '-' | ' '))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        match compact.as_str() {
+            "mcptoolcall" | "mcpcall" => Self::McpToolCall,
+            "functioncall" | "toolcall" | "tooluse" => Self::ToolCall,
+            "functioncalloutput" | "tooloutput" | "toolresult" | "mcptooloutput" => {
+                Self::ToolOutput
+            }
+            "reasoning" | "thinking" => Self::Reasoning,
+            "websearch" | "websearchcall" => Self::WebSearch,
+            "imagegeneration" | "imagegenerationcall" => Self::ImageGeneration,
+            "codeinterpreter" | "codeinterpretercall" => Self::CodeInterpreter,
+            "plan" | "planupdate" => Self::PlanUpdate,
+            "" | "other" => Self::Custom("Activity".into()),
+            _ => Self::Custom(humanize_activity_type(normalized)),
+        }
+    }
+
+    fn is_tool_related(&self) -> bool {
+        matches!(self, Self::McpToolCall | Self::ToolCall | Self::ToolOutput)
+    }
+
+    fn label(&self, count: usize) -> String {
+        match self {
+            Self::McpToolCall => {
+                if count == 1 {
+                    "MCP tool call".into()
+                } else {
+                    format!("MCP tool calls ({count})")
+                }
+            }
+            Self::ToolCall => {
+                if count == 1 {
+                    "Tool activity".into()
+                } else {
+                    format!("Tool activity ({count})")
+                }
+            }
+            Self::ToolOutput => {
+                if count == 1 {
+                    "Tool activity".into()
+                } else {
+                    format!("Tool activity ({count})")
+                }
+            }
+            Self::Reasoning => {
+                if count == 1 {
+                    "Reasoning".into()
+                } else {
+                    format!("Reasoning ({count})")
+                }
+            }
+            Self::WebSearch => {
+                if count == 1 {
+                    "Web search".into()
+                } else {
+                    format!("Web searches ({count})")
+                }
+            }
+            Self::ImageGeneration => {
+                if count == 1 {
+                    "Image generation".into()
+                } else {
+                    format!("Image generations ({count})")
+                }
+            }
+            Self::CodeInterpreter => {
+                if count == 1 {
+                    "Code interpreter".into()
+                } else {
+                    format!("Code interpreter ({count})")
+                }
+            }
+            Self::PlanUpdate => {
+                if count == 1 {
+                    "Plan update".into()
+                } else {
+                    format!("Plan updates ({count})")
+                }
+            }
+            Self::Custom(name) => {
+                if count == 1 {
+                    name.clone()
+                } else {
+                    format!("{name} ({count})")
+                }
+            }
+        }
+    }
+
+    fn glyph(&self) -> &'static str {
+        match self {
+            Self::McpToolCall | Self::ToolCall | Self::ToolOutput => "⚙",
+            Self::Reasoning => "✦",
+            Self::WebSearch => "⌕",
+            Self::ImageGeneration => "◫",
+            Self::CodeInterpreter => "⌘",
+            Self::PlanUpdate => "☰",
+            Self::Custom(_) => "•",
+        }
+    }
+}
+
+pub fn humanize_activity_type(raw: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = raw.trim().chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | ':' | '/' | '.') || ch.is_whitespace() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        let prev = index.checked_sub(1).and_then(|i| chars.get(i).copied());
+        let next = chars.get(index + 1).copied();
+        let split_camel = ch.is_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_uppercase() && next.is_some_and(char::is_lowercase))
+            });
+        if split_camel && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    if words.is_empty() {
+        return "Activity".into();
+    }
+    let formatted: Vec<String> = words
+        .into_iter()
+        .enumerate()
+        .map(|(index, word)| {
+            let lower = word.to_ascii_lowercase();
+            match lower.as_str() {
+                "mcp" => "MCP".into(),
+                "api" => "API".into(),
+                "url" => "URL".into(),
+                "http" => "HTTP".into(),
+                "json" => "JSON".into(),
+                "sql" => "SQL".into(),
+                _ if index == 0 => {
+                    let mut chars = lower.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut out = first.to_uppercase().to_string();
+                            out.push_str(chars.as_str());
+                            out
+                        }
+                        None => String::new(),
+                    }
+                }
+                _ => lower,
+            }
+        })
+        .collect();
+    formatted.join(" ")
+}
+
+fn summarize_activity_group(items: &[(&str, &str)]) -> (String, bool, &'static str) {
+    let kinds: Vec<ActivityKind> = items
+        .iter()
+        .map(|(_, item_type)| ActivityKind::from_item_type(item_type))
+        .collect();
+    if kinds.iter().all(|kind| kind == &ActivityKind::Reasoning) {
+        return (ActivityKind::Reasoning.label(kinds.len()), true, "✦");
+    }
+    if kinds.iter().all(ActivityKind::is_tool_related) {
+        let mcp_calls = kinds
+            .iter()
+            .filter(|kind| matches!(kind, ActivityKind::McpToolCall))
+            .count();
+        let other_calls = kinds
+            .iter()
+            .filter(|kind| matches!(kind, ActivityKind::ToolCall))
+            .count();
+        if mcp_calls > 0 && other_calls == 0 {
+            return (ActivityKind::McpToolCall.label(mcp_calls), false, "⚙");
+        }
+        return (ActivityKind::ToolCall.label(kinds.len()), false, "⚙");
+    }
+    let mut order: Vec<(ActivityKind, usize)> = Vec::new();
+    for kind in kinds {
+        let collapsed = match kind {
+            ActivityKind::ToolCall | ActivityKind::ToolOutput => ActivityKind::ToolCall,
+            other => other,
+        };
+        if let Some((_, count)) = order
+            .iter_mut()
+            .find(|(existing, _)| *existing == collapsed)
+        {
+            *count += 1;
+        } else {
+            order.push((collapsed, 1));
+        }
+    }
+    if order.len() == 1 {
+        let (kind, count) = &order[0];
+        return (
+            kind.label(*count),
+            *kind == ActivityKind::Reasoning,
+            kind.glyph(),
+        );
+    }
+    let label = order
+        .iter()
+        .map(|(kind, count)| kind.label(*count))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let glyph = order.first().map_or("•", |(kind, _)| kind.glyph());
+    (label, false, glyph)
+}
+
+pub fn turn_rows<'a>(items: &'a [DotTurnItem]) -> Vec<DotTurnRow<'a>> {
+    let mut rows = Vec::with_capacity(items.len());
+    let mut pending_activity: Vec<(&'a str, &'a str)> = Vec::new();
+    let flush_activity = |pending: &mut Vec<(&'a str, &'a str)>, rows: &mut Vec<DotTurnRow<'a>>| {
+        if pending.is_empty() {
+            return;
+        }
+        let first_item_id = pending[0].0;
+        let item_ids = pending.iter().map(|(id, _)| *id).collect();
+        let (label, reasoning, glyph) = summarize_activity_group(pending);
+        rows.push(DotTurnRow::ActivityGroup {
+            first_item_id,
+            item_ids,
+            label,
+            reasoning,
+            glyph,
+        });
+        pending.clear();
+    };
+    for item in items {
+        match item {
+            DotTurnItem::Other { item_id, item_type } => {
+                pending_activity.push((item_id.as_str(), item_type.as_str()));
+            }
+            DotTurnItem::UserMessage {
+                item_id,
+                text,
+                truncated,
+            } => {
+                flush_activity(&mut pending_activity, &mut rows);
+                rows.push(DotTurnRow::UserMessage {
+                    item_id: item_id.as_str(),
+                    text: text.as_str(),
+                    truncated: *truncated,
+                });
+            }
+            DotTurnItem::AgentMessage {
+                item_id,
+                text,
+                truncated,
+            } => {
+                flush_activity(&mut pending_activity, &mut rows);
+                rows.push(DotTurnRow::AgentMessage {
+                    item_id: item_id.as_str(),
+                    text: text.as_str(),
+                    truncated: *truncated,
+                });
+            }
+            DotTurnItem::CommandExecution {
+                item_id,
+                command,
+                exit_code,
+            } => {
+                flush_activity(&mut pending_activity, &mut rows);
+                rows.push(DotTurnRow::CommandExecution {
+                    item_id: item_id.as_str(),
+                    command: command.as_str(),
+                    exit_code: *exit_code,
+                });
+            }
+            DotTurnItem::FileChange { item_id, paths } => {
+                flush_activity(&mut pending_activity, &mut rows);
+                rows.push(DotTurnRow::FileChange {
+                    item_id: item_id.as_str(),
+                    paths: paths.as_slice(),
+                });
+            }
+        }
+    }
+    flush_activity(&mut pending_activity, &mut rows);
+    rows
+}
+
+pub fn turn_status_label(status: &str) -> String {
+    match status {
+        "inProgress" => "In progress".into(),
+        "completed" => "Completed".into(),
+        "interrupted" => "Interrupted".into(),
+        "failed" => "Failed".into(),
+        other => humanize_activity_type(other),
+    }
+}
+
 fn sort_key(thread: &DotThreadSummary) -> (u8, Reverse<Option<u64>>, bool, bool, &str) {
     let has_name = thread
         .name
@@ -690,5 +1086,152 @@ mod tests {
             parse_respond(&json!({"data":{"outcome":"unknown"}})).expect("parse respond unknown"),
             DotRespondOutcome::Unknown
         );
+    }
+
+    #[test]
+    fn group_threads_orders_pinned_by_pin_order_then_active_then_archived() {
+        let threads = vec![
+            DotThreadSummary {
+                thread_id: "thr_idle".into(),
+                kind: "task".into(),
+                name: Some("Idle task".into()),
+                preview: None,
+                status: Some("idle".into()),
+                updated_at: Some(100),
+            },
+            DotThreadSummary {
+                thread_id: "thr_active".into(),
+                kind: "task".into(),
+                name: Some("Active task".into()),
+                preview: None,
+                status: Some("active".into()),
+                updated_at: Some(200),
+            },
+            DotThreadSummary {
+                thread_id: "thr_pin_b".into(),
+                kind: "task".into(),
+                name: Some("Pinned B".into()),
+                preview: None,
+                status: Some("idle".into()),
+                updated_at: Some(50),
+            },
+            DotThreadSummary {
+                thread_id: "thr_pin_a".into(),
+                kind: "task".into(),
+                name: Some("Pinned A".into()),
+                preview: None,
+                status: Some("active".into()),
+                updated_at: Some(300),
+            },
+            DotThreadSummary {
+                thread_id: "thr_archived".into(),
+                kind: "task".into(),
+                name: Some("Archived task".into()),
+                preview: None,
+                status: Some("idle".into()),
+                updated_at: Some(400),
+            },
+        ];
+        let groups = group_threads(
+            &threads,
+            &["thr_pin_b".into(), "thr_pin_a".into()],
+            &["thr_archived".into()],
+        );
+        assert_eq!(
+            groups
+                .pinned
+                .iter()
+                .map(|t| t.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            ["thr_pin_b", "thr_pin_a"]
+        );
+        assert_eq!(
+            groups
+                .active
+                .iter()
+                .map(|t| t.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            ["thr_active", "thr_idle"]
+        );
+        assert_eq!(
+            groups
+                .archived
+                .iter()
+                .map(|t| t.thread_id.as_str())
+                .collect::<Vec<_>>(),
+            ["thr_archived"]
+        );
+    }
+
+    #[test]
+    fn turn_rows_collapses_consecutive_activity_without_raw_camelcase() {
+        let items = vec![
+            DotTurnItem::UserMessage {
+                item_id: "u1".into(),
+                text: "Investigate".into(),
+                truncated: false,
+            },
+            DotTurnItem::Other {
+                item_id: "o1".into(),
+                item_type: "mcpToolCall".into(),
+            },
+            DotTurnItem::Other {
+                item_id: "o2".into(),
+                item_type: "functionCallOutput".into(),
+            },
+            DotTurnItem::Other {
+                item_id: "o3".into(),
+                item_type: "mcpToolCall".into(),
+            },
+            DotTurnItem::Other {
+                item_id: "o4".into(),
+                item_type: "mcpToolCall".into(),
+            },
+            DotTurnItem::AgentMessage {
+                item_id: "a1".into(),
+                text: "## Result".into(),
+                truncated: false,
+            },
+            DotTurnItem::Other {
+                item_id: "o5".into(),
+                item_type: "reasoning".into(),
+            },
+            DotTurnItem::Other {
+                item_id: "o6".into(),
+                item_type: "webSearch".into(),
+            },
+            DotTurnItem::Other {
+                item_id: "o7".into(),
+                item_type: "customFileSearchCall".into(),
+            },
+        ];
+        let rows = turn_rows(&items);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(
+            &rows[1],
+            DotTurnRow::ActivityGroup {
+                first_item_id: "o1",
+                label,
+                reasoning: false,
+                ..
+            } if label == "MCP tool calls (3)"
+        ));
+        assert!(matches!(
+            &rows[3],
+            DotTurnRow::ActivityGroup {
+                first_item_id: "o5",
+                label,
+                ..
+            } if label == "Reasoning · Web search · Custom file search call"
+                && !label.contains("mcpToolCall")
+                && !label.contains("functionCallOutput")
+                && !label.contains("webSearch")
+                && !label.contains("customFileSearchCall")
+        ));
+        assert_eq!(
+            humanize_activity_type("file_search_call"),
+            "File search call"
+        );
+        assert_eq!(turn_status_label("inProgress"), "In progress");
     }
 }

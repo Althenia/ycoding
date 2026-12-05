@@ -144,7 +144,8 @@ impl Controls {
             | "dot_session_ensure"
             | "project_promote_master"
             | "project_member_create"
-            | "project_member_delete" => true,
+            | "project_member_delete"
+            | "project_delete" => true,
             _ => native::matches(name) || direct_spec(name).is_some_and(|spec| spec.tool.mutation),
         }
     }

@@ -451,6 +451,46 @@ impl Desktop {
         )
     }
 
+    pub(super) fn dot_threads_panel(
+        &mut self,
+        state: &State,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+        palette: presentation::ShellPalette,
+    ) -> Div {
+        let mut panel = column().gap_3();
+        if state.connection.revision().is_some() {
+            let search_field = self.field(
+                "dot-threads-search",
+                "Search Dot threads",
+                "",
+                Some(Action::SearchDotThreads),
+                window,
+                cx,
+            );
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(search_field))
+                    .child(self.button(
+                        "overview-dot-threads-search",
+                        "Search",
+                        None,
+                        Action::SearchDotThreads,
+                    ))
+                    .child(self.button(
+                        "overview-dot-threads-refresh",
+                        "Refresh",
+                        None,
+                        Action::Intent(Intent::RefreshDotThreads),
+                    )),
+            );
+        }
+        panel.child(dot_threads_panel_view(state, &self.sender, palette))
+    }
+
     pub(super) fn directories_panel(&self, state: &State) -> Div {
         let mut panel = column().child(title("Workspace for the new chat"));
         if self.draft.locked() {
@@ -1164,6 +1204,144 @@ impl Desktop {
     }
 }
 
+fn dot_threads_panel_view(
+    state: &State,
+    sender: &mpsc::UnboundedSender<Action>,
+    palette: presentation::ShellPalette,
+) -> gpui::Stateful<Div> {
+    let button =
+        |id: String, text: String, label: String, pressed: Option<bool>, action: Action| {
+            let sender = sender.clone();
+            gpui_view::action_button(
+                id,
+                text,
+                label,
+                pressed,
+                Rc::new(move || {
+                    let _ = sender.send(action.clone());
+                }),
+            )
+        };
+    let mut panel = column()
+        .id("dot-threads-overview-panel")
+        .scene_probe("dot-threads-overview-panel")
+        .debug_selector(|| "dot-threads-overview-panel".into())
+        .gap_3();
+    let Some(revision) = state.connection.revision() else {
+        return panel.child("Dot threads unavailable. Connect to a backend first.");
+    };
+    if view::visible(&state.dot_threads, Some(revision)).is_none() {
+        return panel.child(view::unavailable(&state.dot_threads, "Dot threads"));
+    }
+    let groups = view::grouped_dot_threads(state, revision);
+    if groups.is_empty() {
+        let message = if state.dot_threads_search.trim().is_empty() {
+            "No Dot threads yet."
+        } else {
+            "No Dot threads match your search."
+        };
+        return panel.child(message);
+    }
+    let sections: [(&str, &str, &[&ui::DotThreadSummary], bool, bool); 3] = [
+        ("pinned", "Pinned", &groups.pinned, true, false),
+        ("active", "Active", &groups.active, false, false),
+        ("archived", "Archived", &groups.archived, false, true),
+    ];
+    for (section_key, heading, threads, is_pinned, is_archived) in sections {
+        if threads.is_empty() {
+            continue;
+        }
+        let section_id = format!("overview-dot-threads-{section_key}");
+        let mut group = div()
+            .id(section_id.clone())
+            .scene_probe(&section_id)
+            .debug_selector({
+                let selector = section_id.clone();
+                move || selector.clone()
+            })
+            .role(Role::Group)
+            .aria_label(format!("{heading} Dot threads"))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(format!("{heading} ({})", threads.len())),
+            );
+        for thread in threads {
+            let selected = state.dot_thread.as_ref().is_some_and(|active| {
+                active.revision == revision && active.thread_id == thread.thread_id
+            });
+            let title = view::safe_text(thread.title());
+            let pin_label = view::dot_thread_pin_label(&title, is_pinned);
+            let archive_label = view::dot_thread_archive_label(&title, is_archived);
+            let mut row = div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .p_2()
+                .rounded(px(6.))
+                .bg(rgb(if selected {
+                    palette.current
+                } else {
+                    palette.raised
+                }))
+                .border_1()
+                .border_color(rgb(if selected {
+                    palette.green_graphic
+                } else {
+                    palette.subtle
+                }))
+                .child(button(
+                    format!("overview-dot-thread-{}", thread.thread_id),
+                    title.clone(),
+                    format!("Open {title}"),
+                    Some(selected),
+                    Action::Intent(Intent::OpenDotThread(thread.thread_id.clone())),
+                ))
+                .child(gpui_view::dot_thread_badge(
+                    &format!("overview-dot-thread-badge-{}", thread.thread_id),
+                    palette,
+                ));
+            if let Some(status) = thread.status_label() {
+                row = row.child(gpui_view::dot_status_badge(
+                    &format!("overview-dot-thread-status-{}", thread.thread_id),
+                    status,
+                    palette,
+                ));
+            }
+            row = row
+                .child(button(
+                    format!("overview-pin-dot-thread-{}", thread.thread_id),
+                    if is_pinned { "Unpin" } else { "Pin" }.into(),
+                    pin_label,
+                    Some(is_pinned),
+                    Action::Intent(Intent::PinDotThread {
+                        thread_id: thread.thread_id.clone(),
+                        pinned: !is_pinned,
+                    }),
+                ))
+                .child(button(
+                    format!("overview-archive-dot-thread-{}", thread.thread_id),
+                    if is_archived { "Unarchive" } else { "Archive" }.into(),
+                    archive_label,
+                    Some(is_archived),
+                    Action::Intent(Intent::ArchiveDotThread {
+                        thread_id: thread.thread_id.clone(),
+                        archived: !is_archived,
+                    }),
+                ));
+            group = group.child(row);
+        }
+        panel = panel.child(group);
+    }
+    panel
+}
+
 fn sessions_panel_view(
     state: &State,
     session_filter: usize,
@@ -1237,49 +1415,6 @@ fn sessions_panel_view(
             None,
             Action::Intent(Intent::Show(Page::Workspaces)),
         ));
-    let dot_threads = view::visible_dot_threads(state, revision);
-    if !dot_threads.is_empty() {
-        let mut group = div()
-            .id("overview-dot-threads-group")
-            .scene_probe("overview-dot-threads-group")
-            .debug_selector(|| "overview-dot-threads-group".into())
-            .role(Role::Group)
-            .aria_label("Dot threads")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child("Dot threads");
-        for thread in dot_threads {
-            let selected = state.dot_thread.as_ref().is_some_and(|active| {
-                active.revision == revision && active.thread_id == thread.thread_id
-            });
-            let row = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .when(selected, |row| {
-                    row.rounded(px(6.))
-                        .bg(rgb(palette.current))
-                        .text_color(rgb(palette.current_ink))
-                })
-                .child(button(
-                    format!("overview-dot-thread-{}", thread.thread_id),
-                    view::safe_text(thread.title()),
-                    Some(selected),
-                    Action::Intent(Intent::OpenDotThread(thread.thread_id.clone())),
-                ))
-                .child(gpui_view::dot_thread_badge(
-                    &format!("overview-dot-thread-badge-{}", thread.thread_id),
-                    palette,
-                ));
-            let meta = match thread.status_label() {
-                Some(status) => format!("Dot · {status}"),
-                None => "Dot".into(),
-            };
-            group = group.child(row).child(meta);
-        }
-        panel = panel.child(group);
-    }
     let mut empty = true;
     for row in items
         .into_iter()
@@ -2697,22 +2832,22 @@ mod appearance_tests {
     }
 
     #[gpui::test]
-    fn session_rail_and_panel_render_dot_threads_alongside_dots_executor_and_filter_search(
+    fn session_rail_and_panel_omit_cloud_dot_threads_while_dedicated_dot_threads_views_group_filter_pin_and_archive(
         cx: &mut gpui::TestAppContext,
     ) {
         use std::cell::RefCell;
 
-        struct RailFixture {
+        struct SessionRailFixture {
             state: State,
             actions: Rc<RefCell<Vec<Intent>>>,
         }
 
-        impl Render for RailFixture {
+        impl Render for SessionRailFixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let actions = self.actions.clone();
                 gpui_view::session_rail(
                     &self.state,
-                    !self.state.dot_threads_search.is_empty(),
+                    false,
                     gpui_view::RailFilter::All,
                     Rc::new(move |intent| actions.borrow_mut().push(intent)),
                     Rc::new(|_| {}),
@@ -2721,17 +2856,48 @@ mod appearance_tests {
             }
         }
 
-        struct OverviewFixture {
+        struct DotRailFixture {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for DotRailFixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let actions = self.actions.clone();
+                gpui_view::dot_threads_rail(
+                    &self.state,
+                    Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                    presentation::shell_palette("dark", true),
+                )
+            }
+        }
+
+        struct SessionsOverviewFixture {
             state: State,
             sender: mpsc::UnboundedSender<Action>,
         }
 
-        impl Render for OverviewFixture {
+        impl Render for SessionsOverviewFixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 sessions_panel_view(
                     &self.state,
                     0,
                     false,
+                    &self.sender,
+                    presentation::shell_palette("dark", true),
+                )
+            }
+        }
+
+        struct DotOverviewFixture {
+            state: State,
+            sender: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for DotOverviewFixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                dot_threads_panel_view(
+                    &self.state,
                     &self.sender,
                     presentation::shell_palette("dark", true),
                 )
@@ -2783,86 +2949,191 @@ mod appearance_tests {
                     status: Some("idle".into()),
                     updated_at: Some(1796400400),
                 },
+                ui::DotThreadSummary {
+                    thread_id: "thr_old".into(),
+                    kind: "task".into(),
+                    name: Some("Archived cleanup".into()),
+                    preview: None,
+                    status: Some("idle".into()),
+                    updated_at: Some(1796400100),
+                },
             ],
         });
+        state.pinned_dot_threads = vec!["thr_renewal".into()];
+        state.archived_dot_threads = vec!["thr_old".into()];
 
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let (rail_view, rail_cx) = cx.add_window_view({
+        let session_actions = Rc::new(RefCell::new(Vec::new()));
+        let (_, session_rail_cx) = cx.add_window_view({
             let state = state.clone();
-            let actions = actions.clone();
-            move |_, _| RailFixture { state, actions }
+            let actions = session_actions.clone();
+            move |_, _| SessionRailFixture { state, actions }
         });
-        assert!(rail_cx.debug_bounds("dot-threads-group").is_some());
-        assert!(rail_cx.debug_bounds("dot-thread-thr_smoke").is_some());
-        assert!(rail_cx.debug_bounds("dot-thread-badge-thr_smoke").is_some());
-        assert!(rail_cx.debug_bounds("dot-thread-thr_renewal").is_some());
-        assert!(rail_cx.debug_bounds("session-ses_exec").is_some());
-        assert!(rail_cx.debug_bounds("dots-origin-ses_exec").is_some());
+        assert!(session_rail_cx.debug_bounds("session-ses_exec").is_some());
+        assert!(
+            session_rail_cx
+                .debug_bounds("dots-origin-ses_exec")
+                .is_some()
+        );
+        assert!(session_rail_cx.debug_bounds("dot-threads-group").is_none());
+        assert!(
+            session_rail_cx
+                .debug_bounds("dot-thread-thr_smoke")
+                .is_none()
+        );
 
-        let center = rail_cx
+        let (sessions_sender, _) = mpsc::unbounded_channel();
+        let (_, sessions_overview_cx) = cx.add_window_view({
+            let state = state.clone();
+            move |_, _| SessionsOverviewFixture {
+                state,
+                sender: sessions_sender,
+            }
+        });
+        assert!(
+            sessions_overview_cx
+                .debug_bounds("overview-session-ses_exec")
+                .is_some()
+        );
+        assert!(
+            sessions_overview_cx
+                .debug_bounds("dots-origin-ses_exec")
+                .is_some()
+        );
+        assert!(
+            sessions_overview_cx
+                .debug_bounds("overview-dot-threads-group")
+                .is_none()
+        );
+        assert!(
+            sessions_overview_cx
+                .debug_bounds("overview-dot-thread-thr_smoke")
+                .is_none()
+        );
+
+        let dot_actions = Rc::new(RefCell::new(Vec::new()));
+        let (dot_rail_view, dot_rail_cx) = cx.add_window_view({
+            let state = state.clone();
+            let actions = dot_actions.clone();
+            move |_, _| DotRailFixture { state, actions }
+        });
+        assert!(dot_rail_cx.debug_bounds("dot-threads-rail").is_some());
+        let pinned_bounds = dot_rail_cx
+            .debug_bounds("dot-threads-section-pinned")
+            .expect("pinned section");
+        let active_bounds = dot_rail_cx
+            .debug_bounds("dot-threads-section-active")
+            .expect("active section");
+        let archived_bounds = dot_rail_cx
+            .debug_bounds("dot-threads-section-archived")
+            .expect("archived section");
+        assert!(pinned_bounds.origin.y < active_bounds.origin.y);
+        assert!(active_bounds.origin.y < archived_bounds.origin.y);
+        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_renewal").is_some());
+        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_smoke").is_some());
+        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_old").is_some());
+        assert!(
+            dot_rail_cx
+                .debug_bounds("dot-thread-badge-thr_smoke")
+                .is_some()
+        );
+
+        let open_center = dot_rail_cx
             .debug_bounds("dot-thread-thr_smoke")
             .expect("dot thread button bounds")
             .center();
-        rail_cx.simulate_click(center, gpui::Modifiers::none());
+        dot_rail_cx.simulate_click(open_center, gpui::Modifiers::none());
+        let pin_center = dot_rail_cx
+            .debug_bounds("pin-dot-thread-thr_smoke")
+            .expect("pin button bounds")
+            .center();
+        dot_rail_cx.simulate_click(pin_center, gpui::Modifiers::none());
+        let archive_center = dot_rail_cx
+            .debug_bounds("archive-dot-thread-thr_smoke")
+            .expect("archive button bounds")
+            .center();
+        dot_rail_cx.simulate_click(archive_center, gpui::Modifiers::none());
         assert_eq!(
-            actions.borrow().as_slice(),
-            &[Intent::OpenDotThread("thr_smoke".into())]
+            dot_actions.borrow().as_slice(),
+            &[
+                Intent::OpenDotThread("thr_smoke".into()),
+                Intent::PinDotThread {
+                    thread_id: "thr_smoke".into(),
+                    pinned: true,
+                },
+                Intent::ArchiveDotThread {
+                    thread_id: "thr_smoke".into(),
+                    archived: true,
+                },
+            ]
         );
 
-        rail_cx.update(|window, cx| {
-            rail_view.update(cx, |fixture, cx| {
+        dot_rail_cx.update(|window, cx| {
+            dot_rail_view.update(cx, |fixture, cx| {
                 fixture.state.dot_threads_search = "smoke".into();
                 cx.notify();
             });
             window.refresh();
         });
-        assert!(rail_cx.debug_bounds("dot-thread-thr_smoke").is_some());
-        assert!(rail_cx.debug_bounds("dot-thread-thr_renewal").is_none());
+        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_smoke").is_some());
+        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_renewal").is_none());
+        assert!(dot_rail_cx.debug_bounds("dot-thread-thr_old").is_none());
 
-        let (sender, mut rx) = mpsc::unbounded_channel();
-        let (_, overview_cx) = cx.add_window_view(move |_, _| OverviewFixture { state, sender });
+        let (dot_sender, mut rx) = mpsc::unbounded_channel();
+        let (_, dot_overview_cx) = cx.add_window_view(move |_, _| DotOverviewFixture {
+            state,
+            sender: dot_sender,
+        });
         assert!(
-            overview_cx
-                .debug_bounds("overview-dot-threads-group")
+            dot_overview_cx
+                .debug_bounds("overview-dot-threads-pinned")
                 .is_some()
         );
         assert!(
-            overview_cx
-                .debug_bounds("overview-dot-thread-thr_smoke")
+            dot_overview_cx
+                .debug_bounds("overview-dot-threads-active")
                 .is_some()
         );
         assert!(
-            overview_cx
-                .debug_bounds("overview-dot-thread-badge-thr_smoke")
+            dot_overview_cx
+                .debug_bounds("overview-dot-threads-archived")
                 .is_some()
         );
-        assert!(
-            overview_cx
-                .debug_bounds("overview-session-ses_exec")
-                .is_some()
-        );
-        assert!(overview_cx.debug_bounds("dots-origin-ses_exec").is_some());
-
-        let overview_center = overview_cx
+        let overview_center = dot_overview_cx
             .debug_bounds("overview-dot-thread-thr_smoke")
             .expect("overview dot thread button bounds")
             .center();
-        overview_cx.simulate_click(overview_center, gpui::Modifiers::none());
+        dot_overview_cx.simulate_click(overview_center, gpui::Modifiers::none());
         assert!(matches!(
             rx.try_recv(),
             Ok(Action::Intent(Intent::OpenDotThread(id))) if id == "thr_smoke"
         ));
+        let overview_unpin_center = dot_overview_cx
+            .debug_bounds("overview-pin-dot-thread-thr_renewal")
+            .expect("overview unpin button bounds")
+            .center();
+        dot_overview_cx.simulate_click(overview_unpin_center, gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Intent(Intent::PinDotThread { thread_id, pinned: false }))
+                if thread_id == "thr_renewal"
+        ));
     }
 
     #[gpui::test]
-    fn dot_thread_turns_renders_all_chronological_items(cx: &mut gpui::TestAppContext) {
+    fn dot_thread_turns_renders_markdown_and_collapses_protocol_activity(
+        cx: &mut gpui::TestAppContext,
+    ) {
         struct TurnsFixture {
             dot: ui::DotThreadView,
         }
 
         impl Render for TurnsFixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                gpui_view::dot_thread_turns(&self.dot, presentation::shell_palette("dark", true))
+                gpui_view::dot_thread_turns(
+                    &self.dot,
+                    "dark",
+                    presentation::shell_palette("dark", true),
+                )
             }
         }
 
@@ -2875,8 +3146,16 @@ mod appearance_tests {
                 items: vec![
                     ui::DotTurnItem::UserMessage {
                         item_id: "u1".into(),
-                        text: "Check status".into(),
+                        text: "Check **status** with `cargo test`".into(),
                         truncated: false,
+                    },
+                    ui::DotTurnItem::Other {
+                        item_id: "o1".into(),
+                        item_type: "mcpToolCall".into(),
+                    },
+                    ui::DotTurnItem::Other {
+                        item_id: "o2".into(),
+                        item_type: "functionCallOutput".into(),
                     },
                     ui::DotTurnItem::CommandExecution {
                         item_id: "c1".into(),
@@ -2889,11 +3168,11 @@ mod appearance_tests {
                     },
                     ui::DotTurnItem::AgentMessage {
                         item_id: "a1".into(),
-                        text: "Done".into(),
+                        text: "## Summary\n\n| Check | Result |\n| --- | --- |\n| Tests | Pass |\n\n```rust\nfn ok() -> bool { true }\n```".into(),
                         truncated: false,
                     },
                     ui::DotTurnItem::Other {
-                        item_id: "o1".into(),
+                        item_id: "o3".into(),
                         item_type: "reasoning".into(),
                     },
                 ],
@@ -2902,11 +3181,17 @@ mod appearance_tests {
         };
         let (_, view_cx) = cx.add_window_view(move |_, _| TurnsFixture { dot });
         assert!(view_cx.debug_bounds("dot-thread-turns").is_some());
+        assert!(view_cx.debug_bounds("conversation-track").is_some());
         assert!(view_cx.debug_bounds("dot-turn-turn_1").is_some());
         assert!(view_cx.debug_bounds("dot-item-u1").is_some());
+        assert!(view_cx.debug_bounds("dot-item-o1").is_some());
+        assert!(view_cx.debug_bounds("dot-item-o2").is_none());
         assert!(view_cx.debug_bounds("dot-item-c1").is_some());
         assert!(view_cx.debug_bounds("dot-item-f1").is_some());
         assert!(view_cx.debug_bounds("dot-item-a1").is_some());
-        assert!(view_cx.debug_bounds("dot-item-o1").is_some());
+        assert!(view_cx.debug_bounds("Dot table").is_some());
+        assert!(view_cx.debug_bounds("dot-agent-md-a1-2-copy").is_some());
+        assert!(view_cx.debug_bounds("dot-agent-md-a1-2-wrap").is_some());
+        assert!(view_cx.debug_bounds("dot-item-o3").is_some());
     }
 }

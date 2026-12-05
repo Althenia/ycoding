@@ -103,7 +103,11 @@ impl Runtime {
             dispatcher: self.dispatcher.clone(),
             environment: self.environment.clone(),
             environment_id,
-            connection_id: format!("dots-mcp-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            connection_id: format!(
+                "dots-mcp-{}-{}",
+                self.environment.services.identity.source_epoch,
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ),
             authority: tokio::sync::OnceCell::new(),
             service: self.service.clone(),
             events: self
@@ -522,7 +526,21 @@ impl Endpoint {
             .await
         {
             Ok(outcome) => direct_outcome(outcome),
-            Err(_) => invalid("Tool invocation failed"),
+            Err(ycoding_core::tools::external::Error::Request) => {
+                invalid("Tool request identity or name is invalid")
+            }
+            Err(ycoding_core::tools::external::Error::Conflict) => direct_outcome(
+                external::Outcome::Failed(ycoding_core::ycoding_schema::session_error::Error {
+                    r#type: "tool.conflict".into(),
+                    message: "Request identity conflicts with an existing invocation".into(),
+                }),
+            ),
+            Err(error) => direct_outcome(external::Outcome::Failed(
+                ycoding_core::ycoding_schema::session_error::Error {
+                    r#type: "tool.unavailable".into(),
+                    message: format!("Tool invocation failed: {error:?}").into(),
+                },
+            )),
         }
     }
 }
@@ -1239,9 +1257,22 @@ impl DirectMcpEndpoint for Endpoint {
                     ))
                 })
                 .collect::<Result<Vec<_>, HandlerError>>()?;
+            let header_thread = headers
+                .iter()
+                .find(|(name, _)| {
+                    name.eq_ignore_ascii_case("x-codex-thread-id")
+                        || name.eq_ignore_ascii_case("x-dot-thread-id")
+                })
+                .and_then(|(_, value)| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
             let scoped = ScopedEndpoint {
                 endpoint: self,
-                context: StdioContext::default(),
+                context: StdioContext {
+                    thread_id: header_thread.or_else(|| jsonrpc_meta_thread_id(&body)),
+                    cwd: None,
+                },
             };
             let response = mcp::handle_direct(
                 &scoped,
@@ -1269,9 +1300,12 @@ impl DirectMcpEndpoint for Endpoint {
     fn stdio_message<'a>(
         &'a self,
         line: String,
-        context: StdioContext,
+        mut context: StdioContext,
     ) -> Boxed<'a, Option<String>> {
         Box::pin(async move {
+            if context.thread_id.is_none() {
+                context.thread_id = jsonrpc_meta_thread_id(&line);
+            }
             let scoped = ScopedEndpoint {
                 endpoint: self,
                 context,
@@ -1359,6 +1393,17 @@ fn text(value: &JsonValue) -> Option<&str> {
         JsonValue::String(value) => value.as_str(),
         _ => None,
     }
+}
+
+fn jsonrpc_meta_thread_id(raw: &str) -> Option<String> {
+    let parsed = ycoding_core::ycoding_schema::parse_json(raw.trim()).ok()?;
+    let meta = field(&parsed, "params").and_then(|params| field(params, "_meta"))?;
+    field(meta, "threadId")
+        .or_else(|| field(meta, "threadID"))
+        .and_then(text)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .map(str::to_owned)
 }
 
 fn invalid(message: &str) -> (JsonValue, bool) {

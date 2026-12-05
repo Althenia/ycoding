@@ -205,6 +205,53 @@ impl Settings {
         }
     }
 
+    pub(crate) fn dot_thread_pinned_at(&self, thread_id: &str) -> Option<u64> {
+        self.value["dots"]["pinnedThreads"][thread_id].as_u64()
+    }
+
+    pub(crate) fn dot_thread_archived(&self, thread_id: &str) -> bool {
+        self.value["dots"]["archivedThreads"][thread_id].is_number()
+            || self.value["dots"]["archivedThreads"][thread_id] == true
+    }
+
+    pub(crate) fn toggle_dot_thread_pin(
+        &mut self,
+        thread_id: &str,
+        now: u64,
+    ) -> Result<bool, String> {
+        let mut map = self.value["dots"]["pinnedThreads"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let pinned = if map.remove(thread_id).is_some() {
+            false
+        } else {
+            map.insert(thread_id.to_owned(), Value::from(now));
+            true
+        };
+        self.update(&["dots", "pinnedThreads"], Value::Object(map))?;
+        Ok(pinned)
+    }
+
+    pub(crate) fn toggle_dot_thread_archive(
+        &mut self,
+        thread_id: &str,
+        now: u64,
+    ) -> Result<bool, String> {
+        let mut map = self.value["dots"]["archivedThreads"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let archived = if map.remove(thread_id).is_some() {
+            false
+        } else {
+            map.insert(thread_id.to_owned(), Value::from(now));
+            true
+        };
+        self.update(&["dots", "archivedThreads"], Value::Object(map))?;
+        Ok(archived)
+    }
+
     #[cfg(test)]
     pub(crate) fn with(value: Value) -> Self {
         Self { file: None, value }
