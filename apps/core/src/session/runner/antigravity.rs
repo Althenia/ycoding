@@ -104,6 +104,13 @@ impl Local {
         let choice = catalog.resolve(selection).map_err(model_error)?;
         host.capacity(&catalog, selection, choice.slug, context)
             .await
+            .map(|reported| {
+                self.0.services.models.catalog().effective_context_window(
+                    &selection.provider_id,
+                    &selection.id,
+                    reported,
+                )
+            })
             .map_err(model_error)
     }
 
@@ -164,7 +171,7 @@ impl Local {
             }
         };
         let cwd = self.session_cwd(context);
-        let (model, context_window) = match host
+        let (mut model, reported_context_window) = match host
             .agent(&catalog)
             .model(
                 selection,
@@ -182,6 +189,12 @@ impl Local {
                 return Err(resolve_error(error));
             }
         };
+        let context_window = self.0.services.models.catalog().effective_context_window(
+            &selection.provider_id,
+            &selection.id,
+            reported_context_window,
+        );
+        model.defaults.context_limit = Some(context_window as f64);
         let mut info = catalog::empty_model(selection.provider_id.clone(), selection.id.clone())
             .map_err(|_| resolve_error(antigravity::Error::InvalidCatalog))?;
         info.name = choice.name.into();

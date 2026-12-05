@@ -131,7 +131,10 @@ pub(super) fn context(
             return (used, limit);
         }
         if let (Some(used), Some(size)) = (used, read("size").filter(|size| size.get() > 0)) {
-            return (Some(used), Some(size));
+            let effective = limit.map_or(size, |limit| {
+                NonNegativeInt::new(size.get().min(limit.get())).expect("non-negative limit")
+            });
+            return (Some(used), Some(effective));
         }
         return (None, limit);
     }

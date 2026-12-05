@@ -233,6 +233,34 @@ impl Catalog {
     pub fn uses_antigravity_acp(&self, selection: &model::Ref) -> bool {
         crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
     }
+    pub fn effective_context_window(
+        &self,
+        provider: &provider::Id,
+        model: &model::Id,
+        reported: i64,
+    ) -> i64 {
+        let configured = self
+            .providers
+            .iter()
+            .find(|record| &record.provider.id == provider)
+            .and_then(|record| {
+                record
+                    .models
+                    .iter()
+                    .find(|candidate| &candidate.id == model)
+            })
+            .map_or_else(
+                || self.effective_context_window_tokens(),
+                |candidate| candidate.limit.context.get(),
+            );
+        reported.min(configured)
+    }
+    pub fn cap_model_context_window(&self, model: &mut model::Info) {
+        let effective =
+            self.effective_context_window(&model.provider_id, &model.id, model.limit.context.get());
+        model.limit.context = ycoding_schema::schema::Int::new(effective)
+            .expect("effective model context windows are positive");
+    }
     pub fn set_antigravity_route(&mut self, route: crate::tools::builtin::antigravity::Route) {
         self.antigravity_route = route;
         self.updated();
@@ -1399,5 +1427,25 @@ mod tests {
         assert_eq!(catalog.antigravity_route(), Route::OAuth);
         catalog.configure(&[]).unwrap();
         assert_eq!(catalog.antigravity_route(), Route::Acp);
+    }
+
+    #[test]
+    fn antigravity_reported_capacity_uses_the_configured_context_window() {
+        let mut catalog = Catalog::new(Vec::new());
+        catalog
+            .configure(&[parse_json(
+                r#"{"providers":{"antigravity":{"models":{"gemini-4-neon":{"limit":{"context":400000}}}}}}"#,
+            )
+            .unwrap()])
+            .unwrap();
+
+        assert_eq!(
+            catalog.effective_context_window(
+                &provider::Id(PROVIDER_ID.into()),
+                &"gemini-4-neon".into(),
+                1_048_576,
+            ),
+            400_000
+        );
     }
 }

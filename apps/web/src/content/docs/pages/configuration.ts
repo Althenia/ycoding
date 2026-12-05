@@ -590,7 +590,7 @@ Report concrete defects with file and symbol evidence.`,
         blocks: [
           {
             kind: "paragraph",
-            text: "`model_context_window_tokens` is a global setting that defaults to `500000`. It caps larger catalog and discovered context windows before YCoding budgets a Session or displays the model limit. Smaller model windows stay unchanged. Project configuration cannot change this value, while an explicit `providers.<id>.models.<id>.limit.context` remains the final per-model override.",
+            text: "`model_context_window_tokens` is a global setting that defaults to `500000`. It caps larger catalog and discovered context windows, including Antigravity ACP capacity, before YCoding budgets a Session or displays the model limit. Smaller model windows stay unchanged. Project configuration cannot change this value, while an explicit `providers.<id>.models.<id>.limit.context` remains the final per-model override.",
           },
           {
             kind: "code",

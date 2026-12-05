@@ -258,8 +258,11 @@ async fn model_list(
     let catalog = services.models.catalog();
     let mut models = catalog.available(&saved);
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
-        && let Ok(discovered) = linked.models()
+        && let Ok(mut discovered) = linked.models()
     {
+        for model in &mut discovered {
+            catalog.cap_model_context_window(model);
+        }
         models.extend(discovered);
     }
     Ok(v5::ModelListResult {
@@ -325,16 +328,18 @@ async fn model_default(
     let selected = if let Some(selection) = catalog.configured_default()
         && catalog.uses_antigravity_acp(selection)
     {
-        if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
-            && let Ok(models) = linked.models()
-            && let Some(info) = models
-                .into_iter()
-                .find(|info| antigravity_model_matches(info, selection))
-        {
-            Some(catalog_convert::model_default(&info, selection)?)
-        } else {
-            None
+        let mut models = match discover_antigravity(core.antigravity.as_ref(), &catalog).await {
+            Some(linked) => linked.models().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        for model in &mut models {
+            catalog.cap_model_context_window(model);
         }
+        models
+            .into_iter()
+            .find(|info| antigravity_model_matches(info, selection))
+            .map(|info| catalog_convert::model_default(&info, selection))
+            .transpose()?
     } else {
         catalog
             .default_model(&saved)

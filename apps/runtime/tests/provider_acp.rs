@@ -169,6 +169,11 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
                 && optional(model, "id").and_then(string) == Some("gemini-4-neon")
         });
         let model = model.expect("the authenticated backend did not list Antigravity models");
+        assert_eq!(
+            field(field(model, "limit"), "context"),
+            &JsonValue::Number(100_000.0),
+            "the public ACP catalog must expose YCoding's effective context window"
+        );
         let variants = array(field(model, "variants"));
         assert!(
             variants

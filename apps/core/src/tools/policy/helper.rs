@@ -106,8 +106,10 @@ impl Settings {
         session: Option<&'a model::Ref>,
     ) -> Option<&'a model::Ref> {
         if role == Role::Compaction {
-            if let Some(ModelSelection::Model(selected)) = self.compaction_scopes.get(&scope) {
-                return Some(selected);
+            match self.compaction_scopes.get(&scope) {
+                Some(ModelSelection::Model(selected)) => return Some(selected),
+                Some(ModelSelection::Session) => return session,
+                None => {}
             }
             return agent.or(session);
         }
@@ -231,6 +233,42 @@ pub fn local_title(input: &LosslessString) -> LosslessString {
             .chain([46, 46, 46])
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompactionScope, ModelSelection, Role, Settings};
+    use std::collections::BTreeMap;
+    use ycoding_schema::{model, provider};
+
+    fn selected(provider_id: &str, id: &str) -> model::Ref {
+        model::Ref {
+            provider_id: provider::Id(provider_id.into()),
+            id: id.into(),
+            variant: None,
+            profile: None,
+        }
+    }
+
+    #[test]
+    fn compaction_session_selection_overrides_the_agent_helper_model() {
+        let session = selected("antigravity", "gemini-4-neon");
+        let agent = selected("openai", "gpt-6-luna");
+        let settings = Settings {
+            compaction_scopes: BTreeMap::from([(CompactionScope::Main, ModelSelection::Session)]),
+            ..Settings::default()
+        };
+
+        assert_eq!(
+            settings.select(
+                Role::Compaction,
+                CompactionScope::Main,
+                Some(&agent),
+                Some(&session),
+            ),
+            Some(&session)
+        );
+    }
 }
 
 #[derive(Clone)]
