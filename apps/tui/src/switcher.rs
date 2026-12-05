@@ -159,8 +159,20 @@ pub(crate) fn open(app: &mut App) {
     let dot_threads = std::mem::take(&mut app.switcher.dot_threads);
     let dot_threads_loading = app.switcher.dot_threads_loading;
     let dot_threads_error = app.switcher.dot_threads_error.take();
+    let running = app
+        .id
+        .iter()
+        .filter(|_| app.transcript.running)
+        .filter(|id| {
+            app.list
+                .iter()
+                .any(|session| field(session, "id") == Some(id.as_str()))
+        })
+        .cloned()
+        .collect();
     app.switcher = State {
         search_serial: app.switcher.search_serial,
+        running,
         dot_threads,
         dot_threads_loading,
         dot_threads_error,
@@ -1050,6 +1062,32 @@ pub(crate) fn relative(updated: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_lists_the_executing_current_session_as_running_before_activity_loads() {
+        let mut app = crate::browse::sample();
+        app.id = Some("current".into());
+        app.transcript.running = true;
+        app.list = vec![
+            json!({"id":"other", "title":"Other", "time":{"updated":3}}),
+            json!({"id":"current", "title":"Current", "time":{"updated":1}}),
+        ];
+        open(&mut app);
+        let categories = options(&app, "", 10)
+            .into_iter()
+            .map(|option| (option.title, option.category))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            categories,
+            [
+                ("Current".to_owned(), "Running".to_owned()),
+                ("Other".to_owned(), "Recent".to_owned())
+            ]
+        );
+        app.transcript.running = false;
+        open(&mut app);
+        assert!(app.switcher.running.is_empty());
+    }
 
     #[test]
     fn running_rows_animate_and_respect_disabled_animations() {
