@@ -314,10 +314,10 @@ test("one v tag verifies a shared note and publishes only the TUI GitHub release
   expect(workflowJob(workflow, "release-desktop").match(/gh release create /g)).toHaveLength(1)
 })
 
-test("the first unified release has nonempty shared notes", async () => {
-  const notes = Bun.file(path.join(import.meta.dir, "../docs/releases/v0.6.5.md"))
+test("the retained unified release has nonempty shared notes", async () => {
+  const notes = Bun.file(path.join(import.meta.dir, "../docs/releases/v0.14.0.md"))
   expect(await notes.exists()).toBe(true)
-  expect((await notes.text()).trim()).toContain("# YCoding v0.6.5")
+  expect((await notes.text()).trim()).toContain("# YCoding v0.14.0")
 })
 
 test("same v tag deploys web after the GitHub release is published, without GitHub write access", () => {
