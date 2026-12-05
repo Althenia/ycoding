@@ -72,6 +72,7 @@ const ctx = {
   storage: {
     ...storage,
     get: async () => undefined,
+    getAlarm: async () => null,
     put: async () => undefined,
     deleteAlarm: async () => undefined,
     setAlarm: async () => undefined,
