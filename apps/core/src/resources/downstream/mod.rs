@@ -828,7 +828,11 @@ pub fn sanitize_input_schema(schema: &JsonValue, kind: ProviderKind) -> Result<V
     if !matches!(map.get("properties"), Some(Value::Object(_))) {
         map.insert("properties".to_owned(), Value::Object(Default::default()));
     }
-    Ok(Value::Object(map))
+    let mut sanitized = Value::Object(map);
+    if kind == ProviderKind::Antigravity {
+        portable_patterns(&mut sanitized);
+    }
+    Ok(sanitized)
 }
 
 /// Sanitize an optional tool `outputSchema` into a valid JSON Schema object
@@ -848,6 +852,192 @@ pub fn sanitize_output_schema(schema: &JsonValue) -> Option<Value> {
         map.insert("properties".to_owned(), Value::Object(Default::default()));
     }
     Some(Value::Object(map))
+}
+
+/// Antigravity validates every advertised `pattern` with Go RE2, which rejects
+/// ECMAScript `\u` escapes. Each pattern with an exact RE2 spelling is rewritten to it;
+/// a leading `^(?!...)` becomes an equivalent `not` branch, and any other pattern RE2
+/// cannot express (positive lookaround, backreference, repeat above 1000) is advertised
+/// unchanged so no restriction is ever removed.
+fn portable_patterns(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(portable_patterns),
+        Value::Object(map) => {
+            if let Some(source) = map
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                if let Some(portable) = re2_pattern(&source) {
+                    map.insert("pattern".to_owned(), Value::String(portable));
+                } else if let Some((rest, forbidden)) = negated_prefix(&source)
+                    && let Value::Array(branches) = map
+                        .entry("allOf")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                {
+                    branches.push(json!({"not": {"pattern": forbidden}}));
+                    map.insert("pattern".to_owned(), Value::String(rest));
+                }
+            }
+            if let Some(Value::Object(rules)) = map.get_mut("patternProperties") {
+                *rules = std::mem::take(rules)
+                    .into_iter()
+                    .map(|(source, rule)| (re2_pattern(&source).unwrap_or(source), rule))
+                    .collect();
+            }
+            map.values_mut().for_each(portable_patterns);
+        }
+        _ => {}
+    }
+}
+
+/// Rewrites `\u` escapes as `\xHH` or `\x{H}`, which both RE2 and ECMAScript read
+/// identically. Returns `None` for syntax RE2 cannot express.
+fn re2_pattern(source: &str) -> Option<String> {
+    const MAX_REPEAT: u32 = 1000;
+    let chars = source.chars().collect::<Vec<_>>();
+    let mut portable = String::with_capacity(source.len());
+    let mut in_class = false;
+    let mut at = 0;
+    while at < chars.len() {
+        match chars[at] {
+            '\\' => match *chars.get(at + 1)? {
+                'u' => {
+                    let (scalar, used) = unicode_escape(&chars[at + 2..])?;
+                    portable.push_str(&match u32::from(scalar) {
+                        code @ 0..=0xff => format!("\\x{code:02x}"),
+                        code => format!("\\x{{{code:x}}}"),
+                    });
+                    at += 2 + used;
+                }
+                '1'..='9' | 'c' | 'k' => return None,
+                other => {
+                    portable.push('\\');
+                    portable.push(other);
+                    at += 2;
+                }
+            },
+            '(' if !in_class && opens_lookaround(&chars[at + 1..]) => return None,
+            '{' if !in_class => {
+                let end = chars[at..].iter().position(|c| *c == '}').map(|n| at + n);
+                let counts = end.and_then(|end| repeat_counts(&chars[at + 1..end]));
+                match (end, counts) {
+                    (Some(end), Some(counts)) => {
+                        if counts.iter().any(|count| *count > MAX_REPEAT) {
+                            return None;
+                        }
+                        portable.extend(&chars[at..=end]);
+                        at = end + 1;
+                    }
+                    _ => {
+                        portable.push('{');
+                        at += 1;
+                    }
+                }
+            }
+            other => {
+                match other {
+                    '[' => in_class = true,
+                    ']' => in_class = false,
+                    _ => {}
+                }
+                portable.push(other);
+                at += 1;
+            }
+        }
+    }
+    Some(portable)
+}
+
+/// Splits `^(?!F)R` into the RE2 patterns `^R` and `^F`; the value matches the original
+/// exactly when it matches `^R` and does not match `^F`. A leading `.*` in `F` becomes
+/// the ECMAScript `.` class so that line terminators stop it in RE2 as they do there.
+fn negated_prefix(source: &str) -> Option<(String, String)> {
+    let chars = source.chars().collect::<Vec<_>>();
+    let body = chars.strip_prefix(&['^', '(', '?', '!'])?;
+    let mut depth = 0;
+    let mut class = false;
+    let mut at = 0;
+    let end = loop {
+        match *body.get(at)? {
+            '\\' => at += 1,
+            '[' => class = true,
+            ']' => class = false,
+            '(' if !class => depth += 1,
+            ')' if !class && depth == 0 => break at,
+            ')' if !class => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+    };
+    let forbidden = match &body[..end] {
+        ['.', '*', tail @ ..] if !tail.contains(&'.') => {
+            format!(
+                r"[^\n\r\x{{2028}}\x{{2029}}]*{}",
+                tail.iter().collect::<String>()
+            )
+        }
+        all if !all.contains(&'.') => all.iter().collect(),
+        _ => return None,
+    };
+    let rest = body[end + 1..].iter().collect::<String>();
+    Some((
+        re2_pattern(&format!("^{rest}"))?,
+        re2_pattern(&format!("^{forbidden}"))?,
+    ))
+}
+
+fn opens_lookaround(rest: &[char]) -> bool {
+    matches!(rest, ['?', '=' | '!', ..] | ['?', '<', '=' | '!', ..])
+}
+
+fn repeat_counts(body: &[char]) -> Option<Vec<u32>> {
+    let body = body.iter().collect::<String>();
+    let mut parts = body.split(',');
+    let low = parts.next()?;
+    let high = parts.next();
+    if parts.next().is_some()
+        || low.is_empty()
+        || !low.chars().all(|c| c.is_ascii_digit())
+        || !high.is_none_or(|high| high.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(
+        std::iter::once(low)
+            .chain(high.filter(|high| !high.is_empty()))
+            .map(|count| count.parse().unwrap_or(u32::MAX))
+            .collect(),
+    )
+}
+
+fn unicode_escape(rest: &[char]) -> Option<(char, usize)> {
+    if rest.first() == Some(&'{') {
+        let end = rest.iter().position(|c| *c == '}')?;
+        return Some((char::from_u32(hex(&rest[1..end])?)?, end + 1));
+    }
+    let unit = hex(rest.get(..4)?)?;
+    if !(0xd800..0xdc00).contains(&unit) {
+        return Some((char::from_u32(unit)?, 4));
+    }
+    if rest.get(4..6) != Some(&['\\', 'u']) {
+        return None;
+    }
+    let low = hex(rest.get(6..10)?)?;
+    if !(0xdc00..0xe000).contains(&low) {
+        return None;
+    }
+    Some((
+        char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))?,
+        10,
+    ))
+}
+
+fn hex(digits: &[char]) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 8 || !digits.iter().all(char::is_ascii_hexdigit) {
+        return None;
+    }
+    u32::from_str_radix(&digits.iter().collect::<String>(), 16).ok()
 }
 
 fn sanitize_schema_node(value: &Value) -> Value {
@@ -1297,5 +1487,275 @@ mod tests {
         // Deduplicated: `path` stays a single `{"type":"string"}`, not `anyOf` with duplicates
         assert_eq!(sanitized["properties"]["path"], json!({"type": "string"}));
         assert_eq!(sanitized["required"], json!(["path"]));
+    }
+
+    fn collect_patterns(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| collect_patterns(item, found)),
+            Value::Object(map) => {
+                if let Some(Value::String(pattern)) = map.get("pattern") {
+                    found.push(pattern.clone());
+                }
+                map.values()
+                    .for_each(|field| collect_patterns(field, found));
+            }
+            _ => {}
+        }
+    }
+
+    fn sanitize_contract(contract: &str, kind: ProviderKind) -> Value {
+        let contract: Value = serde_json::from_str(contract).unwrap();
+        let schema = contract.get("inputSchema").unwrap_or(&contract);
+        sanitize_input_schema(
+            &ycoding_schema::parse_json(&schema.to_string()).unwrap(),
+            kind,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn re2_pattern_translates_or_drops_ecmascript_only_syntax() {
+        for (source, expected) in [
+            (r"^[^\u0000-\u001f\u007f]*$", Some(r"^[^\x00-\x1f\x7f]*$")),
+            (r"^\u00E9+$", Some(r"^\xe9+$")),
+            (r"^[\u202a-\u202e]$", Some(r"^[\x{202a}-\x{202e}]$")),
+            (r"^\ud83d\ude00$", Some(r"^\x{1f600}$")),
+            (r"^\u{1F600}$", Some(r"^\x{1f600}$")),
+            (r"^\ud83d$", None),
+            (r"^\ude00$", None),
+            (r"^\u12$", None),
+            (r"^\u{110000}$", None),
+            (r"^(?!index$)[a-z]+$", None),
+            (r"^(?=a)a$", None),
+            (r"(?<=a)b", None),
+            (r"(?<!a)b", None),
+            (r"^(a)\1$", None),
+            (r"^(?<n>a)\k<n>$", None),
+            (r"^\cJ$", None),
+            (r"^a{0,1001}$", None),
+            (r"^a{1001,}$", None),
+            (r"^a{99999999999}$", None),
+            (r"^a{0,1000}$", Some(r"^a{0,1000}$")),
+            (r"^[(?!]$", Some(r"^[(?!]$")),
+            (r"^[a{5000}]$", Some(r"^[a{5000}]$")),
+            (r"^\(?!a$", Some(r"^\(?!a$")),
+            (r"^a{x}$", Some(r"^a{x}$")),
+            (
+                r"^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[^/?#@:\s\\]+)(?::[0-9]{1,5})?$",
+                Some(r"^https?:\/\/(?:\[[0-9A-Fa-f:.]+\]|[^/?#@:\s\\]+)(?::[0-9]{1,5})?$"),
+            ),
+        ] {
+            assert_eq!(re2_pattern(source).as_deref(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn antigravity_sanitizer_rewrites_pattern_keywords_without_touching_other_providers() {
+        let schema = ycoding_schema::parse_json(
+            r#"{"type":"object","properties":{
+                "text":{"type":"string","pattern":"^[^\\u0000-\\u001f]*$"},
+                "id":{"type":"string","pattern":"^(?!index$)[a-z]+$"},
+                "pattern":{"type":"string","description":"Regex to search for"}
+            },"patternProperties":{"^\\u0061":{"type":"string"},"^(?=a)":{"type":"string"}}}"#,
+        )
+        .unwrap();
+        let antigravity = sanitize_input_schema(&schema, ProviderKind::Antigravity).unwrap();
+        assert_eq!(
+            antigravity["properties"]["text"]["pattern"],
+            r"^[^\x00-\x1f]*$"
+        );
+        assert_eq!(
+            antigravity["properties"]["id"],
+            json!({"type":"string","pattern":"^[a-z]+$","allOf":[{"not":{"pattern":"^index$"}}]})
+        );
+        assert_eq!(
+            antigravity["properties"]["pattern"],
+            json!({"type":"string","description":"Regex to search for"})
+        );
+        assert_eq!(
+            antigravity["patternProperties"],
+            json!({r"^\x61": {"type":"string"}, "^(?=a)": {"type":"string"}})
+        );
+        let claude = sanitize_input_schema(&schema, ProviderKind::ClaudeCode).unwrap();
+        assert_eq!(
+            claude["properties"]["text"]["pattern"],
+            r"^[^\u0000-\u001f]*$"
+        );
+        assert_eq!(claude["properties"]["id"]["pattern"], r"^(?!index$)[a-z]+$");
+    }
+
+    #[test]
+    fn antigravity_interaction_schema_stays_strict_in_re2_syntax() {
+        let sanitized = sanitize_contract(
+            include_str!("../../tools/builtin/interaction.tool.json"),
+            ProviderKind::Antigravity,
+        );
+        let mut patterns = Vec::new();
+        collect_patterns(&sanitized, &mut patterns);
+        assert!(
+            patterns
+                .iter()
+                .any(|pattern| pattern == r"^[^\x00-\x1f\x7f]*$")
+        );
+        assert!(patterns.iter().all(|pattern| !pattern.contains(r"\u")));
+        let uuid = "123e4567-e89b-42d3-a456-426614174000";
+        for (definition, action) in [
+            ("Interaction.ChromeAction", "chrome"),
+            ("Interaction.MacOSAction", "macos"),
+        ] {
+            let validator = jsonschema::options()
+                .offline()
+                .build(&json!({
+                    "$ref": format!("#/$defs/{definition}"),
+                    "$defs": sanitized["$defs"],
+                }))
+                .unwrap();
+            let fill = |text: &str| {
+                json!({
+                    "platform": action,
+                    "type": if action == "chrome" { "fill" } else { "setValue" },
+                    "elementID": uuid,
+                    "text": text,
+                })
+            };
+            for accepted in [
+                "",
+                "plain",
+                "h\u{e9}llo w\u{f6}rld",
+                "日本語のテキスト",
+                "emoji 😀",
+                "\u{85}\u{2028}",
+            ] {
+                assert!(
+                    validator.is_valid(&fill(accepted)),
+                    "{definition}: {accepted:?}"
+                );
+            }
+            for rejected in [
+                "\u{0}",
+                "a\u{1f}b",
+                "\u{7f}",
+                "tab\there",
+                "line\nbreak",
+                "cr\r",
+            ] {
+                assert!(
+                    !validator.is_valid(&fill(rejected)),
+                    "{definition}: {rejected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_memory_schema_advertises_only_re2_patterns_with_every_restriction() {
+        let source = include_str!("../../tools/builtin/memory.input-schema.json");
+        let emitted = sanitize_contract(source, ProviderKind::Antigravity);
+        let catalog = jsonschema::options().offline().build(&emitted).unwrap();
+        for (id, valid) in [
+            ("a/b", true),
+            ("a/index", false),
+            ("log", false),
+            ("a\u{1}b", false),
+        ] {
+            assert_eq!(
+                catalog.is_valid(&json!({"action": "read", "id": id})),
+                valid,
+                "{id:?}"
+            );
+        }
+        let mut advertised = Vec::new();
+        collect_patterns(&emitted, &mut advertised);
+        let mut canonical = Vec::new();
+        collect_patterns(
+            &sanitize_contract(source, ProviderKind::ClaudeCode),
+            &mut canonical,
+        );
+        let negated = canonical
+            .iter()
+            .filter(|pattern| pattern.starts_with("^(?!"))
+            .count();
+        assert!(negated > 0);
+        assert_eq!(advertised.len(), canonical.len() + negated);
+        assert!(advertised.iter().any(|pattern| pattern == "^[a-f0-9]{64}$"));
+        for pattern in &advertised {
+            for unsupported in ["(?!", "(?=", "(?<", r"\u"] {
+                assert!(!pattern.contains(unsupported), "{pattern}");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_memory_id_restriction_is_exactly_the_canonical_pattern() {
+        let schema: Value =
+            serde_json::from_str(include_str!("../../tools/builtin/memory.input-schema.json"))
+                .unwrap();
+        let mut canonical = Vec::new();
+        collect_patterns(&schema, &mut canonical);
+        canonical.retain(|pattern| pattern.starts_with("^(?!"));
+        canonical.sort();
+        canonical.dedup();
+        assert_eq!(canonical.len(), 2);
+        let ids = [
+            "a",
+            "a/b",
+            "a-b_c/d1",
+            "index",
+            "log",
+            "a/index",
+            "index/a",
+            "a/log/b",
+            "a/log",
+            "indexes",
+            "my-log",
+            "log2/a",
+            "a/index/",
+            "a//b",
+            "/a",
+            "a/",
+            "",
+            "Abc",
+            "a.b",
+            ".hidden",
+            "a/.hidden",
+            "a\\b",
+            "a\u{1}b",
+            "a\nb",
+            "index\n",
+            "a\n/index",
+            "a\r/log",
+            "a\u{2028}/index",
+            "a\u{2029}/log",
+            "a\n",
+            "é",
+            "日本/語",
+            "trash/a",
+            "a b",
+        ];
+        for pattern in canonical {
+            let mut rewritten = json!({"type": "string", "pattern": pattern});
+            portable_patterns(&mut rewritten);
+            assert!(
+                rewritten["allOf"][0]["not"]["pattern"].is_string(),
+                "{pattern}"
+            );
+            let advertised = jsonschema::options().offline().build(&rewritten).unwrap();
+            let mut original =
+                crate::regexp::RegExp::new(&pattern.encode_utf16().collect::<Vec<_>>(), "u")
+                    .unwrap();
+            for id in ids {
+                let expected = original
+                    .test(
+                        &id.encode_utf16().collect::<Vec<_>>(),
+                        &mut crate::regexp::Budget::unlimited(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    advertised.is_valid(&json!(id)),
+                    expected,
+                    "{pattern} {id:?}"
+                );
+            }
+        }
     }
 }

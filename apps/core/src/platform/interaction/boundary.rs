@@ -280,3 +280,44 @@ async fn permission(
 fn digest(value: &Value) -> String {
     crate::resources::memory::format::sha256(value.to_string().as_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_input_contract_accepts_unicode_text_and_rejects_control_characters() {
+        let id = "123e4567-e89b-42d3-a456-426614174000";
+        let perform = |action: Value| json!({"operation": "perform", "generation": id, "revision": 1, "action": action});
+        let actions = |text: &str| {
+            [
+                json!({"platform": "chrome", "type": "fill", "elementID": id, "text": text}),
+                json!({"platform": "macos", "type": "setValue", "elementID": id, "text": text}),
+            ]
+        };
+        for accepted in [
+            "",
+            "plain",
+            "h\u{e9}llo w\u{f6}rld",
+            "日本語のテキスト",
+            "emoji 😀",
+            "\u{85}\u{2028}",
+        ] {
+            for action in actions(accepted) {
+                assert!(decode_input(&perform(action)).is_ok(), "{accepted:?}");
+            }
+        }
+        for rejected in [
+            "\u{0}",
+            "a\u{1f}b",
+            "\u{7f}",
+            "tab\there",
+            "line\nbreak",
+            "cr\r",
+        ] {
+            for action in actions(rejected) {
+                assert!(decode_input(&perform(action)).is_err(), "{rejected:?}");
+            }
+        }
+    }
+}
