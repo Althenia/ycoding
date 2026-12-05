@@ -121,6 +121,7 @@ pub struct CacheTokens {
 pub struct Message {
     pub id: String,
     pub created: u64,
+    pub consumed: Option<u64>,
     pub streaming: bool,
     pub author: String,
     pub text: String,
@@ -272,6 +273,24 @@ pub struct DraftProgress {
     text_upload: Option<(std::time::Instant, String)>,
     image_admitted: Option<Value>,
     slash_action: Option<crate::slash::SlashAction>,
+}
+
+impl DraftProgress {
+    pub(crate) fn rebind_revision(&mut self, revision: Revision) {
+        if let Some((draft, _, _)) = &mut self.owner
+            && draft.revision != revision
+        {
+            draft.revision = revision;
+            self.image_uploads.clear();
+            self.text_upload = None;
+            self.created = false;
+            if let Some(editor) = &self.editor
+                && !editor.confirmed
+            {
+                self.editor = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -888,9 +907,19 @@ impl Workspace {
                 _ => continue,
             };
             let time = field(message, "time")?;
+            let consumed = if from_user {
+                time.get("consumed")
+                    .filter(|v| !v.is_null())
+                    .map(|_| optional_integer(time, "consumed"))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
             messages.push(Message {
                 id,
                 created: integer(time, "created")?,
+                consumed,
                 streaming: role == "assistant" && time.get("completed").is_none_or(Value::is_null),
                 author,
                 text,
@@ -1511,48 +1540,48 @@ impl Workspace {
         }
         if operation == "session.prompt"
             && let Some(editor) = &mut progress.editor
+            && !editor.confirmed
         {
-            if !editor.confirmed {
-                if editor.attempted {
-                    return Err(WorkspaceError::NotConfirmed(
-                        "IDE context was not confirmed. Review the Session before resending this draft.",
-                    ));
-                }
-                if editor.owner.revision != lease.revision
-                    || editor
-                        .owner
-                        .session
-                        .as_ref()
-                        .is_some_and(|id| id != &draft.session_id)
-                {
-                    return Err(WorkspaceError::NotSent(
-                        "The IDE context belongs to another Session.",
-                    ));
-                }
-                let record = self
-                    .session_at(&lease, &draft.session_id)
-                    .await
-                    .map_err(not_sent)?;
-                if record.standalone
-                    || record.item.directory != editor.owner.directory
-                    || record.workspace_id != editor.owner.workspace
-                {
-                    return Err(WorkspaceError::NotSent(
-                        "The Session moved before IDE context was sent.",
-                    ));
-                }
-                let response = self.mutate(&lease, "session.synthetic", session_scope(&draft.session_id),
-                    json!({"params":{"sessionID":draft.session_id},"payload":{"id":editor.id,"text":editor.text,"resume":false}})).await;
-                editor.attempted = !matches!(response, Err(WorkspaceError::NotSent(_)));
-                let response = response?;
-                crate::session_tools::admission(
-                    &response,
-                    &draft.session_id,
-                    &editor.id,
-                    "synthetic",
-                )?;
-                editor.confirmed = true;
+            if editor.attempted {
+                return Err(WorkspaceError::NotConfirmed(
+                    "IDE context was not confirmed. Review the Session before resending this draft.",
+                ));
             }
+            if editor.owner.revision != lease.revision
+                || editor
+                    .owner
+                    .session
+                    .as_ref()
+                    .is_some_and(|id| id != &draft.session_id)
+            {
+                return Err(WorkspaceError::NotSent(
+                    "The IDE context belongs to another Session.",
+                ));
+            }
+            let record = self
+                .session_at(&lease, &draft.session_id)
+                .await
+                .map_err(not_sent)?;
+            if record.standalone
+                || record.item.directory != editor.owner.directory
+                || record.workspace_id != editor.owner.workspace
+            {
+                return Err(WorkspaceError::NotSent(
+                    "The Session moved before IDE context was sent.",
+                ));
+            }
+            let response = self
+                .mutate(
+                    &lease,
+                    "session.synthetic",
+                    session_scope(&draft.session_id),
+                    json!({"params":{"sessionID":draft.session_id},"payload":{"id":editor.id,"text":editor.text,"resume":false}}),
+                )
+                .await;
+            editor.attempted = !matches!(response, Err(WorkspaceError::NotSent(_)));
+            let response = response?;
+            crate::session_tools::admission(&response, &draft.session_id, &editor.id, "synthetic")?;
+            editor.confirmed = true;
         }
         let result = self
             .mutate(

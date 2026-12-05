@@ -97,6 +97,7 @@ impl Lifecycle {
                             data: ObjectEncoder::new()
                                 .field("sessionID", &id)
                                 .field("projectID", &project_id)
+                                .field("scope", &session::Scope::Bound)
                                 .field(
                                     "location",
                                     &ObjectEncoder::new()

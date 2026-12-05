@@ -857,6 +857,43 @@ async fn admitting_a_prompt_commits_a_staged_revert_first() {
 }
 
 #[tokio::test]
+async fn retrying_an_already_admitted_prompt_does_not_commit_a_staged_revert() {
+    let (store, service) = seeded();
+    promoted_boundary(&service).await;
+    put_message(
+        &store,
+        "ses_one",
+        "msg_stale_assistant",
+        "assistant",
+        100,
+        assistant(None),
+    );
+    service
+        .publish(stage_event(
+            "ses_one",
+            r#"{"messageID":"msg_boundary","files":[]}"#,
+            50,
+        ))
+        .await
+        .unwrap();
+    assert!(info(&service, "ses_one").revert.is_some());
+
+    let retried = service
+        .admit_input(input("msg_boundary", "user", "evt_boundary_retry", 60))
+        .await
+        .unwrap();
+
+    assert!(!retried.fresh);
+    assert!(!retried.wake);
+    assert!(info(&service, "ses_one").revert.is_some());
+    assert_eq!(
+        message_ids(&store, "ses_one"),
+        vec!["msg_boundary", "msg_stale_assistant"]
+    );
+    assert!(all_pending(&service, "ses_one").is_empty());
+}
+
+#[tokio::test]
 async fn synthetic_input_is_held_behind_a_staged_revert_and_discarded_on_commit() {
     let (_store, service) = seeded();
     promoted_boundary(&service).await;

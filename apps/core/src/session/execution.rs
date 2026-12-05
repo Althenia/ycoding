@@ -464,9 +464,8 @@ impl Execution {
             session_pending::Message::User(_) => "user",
             session_pending::Message::Synthetic(_) => "synthetic",
         };
-        let existing_pending = self.store.pending(&request.id)?;
-        let existing_message = self.store.message(&request.id)?;
-        let prior = existing_pending.is_some() || existing_message.is_some();
+        let prior = self.store.pending(&request.id)?.is_some()
+            || self.store.message(&request.id)?.is_some();
         if !prior
             && !matches!(
                 &admission,
@@ -550,26 +549,51 @@ impl Execution {
         }
         let id = request.session_id.clone();
         let input_id = request.id.clone();
-        let admitted = autonomy::Service::new(self.store.client.clone())
+        let allow_receipt_fallback = !matches!(
+            &admission,
+            Some(super::pending::CheckedAdmission::AppTurn { .. })
+        );
+        let native_check = match &admission {
+            Some(super::pending::CheckedAdmission::Native(native)) => Some(native.clone()),
+            _ => None,
+        };
+        let admitted = match autonomy::Service::new(self.store.client.clone())
             .admit_checked(&self.store, request, None, origin, admission, command_cue)
             .await
-            .map_err(|error| match error {
-                autonomy::Error::Store(error) => Error::from(error),
-                autonomy::Error::NotFound(_) => Error::from(ycoding_store::Error::Domain {
+        {
+            Ok(admitted) => admitted,
+            Err(autonomy::Error::Store(ycoding_store::Error::Domain {
+                kind: "history_pruned",
+                ..
+            })) if allow_receipt_fallback => {
+                if let Some(native) = &native_check {
+                    native.validate(&self.store, Some(&id))?;
+                }
+                if let Some(receipt) = self.store.admission(&id, &input_id, kind)? {
+                    return Ok(receipt);
+                }
+                return Err(Error::from(ycoding_store::Error::Rejected(
+                    "admission receipt missing",
+                )));
+            }
+            Err(autonomy::Error::Store(error)) => return Err(Error::from(error)),
+            Err(autonomy::Error::NotFound(_)) => {
+                return Err(Error::from(ycoding_store::Error::Domain {
                     kind: "not_found",
                     message: "Session not found",
-                }),
-            })?;
+                }));
+            }
+        };
         if resume != Some(false) && admitted.wake {
-            let wake = if !admitted.fresh
-                && existing_pending.is_none()
-                && matches!(
-                    &existing_message,
-                    Some((_, session_message::Info::User(user))) if user.time.consumed.is_none()
-                ) {
+            let wake = if admitted.fresh || self.store.pending(&input_id)?.is_some() {
+                self.wake(&id)
+            } else if matches!(
+                self.store.message(&input_id)?,
+                Some((_, session_message::Info::User(user))) if user.time.consumed.is_none()
+            ) {
                 self.wake_unconsumed(&id).await
             } else {
-                self.wake(&id)
+                Ok(())
             };
             if let Err(error) = wake {
                 let reason = match error {

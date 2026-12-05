@@ -66,6 +66,7 @@ pub fn request_data(request: &v5::Request) -> Domain {
     domain_json::decode(&operation(request).request_type, &request.payload).unwrap()
 }
 
+#[allow(dead_code)]
 pub fn assert_request_data(request: &v5::Request, expected: Value) {
     let ty = &operation(request).request_type;
     let bytes = domain_json::encode(ty, &json_domain(expected), 1024 * 1024).unwrap();

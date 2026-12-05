@@ -153,6 +153,7 @@ impl Generator {
         let data = ObjectEncoder::new()
             .field("sessionID", &id)
             .field("projectID", &self.project)
+            .field("scope", &session::Scope::Bound)
             .field("location", &self.location)
             .optional("parentID", &parent)
             .field("agent", AGENT)

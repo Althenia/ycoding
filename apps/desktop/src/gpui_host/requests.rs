@@ -1020,8 +1020,10 @@ mod tests {
 
     #[test]
     fn inline_structured_question_uses_the_open_chat_owner_and_current_request() {
-        let mut state = State::default();
-        state.page = Page::Chat;
+        let mut state = State {
+            page: Page::Chat,
+            ..State::default()
+        };
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision: 7,
             version: "test".into(),

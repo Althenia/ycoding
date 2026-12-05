@@ -620,6 +620,29 @@ async fn direct_grant_lifecycle_preserves_create_identity_and_exact_root_scope()
         .unwrap();
     assert_eq!(created.id, created_id);
     assert_eq!(created.title.as_str(), Some("Direct lifecycle"));
+    let created_events = fixture
+        .store
+        .client()
+        .snapshot()
+        .unwrap()
+        .scan::<ycoding_store::session::EventTable>(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            256,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.type_.as_str() == Some("session.created.2")
+                && event.aggregate_id == *created_id.as_lossless()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(created_events.len(), 1);
+    let created_json = ycoding_schema::stringify_json(&created_events[0].data);
+    assert!(
+        created_json.contains(r#""scope":"bound""#),
+        "{created_json}"
+    );
     assert!(
         unscoped
             .lifecycle()
@@ -1077,4 +1100,35 @@ async fn dropping_scope_owner_retires_callbacks_without_reference_cycles() {
     assert!(weak_entry.upgrade().is_none());
     assert!(signal.is_cancelled());
     assert!(current().await.is_err());
+}
+
+#[tokio::test]
+async fn executor_scope_created_session_emits_bound_scope() {
+    let fixture = Fixture::new().await;
+    let handle = fixture
+        .scopes
+        .scope("new-unattributed".into(), Kind::Unattributed, None)
+        .await
+        .unwrap();
+    let created_events = fixture
+        .store
+        .client()
+        .snapshot()
+        .unwrap()
+        .scan::<ycoding_store::session::EventTable>(
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+            256,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.type_.as_str() == Some("session.created.2"))
+        .collect::<Vec<_>>();
+    assert_eq!(created_events.len(), 1);
+    let created_json = ycoding_schema::stringify_json(&created_events[0].data);
+    assert!(
+        created_json.contains(r#""scope":"bound""#),
+        "{created_json}"
+    );
+    handle.close().await.unwrap();
 }

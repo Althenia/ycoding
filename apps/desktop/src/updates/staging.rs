@@ -22,7 +22,7 @@ const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(60);
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum StageError {
+pub(crate) enum StageError {
     #[error("The installed application must be a bundle directory.")]
     Bundle,
     #[error("The update could not be downloaded.")]

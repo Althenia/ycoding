@@ -17,7 +17,10 @@ use crate::{
 };
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
 use tokio::time::timeout;
 use ycoding_client::{Client, Error, Location, Scope};
 
@@ -207,12 +210,29 @@ pub(crate) enum ListNext {
     Open(DotThreadSummary),
 }
 
+const RETRY_BASE: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(3);
+
+fn retry_backoff(retries: u32) -> Duration {
+    let shift = retries.min(4);
+    (RETRY_BASE * (1u32 << shift)).min(RETRY_MAX)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSend {
+    client_message_id: String,
+    text: String,
+    in_flight: bool,
+    retry_at: Option<Instant>,
+    retries: u32,
+}
+
 pub(crate) struct State {
     summary: DotThreadSummary,
     turns: Vec<Turn>,
     requests: Vec<PendingRequest>,
     loading: bool,
-    sending: Option<String>,
+    outbox: VecDeque<PendingSend>,
     interrupting: bool,
     responding: Option<String>,
     scroll: usize,
@@ -223,7 +243,6 @@ pub(crate) struct State {
     question_answers: BTreeMap<String, String>,
     answer_editor: Editor,
     feedback: Option<(String, bool)>,
-    unknown_send: bool,
     read_error: Option<String>,
     serial: u64,
 }
@@ -235,7 +254,7 @@ impl State {
             turns: Vec::new(),
             requests: Vec::new(),
             loading: true,
-            sending: None,
+            outbox: VecDeque::new(),
             interrupting: false,
             responding: None,
             scroll: 0,
@@ -246,7 +265,6 @@ impl State {
             question_answers: BTreeMap::new(),
             answer_editor: Editor::tracked(),
             feedback: None,
-            unknown_send: false,
             read_error: None,
             serial,
         }
@@ -425,7 +443,10 @@ pub(crate) fn list_options(app: &App, filter: &str, now: u64) -> Vec<SelectOptio
 }
 
 pub(crate) fn list_panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
-    let now = app.presentation_time();
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
     let filter = select.filter.text();
     let options = list_options(app, &filter, now);
     let view = View::new(&options, "", &[]);
@@ -551,7 +572,10 @@ pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNex
             let Some(thread) = selected_thread else {
                 return ListNext::None;
             };
-            let now = app.presentation_time();
+            let now = app
+                .transcript
+                .clock
+                .unwrap_or_else(|| app.presentation_time());
             match app.settings.toggle_dot_thread_pin(&thread.thread_id, now) {
                 Ok(pinned) => {
                     toast(
@@ -572,7 +596,7 @@ pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNex
                         app,
                         Variant::Error,
                         None,
-                        &format!("Could not update pin: {error}"),
+                        format!("Could not update pin: {error}"),
                         4000,
                     );
                 }
@@ -583,7 +607,10 @@ pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNex
             let Some(thread) = selected_thread else {
                 return ListNext::None;
             };
-            let now = app.presentation_time();
+            let now = app
+                .transcript
+                .clock
+                .unwrap_or_else(|| app.presentation_time());
             match app
                 .settings
                 .toggle_dot_thread_archive(&thread.thread_id, now)
@@ -607,7 +634,7 @@ pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNex
                         app,
                         Variant::Error,
                         None,
-                        &format!("Could not update archive: {error}"),
+                        format!("Could not update archive: {error}"),
                         4000,
                     );
                 }
@@ -617,7 +644,10 @@ pub(crate) fn list_key(app: &mut App, key: Key, size: (usize, usize)) -> ListNex
         _ => {}
     }
 
-    let now = app.presentation_time();
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
     let options = list_options(app, &filter, now);
     let view = View::new(&options, "", &[]);
     let viewport = dialog::viewport(Layout::Dialog, size, &view);
@@ -668,7 +698,10 @@ pub(crate) fn list_click(
     let Modal::DotThreads(select) = &app.modal else {
         return None;
     };
-    let now = app.presentation_time();
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
     let options = list_options(app, &select.filter.text(), now);
     let view = View::new(&options, "", &[]);
     let panel = list_panel(app, select, size);
@@ -854,7 +887,36 @@ pub(crate) fn parse_requests(value: &Value) -> Vec<PendingRequest> {
         .collect()
 }
 
+pub(crate) fn disconnected(app: &mut App) {
+    let Some(state) = app.dot_thread.as_mut() else {
+        return;
+    };
+    for pending in &mut state.outbox {
+        pending.in_flight = false;
+        pending.retry_at = None;
+    }
+}
+
+pub(crate) fn due(app: &mut App, now: Instant) -> Option<Op> {
+    if !app.online {
+        return None;
+    }
+    let state = app.dot_thread.as_mut()?;
+    let front = state.outbox.front_mut()?;
+    if front.in_flight || front.retry_at.is_some_and(|at| now < at) {
+        return None;
+    }
+    front.in_flight = true;
+    Some(Op::Send {
+        thread_id: state.summary.thread_id.clone(),
+        text: front.text.clone(),
+        client_message_id: front.client_message_id.clone(),
+        serial: state.serial,
+    })
+}
+
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
+    let online = app.online;
     let Some(state) = app.dot_thread.as_mut() else {
         return Next::None;
     };
@@ -862,7 +924,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     let serial = state.serial;
     match key {
         Key::Ctrl('f') => {
-            let now = app.presentation_time();
+            let now = app
+                .transcript
+                .clock
+                .unwrap_or_else(|| app.presentation_time());
             match app.settings.toggle_dot_thread_pin(&thread_id, now) {
                 Ok(pinned) => {
                     toast(
@@ -882,7 +947,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         app,
                         Variant::Error,
                         None,
-                        &format!("Could not update pin: {error}"),
+                        format!("Could not update pin: {error}"),
                         4000,
                     );
                 }
@@ -890,7 +955,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             return Next::None;
         }
         Key::Ctrl('a') => {
-            let now = app.presentation_time();
+            let now = app
+                .transcript
+                .clock
+                .unwrap_or_else(|| app.presentation_time());
             match app.settings.toggle_dot_thread_archive(&thread_id, now) {
                 Ok(archived) => {
                     toast(
@@ -910,7 +978,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         app,
                         Variant::Error,
                         None,
-                        &format!("Could not update archive: {error}"),
+                        format!("Could not update archive: {error}"),
                         4000,
                     );
                 }
@@ -919,7 +987,6 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         }
         Key::Ctrl('r') => {
             state.loading = true;
-            state.unknown_send = false;
             state.feedback = Some(("Refreshing Dot thread…".into(), false));
             return Next::Op(Op::Load { thread_id, serial });
         }
@@ -971,24 +1038,34 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
 
     match key {
         Key::Enter => {
-            if state.sending.is_some() {
-                return Next::None;
-            }
             let text = state.composer.text();
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return Next::None;
             }
             let client_message_id = new_client_message_id();
-            state.sending = Some(client_message_id.clone());
-            state.unknown_send = false;
-            state.feedback = Some(("Sending message…".into(), false));
-            Next::Op(Op::Send {
-                thread_id,
-                text: trimmed.to_owned(),
-                client_message_id,
-                serial,
-            })
+            let trimmed = trimmed.to_owned();
+            state.composer.clear();
+            state.scroll = 0;
+            state.feedback = None;
+            let dispatch = online && state.outbox.is_empty();
+            state.outbox.push_back(PendingSend {
+                client_message_id: client_message_id.clone(),
+                text: trimmed.clone(),
+                in_flight: dispatch,
+                retry_at: None,
+                retries: 0,
+            });
+            if dispatch {
+                Next::Op(Op::Send {
+                    thread_id,
+                    text: trimmed,
+                    client_message_id,
+                    serial,
+                })
+            } else {
+                Next::None
+            }
         }
         Key::Ctrl('j') | Key::Newline => {
             state.composer.insert("\n");
@@ -1231,7 +1308,11 @@ pub(crate) async fn perform(client: &Client, location: &Location, op: Op) -> Out
                 Err(_) => SendOutcome::Unknown("Send timed out before confirmation".into()),
                 Ok(Err(Error::Unknown)) => SendOutcome::Unknown("Send outcome unknown".into()),
                 Ok(Err(Error::Server { type_name, payload })) => {
-                    SendOutcome::Failed(server_message(&type_name, payload))
+                    if type_name == "ycoding.v5.ServiceUnavailableError" {
+                        SendOutcome::Unknown(server_message(&type_name, payload))
+                    } else {
+                        SendOutcome::Failed(server_message(&type_name, payload))
+                    }
                 }
                 Ok(Err(error)) => SendOutcome::Unknown(error.to_string()),
                 Ok(Ok(domain)) => match wire::decode(domain) {
@@ -1436,37 +1517,28 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<Op> {
         } => {
             if state.serial != serial
                 || state.summary.thread_id != thread_id
-                || state.sending.as_deref() != Some(client_message_id.as_str())
+                || state
+                    .outbox
+                    .front()
+                    .is_none_or(|pending| pending.client_message_id != client_message_id)
             {
                 return None;
             }
-            state.sending = None;
             match result {
-                SendOutcome::Admitted { admission, .. } => {
-                    state.composer.clear();
-                    state.unknown_send = false;
+                SendOutcome::Admitted { .. } => {
+                    state.outbox.pop_front();
                     state.scroll = 0;
-                    state.feedback = Some((format!("Message {admission}"), false));
+                    state.feedback = None;
                     Some(Op::Load { thread_id, serial })
                 }
-                SendOutcome::Unknown(reason) => {
-                    state.unknown_send = true;
-                    let prefix = if reason.to_lowercase().contains("unknown") {
-                        reason
-                    } else {
-                        format!("Send outcome unknown ({reason})")
-                    };
-                    state.feedback = Some((
-                        format!(
-                            "{prefix} — press Ctrl+R to refresh before deciding whether to resend"
-                        ),
-                        true,
-                    ));
-                    None
-                }
-                SendOutcome::Failed(reason) => {
-                    state.unknown_send = false;
-                    state.feedback = Some((format!("Send failed: {reason}"), true));
+                SendOutcome::Unknown(_) | SendOutcome::Failed(_) => {
+                    if let Some(front) = state.outbox.front_mut() {
+                        front.in_flight = false;
+                        front.retries = front.retries.saturating_add(1);
+                        front.retry_at =
+                            Some(Instant::now() + retry_backoff(front.retries.saturating_sub(1)));
+                    }
+                    state.feedback = None;
                     None
                 }
             }
@@ -1546,7 +1618,10 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             cursor: None,
         };
     };
-    let now = app.presentation_time();
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
     let pinned = app
         .settings
         .dot_thread_pinned_at(state.thread_id())
@@ -1620,7 +1695,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
 
     let rule_color = if state.active_turn_id().is_some() {
         INFO
-    } else if !state.requests.is_empty() || state.unknown_send {
+    } else if !state.requests.is_empty() {
         WARNING
     } else {
         ERROR
@@ -1697,8 +1772,13 @@ fn dot_status(app: &App, state: &State, now: u64) -> (String, Color, Option<&'st
         ("read error · Ctrl+R".to_owned(), WARNING, None)
     } else if state.interrupting {
         ("interrupting…".to_owned(), WARNING, None)
-    } else if state.sending.is_some() {
-        ("sending…".to_owned(), INFO, None)
+    } else if !state.outbox.is_empty() {
+        let still = app.transcript.still || !app.settings.animations();
+        (
+            "sending…".to_owned(),
+            SUBDUED,
+            Some(message::sending_spinner(now, still)),
+        )
     } else if !state.requests.is_empty() {
         (format!("{} pending", state.requests.len()), WARNING, None)
     } else if state.active_turn_id().is_some() {
@@ -1934,6 +2014,7 @@ fn pluralized_activity(bucket: &str, singular: &str, count: usize) -> (String, S
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_transcript(
     state: &State,
     width: usize,
@@ -1945,7 +2026,7 @@ fn render_transcript(
     still: bool,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
-    if state.turns.is_empty() {
+    if state.turns.is_empty() && state.outbox.is_empty() {
         lines.push(chrome::empty(width));
         if state.loading {
             lines.push(chrome::body("Loading Dot thread…", SUBDUED, inset, width));
@@ -2034,6 +2115,8 @@ fn render_transcript(
                         true,
                         msg_width,
                         theme,
+                        now,
+                        still,
                     ));
                 }
                 TurnItem::AgentMessage { text, .. } => {
@@ -2103,6 +2186,24 @@ fn render_transcript(
                 still,
             ));
         }
+    }
+    let sending_receipt = Receipt {
+        label: message::sending_spinner(now, still).into(),
+        color: SUBDUED,
+        retry: false,
+    };
+    for pending in &state.outbox {
+        lines.extend(message::user(
+            &pending.text,
+            &[],
+            &[],
+            &sending_receipt,
+            true,
+            msg_width,
+            theme,
+            now,
+            still,
+        ));
     }
     lines.push(chrome::empty(width));
     lines
@@ -2354,23 +2455,10 @@ fn panel_actions_row(width: usize, inset: usize, selected: usize) -> Line {
 }
 
 fn render_banner(state: &State, width: usize, inset: usize, content_width: usize) -> Vec<Line> {
-    let message = if state.unknown_send {
-        Some((
-            state
-                .feedback
-                .as_ref()
-                .map(|(text, _)| text.as_str())
-                .unwrap_or("Send outcome unknown — press Ctrl+R to refresh before deciding whether to resend"),
-            WARNING,
-        ))
-    } else if let Some((text, warn)) = &state.feedback {
-        Some((text.as_str(), if *warn { WARNING } else { SUBDUED }))
-    } else {
-        None
-    };
-    let Some((text, color)) = message else {
+    let Some((text, warn)) = &state.feedback else {
         return Vec::new();
     };
+    let color = if *warn { WARNING } else { SUBDUED };
     crate::projects::wrap(&terminal::safe(text), content_width)
         .into_iter()
         .take(2)
@@ -2734,8 +2822,9 @@ mod tests {
     }
 
     #[test]
-    fn send_handles_started_and_preserves_draft_on_unknown_without_auto_retry() {
+    fn send_releases_draft_shows_optimistic_spinner_and_auto_retries_transient_failure() {
         let mut app = crate::browse::sample();
+        app.online = true;
         let Op::Load { thread_id, serial } = open(&mut app, sample_summary()) else {
             panic!("expected load op");
         };
@@ -2764,6 +2853,13 @@ mod tests {
         };
         assert_eq!(sent_text, "Check logs");
         assert_eq!(client_message_id.len(), 36);
+        assert!(app.dot_thread.as_ref().unwrap().composer.text().is_empty());
+
+        app.transcript.still = false;
+        app.transcript.clock = Some(160);
+        let sending_view = text(&frame(&app, (100, 30)));
+        assert!(sending_view.contains("Check logs"), "{sending_view}");
+        assert!(sending_view.contains(".●."), "{sending_view}");
 
         let follow = apply(
             &mut app,
@@ -2774,27 +2870,42 @@ mod tests {
                 result: SendOutcome::Unknown("Send timed out".into()),
             },
         );
-        assert!(follow.is_none(), "must never auto-retry unknown send");
-        assert_eq!(
-            app.dot_thread.as_ref().unwrap().composer.text(),
-            "Check logs"
+        assert!(follow.is_none());
+        let retry_view = text(&frame(&app, (100, 30)));
+        assert!(retry_view.contains("Check logs"), "{retry_view}");
+        assert!(
+            !retry_view.to_lowercase().contains("unknown"),
+            "{retry_view}"
         );
-        let content = text(&frame(&app, (100, 30)));
-        assert!(content.to_lowercase().contains("unknown"), "{content}");
+        assert!(
+            !retry_view.to_lowercase().contains("failed"),
+            "{retry_view}"
+        );
 
-        let Next::Op(Op::Send {
-            client_message_id: second_id,
+        assert!(due(&mut app, Instant::now()).is_none());
+        let Some(Op::Send {
+            client_message_id: retry_id,
+            text: retry_text,
             ..
-        }) = key(&mut app, Key::Enter, (100, 30))
+        }) = due(&mut app, Instant::now() + Duration::from_secs(1))
         else {
-            panic!("expected explicit manual resend");
+            panic!("expected automatic retry after backoff");
         };
+        assert_eq!(retry_id, client_message_id);
+        assert_eq!(retry_text, "Check logs");
+
+        for ch in "Second message".chars() {
+            assert_eq!(key(&mut app, Key::Char(ch), (100, 30)), Next::None);
+        }
+        assert_eq!(key(&mut app, Key::Enter, (100, 30)), Next::None);
+        assert!(app.dot_thread.as_ref().unwrap().composer.text().is_empty());
+
         let admitted_follow = apply(
             &mut app,
             Outcome::Sent {
-                thread_id,
+                thread_id: thread_id.clone(),
                 serial,
-                client_message_id: second_id,
+                client_message_id: retry_id,
                 result: SendOutcome::Admitted {
                     admission: "started".into(),
                     turn_id: Some("turn_3".into()),
@@ -2802,7 +2913,14 @@ mod tests {
             },
         );
         assert!(matches!(admitted_follow, Some(Op::Load { .. })));
-        assert!(app.dot_thread.as_ref().unwrap().composer.text().is_empty());
+
+        let Some(Op::Send {
+            text: second_text, ..
+        }) = due(&mut app, Instant::now())
+        else {
+            panic!("expected second queued message to dispatch");
+        };
+        assert_eq!(second_text, "Second message");
     }
 
     #[test]

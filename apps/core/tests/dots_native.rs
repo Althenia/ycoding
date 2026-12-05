@@ -1772,6 +1772,7 @@ async fn native_root_creation_marks_the_executor_origin_on_the_event_row_and_inf
     assert_eq!(created.len(), 1);
     let data = ycoding_schema::stringify_json(&created[0].data);
     assert!(data.contains(r#""origin":"dots-executor""#), "{data}");
+    assert!(data.contains(r#""scope":"bound""#), "{data}");
     assert_eq!(
         fixture
             .backend

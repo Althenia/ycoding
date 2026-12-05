@@ -141,8 +141,44 @@ impl Fixture {
                         "effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":false,"guardrailsEnabled":true,"inherited":{}}}}),
                     ))
                 }
-                "session.pending.list"
-                | "session.todo.list"
+                "session.pending.list" => Some(Ok(json!({"data": sends.clone()}))),
+                "session.prompt" => {
+                    let input_id = request["payload"]["id"]
+                        .as_str()
+                        .unwrap_or("msg_saved_prompt")
+                        .to_owned();
+                    let delivery = request["payload"]["delivery"]
+                        .as_str()
+                        .unwrap_or("steer")
+                        .to_owned();
+                    let text = request["payload"]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let pending = json!({
+                        "id": input_id,
+                        "sessionID": ROOT,
+                        "type": "user",
+                        "delivery": delivery,
+                        "admittedSeq": 3,
+                        "timeCreated": 100,
+                        "data": {"text": text}
+                    });
+                    if !sends.iter().any(|item| item["id"] == pending["id"]) {
+                        sends.push(pending);
+                    }
+                    Some(Ok(json!({
+                        "data": {
+                            "id": input_id,
+                            "sessionID": ROOT,
+                            "type": "user",
+                            "delivery": delivery,
+                            "admittedSeq": 3,
+                            "timeCreated": 100
+                        }
+                    })))
+                }
+                "session.todo.list"
                 | "session.guardrail.request.list"
                 | "session.permission.list"
                 | "session.form.list"

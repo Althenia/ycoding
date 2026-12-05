@@ -862,7 +862,8 @@ fn decorate(
     let slots = crate::navigate::slots(
         &listed
             .iter()
-            .filter_map(|(session, category)| (*category == "Pinned").then(|| (*session).clone()))
+            .filter(|(_, category)| *category == "Pinned")
+            .map(|(session, _)| (*session).clone())
             .collect::<Vec<_>>(),
     );
     let mut rows = vec![None];

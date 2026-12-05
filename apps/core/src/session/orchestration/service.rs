@@ -821,6 +821,7 @@ impl Service {
                 data: ObjectEncoder::new()
                     .field("sessionID", &ids.child_id)
                     .field("projectID", &parent.project_id)
+                    .field("scope", &parent.scope)
                     .field("location", &parent.location)
                     .optional("subpath", &parent.subpath)
                     .field("title", input.description.as_str())

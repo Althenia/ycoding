@@ -254,6 +254,24 @@ async fn launch_creates_a_background_child_session_with_durable_task_and_pending
     let info = harness.sessions.get(&child).unwrap().unwrap();
     assert_eq!(info.parent_id, Some(id("ses_one")));
     assert_eq!(info.agent.unwrap().as_str(), Some("explore"));
+    let created = harness
+        .store
+        .snapshot()
+        .unwrap()
+        .scan::<EventTable>(Bound::Unbounded, Bound::Unbounded, 256)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.type_.as_str() == Some("session.created.2")
+                && event.aggregate_id == *child.as_lossless()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(created.len(), 1);
+    let created_json = ycoding_schema::stringify_json(&created[0].data);
+    assert!(
+        created_json.contains(r#""scope":"bound""#),
+        "{created_json}"
+    );
     assert_eq!(
         info.permission_ceiling.unwrap().encode(),
         parse_json(

@@ -38,10 +38,7 @@ impl Range {
             if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
-            input
-                .parse::<u64>()
-                .ok()
-                .filter(|value| *value <= (1 << 53) - 1)
+            input.parse::<u64>().ok().filter(|value| *value < (1 << 53))
         }
         let (start, count) = input.split_once(',').unwrap_or((input, "1"));
         Some(Self {

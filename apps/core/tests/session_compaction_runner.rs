@@ -566,6 +566,37 @@ async fn ingress_skill_duplicate_load_and_agent_switch_preserve_one_activation_a
     );
 }
 
+#[tokio::test]
+async fn ingress_skill_retry_with_same_message_id_is_idempotent_after_deactivation() {
+    let store = support::store();
+    let skill = skill::Info::decode(&parse_json(r#"{"id":"audit","name":"Audit","location":"/project/audit/SKILL.md","content":"Audit guidance"}"#).unwrap()).unwrap();
+    let runner =
+        local_with_skill_resolver(&store, "http://127.0.0.1:1", Arc::new(SkillFixture(skill)));
+    let id = session::Id::new("ses_one").unwrap();
+    let skill_id = "audit".into();
+    let message = session_message::Id::new("msg_skill_retry").unwrap();
+    assert!(
+        runner
+            .load_skill(&id, Some(message.clone()), &skill_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !runner
+            .load_skill(&id, Some(message.clone()), &skill_id)
+            .await
+            .unwrap()
+    );
+    runner.switch_agent(&id, &"build".into()).await.unwrap();
+    assert!(
+        !runner
+            .load_skill(&id, Some(message), &skill_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&events(&store), "session.skill.activated.1"), 1);
+}
+
 fn local_with_skill_resolver(
     store: &ycoding_store::Store,
     endpoint: &str,

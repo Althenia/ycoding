@@ -109,6 +109,7 @@ fn modifier(value: Modifier) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{load_presentation, load_shortcuts, save_presentation, save_shortcut};
     use crate::keyboard::{Binding, Change, Modifier};
@@ -268,6 +269,7 @@ mod tests {
             author: "Build".into(),
             text: String::new(),
             from_user: false,
+            delivery: crate::ui::DeliveryStatus::Sent,
             parts: vec![
                 MessagePart::Reasoning("Synthetic thought".into()),
                 MessagePart::Tool {

@@ -815,6 +815,16 @@ test("delivery status renders three bouncing dots while sending, one check once 
   expect(render("failed", "Send failed")).toContain("Send failed")
 })
 
+test("prompt sending never renders red send-error strips or disables the composer while offline", async () => {
+  const conversation = await Bun.file(new URL("./conversation.tsx", import.meta.url)).text()
+  expect(conversation).not.toContain("transcript-message__send-error")
+  const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
+  expect(shell).not.toContain('state().transport.kind === "open" &&\n                    state().connection.kind !== "offline"')
+  expect(shell).not.toContain("sendDisabled={!boundPlacement(")
+  const transcript = await Bun.file(new URL("./transcript.css", import.meta.url)).text()
+  expect(transcript).toContain('@media (prefers-reduced-motion:no-preference) { :root:not([data-motion="off"]) .delivery-status__dots i')
+})
+
 test("a user turn keeps the receipt time in the owned tooltip and the copy button labelled", () => {
   const html = renderToString(() => createComponent(SharedMessageTurn, {
     kind: "user", markdownText: "hello", copyText: "hello", receiptLabel: "Read by YCoding", receiptTitle: "Read by YCoding · 10:42 AM",

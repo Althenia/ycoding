@@ -155,12 +155,20 @@ pub enum DotRespondOutcome {
     Stale,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DotOutboxMessage {
+    pub client_message_id: String,
+    pub text: String,
+    pub status: crate::ui::DeliveryStatus,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DotThreadView {
     pub revision: u64,
     pub thread_id: String,
     pub thread: Option<DotThreadSummary>,
     pub turns: Vec<DotTurn>,
+    pub outbox: Vec<DotOutboxMessage>,
     pub requests: Vec<DotPendingRequest>,
     pub loading: bool,
     pub sending: bool,

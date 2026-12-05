@@ -3157,7 +3157,7 @@ describe("remote store integration", () => {
     }
   })
 
-  test("keeps an uncertain mutation visible and retries it with the same message id on demand", async () => {
+  test("keeps an uncertain prompt in sending state with zero error toasts and retries it automatically on reconnect with the same message id", async () => {
     let closeOnPrompt = true
     const test = await harness({
       handler: (request) => {
@@ -3172,20 +3172,16 @@ describe("remote store integration", () => {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
-      await test.store.sendPrompt({ text: "Deploy", delivery: "steer" })
-      await waitFor(() => test.store.state().mutations[0]?.state === "unknown")
-      const mutation = test.store.state().mutations[0]
-      expect(mutation?.state).toBe("unknown")
-      expect(mutation?.detail).toContain("Outcome unknown")
-      expect(test.store.state().mutationToasts?.at(-1)).toMatchObject({ id: mutation?.id, state: "unknown" })
-      if (!mutation) throw new Error("expected an unsettled mutation")
+      expect(await test.store.sendPrompt({ text: "Deploy", delivery: "steer" })).toBe(true)
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.prompt"))
+      expect(test.store.state().mutations.every((mutation) => mutation.state === "sending")).toBe(true)
+      expect(test.store.state().mutationToasts ?? []).toEqual([])
 
-      await test.runUntil(() => test.store.state().transport.kind === "open")
-      await test.store.retryMutation(mutation.id)
-      await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.prompt").length === 2)
+      await test.runUntil(() => test.store.state().transport.kind === "open" && test.store.state().mutations.length === 0)
       const prompts = test.relay.requests.filter((request) => request.operation === "session.prompt")
       expect(prompts).toHaveLength(2)
       expect(prompts[0]?.input?.id).toBe(prompts[1]?.input?.id)
+      expect(test.store.state().mutationToasts ?? []).toEqual([])
       expect(test.store.state().mutations).toHaveLength(0)
     } finally {
       await test.stop()

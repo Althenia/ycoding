@@ -12,6 +12,7 @@ pub(crate) const fn supported() -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
+    #[allow(dead_code)]
     #[error("In-app updates require a signed Apple silicon Desktop installation.")]
     Unsupported,
     #[cfg(any(

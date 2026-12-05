@@ -1971,6 +1971,22 @@ async fn created(
         .ok_or_else(|| "Could not open the new Session".to_owned())
 }
 
+fn btw_create_request(
+    parent: &str,
+    location: &Location,
+    model: Option<Value>,
+) -> (Location, Value) {
+    let mut payload = json!({"parentID": parent, "agent": "btw"});
+    if let Some(model) = model {
+        payload["model"] = model;
+    }
+    let scope = Location {
+        directory: location.directory.clone(),
+        workspace_id: None,
+    };
+    (scope, payload)
+}
+
 async fn open_btw(
     client: &Client,
     parent: &str,
@@ -1985,15 +2001,8 @@ async fn open_btw(
         json!({"params":{"sessionID":parent},"query":{"limit":100}}),
     )
     .await?;
-    let mut directory = json!({"directory":location.directory});
-    if let Some(workspace) = &location.workspace_id {
-        directory["workspaceID"] = json!(workspace);
-    }
-    let mut payload = json!({"location":directory,"parentID":parent,"agent":"btw"});
-    if let Some(model) = model {
-        payload["model"] = model;
-    }
-    let id = created(client, location, payload).await?;
+    let (scope, payload) = btw_create_request(parent, location, model);
+    let id = created(client, &scope, payload).await?;
     call(
         client,
         "session.synthetic",
@@ -3989,6 +3998,25 @@ mod tests {
             app.actions.toast.as_ref().unwrap().title.as_deref(),
             Some("Failed to open BTW")
         );
+    }
+
+    #[test]
+    fn open_btw_omits_location_from_payload_and_clears_workspace_scope() {
+        let location = Location {
+            directory: "/repo/worktree".into(),
+            workspace_id: Some("ws_123".into()),
+        };
+        let (scope, payload) = btw_create_request(
+            "ses_parent",
+            &location,
+            Some(json!({"providerID":"test","id":"test-model"})),
+        );
+        assert_eq!(scope.directory, "/repo/worktree");
+        assert_eq!(scope.workspace_id, None);
+        assert!(payload.get("location").is_none());
+        assert_eq!(payload["parentID"], "ses_parent");
+        assert_eq!(payload["agent"], "btw");
+        assert_eq!(payload["model"]["id"], "test-model");
     }
 
     #[test]

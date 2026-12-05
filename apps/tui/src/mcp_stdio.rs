@@ -3,8 +3,10 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
 };
+#[cfg(test)]
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
 };
@@ -126,6 +128,7 @@ async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn bridge<R, W>(
     mut reader: R,
     mut writer: W,

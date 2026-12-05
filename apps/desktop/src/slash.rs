@@ -161,6 +161,7 @@ fn split(text: &str) -> Option<(&str, &str)> {
     Some((name, rest.trim_start_matches([' ', '\t'])))
 }
 
+#[allow(dead_code)]
 pub(crate) fn command_candidate(text: &str) -> bool {
     split(text).is_some()
 }

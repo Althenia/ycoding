@@ -1213,6 +1213,7 @@ impl Runtime {
                     data: ObjectEncoder::new()
                         .field("sessionID", &member_id)
                         .field("projectID", &project_id)
+                        .field("scope", &session::Scope::Bound)
                         .field(
                             "location",
                             &ObjectEncoder::new().field("directory", &directory).finish(),

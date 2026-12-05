@@ -29,6 +29,10 @@ export function boundPlacement(info: "bound" | "standalone" | undefined, view: "
   return info !== "standalone" && view !== "standalone" && (info === "bound" || view === "bound")
 }
 
+export function standalonePlacement(info: "bound" | "standalone" | undefined, view: "bound" | "standalone" | undefined) {
+  return info === "standalone" || view === "standalone"
+}
+
 export function modelEffortNotice(input: { readonly known: boolean; readonly blocked: boolean; readonly variants: number }) {
   return input.known && !input.blocked && input.variants === 0
     ? "This model has no adjustable effort; it uses its own settings."
@@ -169,9 +173,7 @@ const promptReceiptOf = (state: PromptReceiptState): PromptReceipt => ({ state, 
 
 export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state">, processing = false): PromptReceipt {
   if (state === "consumed") return promptReceiptOf("read")
-  if (mutation?.state === "failed") return promptReceiptOf("failed")
-  if (mutation?.state === "unknown") return promptReceiptOf("unknown")
-  if (mutation?.state === "sending") return promptReceiptOf("sending")
+  if (mutation !== undefined) return promptReceiptOf("sending")
   if (state === "pending") return promptReceiptOf(delivery === "queue" ? "queued" : "processing")
   if (processing) return promptReceiptOf("processing")
   return promptReceiptOf("sent")

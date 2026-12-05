@@ -148,6 +148,25 @@ async fn two_phase_prompt_wake_promoted_retry_and_wake_error_propagation() {
         "prompt must transition to consumed after wake"
     );
 
+    let consumed_log_len = service.log(&id, None, 100).unwrap().events.len();
+    for resume in [None, Some(true), Some(false)] {
+        let retried = execution
+            .prompt(prompt_request(&id, "msg_two_phase", "ping", 12), resume)
+            .await
+            .unwrap();
+        assert_eq!(retried, admitted);
+    }
+    assert!(execution.active().is_empty());
+    assert!(
+        receiver.try_recv().is_err(),
+        "retrying an already-consumed prompt must not wake an idle session"
+    );
+    assert_eq!(
+        service.log(&id, None, 100).unwrap().events.len(),
+        consumed_log_len,
+        "retrying an already-consumed prompt must not emit new lifecycle events"
+    );
+
     *promote_only.lock().unwrap() = true;
     execution
         .prompt(
@@ -209,6 +228,13 @@ async fn two_phase_prompt_wake_promoted_retry_and_wake_error_propagation() {
         .await
         .unwrap();
     execution.shutdown().await.unwrap();
+    assert_eq!(
+        execution
+            .prompt(prompt_request(&id, "msg_two_phase", "ping", 13), Some(true),)
+            .await
+            .unwrap(),
+        admitted
+    );
     let failed = execution
         .prompt(
             prompt_request(&id, "msg_closed_wake", "after shutdown", 31),

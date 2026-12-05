@@ -3019,3 +3019,170 @@ impl Owner {
             .clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        process::guardrails::{Guardrails, Limits, Paths, Settings},
+        session::store::Service as SessionStore,
+        tools::policy::{Authority, Publisher, permissions::Permissions},
+    };
+    use ycoding_schema::{DomainDecode, ObjectEncoder, location, parse_json, stringify_json};
+    use ycoding_store::{
+        Metadata, Options as StoreOptions, Store,
+        native::{self, DatabaseKind},
+        session::{EventTable, NewEvent},
+    };
+
+    #[tokio::test]
+    async fn extension_session_create_emits_bound_scope() {
+        let store = Store::disposable(
+            StoreOptions::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([41; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                ycoding_store::project::ProjectTable::insert(
+                    tx,
+                    &ycoding_store::project::Project {
+                        id: "prj_ext".into(),
+                        worktree: "/extension".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let sessions = SessionStore::new(store.client());
+        let location =
+            location::Ref::decode(&parse_json(r#"{"directory":"/extension"}"#).unwrap()).unwrap();
+        sessions
+            .create(NewEvent {
+                id: "evt_ext_parent".into(),
+                aggregate_id: "ses_ext_parent".into(),
+                created: 1,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", "ses_ext_parent")
+                    .field("projectID", "prj_ext")
+                    .field("scope", "bound")
+                    .field("location", &location)
+                    .field("title", "Parent")
+                    .field("created", &1_f64)
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        let publisher: Publisher = Arc::new(|_| Ok(()));
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|id| id.cloned().map(|id| (id, Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ycoding_schema::project_id::ProjectId::new("prj_ext").unwrap(),
+            publisher.clone(),
+        );
+        let policy = Arc::new(LeafPolicy {
+            permissions: permissions.clone(),
+            guardrails: Guardrails::new(
+                authority,
+                permissions,
+                Settings {
+                    paths: Paths {
+                        workdir: "/extension".into(),
+                        project: "/extension".into(),
+                        home: "/home/operator".into(),
+                        tmpdir: None,
+                        trusted_paths: vec![],
+                    },
+                    global_roots: vec![],
+                    custom: Arc::new(Vec::new),
+                    enabled: false,
+                    limits: Limits::default(),
+                    decide_reviews: false,
+                    decide_hard_reviews: true,
+                },
+                publisher,
+            ),
+        });
+        let (sender, _receiver) = mpsc::channel(1);
+        let shared = Shared {
+            sender,
+            accepting: AtomicBool::new(false),
+            next: AtomicU64::new(1),
+            diagnostics: Mutex::new(VecDeque::new()),
+            control: None,
+            pid: std::process::id(),
+            closed: watch::channel(false).0,
+            task: tokio::sync::Mutex::new(None),
+            families: vec![FamilyGrant {
+                family: v6::CapabilityFamily::Session,
+                scopes: vec!["create".into()],
+                action: "extension.session".into(),
+                resources: vec!["create".into()],
+            }],
+            host: Host {
+                sessions: Some(SessionHost {
+                    store: sessions,
+                    location,
+                    services: None,
+                }),
+                ..Host::default()
+            },
+            policy,
+            subscriptions: Mutex::new(BTreeMap::new()),
+            pending_events: Mutex::new(BTreeSet::new()),
+            trusted: true,
+            parent: false,
+            parent_handle: None,
+            parent_services: Default::default(),
+            extra_declarations: Default::default(),
+            extra_domains: Default::default(),
+            setup: watch::channel(None).0,
+            setup_started: AtomicBool::new(false),
+            integration_transforms: Default::default(),
+        };
+        super::super::session::create(
+            &shared,
+            None,
+            v6::SessionCreate {
+                session: Some("ses_ext_child".into()),
+                parent: Some("ses_ext_parent".into()),
+                ..v6::SessionCreate::default()
+            },
+        )
+        .await
+        .unwrap();
+        let created_events = store
+            .snapshot()
+            .unwrap()
+            .scan::<EventTable>(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 256)
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.type_.as_str() == Some("session.created.2")
+                    && event.aggregate_id.as_str() == Some("ses_ext_child")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(created_events.len(), 1);
+        let created_json = stringify_json(&created_events[0].data);
+        assert!(
+            created_json.contains(r#""scope":"bound""#),
+            "{created_json}"
+        );
+    }
+}

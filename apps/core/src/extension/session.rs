@@ -162,6 +162,7 @@ pub(super) async fn create(
         data: ObjectEncoder::new()
             .field("sessionID", &id)
             .field("projectID", &project_id)
+            .field("scope", &session::Scope::Bound)
             .field("location", &location)
             .optional("parentID", &parent.as_ref().map(|parent| parent.id.clone()))
             .optional("agent", &agent)

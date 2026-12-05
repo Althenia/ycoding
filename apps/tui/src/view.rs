@@ -291,14 +291,12 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         }
         let closing = closing == Some(id);
         let selected = active.as_ref().filter(|found| found.message == id);
-        let time = crate::message::clock_dependent(
-            message,
-            app.transcript.still || !app.settings.animations(),
-            &app.shells,
-        )
-        .then_some(now);
+        let still = app.transcript.still || !app.settings.animations();
+        let sending = message["type"] == "user" && app.is_submission_sending(id);
+        let time =
+            crate::message::clock_dependent(message, still, &app.shells, sending).then_some(now);
         let receipt = (message["type"] == "user").then(|| {
-            let receipt = crate::message::receipt(app, message);
+            let receipt = crate::message::receipt(app, message, now, still);
             (receipt.label, receipt.color, receipt.retry)
         });
         let todo_key = message["content"]
@@ -424,18 +422,19 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
         result.push(id, lines, changes);
     }
     if last == messages.len() {
+        let still = app.transcript.still || !app.settings.animations();
         for pending in &app.transcript.pending {
             let Some(id) = field(pending, "id") else {
                 continue;
             };
             if pending["type"] != "user"
                 || app.transcript.find(id).is_some()
-                || app.receipt.as_ref().is_some_and(|receipt| receipt.id == id)
+                || app.submission(id).is_some()
             {
                 continue;
             }
             let text = field(&pending["data"], "text").unwrap_or_default();
-            let receipt = crate::message::receipt(app, pending);
+            let receipt = crate::message::receipt(app, pending, now, still);
             result.push(
                 id,
                 crate::message::user(
@@ -450,26 +449,31 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
                     root,
                     width + 2,
                     crate::history::theme(app),
+                    now,
+                    still,
                 )
                 .into(),
                 Vec::new(),
             );
         }
-        if let Some(receipt) = &app.receipt
-            && app.transcript.find(&receipt.id).is_none()
-        {
-            let message = serde_json::json!({"id": receipt.id, "type": "user", "time": {}});
-            let label = crate::message::receipt(app, &message);
+        for submission in app.local_submissions() {
+            if app.transcript.find(&submission.id).is_some() {
+                continue;
+            }
+            let message = serde_json::json!({"id": submission.id, "type": "user", "time": {}});
+            let label = crate::message::receipt(app, &message, now, still);
             result.push(
-                &receipt.id,
+                &submission.id,
                 crate::message::user(
-                    receipt.text(),
-                    &receipt.files(),
-                    receipt.skills(),
+                    submission.text(),
+                    &submission.files(),
+                    submission.skills(),
                     &label,
                     root,
                     width + 2,
                     crate::history::theme(app),
+                    now,
+                    still,
                 )
                 .into(),
                 Vec::new(),
@@ -535,20 +539,25 @@ fn message_lines(
             }
             lines
         }
-        Some("user") => crate::message::user(
-            message["text"].as_str().unwrap_or_default(),
-            message["files"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            message["metadata"]["skills"]
-                .as_array()
-                .map_or(&[], Vec::as_slice),
-            &crate::message::receipt(app, message),
-            root,
-            width,
-            crate::history::theme(app),
-        ),
+        Some("user") => {
+            let still = app.transcript.still || !app.settings.animations();
+            crate::message::user(
+                message["text"].as_str().unwrap_or_default(),
+                message["files"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                message["metadata"]["skills"]
+                    .as_array()
+                    .map_or(&[], Vec::as_slice),
+                &crate::message::receipt(app, message, now, still),
+                root,
+                width,
+                crate::history::theme(app),
+                now,
+                still,
+            )
+        }
         Some("assistant") => crate::message::assistant(&mut context, message, width),
         _ => crate::message::other(&context, message, width),
     }
@@ -1846,7 +1855,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     } else {
         "Ready"
     };
-    if app.id.is_none() && matches!(modal, Modal::None) && height >= 10 && app.receipt.is_none() {
+    if app.id.is_none()
+        && matches!(modal, Modal::None)
+        && height >= 10
+        && !app.has_local_submissions()
+    {
         let entries = if app.slash.is_some() {
             crate::slash::catalog(app)
         } else {
@@ -2609,21 +2622,6 @@ pub(crate) fn session_status(app: &App, width: usize, tick: usize) -> chrome::St
         )
     } else if app.id.is_some() && !app.fresh {
         ("Synchronizing session…", SUBDUED, None)
-    } else if app.receipt.as_ref().is_some_and(|receipt| {
-        matches!(
-            receipt.state,
-            crate::session::SendState::Rejected | crate::session::SendState::Uncertain
-        )
-    }) {
-        (
-            "send error",
-            Color::Rgb {
-                r: 239,
-                g: 125,
-                b: 132,
-            },
-            None,
-        )
     } else {
         ("ready", SUBDUED, None)
     };
@@ -2949,7 +2947,7 @@ fn child_question_lines(
 
 pub(crate) fn composer_width(app: &App, size: (usize, usize)) -> usize {
     let (width, height, _) = dimensions(size);
-    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
+    if app.id.is_none() && !app.has_local_submissions() && height >= 10 {
         size.0
             .saturating_sub(if size.0 >= 8 { 6 } else { 0 })
             .max(1)
@@ -2988,7 +2986,7 @@ pub(crate) fn chrome_selection_plane(
     if col >= width || row >= height {
         return None;
     }
-    let landing = app.id.is_none() && app.receipt.is_none() && height >= 10;
+    let landing = app.id.is_none() && !app.has_local_submissions() && height >= 10;
     let (header, footer) = if landing || height >= 14 {
         (HEADER_ROWS, FOOTER_ROWS)
     } else {
@@ -3062,7 +3060,7 @@ pub(crate) fn composer_area(app: &App, size: (usize, usize)) -> Option<ComposerA
     if width == 0 || height < 4 {
         return None;
     }
-    if app.id.is_none() && app.receipt.is_none() && height >= 10 {
+    if app.id.is_none() && !app.has_local_submissions() && height >= 10 {
         let draft = landing_draft(app, size);
         return Some(ComposerArea {
             top: draft.first,

@@ -125,8 +125,10 @@ mod tests {
 
     #[test]
     fn captured_origin_projection_requires_the_live_generation_and_selected_session() {
-        let mut state = State::default();
-        state.page = crate::ui::Page::Chat;
+        let mut state = State {
+            page: crate::ui::Page::Chat,
+            ..State::default()
+        };
         state.connection.phase = crate::ui::ConnectionPhase::Ready {
             revision: 2,
             version: "test".into(),

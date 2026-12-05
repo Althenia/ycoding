@@ -393,6 +393,7 @@ pub async fn side_create(
                     .field("sessionID", &id)
                     .field("parentID", &root.id)
                     .field("projectID", &root.project_id)
+                    .field("scope", &session::Scope::Bound)
                     .field("location", &root.location)
                     .field("agent", "btw")
                     .optional("model", &root.model)

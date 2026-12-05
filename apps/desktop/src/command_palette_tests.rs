@@ -18,6 +18,7 @@ fn untrusted_transcript_actions_are_plain_text_and_unsupported_commands_are_refu
         author: "assistant".into(),
         text: String::new(),
         from_user: false,
+        delivery: ui::DeliveryStatus::Sent,
         parts: vec![ui::MessagePart::Text(injected.into())],
     };
     assert_eq!(view::transcript_body(&message, false), injected);

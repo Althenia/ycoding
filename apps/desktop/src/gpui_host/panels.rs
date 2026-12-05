@@ -3133,6 +3133,7 @@ mod appearance_tests {
                     &self.dot,
                     "dark",
                     presentation::shell_palette("dark", true),
+                    false,
                 )
             }
         }

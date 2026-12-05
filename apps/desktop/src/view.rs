@@ -3,7 +3,7 @@ use crate::ui::{
     Allow, Answer, AnswerValue, AtRevision, Connection, ConnectionPhase, Decision, DisplayValue,
     Draft, DraftIds, DraftTarget, FieldKind, FormAnswer, FormField, GuardrailRecovery, Intent,
     Mode, ModelChoice, ModelItem, ModelSource, Page, PendingRequest, Read, RequestKind,
-    ReviewDecision, ReviewKind, Selection, SendOutcome, SessionManage, Settings, State,
+    ReviewDecision, ReviewKind, Selection, SessionManage, Settings, State,
 };
 
 impl PageLabel for Page {
@@ -111,9 +111,6 @@ pub fn connection_status(connection: &Connection) -> String {
 pub enum ComposerAction {
     Send,
     Stop,
-    Retry,
-    Sending,
-    Held,
 }
 
 #[derive(Default)]
@@ -122,8 +119,6 @@ pub struct DraftEditor {
     picks: Vec<MentionPick>,
     pastes: Vec<crate::paste::PastedText>,
     images: Vec<crate::ui::DraftImage>,
-    draft: Option<Draft>,
-    failure: Option<String>,
     pub directory: Option<String>,
     pub model: Option<(u64, Option<String>, ModelChoice)>,
     pub autonomy: Option<crate::ui::Autonomy>,
@@ -284,11 +279,11 @@ impl DraftEditor {
 
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn blocks_update_relaunch(&self) -> bool {
-        !self.text.is_empty() || !self.images.is_empty() || self.locked() || self.awaiting.is_some()
+        !self.text.is_empty() || !self.images.is_empty() || self.awaiting.is_some()
     }
 
     pub fn locked(&self) -> bool {
-        self.draft.is_some()
+        false
     }
 
     pub fn sync(&mut self, state: &State) {
@@ -304,60 +299,11 @@ impl DraftEditor {
             }
             self.awaiting = None;
         }
-        let Some((draft, result)) = self.draft.as_ref().zip(state.send.as_ref()) else {
-            return;
-        };
-        if state.connection.revision() != Some(draft.revision)
-            || result.revision != draft.revision
-            || result.attempt != draft.attempt
-            || result.ids != draft.ids
-        {
-            return;
-        }
-        match &result.outcome {
-            SendOutcome::Pending => self.failure = None,
-            SendOutcome::Confirmed => {
-                self.draft = None;
-                self.failure = None;
-                self.text.clear();
-                self.picks.clear();
-                self.images.clear();
-                self.pastes.clear();
-                self.restored = None;
-                self.model = None;
-                self.autonomy = None;
-            }
-            SendOutcome::Unconfirmed(error) => self.failure = Some(safe_text(error)),
-        }
     }
 
     pub fn action(&self, state: &State) -> ComposerAction {
-        if let Some(draft) = &self.draft {
-            if state.connection.revision().is_none()
-                && matches!(
-                    state.connection.phase,
-                    ConnectionPhase::Connecting | ConnectionPhase::Reconnecting
-                )
-            {
-                return ComposerAction::Held;
-            }
-            if state.connection.revision() != Some(draft.revision) {
-                return ComposerAction::Held;
-            }
-            if self.failure.is_some() {
-                let session = state
-                    .chat
-                    .session
-                    .as_ref()
-                    .map(|session| session.id.as_str());
-                if session == Some(draft.ids.session_id.as_str())
-                    || (session.is_none() && matches!(draft.target, DraftTarget::New { .. }))
-                {
-                    return ComposerAction::Retry;
-                }
-                return ComposerAction::Held;
-            }
-            return ComposerAction::Sending;
+        if !self.text.trim().is_empty() {
+            return ComposerAction::Send;
         }
         if state.chat.session.as_ref().is_some_and(|s| s.running)
             && state.connection.revision().is_some()
@@ -373,89 +319,92 @@ impl DraftEditor {
         revert: Option<String>,
         ids: impl FnOnce() -> DraftIds,
     ) -> Option<Intent> {
-        let revision = state.connection.revision()?;
-        let draft = match self.action(state) {
-            ComposerAction::Retry => {
-                let mut draft = self.draft.clone()?;
-                draft.attempt = draft.attempt.checked_add(1)?;
-                draft
-            }
-            ComposerAction::Send
-                if !self.text.trim().is_empty()
-                    && !matches!(composer_slash(&self.text, &[]), SlashAction::Local { .. }) =>
-            {
-                let mut ids = ids();
-                let target = if let Some(session) = &state.chat.session {
-                    ids.session_id.clone_from(&session.id);
-                    DraftTarget::Existing
-                } else {
-                    let directory = self.directory.as_ref().filter(|path| {
-                        visible(&state.chat.directories, Some(revision))
-                            .is_some_and(|list| list.iter().any(|item| &item.path == *path))
-                    });
-                    if self.directory.is_some() && directory.is_none() {
-                        return None;
-                    }
-                    let model = match &self.model {
-                        Some((owner, source, choice))
-                            if *owner == revision && source.as_ref() == directory =>
-                        {
-                            Some(choice.clone())
+        if self.text.trim().is_empty()
+            || matches!(composer_slash(&self.text, &[]), SlashAction::Local { .. })
+        {
+            return None;
+        }
+        let revision = state.connection.revision();
+        let mut ids = ids();
+        let existing_session = state.chat.selected_session.as_deref().or_else(|| {
+            state
+                .chat
+                .session
+                .as_ref()
+                .map(|session| session.id.as_str())
+        });
+        let target = if let Some(session_id) = existing_session {
+            ids.session_id = session_id.to_owned();
+            DraftTarget::Existing
+        } else {
+            let directory = match revision {
+                Some(rev) => match visible(&state.chat.directories, Some(rev)) {
+                    Some(list) => {
+                        let matched = self
+                            .directory
+                            .as_ref()
+                            .filter(|path| list.iter().any(|item| &item.path == *path));
+                        if self.directory.is_some() && matched.is_none() {
+                            return None;
                         }
-                        Some(_) => return None,
-                        None => None,
-                    };
-                    DraftTarget::New {
-                        directory: directory.cloned(),
-                        model,
-                        autonomy: self.autonomy,
+                        matched.cloned()
                     }
-                };
-                let restored = self
-                    .restored
-                    .as_ref()
-                    .filter(|(owner, _)| owner == &ids.session_id)
-                    .map(|(_, draft)| draft.clone());
-                let mut draft = Draft {
-                    revision,
-                    attempt: 1,
-                    ids,
-                    target,
-                    text: self.text.clone(),
-                    picks: self.picks.clone(),
-                    pastes: self.pastes.clone().into(),
-                    images: self.images.clone().into(),
-                    restored,
-                    revert,
-                    editor: None,
-                };
-                draft.editor = state
-                    .editor_context
-                    .as_ref()
-                    .filter(|report| report.owner.matches(state))
-                    .and_then(|report| report.key(&draft));
-                draft
+                    None => self.directory.clone(),
+                },
+                None => self.directory.clone(),
+            };
+            let model = match &self.model {
+                Some((owner, source, choice))
+                    if revision.is_none_or(|rev| *owner == rev) && *source == directory =>
+                {
+                    Some(choice.clone())
+                }
+                Some(_) if revision.is_some() => return None,
+                Some((_, _, choice)) => Some(choice.clone()),
+                None => None,
+            };
+            DraftTarget::New {
+                directory,
+                model,
+                autonomy: self.autonomy,
             }
-            _ => return None,
         };
-        self.failure = None;
-        self.draft = Some(draft.clone());
+        let restored = self
+            .restored
+            .as_ref()
+            .filter(|(owner, _)| owner == &ids.session_id)
+            .map(|(_, draft)| draft.clone());
+        let mut draft = Draft {
+            revision: revision.unwrap_or(0),
+            attempt: 1,
+            ids,
+            target,
+            text: self.text.clone(),
+            picks: self.picks.clone(),
+            pastes: self.pastes.clone().into(),
+            images: self.images.clone().into(),
+            restored,
+            revert,
+            editor: None,
+        };
+        draft.editor = state
+            .editor_context
+            .as_ref()
+            .filter(|report| report.owner.matches(state))
+            .and_then(|report| report.key(&draft));
+        self.text.clear();
+        self.picks.clear();
+        self.images.clear();
+        self.pastes.clear();
+        self.awaiting = None;
+        self.restored = None;
+        self.model = None;
+        self.autonomy = None;
         Some(Intent::Send(draft))
     }
 
-    pub fn not_sent(&mut self, reason: &str) {
-        if self.draft.is_some() {
-            self.failure = Some(safe_text(reason));
-        }
-    }
-
-    pub fn notice(&self, state: &State) -> Option<&str> {
-        if self.action(state) == ComposerAction::Held {
-            return Some(
-                "Draft kept. It can only be retried in its original Session and connection.",
-            );
-        }
-        self.failure.as_deref()
+    pub fn notice(&self, _state: &State) -> Option<&str> {
+        None
     }
 }
 
@@ -1668,6 +1617,7 @@ mod transcript_projection_tests {
             author: "Build".into(),
             text: String::new(),
             from_user: false,
+            delivery: crate::ui::DeliveryStatus::Sent,
             parts: vec![
                 tool("first", "completed", "first output"),
                 tool("second", "error", "password=forbidden second output"),

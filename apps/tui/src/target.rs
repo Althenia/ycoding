@@ -74,6 +74,10 @@ pub(crate) fn model(app: &App) -> Option<Value> {
         .cloned()
 }
 
+pub(crate) fn is_ready(app: &App) -> bool {
+    app.catalog.ready && agent(app).is_some() && unavailable(app).is_none()
+}
+
 pub(crate) fn ready(app: &mut App) -> bool {
     if !app.catalog.ready {
         toast(

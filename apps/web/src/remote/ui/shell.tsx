@@ -27,7 +27,7 @@ import {
 } from "../projection"
 import type { SessionInfoView } from "../store"
 import {
-  boundPlacement,
+  standalonePlacement,
   accountReadState,
   cachedSessionsView,
   childQuestionBlocked,
@@ -722,12 +722,8 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   onOpenContext={() => { setCompanionTab("context"); openTeam() }}
                   metadataMount={!conversationHidden() && !managedChild() && !selectedLoading() ? composerMetadataMount() : undefined}
                   running={state().view?.status === "running"}
-                  sendDisabled={!boundPlacement(state().selectedSessionInfo?.scope, state().view?.scope)}
-                  canSend={
-                    !managedChild() && state().transport.kind === "open" &&
-                    state().connection.kind !== "offline" &&
-                    state().activeSessionID !== undefined
-                  }
+                  sendDisabled={standalonePlacement(state().selectedSessionInfo?.scope, state().view?.scope)}
+                  canSend={!managedChild() && state().activeSessionID !== undefined}
                 /></RoutePanel>
                 <RoutePanel active={managedChild()} class="subagent-resident">
                   <SubagentBar
@@ -1007,7 +1003,9 @@ function Notices(): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
   const unsettled = () => state().mutations.filter((mutation) =>
-    mutation.state === "unknown" && mutation.sessionID === state().activeSessionID).length
+    mutation.state === "unknown" &&
+    mutation.kind !== "prompt" && mutation.kind !== "command" && mutation.kind !== "skill" &&
+    mutation.sessionID === state().activeSessionID).length
   return (
     <>
       <Show when={telemetryConsentNoticeView(state().telemetryConsent, state().transport.kind === "open" && state().connection.kind === "connected")}>

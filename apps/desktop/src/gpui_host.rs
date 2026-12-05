@@ -222,7 +222,6 @@ struct Desktop {
     update_relaunch: ui::UpdateRelaunch,
     draft: DraftEditor,
     drafts: DraftSlots,
-    dot_send_handled: Option<(String, u64)>,
     dot_question_choices: HashMap<(String, String), Vec<String>>,
     reset_composer_undo: bool,
     caret: usize,
@@ -509,7 +508,6 @@ impl Desktop {
             update_relaunch: ui::UpdateRelaunch::default(),
             draft: DraftEditor::default(),
             drafts,
-            dot_send_handled: None,
             dot_question_choices: HashMap::new(),
             reset_composer_undo: false,
             caret: 0,
@@ -643,7 +641,6 @@ impl Desktop {
             self.inputs.remove("find");
             self.scroll.scroll_to_bottom();
             self.dot_question_choices.clear();
-            self.dot_send_handled = None;
         }
         if intent == Intent::Refresh {
             self.sent_requests.clear();
@@ -794,16 +791,10 @@ impl Desktop {
         let review_result = (self.state.review_answer_result != snapshot.review_answer_result)
             .then(|| snapshot.review_answer_result.clone())
             .flatten();
+        let outbox_grew = snapshot.chat.outbox.len() > self.state.chat.outbox.len();
         self.state = snapshot;
-        if let Some(dot) = &self.state.dot_thread
-            && matches!(dot.send_outcome, Some(ui::DotSendOutcome::Confirmed { .. }))
-            && self.dot_send_handled.as_ref() != Some(&(dot.thread_id.clone(), dot.send_attempt))
-        {
-            self.dot_send_handled = Some((dot.thread_id.clone(), dot.send_attempt));
-            self.draft.clear();
-            self.draft_sync = true;
-            self.caret = 0;
-            self.selection = 0;
+        if outbox_grew {
+            self.scroll.scroll_to_bottom();
         }
         if let Some(result) = review_result {
             self.settle_review_answer(result);
@@ -1035,10 +1026,7 @@ impl Desktop {
     }
 
     fn update_inputs(&mut self) {
-        let editable = !self.draft.locked()
-            && !self.inline_child_answer_open()
-            && self.state.chat.selected_session.as_ref()
-                == self.state.chat.session.as_ref().map(|row| &row.id);
+        let editable = !self.inline_child_answer_open();
         let composing = self.composer.is_composing();
         self.composing = composing;
         if self.draft_sync && self.composer.set_text(self.draft.text()) {
@@ -1150,6 +1138,12 @@ impl Desktop {
     fn update_relaunch_blocked(&self) -> bool {
         self.composer.is_composing()
             || self.draft.blocks_update_relaunch()
+            || !self.state.chat.outbox.is_empty()
+            || self
+                .state
+                .dot_thread
+                .as_ref()
+                .is_some_and(|dot| !dot.outbox.is_empty())
             || self
                 .drafts
                 .parked
@@ -1646,10 +1640,7 @@ impl Desktop {
             }
             Action::Directory(_) | Action::Autonomy(_) => (),
             Action::Compose
-                if !composer_on_page(&self.state) || self.inline_child_answer_open() =>
-            {
-                ()
-            }
+                if !composer_on_page(&self.state) || self.inline_child_answer_open() => {}
             Action::Compose if self.state.page == Page::Chat && self.state.dot_thread.is_some() => {
                 self.send_dot_thread()
             }
@@ -1668,20 +1659,14 @@ impl Desktop {
                         });
                     }
                 }
-                ComposerAction::Send | ComposerAction::Retry => self.send(window, cx),
-                ComposerAction::Sending | ComposerAction::Held => (),
+                ComposerAction::Send => self.send(window, cx),
             },
             Action::Input(event) => match event {
                 InputEvent::Changed(_) | InputEvent::SelectionChanged { .. } => {
                     self.read_composer()
                 }
                 InputEvent::TextPasted(text) => {
-                    if self.draft_sync
-                        || !composer_on_page(&self.state)
-                        || self.opening_session.is_some()
-                        || self.state.chat.selected_session.as_ref()
-                            != self.state.chat.session.as_ref().map(|row| &row.id)
-                    {
+                    if self.draft_sync || !composer_on_page(&self.state) {
                         return;
                     }
                     self.read_composer();
@@ -1720,12 +1705,7 @@ impl Desktop {
                     }
                 }
                 InputEvent::ImagePasted(image) => {
-                    if self.draft_sync
-                        || !composer_on_page(&self.state)
-                        || self.opening_session.is_some()
-                        || self.state.chat.selected_session.as_ref()
-                            != self.state.chat.session.as_ref().map(|row| &row.id)
-                    {
+                    if self.draft_sync || !composer_on_page(&self.state) {
                         return;
                     }
                     self.read_composer();
@@ -1759,10 +1739,8 @@ impl Desktop {
                                 self.send_dot_thread()
                             }
                             InputCommand::Enter
-                                if matches!(
-                                    self.draft.action(&self.state),
-                                    ComposerAction::Send | ComposerAction::Retry,
-                                ) || self.has_tool_command() =>
+                                if !self.draft.text().trim().is_empty()
+                                    || self.has_tool_command() =>
                             {
                                 self.send(window, cx)
                             }
@@ -2160,20 +2138,26 @@ impl Desktop {
     }
 
     fn send_dot_thread(&mut self) {
-        let Some(dot) = &self.state.dot_thread else {
+        self.read_composer();
+        let Some(thread_id) = self
+            .state
+            .dot_thread
+            .as_ref()
+            .map(|dot| dot.thread_id.clone())
+        else {
             return;
         };
-        if dot.sending || self.state.connection.revision() != Some(dot.revision) {
-            return;
-        }
         let text = self.draft.text().to_owned();
         if text.trim().is_empty() {
             return;
         }
-        self.dispatch(Intent::SendDotThreadMessage {
-            thread_id: dot.thread_id.clone(),
-            text,
-        });
+        self.draft.clear();
+        self.draft_sync = true;
+        self.caret = 0;
+        self.selection = 0;
+        let _ = self
+            .application
+            .submit(Intent::SendDotThreadMessage { thread_id, text });
     }
 
     fn edit_endpoint(&mut self) {
@@ -2238,28 +2222,21 @@ impl Desktop {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Root>) {
         if self.dialog
-            || self.opening_session.is_some()
             || !composer_on_page(&self.state)
             || self.inline_child_answer_open()
             || self.composer.is_composing()
-            || self.state.chat.selected_session.as_ref()
-                != self.state.chat.session.as_ref().map(|row| &row.id)
         {
             return;
         }
         self.read_composer();
-        if !self.draft.locked() && self.draft.text().trim().is_empty() {
+        if self.draft.text().trim().is_empty() {
             return;
         }
-        if !self.draft.locked()
-            && let Some(error) = self.draft.image_prompt_error()
-        {
+        if let Some(error) = self.draft.image_prompt_error() {
             self.notice = Some(error.into());
             return;
         }
-        if !self.draft.locked()
-            && let Some(change) = self.draft.command()
-        {
+        if let Some(change) = self.draft.command() {
             self.manage_session(change, true, window, cx);
             return;
         }
@@ -2283,32 +2260,26 @@ impl Desktop {
             }
             return;
         }
-        if self.state.chat.session.is_some() && !self.draft.locked() {
-            match view::visible(&self.state.chat.revert, self.state.connection.revision()) {
-                Some(Some(boundary)) => {
-                    let boundary = boundary.clone();
-                    let owner = self.state.chat.tool_session.clone();
-                    let revision = self.state.connection.revision();
-                    let text = self.draft.text().to_owned();
-                    self.prompt("Commit the staged revert and send this draft?", "The reverted turns will be removed. Cancel to keep the draft and review the revert.", &["Cancel", "Commit and send"], window, cx, move |root, _, _| {
-                        if root.state.connection.revision() == revision && root.state.chat.tool_session == owner
-                            && !root.draft.locked() && root.draft.text() == text
-                            && view::visible(&root.state.chat.revert, revision) == Some(&Some(boundary.clone()))
-                        {
-                            root.send_draft(Some(boundary));
-                        }
-                    });
-                    return;
+        if self.state.chat.session.is_some()
+            && let Some(Some(boundary)) =
+                view::visible(&self.state.chat.revert, self.state.connection.revision())
+        {
+            let boundary = boundary.clone();
+            let owner = self.state.chat.tool_session.clone();
+            let revision = self.state.connection.revision();
+            let text = self.draft.text().to_owned();
+            self.prompt("Commit the staged revert and send this draft?", "The reverted turns will be removed. Cancel to keep the draft and review the revert.", &["Cancel", "Commit and send"], window, cx, move |root, _, _| {
+                if root.state.connection.revision() == revision && root.state.chat.tool_session == owner
+                    && root.draft.text() == text
+                    && view::visible(&root.state.chat.revert, revision) == Some(&Some(boundary.clone()))
+                {
+                    root.send_draft(Some(boundary));
                 }
-                Some(None) => {}
-                None => {
-                    self.notice = Some("Refresh the Session before sending this draft.".into());
-                    return;
-                }
-            }
+            });
+            return;
         }
         if self.state.chat.session.is_none()
-            && !self.draft.locked()
+            && self.state.chat.selected_session.is_none()
             && let Some(mode) = self.draft.autonomy
         {
             let revision = self.state.connection.revision();
@@ -2331,9 +2302,9 @@ impl Desktop {
                 window,
                 cx,
                 move |root, _, _| {
-                    if revision.is_some()
-                        && root.state.connection.revision() == revision
+                    if root.state.connection.revision() == revision
                         && root.state.chat.session.is_none()
+                        && root.state.chat.selected_session.is_none()
                         && root.draft.autonomy == Some(mode)
                         && root.draft.text() == draft
                     {
@@ -2357,10 +2328,12 @@ impl Desktop {
         if let Some(intent) = self.draft.send(&self.state, revert, || ui::DraftIds {
             session_id: appkit::uuid("ses_"),
             message_id: appkit::uuid("msg_"),
-        }) && !self.write(intent)
-        {
-            self.draft
-                .not_sent("The draft was not queued. Use Retry send to try again.");
+        }) {
+            self.draft_sync = true;
+            self.caret = 0;
+            self.selection = 0;
+            self.scroll.scroll_to_bottom();
+            let _ = self.application.submit(intent);
         }
     }
 
@@ -3640,7 +3613,9 @@ impl Desktop {
     ) -> AnyElement {
         let state = self.state.clone();
         if let Some(dot) = state.dot_thread.clone()
-            && state.connection.revision() == Some(dot.revision)
+            && (state.connection.revision() == Some(dot.revision)
+                || matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting)
+                || !dot.outbox.is_empty())
         {
             return self.dot_thread_chat(&dot, window, cx, palette);
         }
@@ -3775,25 +3750,30 @@ impl Desktop {
             .children(self.inline_child_answer(window, cx))
             .child(composer);
         let pane = match self.pane {
-            Pane::Transcript if self.opening_session.is_some() => {
+            Pane::Transcript if self.opening_session.is_some() && state.chat.outbox.is_empty() => {
                 div().flex_1().child("Opening Session…").into_any_element()
             }
-            Pane::Transcript if state.chat.session.is_none() => div()
-                .flex_1()
-                .child(if revision.is_some() {
-                    "Start a chat or choose a Session from the list."
-                } else {
-                    "Connect to a backend in Settings to open a Session."
-                })
-                .into_any_element(),
+            Pane::Transcript if state.chat.session.is_none() && state.chat.outbox.is_empty() => {
+                div()
+                    .flex_1()
+                    .child(if revision.is_some() {
+                        "Start a chat or choose a Session from the list."
+                    } else {
+                        "Connect to a backend in Settings to open a Session."
+                    })
+                    .into_any_element()
+            }
             Pane::Transcript => {
                 let tx = self.sender.clone();
                 let save = Rc::new(move |revision, session, message, digest| {
                     let _ = tx.send(Action::Save(revision, session, message, digest));
                 });
+                let animate = self.appearance.animations && !cx.reduce_motion();
                 let content = gpui_view::chat(
                     visible.as_ref().unwrap_or(&state),
                     self.appearance,
+                    palette,
+                    animate,
                     submit,
                     save,
                     open,
@@ -3868,10 +3848,12 @@ impl Desktop {
                 ),
             );
         }
+        let animate = self.appearance.animations && !cx.reduce_motion();
         body = body.child(gpui_view::dot_thread_turns(
             dot,
             self.appearance.theme,
             palette,
+            animate,
         ));
         if !dot.requests.is_empty() {
             let mut cards = div()
@@ -4098,8 +4080,8 @@ impl Desktop {
         } else {
             self.composer.view().into_any_element()
         };
-        let send_enabled = !dot.sending && !self.draft.text().trim().is_empty();
-        let send_label = if dot.sending { "Sending…" } else { "Send" };
+        let send_enabled = !self.draft.text().trim().is_empty();
+        let send_label = "Send";
         let composer = column()
             .scene_probe("composer-dock")
             .flex_none()
@@ -4245,8 +4227,8 @@ impl Desktop {
         composer = composer.child(composer_frame(input, palette.divider));
         let directory_invalid = self.draft.directory.as_ref().is_some_and(|path| {
             state.chat.session.is_none()
-                && !view::visible(&state.chat.directories, revision)
-                    .is_some_and(|dirs| dirs.iter().any(|dir| &dir.path == path))
+                && view::visible(&state.chat.directories, revision)
+                    .is_some_and(|dirs| !dirs.iter().any(|dir| &dir.path == path))
         });
         let (label, enabled) = if self.has_tool_command() {
             ("Open Session tool", self.opening_session.is_none())
@@ -4254,15 +4236,9 @@ impl Desktop {
             match self.draft.action(state) {
                 ComposerAction::Send => (
                     "Send",
-                    revision.is_some()
-                        && !self.draft.text().trim().is_empty()
-                        && self.opening_session.is_none()
-                        && !directory_invalid,
+                    !self.draft.text().trim().is_empty() && !directory_invalid,
                 ),
                 ComposerAction::Stop => ("Stop", true),
-                ComposerAction::Retry => ("Retry send", true),
-                ComposerAction::Sending => ("Sending…", false),
-                ComposerAction::Held => ("Draft kept", false),
             }
         };
         composer.child(

@@ -165,6 +165,7 @@ impl Scene {
                     author: "You".into(),
                     text: PROMPT.into(),
                     from_user: true,
+                    delivery: ui::DeliveryStatus::Read,
                     parts: vec![
                         ui::MessagePart::Text(PROMPT.into()),
                         ui::MessagePart::Attachment {
@@ -182,6 +183,7 @@ impl Scene {
                     author: "build".into(),
                     text: REPLY.into(),
                     from_user: false,
+                    delivery: ui::DeliveryStatus::Sent,
                     parts: vec![
                         ui::MessagePart::Reasoning("Synthetic reasoning summary".into()),
                         tool("part_read", "read", r#"{"path":"src/a.ts"}"#),

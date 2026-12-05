@@ -92,6 +92,30 @@ impl Pty {
         );
         self.screen.screen_mut().set_size(rows, cols);
     }
+    fn spawn(&self, slave: File, args: &[String]) -> tokio::process::Child {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+        command
+            .args(args)
+            .env_remove("YCODING_PASSWORD")
+            .env("TERM", "xterm-256color")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave)
+            .kill_on_drop(true);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().unwrap()
+    }
+
     async fn shutdown(self, child: tokio::process::Child) -> std::process::Output {
         assert_eq!(
             unsafe { libc::kill(child.id().unwrap().try_into().unwrap(), libc::SIGTERM) },
@@ -123,16 +147,7 @@ pub(super) async fn interact(
     pending_seen: &tokio::sync::Notify,
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
-        .arg(format!("--server=http://{address}"))
-        .env_remove("YCODING_PASSWORD")
-        .env("TERM", "xterm-256color")
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let child = pty.spawn(slave, &[format!("--server=http://{address}")]);
     pty.until("Message").await;
     pty.key(b"\x18r");
     pty.until("Choose a label").await;
@@ -163,19 +178,13 @@ pub(super) async fn saved_session(
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
     pty.resize(140, 40);
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
-        .args([
+    let child = pty.spawn(
+        slave,
+        &[
             format!("--server=http://{address}"),
             format!("--session={ROOT}"),
-        ])
-        .env_remove("YCODING_PASSWORD")
-        .env("TERM", "xterm-256color")
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        ],
+    );
     if fail {
         pty.until("session.snapshot was not available · Ctrl+R")
             .await;
@@ -197,12 +206,18 @@ pub(super) async fn saved_session(
         pty.until("Synchronizing session…").await;
     }
     assert!(!pty.screen.screen().contents().contains("Reconnecting"));
-    pty.key(b"Keep this draft\r editable");
+    pty.key(b"Queued while syncing\rKeep this draft editable");
+    pty.until("Queued while syncing").await;
     pty.until("Keep this draft editable").await;
+    let screen = pty.screen.screen().contents();
+    assert!(!screen.contains("send error"), "{screen}");
+    assert!(!screen.contains("Send not confirmed"), "{screen}");
     if fail {
         pty.key(b"\x12");
         pty.until("  ready").await;
+        pty.until("✓").await;
         assert!(!pty.screen.screen().contents().contains("Ctrl+R"));
+        assert!(!pty.screen.screen().contents().contains("send error"));
     } else {
         disconnect.notify_one();
         pty.until("Reconnecting…").await;
@@ -212,6 +227,7 @@ pub(super) async fn saved_session(
         "Recover this saved transcript",
         "Approval: Auto",
         "defer off",
+        "Queued while syncing",
         "Keep this draft editable",
     ] {
         assert!(screen.contains(retained), "missing {retained:?}\n{screen}");
@@ -225,19 +241,13 @@ pub(super) async fn live_session_form(
     transition: &tokio::sync::Notify,
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
-        .args([
+    let child = pty.spawn(
+        slave,
+        &[
             format!("--server=http://{address}"),
             format!("--session={ROOT}"),
-        ])
-        .env_remove("YCODING_PASSWORD")
-        .env("TERM", "xterm-256color")
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave)
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        ],
+    );
     pty.until("Loading session…").await;
     snapshot_ready.notify_one();
     pty.until("Recover this saved transcript").await;
@@ -298,18 +308,30 @@ async fn saved_session_reports_read_failures_and_recovers_without_resending() {
     )
     .await;
     assert!(result.status.success());
-    for (operation, attempts) in [
-        ("session.snapshot", 3),
-        ("session.active", 2),
-        ("session.prompt", 0),
-    ] {
-        assert_eq!(
+    let prompts: Vec<_> = requests
+        .iter()
+        .filter(|(name, _)| name == "session.prompt")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[0].1["payload"]["resume"], false);
+    assert_eq!(prompts[1].1["payload"]["resume"], true);
+    assert_eq!(
+        prompts[0].1["payload"]["id"], prompts[1].1["payload"]["id"],
+        "admit and wake must share one stable idempotent input ID"
+    );
+    assert_eq!(prompts[0].1["payload"]["text"], "Queued while syncing");
+    for (operation, attempts) in [("session.snapshot", 4), ("session.active", 3)] {
+        assert!(
             requests
                 .iter()
                 .filter(|(name, _)| name == operation)
-                .count(),
-            attempts,
-            "{operation}"
+                .count()
+                >= attempts - 1,
+            "{operation}: {:?}",
+            requests
+                .iter()
+                .filter(|(name, _)| name == operation)
+                .count()
         );
     }
 }

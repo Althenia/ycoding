@@ -1,8 +1,9 @@
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Div, FocusHandle, HighlightStyle, MouseButton, Role,
-    ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div, prelude::*, px, rgb,
+    AnimationExt as _, AnyElement, App, ClipboardItem, Div, ElementId, FocusHandle, HighlightStyle,
+    MouseButton, Role, ScrollHandle, SharedString, Stateful, StyledText, Toggled, Window, div,
+    prelude::*, px, rgb,
 };
 
 use crate::ui::{self, Intent, PendingDelivery, PendingInputAction, Read};
@@ -269,9 +270,12 @@ pub(crate) fn conversation_inset() -> Div {
         .pr(gpui::px(inset + CONVERSATION_SCROLL_CLEARANCE))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn chat(
     state: &ui::State,
     presentation: crate::presentation::Presentation,
+    palette: crate::presentation::ShellPalette,
+    animate: bool,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     open_request: Rc<dyn Fn(RequestKey)>,
@@ -286,6 +290,8 @@ pub fn chat(
         .child(transcript(
             state,
             presentation,
+            palette,
+            animate,
             submit.clone(),
             save_attachment,
             scroll,
@@ -295,6 +301,102 @@ pub fn chat(
         })
         .child(pending_inputs(state, submit))
         .child(conversation_inset().child(composer))
+}
+
+fn delivery_status_view(
+    id: &str,
+    status: ui::DeliveryStatus,
+    palette: crate::presentation::ShellPalette,
+    animate: bool,
+) -> AnyElement {
+    let probe = format!("delivery-status-{id}");
+    match status {
+        ui::DeliveryStatus::Sending => {
+            let selector = format!("delivery-sending-{id}");
+            let mut dots = div()
+                .id(probe.clone())
+                .scene_probe(&probe)
+                .debug_selector(move || selector.clone())
+                .role(Role::Status)
+                .aria_label("Sending")
+                .flex()
+                .items_end()
+                .justify_end()
+                .h(px(16.))
+                .gap(px(3.));
+            for index in 0..3u8 {
+                let dot = div()
+                    .w(px(4.))
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(rgb(palette.secondary_ink));
+                if animate {
+                    let phase = f32::from(index) * 0.2;
+                    let anim_id = ElementId::Name(format!("sending-dot-{id}-{index}").into());
+                    dots = dots.child(dot.with_animation(
+                        anim_id,
+                        gpui::Animation::new(Duration::from_millis(900)).repeat_synced(),
+                        move |dot, delta| {
+                            let p = (delta - phase).rem_euclid(1.0);
+                            let bounce = if p < 0.5 {
+                                (p * std::f32::consts::TAU).sin().max(0.0)
+                            } else {
+                                0.0
+                            };
+                            dot.mb(px(bounce * 3.0)).opacity(0.35 + 0.65 * bounce)
+                        },
+                    ));
+                } else {
+                    dots = dots.child(dot.opacity(0.65));
+                }
+            }
+            dots.into_any_element()
+        }
+        ui::DeliveryStatus::Sent => {
+            let selector = format!("delivery-sent-{id}");
+            div()
+                .id(probe.clone())
+                .scene_probe(&probe)
+                .debug_selector(move || selector.clone())
+                .role(Role::Status)
+                .aria_label("Sent")
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink))
+                .child("✓")
+                .into_any_element()
+        }
+        ui::DeliveryStatus::Read => {
+            let selector = format!("delivery-read-{id}");
+            div()
+                .id(probe.clone())
+                .scene_probe(&probe)
+                .debug_selector(move || selector.clone())
+                .role(Role::Status)
+                .aria_label("Read by YCoding")
+                .text_size(px(12.))
+                .text_color(rgb(palette.current_ink))
+                .child("✓✓")
+                .into_any_element()
+        }
+    }
+}
+
+fn user_bubble_shell(id: &str, palette: crate::presentation::ShellPalette) -> Div {
+    let probe = format!("user-bubble-{id}");
+    let selector = probe.clone();
+    div()
+        .scene_probe(&probe)
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .max_w(px(672.))
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .rounded(px(12.))
+        .bg(rgb(palette.current))
+        .text_color(rgb(palette.ink))
 }
 
 pub fn workspace_rows(
@@ -602,6 +704,7 @@ pub fn dot_thread_turns(
     dot: &ui::DotThreadView,
     theme: &'static str,
     palette: crate::presentation::ShellPalette,
+    animate: bool,
 ) -> Stateful<Div> {
     let mut track = div()
         .scene_probe("conversation-track")
@@ -612,14 +715,15 @@ pub fn dot_thread_turns(
         .w_full()
         .min_w_0()
         .py_2();
-    if dot.loading && dot.turns.is_empty() {
+    let mut confirmed_ids = std::collections::HashSet::new();
+    if dot.loading && dot.turns.is_empty() && dot.outbox.is_empty() {
         track = track.child(
             div()
                 .text_size(px(13.))
                 .text_color(rgb(palette.secondary_ink))
                 .child("Loading Dot thread…"),
         );
-    } else if dot.turns.is_empty() {
+    } else if dot.turns.is_empty() && dot.outbox.is_empty() {
         track = track.child(
             div()
                 .text_size(px(13.))
@@ -628,6 +732,13 @@ pub fn dot_thread_turns(
         );
     } else {
         for turn in &dot.turns {
+            let turn_read = matches!(
+                turn.status.as_deref(),
+                Some("inProgress" | "completed" | "interrupted" | "failed")
+            ) || turn
+                .items
+                .iter()
+                .any(|item| matches!(item, ui::DotTurnItem::AgentMessage { .. }));
             let mut turn_box = div()
                 .id(format!("dot-turn-{}", turn.turn_id))
                 .debug_selector({
@@ -646,6 +757,7 @@ pub fn dot_thread_turns(
                         text,
                         truncated,
                     } => {
+                        confirmed_ids.insert(item_id);
                         let safe = crate::view::safe_text(text);
                         let mut bubble = div()
                             .id(format!("dot-item-{item_id}"))
@@ -656,13 +768,13 @@ pub fn dot_thread_turns(
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .max_w(px(680.))
+                            .max_w(px(672.))
                             .min_w_0()
                             .px_3()
                             .py_2()
-                            .rounded(px(8.))
+                            .rounded(px(12.))
                             .bg(rgb(palette.current))
-                            .text_color(rgb(palette.current_ink))
+                            .text_color(rgb(palette.ink))
                             .child(markdown_evidence(
                                 &format!("dot-user-md-{item_id}"),
                                 &safe,
@@ -677,8 +789,22 @@ pub fn dot_thread_turns(
                                     .child("Truncated"),
                             );
                         }
-                        turn_box = turn_box
-                            .child(div().flex().justify_end().w_full().min_w_0().child(bubble));
+                        let delivery = if turn_read {
+                            ui::DeliveryStatus::Read
+                        } else {
+                            ui::DeliveryStatus::Sent
+                        };
+                        turn_box = turn_box.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap_1()
+                                .w_full()
+                                .min_w_0()
+                                .child(bubble)
+                                .child(delivery_status_view(item_id, delivery, palette, animate)),
+                        );
                     }
                     crate::dot_thread::DotTurnRow::AgentMessage {
                         item_id,
@@ -914,6 +1040,46 @@ pub fn dot_thread_turns(
             }
             track = track.child(turn_box);
         }
+    }
+    for item in &dot.outbox {
+        if confirmed_ids.contains(item.client_message_id.as_str()) {
+            continue;
+        }
+        let safe = crate::view::safe_text(&item.text);
+        let id = &item.client_message_id;
+        let bubble = div()
+            .id(format!("dot-item-{id}"))
+            .debug_selector({
+                let selector = format!("dot-item-{id}");
+                move || selector.clone()
+            })
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_w(px(672.))
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded(px(12.))
+            .bg(rgb(palette.current))
+            .text_color(rgb(palette.ink))
+            .child(markdown_evidence(
+                &format!("dot-user-md-{id}"),
+                &safe,
+                theme,
+                "User table",
+            ));
+        track = track.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .child(bubble)
+                .child(delivery_status_view(id, item.status, palette, animate)),
+        );
     }
     div()
         .id("dot-thread-turns")
@@ -1357,6 +1523,8 @@ pub fn pending_inputs(state: &ui::State, submit: Rc<dyn Fn(Intent)>) -> impl Int
 pub fn transcript(
     state: &ui::State,
     presentation: crate::presentation::Presentation,
+    palette: crate::presentation::ShellPalette,
+    animate: bool,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     scroll: Option<&ScrollHandle>,
@@ -1375,6 +1543,8 @@ pub fn transcript(
         .child(conversation_inset().child(transcript_rows(
             state,
             presentation,
+            palette,
+            animate,
             submit,
             save_attachment,
         )))
@@ -1383,6 +1553,8 @@ pub fn transcript(
 fn transcript_rows(
     state: &ui::State,
     presentation: crate::presentation::Presentation,
+    palette: crate::presentation::ShellPalette,
+    animate: bool,
     submit: Rc<dyn Fn(Intent)>,
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
 ) -> Div {
@@ -1424,46 +1596,240 @@ fn transcript_rows(
         }
     }
     let reconnecting = matches!(state.connection.phase, ui::ConnectionPhase::Reconnecting);
+    let mut confirmed_ids = std::collections::HashSet::new();
     let messages = match &state.chat.transcript {
-        Read::Unavailable => return panel.child("Transcript unavailable."),
-        Read::Loading => return panel.child("Loading transcript…"),
-        Read::Failed(error) => return panel.child(crate::view::safe_text(error)),
         Read::Ready(messages)
             if reconnecting || state.connection.revision() == Some(messages.revision) =>
         {
-            messages
+            Some(messages)
         }
-        Read::Ready(_) => return panel.child("Transcript unavailable."),
+        Read::Loading if state.chat.outbox.is_empty() => {
+            return panel.child("Loading transcript…");
+        }
+        Read::Failed(error) if state.chat.outbox.is_empty() => {
+            return panel.child(crate::view::safe_text(error));
+        }
+        _ if state.chat.outbox.is_empty() => return panel.child("Transcript unavailable."),
+        _ => None,
     };
-    let history = state.chat.transcript_history.as_ref().filter(|history| {
-        state.page == ui::Page::Chat
-            && state.connection.revision() == Some(history.revision)
-            && state.connection.generation == history.generation
-            && state
-                .chat
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == history.session_id)
-    });
-    let records = history
-        .and_then(|history| match &history.notices {
-            Read::Ready(records) => Some(records.as_slice()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    if messages.value.is_empty() && records.is_empty() {
-        panel = panel.child("No messages in this Session.");
-    }
-    let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
-    let scope = history.map(|history| {
-        (
-            history.revision,
-            history.generation,
-            history.session_id.as_str(),
-        )
-    });
-    let captured = crate::captured_origin::current(state);
-    for message in &messages.value {
+    if let Some(messages) = messages {
+        let history = state.chat.transcript_history.as_ref().filter(|history| {
+            state.page == ui::Page::Chat
+                && state.connection.revision() == Some(history.revision)
+                && state.connection.generation == history.generation
+                && state
+                    .chat
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == history.session_id)
+        });
+        let records = history
+            .and_then(|history| match &history.notices {
+                Read::Ready(records) => Some(records.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if messages.value.is_empty() && records.is_empty() && state.chat.outbox.is_empty() {
+            panel = panel.child("No messages in this Session.");
+        }
+        let mut placements = transcript_notice::placements(&messages.value, records).into_iter();
+        let scope = history.map(|history| {
+            (
+                history.revision,
+                history.generation,
+                history.session_id.as_str(),
+            )
+        });
+        let captured = crate::captured_origin::current(state);
+        for message in &messages.value {
+            confirmed_ids.insert(message.id.as_str());
+            if let Some(scope) = scope
+                && let Some(items) = placements.next()
+            {
+                panel = panel.children(
+                    items
+                        .into_iter()
+                        .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
+                );
+            }
+            let selector = format!("transcript-{}-{}", messages.revision, message.id);
+            let mut row = div()
+                .scene_probe(&format!("transcript-message-{}", message.id))
+                .debug_selector(|| selector)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .when(message.from_user, |row| row.items_end());
+            if message.from_user {
+                let mut bubble = user_bubble_shell(&message.id, palette);
+                for block in crate::view::transcript_blocks(message, presentation) {
+                    if let crate::view::TranscriptBlock::Text { index, text } = block {
+                        let id = format!("transcript-{}-{}-{index}", messages.revision, message.id);
+                        bubble = bubble.child(TranscriptText {
+                            id: id.into(),
+                            text: text.into(),
+                            markdown: Vec::new(),
+                            links: Vec::new(),
+                        });
+                    }
+                }
+                if !reconnecting && let Some(session) = &state.chat.session {
+                    for part in &message.parts {
+                        if let ui::MessagePart::Attachment { name, digest, .. } = part {
+                            if !state.attachment.as_ref().is_some_and(|item| item.pending) {
+                                let action = save_attachment.clone();
+                                let session_id = session.id.clone();
+                                let message_id = message.id.clone();
+                                let digest = digest.clone();
+                                let revision = messages.revision;
+                                let label =
+                                    format!("Save attachment: {}", crate::view::safe_text(name));
+                                bubble = bubble.child(action_button(
+                                    format!("save-{message_id}-{digest}"),
+                                    label.clone(),
+                                    label,
+                                    None,
+                                    Rc::new(move || {
+                                        action(
+                                            revision,
+                                            session_id.clone(),
+                                            message_id.clone(),
+                                            digest.clone(),
+                                        )
+                                    }),
+                                ));
+                            }
+                            if let Some(item) = state.attachment.as_ref().filter(|item| {
+                                item.message_id == message.id && item.digest == *digest
+                            }) {
+                                bubble = bubble.child(item.notice.clone());
+                                if item.pending {
+                                    let cancel = submit.clone();
+                                    bubble = bubble.child(action_button(
+                                        "cancel-attachment".into(),
+                                        "Cancel attachment save".into(),
+                                        "Cancel attachment save".into(),
+                                        None,
+                                        Rc::new(move || cancel(Intent::CancelAttachment)),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                row = row.child(bubble).child(delivery_status_view(
+                    &message.id,
+                    message.delivery,
+                    palette,
+                    animate,
+                ));
+            } else {
+                row = row.child(crate::view::safe_text(&message.author));
+                for block in crate::view::transcript_blocks(message, presentation) {
+                    use crate::view::TranscriptBlock;
+                    match block {
+                        TranscriptBlock::Text { index, text } => {
+                            let id =
+                                format!("transcript-{}-{}-{index}", messages.revision, message.id);
+                            row = row.child(markdown_evidence(
+                                &id,
+                                &text,
+                                presentation.theme,
+                                "Assistant table",
+                            ));
+                        }
+                        TranscriptBlock::Reasoning {
+                            index,
+                            text,
+                            seconds,
+                        } => {
+                            let label = if message.streaming {
+                                "Thinking"
+                            } else {
+                                "Thought"
+                            };
+                            row = row.child(TranscriptDisclosure {
+                                id: format!(
+                                    "reasoning-{}-{}-{index}",
+                                    messages.revision, message.id
+                                )
+                                .into(),
+                                summary: seconds.map_or_else(
+                                    || label.into(),
+                                    |seconds| format!("{label} · {seconds}s"),
+                                ),
+                                evidence: vec![text],
+                                reasoning: true,
+                                theme: presentation.theme,
+                                initially_open: presentation.thinking,
+                            });
+                        }
+                        TranscriptBlock::Tools {
+                            index,
+                            summary,
+                            evidence,
+                        } => {
+                            row = row.child(TranscriptDisclosure {
+                                id: format!("tools-{}-{}-{index}", messages.revision, message.id)
+                                    .into(),
+                                summary,
+                                evidence,
+                                reasoning: false,
+                                theme: presentation.theme,
+                                initially_open: false,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(captured) = captured {
+                for (index, group) in captured
+                    .groups
+                    .iter()
+                    .filter(|group| group.message == message.id)
+                    .enumerate()
+                {
+                    let path = crate::view::safe_text(&group.path);
+                    let summary = format!(
+                        "Captured changes · {path} · {} · +{} −{}",
+                        crate::view::safe_text(&group.status),
+                        group.additions,
+                        group.deletions,
+                    );
+                    let evidence = group
+                        .files
+                        .iter()
+                        .map(|file| {
+                            let path = crate::view::safe_text(&file.path);
+                            match &file.patch {
+                                Some(patch) => format!("{path}\n{}", crate::view::safe_text(patch)),
+                                None => format!("{path} · patch unavailable"),
+                            }
+                        })
+                        .collect();
+                    row = row.child(TranscriptDisclosure {
+                        id: format!(
+                            "captured-origin-{}-{}-{}-{index}",
+                            captured.owner.revision, captured.owner.generation, message.id,
+                        )
+                        .into(),
+                        summary,
+                        evidence,
+                        reasoning: false,
+                        theme: presentation.theme,
+                        initially_open: false,
+                    });
+                }
+            }
+            panel = panel.child(row);
+        }
+        if captured.is_some_and(|data| data.partial) {
+            panel = panel.child("Only the first three pages of captured change groups are shown.");
+        } else if matches!(state.chat.captured_origins, Read::Failed(_)) {
+            panel = panel.child("Captured changes are unavailable.");
+        }
         if let Some(scope) = scope
             && let Some(items) = placements.next()
         {
@@ -1473,186 +1839,44 @@ fn transcript_rows(
                     .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
             );
         }
-        let selector = format!("transcript-{}-{}", messages.revision, message.id);
-        let mut row = div()
-            .scene_probe(&format!("transcript-message-{}", message.id))
-            .debug_selector(|| selector)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(message.from_user, |row| row.items_end());
-        if !message.from_user {
-            row = row.child(crate::view::safe_text(&message.author));
-        }
-        for block in crate::view::transcript_blocks(message, presentation) {
-            use crate::view::TranscriptBlock;
-            match block {
-                TranscriptBlock::Text { index, text } => {
-                    let id = format!("transcript-{}-{}-{index}", messages.revision, message.id);
-                    row = if message.from_user {
-                        row.child(TranscriptText {
-                            id: id.into(),
-                            text: text.into(),
-                            markdown: Vec::new(),
-                            links: Vec::new(),
-                        })
-                    } else {
-                        row.child(markdown_evidence(
-                            &id,
-                            &text,
-                            presentation.theme,
-                            "Assistant table",
-                        ))
-                    };
-                }
-                TranscriptBlock::Reasoning {
-                    index,
-                    text,
-                    seconds,
-                } => {
-                    let label = if message.streaming {
-                        "Thinking"
-                    } else {
-                        "Thought"
-                    };
-                    row = row.child(TranscriptDisclosure {
-                        id: format!("reasoning-{}-{}-{index}", messages.revision, message.id)
-                            .into(),
-                        summary: seconds.map_or_else(
-                            || label.into(),
-                            |seconds| format!("{label} · {seconds}s"),
-                        ),
-                        evidence: vec![text],
-                        reasoning: true,
-                        theme: presentation.theme,
-                        initially_open: presentation.thinking,
-                    });
-                }
-                TranscriptBlock::Tools {
-                    index,
-                    summary,
-                    evidence,
-                } => {
-                    row = row.child(TranscriptDisclosure {
-                        id: format!("tools-{}-{}-{index}", messages.revision, message.id).into(),
-                        summary,
-                        evidence,
-                        reasoning: false,
-                        theme: presentation.theme,
-                        initially_open: false,
-                    });
-                }
-            }
-        }
-        if !reconnecting
-            && message.from_user
-            && let Some(session) = &state.chat.session
+        if let Some(ui::TranscriptHistory {
+            notices: Read::Failed(error),
+            ..
+        }) = history
         {
-            for part in &message.parts {
-                if let ui::MessagePart::Attachment { name, digest, .. } = part {
-                    if !state.attachment.as_ref().is_some_and(|item| item.pending) {
-                        let action = save_attachment.clone();
-                        let session_id = session.id.clone();
-                        let message_id = message.id.clone();
-                        let digest = digest.clone();
-                        let revision = messages.revision;
-                        let label = format!("Save attachment: {}", crate::view::safe_text(name));
-                        row = row.child(action_button(
-                            format!("save-{message_id}-{digest}"),
-                            label.clone(),
-                            label,
-                            None,
-                            Rc::new(move || {
-                                action(
-                                    revision,
-                                    session_id.clone(),
-                                    message_id.clone(),
-                                    digest.clone(),
-                                )
-                            }),
-                        ));
-                    }
-                    if let Some(item) = state
-                        .attachment
-                        .as_ref()
-                        .filter(|item| item.message_id == message.id && item.digest == *digest)
-                    {
-                        row = row.child(item.notice.clone());
-                        if item.pending {
-                            let cancel = submit.clone();
-                            row = row.child(action_button(
-                                "cancel-attachment".into(),
-                                "Cancel attachment save".into(),
-                                "Cancel attachment save".into(),
-                                None,
-                                Rc::new(move || cancel(Intent::CancelAttachment)),
-                            ));
-                        }
-                    }
-                }
-            }
+            panel = panel.child(crate::view::safe_text(error));
         }
-        if let Some(captured) = captured {
-            for (index, group) in captured
-                .groups
-                .iter()
-                .filter(|group| group.message == message.id)
-                .enumerate()
-            {
-                let path = crate::view::safe_text(&group.path);
-                let summary = format!(
-                    "Captured changes · {path} · {} · +{} −{}",
-                    crate::view::safe_text(&group.status),
-                    group.additions,
-                    group.deletions,
-                );
-                let evidence = group
-                    .files
-                    .iter()
-                    .map(|file| {
-                        let path = crate::view::safe_text(&file.path);
-                        match &file.patch {
-                            Some(patch) => format!("{path}\n{}", crate::view::safe_text(patch)),
-                            None => format!("{path} · patch unavailable"),
-                        }
-                    })
-                    .collect();
-                row = row.child(TranscriptDisclosure {
-                    id: format!(
-                        "captured-origin-{}-{}-{}-{index}",
-                        captured.owner.revision, captured.owner.generation, message.id,
-                    )
-                    .into(),
-                    summary,
-                    evidence,
-                    reasoning: false,
-                    theme: presentation.theme,
-                    initially_open: false,
-                });
-            }
+    }
+    for item in &state.chat.outbox {
+        if confirmed_ids.contains(item.id.as_str()) {
+            continue;
         }
-        panel = panel.child(row);
-    }
-    if captured.is_some_and(|data| data.partial) {
-        panel = panel.child("Only the first three pages of captured change groups are shown.");
-    } else if matches!(state.chat.captured_origins, Read::Failed(_)) {
-        panel = panel.child("Captured changes are unavailable.");
-    }
-    if let Some(scope) = scope
-        && let Some(items) = placements.next()
-    {
-        panel = panel.children(
-            items
-                .into_iter()
-                .filter_map(|notice| transcript_notice::Row::new(scope, notice)),
+        let selector = format!("transcript-outbox-{}", item.id);
+        let text_id = format!("transcript-outbox-{}-0", item.id);
+        let bubble = user_bubble_shell(&item.id, palette).child(TranscriptText {
+            id: text_id.into(),
+            text: crate::view::safe_text(&item.text).into(),
+            markdown: Vec::new(),
+            links: Vec::new(),
+        });
+        panel = panel.child(
+            div()
+                .scene_probe(&format!("transcript-message-{}", item.id))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .items_end()
+                .child(bubble)
+                .child(delivery_status_view(
+                    &item.id,
+                    item.status,
+                    palette,
+                    animate,
+                )),
         );
-    }
-    if let Some(ui::TranscriptHistory {
-        notices: Read::Failed(error),
-        ..
-    }) = history
-    {
-        panel = panel.child(crate::view::safe_text(error));
     }
     panel
 }
@@ -2292,6 +2516,8 @@ mod conversation_layout_tests {
                 div().size_full().flex().child(transcript(
                     &self.state,
                     Default::default(),
+                    crate::presentation::shell_palette("dark", true),
+                    false,
                     Rc::new(move |intent| actions.borrow_mut().push(intent)),
                     Rc::new(|_, _, _, _| {}),
                     None,
@@ -2503,6 +2729,8 @@ mod conversation_layout_tests {
                 chat(
                     &ui::State::default(),
                     Default::default(),
+                    crate::presentation::shell_palette("dark", true),
+                    false,
                     Rc::new(|_| {}),
                     Rc::new(|_, _, _, _| {}),
                     Rc::new(|_| {}),

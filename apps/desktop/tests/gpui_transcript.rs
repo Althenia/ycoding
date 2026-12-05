@@ -24,6 +24,8 @@ impl Render for Transcript {
                 grouping: self.grouping,
                 ..Default::default()
             },
+            ycoding_desktop::presentation::shell_palette("dark", true),
+            false,
             Rc::new(|_: Intent| {}),
             Rc::new(move |revision, session, message, digest| {
                 saved
@@ -57,6 +59,7 @@ fn assistant_markdown_renders_table_and_code(cx: &mut TestAppContext) {
                 fixture["source"].as_str().unwrap()
             ),
             from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
         }],
     });
@@ -89,6 +92,7 @@ fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
             author: "Assistant".into(),
             text: "First line\nSecond line é".into(),
             from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
         }],
     });
@@ -141,6 +145,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
             author: "You".into(),
             text: "text".into(),
             from_user: true,
+            delivery: ui::DeliveryStatus::Sent,
             parts: vec![ui::MessagePart::Attachment {
                 name: "file.txt".into(),
                 mime: "text/plain".into(),
@@ -187,6 +192,7 @@ fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut
                 author: "Assistant".into(),
                 text: String::new(),
                 from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
                 parts: ["one", "two"]
                     .into_iter()
                     .map(|name| ui::MessagePart::Tool {
@@ -216,4 +222,92 @@ fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut
         cx.simulate_keystrokes("space");
         assert!(cx.debug_bounds("tools-4-msg_tools-0-evidence").is_none());
     }
+}
+
+#[gpui::test]
+fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicators(
+    cx: &mut TestAppContext,
+) {
+    struct AnimatedTranscript {
+        state: ui::State,
+        animate: bool,
+    }
+    impl Render for AnimatedTranscript {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_view::transcript(
+                &self.state,
+                Presentation {
+                    animations: self.animate,
+                    ..Default::default()
+                },
+                ycoding_desktop::presentation::shell_palette("dark", true),
+                self.animate,
+                Rc::new(|_: Intent| {}),
+                Rc::new(|_, _, _, _| {}),
+                None,
+            )
+        }
+    }
+
+    for animate in [false, true] {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: vec![
+                ui::Message {
+                    id: "msg_read".into(),
+                    created: 1,
+                    streaming: false,
+                    author: "You".into(),
+                    text: "Read prompt".into(),
+                    from_user: true,
+                    delivery: ui::DeliveryStatus::Read,
+                    parts: vec![ui::MessagePart::Text("Read prompt".into())],
+                },
+                ui::Message {
+                    id: "msg_sent".into(),
+                    created: 2,
+                    streaming: false,
+                    author: "You".into(),
+                    text: "Sent prompt".into(),
+                    from_user: true,
+                    delivery: ui::DeliveryStatus::Sent,
+                    parts: vec![ui::MessagePart::Text("Sent prompt".into())],
+                },
+            ],
+        });
+        state.chat.outbox = vec![ui::OutboxMessage {
+            id: "msg_sending".into(),
+            session_id: "ses_1".into(),
+            text: "Queued prompt".into(),
+            status: ui::DeliveryStatus::Sending,
+        }];
+        let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript { state, animate });
+        assert!(cx.debug_bounds("user-bubble-msg_read").is_some());
+        assert!(cx.debug_bounds("delivery-read-msg_read").is_some());
+        assert!(cx.debug_bounds("user-bubble-msg_sent").is_some());
+        assert!(cx.debug_bounds("delivery-sent-msg_sent").is_some());
+        assert!(cx.debug_bounds("user-bubble-msg_sending").is_some());
+        assert!(cx.debug_bounds("delivery-sending-msg_sending").is_some());
+    }
+
+    let mut offline = ui::State::default();
+    offline.connection.phase = ui::ConnectionPhase::Reconnecting;
+    offline.chat.outbox = vec![ui::OutboxMessage {
+        id: "msg_offline".into(),
+        session_id: "ses_1".into(),
+        text: "Offline prompt".into(),
+        status: ui::DeliveryStatus::Sending,
+    }];
+    let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript {
+        state: offline,
+        animate: false,
+    });
+    assert!(cx.debug_bounds("user-bubble-msg_offline").is_some());
+    assert!(cx.debug_bounds("delivery-sending-msg_offline").is_some());
 }

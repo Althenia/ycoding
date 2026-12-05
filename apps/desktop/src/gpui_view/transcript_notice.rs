@@ -245,6 +245,8 @@ mod tests {
                 .child(super::super::transcript(
                     &self.0,
                     crate::presentation::Presentation::default(),
+                    crate::presentation::shell_palette("dark", true),
+                    false,
                     Rc::new(|_| {}),
                     Rc::new(|_, _, _, _| {}),
                     None,
@@ -312,6 +314,7 @@ mod tests {
             author: String::new(),
             text: String::new(),
             from_user: true,
+            delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
         };
         let messages = [
@@ -425,6 +428,7 @@ mod tests {
             author: "You".into(),
             text: "Message".into(),
             from_user: true,
+            delivery: ui::DeliveryStatus::Sent,
             parts: vec![],
         };
         let lifecycle = |id, created, step, decision, basis| json!({"type":"session.lifecycle.recorded","id":id,"created":created,"data":{"sessionID":"ses_fixture","step":step,"decision":decision,"basis":basis,"recovery":true,"recalled":false}});

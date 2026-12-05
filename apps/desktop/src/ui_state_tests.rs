@@ -153,92 +153,121 @@ fn connection_editor_uses_backend_origin_validation_and_announces_errors() {
 }
 
 #[test]
-fn unconfirmed_draft_reuses_its_ids_and_only_a_matching_confirmation_clears_it() {
+fn submitting_while_running_reconnecting_or_busy_clears_draft_without_locking_or_error_notice() {
     let mut state = connected(1);
+    state.chat.selected_session = Some("ses_running".into());
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_running".into(),
+        title: "Running Session".into(),
+        directory: Some("/work".into()),
+        parent_id: None,
+        origin: None,
+        activity: 1,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: true,
+        waiting: false,
+    });
     let mut editor = DraftEditor::default();
-    editor.edit("  exact draft\nwith Unicode ✨  ".into());
-    let ids = || DraftIds {
-        session_id: "ses_example".into(),
-        message_id: "msg_example".into(),
-    };
-    let Intent::Send(first) = editor.send(&state, None, ids).unwrap() else {
-        panic!("expected send")
-    };
-    assert_eq!(first.text, "  exact draft\nwith Unicode ✨  ");
-    assert_eq!(editor.action(&state), ComposerAction::Sending);
-    editor.edit("replacement".into());
-    state.send = Some(SendResult {
-        revision: 1,
-        attempt: 1,
-        ids: first.ids.clone(),
-        outcome: SendOutcome::Unconfirmed("Try again".into()),
-    });
-    editor.sync(&state);
-    assert_eq!(editor.action(&state), ComposerAction::Retry);
-    let retry = editor
-        .send(&state, None, || panic!("retry must not issue IDs"))
-        .unwrap();
-    assert_eq!(
-        retry,
-        Intent::Send(ui::Draft {
-            attempt: 2,
-            ..first.clone()
-        })
-    );
+    assert_eq!(editor.action(&state), ComposerAction::Stop);
 
-    state.send = Some(SendResult {
-        revision: 1,
-        attempt: 2,
-        ids: DraftIds {
-            session_id: "ses_example".into(),
-            message_id: "msg_other".into(),
-        },
-        outcome: SendOutcome::Confirmed,
-    });
-    editor.sync(&state);
-    assert_eq!(editor.text(), first.text);
-    state.send = Some(SendResult {
-        revision: 1,
-        attempt: 2,
-        ids: first.ids,
-        outcome: SendOutcome::Confirmed,
-    });
-    editor.sync(&state);
+    editor.edit("Steer while running".into());
+    assert_eq!(editor.action(&state), ComposerAction::Send);
+    let Intent::Send(first) = editor
+        .send(&state, None, || DraftIds {
+            session_id: "ses_unused".into(),
+            message_id: "msg_1".into(),
+        })
+        .expect("non-empty draft must send while running")
+    else {
+        panic!("expected send");
+    };
+    assert_eq!(first.ids.session_id, "ses_running");
+    assert_eq!(first.ids.message_id, "msg_1");
     assert_eq!(editor.text(), "");
     assert!(!editor.locked());
+    assert_eq!(editor.notice(&state), None);
+
+    state.connection.phase = ConnectionPhase::Reconnecting;
+    editor.edit("Queued while reconnecting".into());
+    assert_eq!(editor.action(&state), ComposerAction::Send);
+    let Intent::Send(second) = editor
+        .send(&state, None, || DraftIds {
+            session_id: "ses_unused".into(),
+            message_id: "msg_2".into(),
+        })
+        .expect("non-empty draft must send while reconnecting")
+    else {
+        panic!("expected send");
+    };
+    assert_eq!(second.ids.session_id, "ses_running");
+    assert_eq!(second.ids.message_id, "msg_2");
+    assert_eq!(editor.text(), "");
+    assert!(!editor.locked());
+    assert_eq!(editor.notice(&state), None);
+
+    editor.edit("Third consecutive prompt".into());
+    let Intent::Send(third) = editor
+        .send(&state, None, || DraftIds {
+            session_id: "ses_unused".into(),
+            message_id: "msg_3".into(),
+        })
+        .expect("consecutive prompt must send immediately")
+    else {
+        panic!("expected send");
+    };
+    assert_eq!(third.ids.message_id, "msg_3");
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.notice(&state), None);
 }
 
 #[test]
-fn connection_replacement_does_not_replay_or_clear_the_previous_draft() {
-    let old = connected(1);
+fn submitting_clears_draft_immediately_and_accepts_subsequent_drafts_across_connections() {
+    let mut state = connected(1);
     let mut editor = DraftEditor::default();
-    editor.edit("keep me".into());
+    editor.edit("  exact draft\nwith Unicode ✨  ".into());
     let Intent::Send(first) = editor
-        .send(&old, None, || DraftIds {
-            session_id: "ses_a".into(),
-            message_id: "msg_a".into(),
+        .send(&state, None, || DraftIds {
+            session_id: "ses_example".into(),
+            message_id: "msg_example".into(),
         })
         .unwrap()
     else {
         panic!("expected send")
     };
-    let mut replacement = connected(2);
-    replacement.send = Some(SendResult {
+    assert_eq!(first.text, "  exact draft\nwith Unicode ✨  ");
+    assert_eq!(editor.text(), "");
+    assert!(!editor.locked());
+    assert_eq!(editor.action(&state), ComposerAction::Send);
+    assert_eq!(editor.notice(&state), None);
+
+    state.send = Some(SendResult {
         revision: 1,
         attempt: 1,
-        ids: first.ids,
-        outcome: SendOutcome::Confirmed,
+        ids: first.ids.clone(),
+        outcome: SendOutcome::Unconfirmed("Transient error".into()),
     });
-    editor.sync(&replacement);
-    assert!(editor.locked());
-    assert_eq!(editor.text(), "keep me");
-    assert!(
-        editor
-            .send(&replacement, None, || panic!(
-                "stale draft cannot issue IDs"
-            ))
-            .is_none()
-    );
+    editor.sync(&state);
+    assert_eq!(editor.notice(&state), None);
+    assert!(!editor.locked());
+
+    let replacement = connected(2);
+    editor.edit("follow-up on new revision".into());
+    let Intent::Send(second) = editor
+        .send(&replacement, None, || DraftIds {
+            session_id: "ses_b".into(),
+            message_id: "msg_b".into(),
+        })
+        .unwrap()
+    else {
+        panic!("expected send")
+    };
+    assert_eq!(second.revision, 2);
+    assert_eq!(second.ids.message_id, "msg_b");
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.notice(&replacement), None);
 }
 
 #[test]
@@ -484,6 +513,7 @@ fn transcript_find_filters_resident_turns_case_insensitively() {
         text: text.into(),
         author: "Assistant".into(),
         from_user: false,
+        delivery: ui::DeliveryStatus::Sent,
         parts: Vec::new(),
     };
     let resident = vec![

@@ -70,36 +70,32 @@ for (const [width, text] of [[390, "Review"], [390, long], [1440, long]] as cons
   } finally { await page.close() }
 })
 
-test("a failed or unknown send replaces the sending receipt and raises its error toast with Retry send", async () => {
+test("unsettled prompt mutations stay in sending state without red send-error strips or error toasts", async () => {
   const page = await open(390, "Review")
   try {
     for (const status of ["failed", "unknown"] as const) {
       await page.evaluate(`window.composerSetMutation('sending')`)
       await wait(page, `document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label') === 'Sending'`)
       await page.evaluate(`window.composerSetMutation(${JSON.stringify(status)})`)
-      await wait(page, `document.querySelector('.mutation-toast--${status}') !== null`)
-      expect(await page.evaluate(`({ ring: document.querySelector('.transcript-message__sending') !== null, retry: document.querySelectorAll('.transcript-message__send-error button').length })`))
-        .toEqual({ ring: false, retry: 1 })
-      expect(await page.evaluate(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe(status === "failed" ? "Send failed" : "Outcome unknown")
+      expect(await page.evaluate(`({ ring: document.querySelector('.transcript-message__sending') !== null, errors: document.querySelectorAll('.transcript-message__send-error').length, dots: document.querySelectorAll('.delivery-status__dots i').length })`))
+        .toEqual({ ring: false, errors: 0, dots: 3 })
+      expect(await page.evaluate(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe("Sending")
       await page.evaluate(`window.composerSetMutation(null)`)
     }
   } finally { await page.close() }
 })
 
-test("configured commands show sending and failure receipts with a correlated retry beneath their bubble", async () => {
+test("configured commands keep the sending indicator beneath their bubble with zero red send-error strips", async () => {
   const page = await open(390, "/review")
   try {
     await page.evaluate(`window.composerSetMutation('sending'); window.composerUseCommandMutation()`)
     expect(await page.evaluate(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe("Sending")
     for (const status of ["failed", "unknown"] as const) {
       await page.evaluate(`window.composerSetMutation(${JSON.stringify(status)}); window.composerUseCommandMutation()`)
-      expect(await page.evaluate(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe(status === "failed" ? "Send failed" : "Outcome unknown")
-      await page.evaluate(`document.querySelector('.transcript-message__send-error button').click()`)
+      expect(await page.evaluate(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe("Sending")
+      expect(await page.evaluate(`document.querySelectorAll('.transcript-message__send-error').length`)).toBe(0)
+      expect(await page.evaluate(`document.querySelectorAll('.delivery-status__dots i').length`)).toBe(3)
     }
-    expect(await page.evaluate(`window.composerRequests()`)).toEqual([
-      { operation: "retry", input: { id: "msg_fixture" } },
-      { operation: "retry", input: { id: "msg_fixture" } },
-    ])
   } finally { await page.close() }
 })
 
@@ -117,7 +113,7 @@ test("a send in flight for another Session never changes this Session's receipt"
   } finally { await page.close() }
 })
 
-test("reduced motion keeps the same static sending receipt", async () => {
+test("reduced motion keeps the sending dots still", async () => {
   const page = await open(390, "Review", true)
   try {
     await page.evaluate(`window.composerSetMutation('sending')`)
@@ -125,6 +121,7 @@ test("reduced motion keeps the same static sending receipt", async () => {
     const reduced = await page.evaluate(geometry, (value: unknown) => { const record = decodeRecord(value); return { ...record, bubble: (decodeArray(decodeNumber))(record["bubble"]), inline: (decodeBoolean)(record["inline"]), receipt: (decodeArray(decodeNumber))(record["receipt"]), status: (decodeString)(record["status"]), focused: (decodeBoolean)(record["focused"]), animation: (decodeString)(record["animation"]), toasts: (decodeNumber)(record["toasts"]) } })
     expect(reduced.inline).toBe(false)
     expect(reduced.animation).toBe("none")
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.delivery-status__dots i')).animationName`, decodeString)).toBe("none")
     expect(reduced.status).toBe("Sending")
   } finally { await page.close() }
 })

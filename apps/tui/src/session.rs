@@ -174,11 +174,19 @@ pub(crate) struct App {
     dismissed_decisions: BTreeMap<String, BTreeSet<decision::Identity>>,
     review_drafts: BTreeMap<decision::Identity, DecisionDraft>,
     pub receipt: Option<Submission>,
+    pub(crate) outbox: VecDeque<Submission>,
+    sent_receipts: Vec<Submission>,
     upload: Option<PendingUpload>,
     upload_attempt: u64,
     parked_uploads: BTreeMap<String, (PendingUpload, Submission, String)>,
+    parked_outboxes: BTreeMap<String, VecDeque<Submission>>,
     receipt_refreshed: bool,
     pub(crate) send_error: Option<String>,
+    send_retry_at: Option<Instant>,
+    send_retries: u32,
+    pending_create_id: Option<String>,
+    pending_create_retry_at: Option<Instant>,
+    pending_create_retries: u32,
     pub leader: Option<Instant>,
     pub settings: crate::settings::Settings,
     pub keymap: crate::keymap::Keymap,
@@ -467,8 +475,17 @@ struct PendingUpload {
     job: Option<AbortHandle>,
 }
 
+const SEND_RETRY_BASE: Duration = Duration::from_millis(250);
+const SEND_RETRY_MAX: Duration = Duration::from_secs(3);
+
+fn send_retry_backoff(retries: u32) -> Duration {
+    let shift = retries.min(4);
+    (SEND_RETRY_BASE * (1u32 << shift)).min(SEND_RETRY_MAX)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SendState {
+    Queued,
     Uploading,
     AwaitingUploadReconnect(Instant),
     Admitting,
@@ -480,23 +497,19 @@ pub(crate) enum SendState {
 }
 
 impl Submission {
+    pub(crate) fn delivery(&self) -> Delivery {
+        self.prompt.delivery
+    }
+
+    pub(crate) fn is_sending(&self) -> bool {
+        self.state != SendState::Sent
+    }
+
     pub fn text(&self) -> &str {
         self.admitted
             .as_ref()
             .and_then(|item| item["data"]["text"].as_str())
             .unwrap_or(&self.prompt.text)
-    }
-    pub fn label(&self) -> &'static str {
-        match self.state {
-            SendState::Uploading => "Uploading attachments…",
-            SendState::AwaitingUploadReconnect(_) => "Waiting to reconnect · prompt not sent",
-            SendState::Admitting => "Sending",
-            SendState::NeedWake | SendState::Waking => "Admitted · waking Session",
-            SendState::Sent if self.prompt.delivery == Delivery::Queue => "✓ Queued",
-            SendState::Sent => "✓ Admitted",
-            SendState::Uncertain => "Send not confirmed · not retried",
-            SendState::Rejected => "Send refused · draft retained",
-        }
     }
 
     pub(crate) fn files(&self) -> Vec<Value> {
@@ -1042,7 +1055,7 @@ enum Action {
     Older,
     Refresh,
     Create(Option<Prompt>),
-    Send(Prompt),
+    Send(#[cfg_attr(not(test), allow(dead_code))] Prompt),
     RetrySend,
     Control(Identity, Call, &'static str),
     Projects,
@@ -1097,6 +1110,14 @@ pub(crate) fn antigravity_context_conflicts(diagnostics: &Value, model: &Value) 
         && ["providerID", "id", "variant", "profile"]
             .iter()
             .any(|key| model[*key] != diagnostics["model"][*key])
+}
+
+enum OutboxDispatch {
+    None,
+    CreateSession,
+    AdmitHead(String),
+    Wake(Call),
+    Sync,
 }
 
 impl App {
@@ -1510,6 +1531,8 @@ impl App {
     fn begin_submission(&mut self, mut submission: Submission, release_draft: bool) {
         self.receipt_refreshed = false;
         self.send_error = None;
+        self.send_retry_at = None;
+        self.send_retries = 0;
         if release_draft
             && self.draft.text() == submission.prompt.text
             && self.draft.attachments() == *submission.prompt.files
@@ -1536,6 +1559,269 @@ impl App {
         self.busy = Some(Mutation::Admitted);
     }
 
+    pub(crate) fn local_submissions(&self) -> impl Iterator<Item = &Submission> {
+        self.sent_receipts
+            .iter()
+            .chain(self.receipt.iter())
+            .chain(self.outbox.iter())
+    }
+
+    pub(crate) fn has_local_submissions(&self) -> bool {
+        !self.sent_receipts.is_empty() || self.receipt.is_some() || !self.outbox.is_empty()
+    }
+
+    pub(crate) fn has_unsent_submissions(&self) -> bool {
+        self.receipt.as_ref().is_some_and(Submission::is_sending) || !self.outbox.is_empty()
+    }
+
+    pub(crate) fn submission(&self, id: &str) -> Option<&Submission> {
+        self.local_submissions().find(|item| item.id == id)
+    }
+
+    pub(crate) fn is_submission_sending(&self, id: &str) -> bool {
+        self.submission(id).is_some_and(Submission::is_sending)
+    }
+
+    fn schedule_send_retry(&mut self, now: Instant) {
+        let delay = send_retry_backoff(self.send_retries);
+        self.send_retries = self.send_retries.saturating_add(1);
+        self.send_retry_at = Some(now + delay);
+    }
+
+    fn enqueue_submission(&mut self, submission: Submission) {
+        if self.draft.text() == submission.prompt.text
+            && self.draft.attachments() == *submission.prompt.files
+            && self.draft.references() == submission.prompt.editor.references()
+        {
+            self.draft.clear();
+            self.prompt_history = None;
+            self.history_draft = None;
+        }
+        if self.receipt.is_none() {
+            self.receipt = Some(submission);
+            self.send_retry_at = None;
+            self.send_retries = 0;
+        } else if self
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.state == SendState::Sent)
+            && self.outbox.is_empty()
+        {
+            if let Some(sent) = self.receipt.take()
+                && self.transcript.find(&sent.id).is_none()
+                && self.transcript.pending(&sent.id).is_none()
+            {
+                self.sent_receipts.push(sent);
+            }
+            self.receipt = Some(submission);
+            self.send_retry_at = None;
+            self.send_retries = 0;
+        } else {
+            self.outbox.push_back(submission);
+        }
+    }
+
+    fn promote_outbox(&mut self) {
+        self.sent_receipts.retain(|item| {
+            self.transcript.find(&item.id).is_none() && self.transcript.pending(&item.id).is_none()
+        });
+        if self.receipt.is_none() {
+            if let Some(next) = self.outbox.pop_front() {
+                self.receipt = Some(next);
+                self.receipt_refreshed = false;
+                self.send_error = None;
+                self.send_retry_at = None;
+                self.send_retries = 0;
+            }
+        } else if self
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.state == SendState::Sent)
+            && !self.outbox.is_empty()
+        {
+            if let Some(sent) = self.receipt.take()
+                && self.transcript.find(&sent.id).is_none()
+                && self.transcript.pending(&sent.id).is_none()
+            {
+                self.sent_receipts.push(sent);
+            }
+            self.receipt = self.outbox.pop_front();
+            self.receipt_refreshed = false;
+            self.send_error = None;
+            self.send_retry_at = None;
+            self.send_retries = 0;
+        }
+    }
+
+    fn park_outbox(&mut self) {
+        let Some(session) = self.id.clone() else {
+            return;
+        };
+        self.park_upload();
+        let mut queue = VecDeque::new();
+        if let Some(mut receipt) = self.receipt.take()
+            && receipt.state != SendState::Sent
+        {
+            if matches!(receipt.state, SendState::Admitting | SendState::Waking) {
+                receipt.state = SendState::Uncertain;
+            }
+            queue.push_back(receipt);
+        }
+        queue.append(&mut self.outbox);
+        if !queue.is_empty() {
+            self.parked_outboxes.insert(session, queue);
+        }
+    }
+
+    fn restore_outbox(&mut self, id: &str) {
+        if let Some(mut queue) = self.parked_outboxes.remove(id) {
+            if self.receipt.is_none() {
+                self.receipt = queue.pop_front();
+            }
+            self.outbox.extend(queue);
+            self.send_retry_at = None;
+            self.send_retries = 0;
+        }
+    }
+
+    fn prepare_retry_head(&mut self, now: Instant) -> OutboxDispatch {
+        self.promote_outbox();
+        if !self.can_write() {
+            return OutboxDispatch::None;
+        }
+        if self.id.is_none() {
+            if self.has_unsent_submissions()
+                && crate::target::is_ready(self)
+                && self.pending_create_retry_at.is_none_or(|at| now >= at)
+            {
+                return OutboxDispatch::CreateSession;
+            }
+            return OutboxDispatch::None;
+        }
+        if self.live_decisions().next().is_some()
+            || crate::composer::review_count(self) > 0
+            || self.transcript.info["time"]["archived"].is_number()
+        {
+            return OutboxDispatch::None;
+        }
+        let Some(session) = self.id.clone() else {
+            return OutboxDispatch::None;
+        };
+        let Some(state) = self.receipt.as_ref().map(|r| r.state) else {
+            return OutboxDispatch::None;
+        };
+        match state {
+            SendState::Queued => {
+                if self.send_retry_at.is_some_and(|at| now < at) {
+                    return OutboxDispatch::None;
+                }
+                OutboxDispatch::AdmitHead(session)
+            }
+            SendState::NeedWake => {
+                if self.send_retry_at.is_some_and(|at| now < at) {
+                    return OutboxDispatch::None;
+                }
+                if let Some(receipt) = self.receipt.as_mut() {
+                    if let Some(call) = receipt.wake(&session, &self.epoch) {
+                        receipt.state = SendState::Waking;
+                        self.busy = Some(Mutation::Woken);
+                        return OutboxDispatch::Wake(call);
+                    }
+                    if receipt
+                        .admitted
+                        .as_ref()
+                        .is_some_and(|admitted| admitted["data"].is_null())
+                    {
+                        return OutboxDispatch::Sync;
+                    }
+                }
+                OutboxDispatch::None
+            }
+            SendState::Uncertain => {
+                if self.upload.is_some() {
+                    return OutboxDispatch::None;
+                }
+                if !self.receipt_refreshed {
+                    return OutboxDispatch::Sync;
+                }
+                if self.send_retry_at.is_some_and(|at| now < at) {
+                    return OutboxDispatch::None;
+                }
+                let can_retry = self.retry_allowed()
+                    || self.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.prompt.skill.is_some()
+                            && self.transcript.find(&receipt.id).is_none()
+                    });
+                if !can_retry {
+                    return OutboxDispatch::None;
+                }
+                let Some(receipt) = self.receipt.as_mut() else {
+                    return OutboxDispatch::None;
+                };
+                receipt.epoch = self.epoch.clone();
+                self.send_error = None;
+                self.send_retry_at = None;
+                if receipt.admitted.is_some() {
+                    receipt.state = SendState::NeedWake;
+                    if let Some(call) = receipt.wake(&session, &self.epoch) {
+                        receipt.state = SendState::Waking;
+                        self.busy = Some(Mutation::Woken);
+                        return OutboxDispatch::Wake(call);
+                    }
+                    OutboxDispatch::None
+                } else {
+                    if receipt.prompt.stage_files {
+                        receipt.prompt.uploaded = receipt.prompt.editor.references();
+                    }
+                    if receipt.prompt.stage_text {
+                        receipt.prompt.text_upload = None;
+                    }
+                    receipt.state = SendState::Queued;
+                    OutboxDispatch::AdmitHead(session)
+                }
+            }
+            SendState::Rejected => {
+                if self.send_retry_at.is_none_or(|at| now < at) {
+                    return OutboxDispatch::None;
+                }
+                if self.upload.as_ref().is_some_and(|upload| {
+                    self.id.as_ref() != Some(&upload.session) || self.location != upload.location
+                }) {
+                    return OutboxDispatch::None;
+                }
+                let Some(receipt) = self.receipt.as_mut() else {
+                    return OutboxDispatch::None;
+                };
+                receipt.epoch = self.epoch.clone();
+                self.send_error = None;
+                self.send_retry_at = None;
+                if receipt.admitted.is_some() {
+                    receipt.state = SendState::NeedWake;
+                    if let Some(call) = receipt.wake(&session, &self.epoch) {
+                        receipt.state = SendState::Waking;
+                        self.busy = Some(Mutation::Woken);
+                        return OutboxDispatch::Wake(call);
+                    }
+                    OutboxDispatch::None
+                } else {
+                    if receipt.prompt.stage_files {
+                        receipt.prompt.uploaded = receipt.prompt.editor.references();
+                    }
+                    if receipt.prompt.stage_text {
+                        receipt.prompt.text_upload = None;
+                    }
+                    receipt.state = SendState::Queued;
+                    OutboxDispatch::AdmitHead(session)
+                }
+            }
+            SendState::Uploading
+            | SendState::AwaitingUploadReconnect(_)
+            | SendState::Admitting
+            | SendState::Waking
+            | SendState::Sent => OutboxDispatch::None,
+        }
+    }
+
     fn current_upload(&self, attempt: u64) -> bool {
         self.online
             && self.upload_attempt == attempt
@@ -1555,6 +1841,7 @@ impl App {
             }
             receipt.state = SendState::Rejected;
             self.send_error = Some(reason.into());
+            self.schedule_send_retry(Instant::now());
         }
     }
 
@@ -1880,11 +2167,19 @@ impl App {
             dismissed_decisions: BTreeMap::new(),
             review_drafts: BTreeMap::new(),
             receipt: None,
+            outbox: VecDeque::new(),
+            sent_receipts: Vec::new(),
             upload: None,
             upload_attempt: 0,
             parked_uploads: BTreeMap::new(),
+            parked_outboxes: BTreeMap::new(),
             receipt_refreshed: false,
             send_error: None,
+            send_retry_at: None,
+            send_retries: 0,
+            pending_create_id: None,
+            pending_create_retry_at: None,
+            pending_create_retries: 0,
             leader: None,
             settings: crate::settings::Settings::default(),
             keymap: crate::keymap::Keymap::default(),
@@ -2297,7 +2592,23 @@ impl App {
             self.modal = Modal::None;
             return;
         }
-        self.park_upload();
+        let carry_landing = self.id.is_none()
+            && self.has_local_submissions()
+            && (self.pending_create_id.as_deref() == Some(id.as_str())
+                || self
+                    .auto_prompt
+                    .as_ref()
+                    .is_some_and(|(_, target, _)| target == &id));
+        let carried = if carry_landing {
+            Some((
+                self.receipt.take(),
+                std::mem::take(&mut self.outbox),
+                std::mem::take(&mut self.sent_receipts),
+            ))
+        } else {
+            self.park_outbox();
+            None
+        };
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.replace(id.clone()) {
             if self.composer.tab == Some(crate::composer::Tab::Subagents) {
@@ -2316,6 +2627,13 @@ impl App {
             self.draft = draft;
         }
         self.reset();
+        if let Some((receipt, outbox, sent_receipts)) = carried {
+            self.receipt = receipt;
+            self.outbox = outbox;
+            self.sent_receipts = sent_receipts;
+        } else {
+            self.restore_outbox(&id);
+        }
         self.selection = Selection::Exact(id);
     }
 
@@ -2345,7 +2663,7 @@ impl App {
 
     fn landing(&mut self) {
         self.dot_thread = None;
-        self.park_upload();
+        self.park_outbox();
         self.draft.reset_edit_history();
         if let Some(previous) = self.id.take() {
             self.saved.insert(
@@ -2532,6 +2850,7 @@ impl App {
 
     fn reset(&mut self) {
         self.services.clear_browser_start_cancel();
+        self.drafting.creating = false;
         self.frontend_route = None;
         self.home_copy_prompt = None;
         crate::drafting::clear_home_copy(self);
@@ -2571,7 +2890,14 @@ impl App {
         self.automatic_decision = false;
         self.review_drafts.clear();
         self.receipt = None;
+        self.outbox.clear();
+        self.sent_receipts.clear();
         self.send_error = None;
+        self.send_retry_at = None;
+        self.send_retries = 0;
+        self.pending_create_id = None;
+        self.pending_create_retry_at = None;
+        self.pending_create_retries = 0;
         self.clipboard_pending = false;
         self.clipboard_notice = None;
         self.paging = false;
@@ -2584,6 +2910,7 @@ impl App {
 
     pub(crate) fn reconnect_overlay_age(&self, now: Instant) -> Option<Duration> {
         if self.online
+            || self.has_local_submissions()
             || (self.id.is_some()
                 && !matches!(
                     self.modal,
@@ -2652,6 +2979,8 @@ impl App {
     fn disconnected(&mut self, reason: &str) {
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
+        crate::dot_thread::disconnected(self);
+        self.drafting.creating = false;
         self.frontend_manifests.clear();
         self.frontend_route = None;
         self.home_copy_prompt = None;
@@ -2678,17 +3007,30 @@ impl App {
         self.clipboard_notice = None;
         let operation = self.busy.take();
         self.upload_disconnected(Instant::now());
+        self.send_retry_at = None;
+        self.pending_create_retry_at = None;
         if let Some(submission) = &mut self.receipt {
             match submission.state {
                 SendState::Admitting | SendState::Waking => submission.state = SendState::Uncertain,
                 _ => {}
             }
         }
-        if let Some(Mutation::Control(identity, _) | Mutation::Create(identity)) = operation {
-            self.uncertain.insert(identity);
-            self.auto_prompt = None;
+        if let Some(Mutation::Create(identity)) = operation {
+            if self.pending_create_id.is_none() {
+                self.uncertain.insert(identity);
+                self.auto_prompt = None;
+            }
+        } else if let Some(Mutation::Control(identity, _)) = operation {
+            let preserve_for_outbox = self.has_unsent_submissions()
+                && matches!(identity, Identity::Agent(..) | Identity::Model(..));
+            if !preserve_for_outbox {
+                self.uncertain.insert(identity);
+                self.auto_prompt = None;
+            }
         } else if let Some(Mutation::EditorContext(selection)) = operation {
-            self.editor_uncertain = Some(EditorSelectionIdentity::new(self, &selection));
+            if !self.has_unsent_submissions() {
+                self.editor_uncertain = Some(EditorSelectionIdentity::new(self, &selection));
+            }
         } else if let Some(Mutation::ChildAnswer { owner, .. }) = operation {
             self.uncertain
                 .insert(Identity::ChildAnswer(owner.question.target));
@@ -3873,9 +4215,6 @@ impl App {
                         return Action::None;
                     };
                     if self.busy.is_none()
-                        && !self.receipt.as_ref().is_some_and(|item| {
-                            matches!(item.state, SendState::Uncertain | SendState::NeedWake)
-                        })
                         && let Some(id) =
                             crate::switcher::chosen(self, &select.filter.text(), index)
                     {
@@ -5225,7 +5564,13 @@ impl App {
                         job.abort();
                     }
                     self.receipt = None;
+                    self.outbox.clear();
                     self.send_error = None;
+                    self.send_retry_at = None;
+                    self.send_retries = 0;
+                    self.pending_create_id = None;
+                    self.pending_create_retry_at = None;
+                    self.pending_create_retries = 0;
                     self.status(
                         "Local send recovery discarded; admitted input is unchanged",
                         false,
@@ -5982,10 +6327,6 @@ impl App {
         if crate::composer::worker(self) {
             return Action::None;
         }
-        if !self.can_write() {
-            self.status("Waiting for current Session state; draft retained", false);
-            return Action::None;
-        }
         if self.live_decisions().next().is_some() {
             self.modal = Modal::Decisions(0);
             self.status("Review the pending request before sending a prompt", false);
@@ -5995,17 +6336,6 @@ impl App {
             let next = crate::composer::open_reviews(self);
             self.status("Review the pending request before sending a prompt", false);
             return self.compose(next);
-        }
-        if self
-            .receipt
-            .as_ref()
-            .is_some_and(|receipt| !matches!(receipt.state, SendState::Sent))
-        {
-            self.status(
-                "Previous send is unresolved; inspect its receipt or use /discard-send",
-                true,
-            );
-            return Action::None;
         }
         if self.transcript.info["time"]["archived"].is_number() {
             self.status("This Session is archived", true);
@@ -6028,13 +6358,25 @@ impl App {
             return Action::None;
         }
         self.clipboard_notice = None;
-        if !crate::target::ready(self) {
-            if self.id.is_none() && self.catalog.ready && crate::target::agent(self).is_none() {
+        if self.online && self.fresh && self.catalog.ready && !crate::target::ready(self) {
+            if self.id.is_none() && crate::target::agent(self).is_none() {
                 return Action::Integrations;
             }
             return Action::None;
         }
+        let id = new_id("msg").unwrap_or_else(|_| format!("msg_{:016x}", epoch_millis()));
+        let submission = Submission {
+            id,
+            prompt: prompt.clone(),
+            state: SendState::Queued,
+            epoch: self.epoch.clone(),
+            admitted: None,
+        };
+        self.enqueue_submission(submission);
         if self.id.is_none() {
+            if self.pending_create_id.is_none() {
+                self.pending_create_id = new_id("ses").ok();
+            }
             return Action::Create(Some(prompt));
         }
         Action::Send(prompt)
@@ -6195,6 +6537,9 @@ impl App {
     }
 
     fn reconcile_receipt(&mut self, authoritative: bool) {
+        self.sent_receipts.retain(|item| {
+            self.transcript.find(&item.id).is_none() && self.transcript.pending(&item.id).is_none()
+        });
         if self.upload.is_some() {
             if (authoritative || self.fresh)
                 && self.receipt.as_ref().is_some_and(|receipt| {
@@ -6223,6 +6568,10 @@ impl App {
             }) {
                 self.receipt = None;
                 self.send_error = None;
+                self.send_retry_at = None;
+                self.send_retries = 0;
+                self.promote_outbox();
+                return;
             } else if authoritative
                 && matches!(receipt.state, SendState::Uncertain | SendState::NeedWake)
                 && let Some(id) = self.id.as_deref()
@@ -6237,12 +6586,10 @@ impl App {
             {
                 receipt.epoch = self.epoch.clone();
                 self.send_error = None;
+                self.send_retry_at = None;
+                self.send_retries = 0;
             } else if authoritative
-                && receipt.state == SendState::NeedWake
-                && receipt
-                    .admitted
-                    .as_ref()
-                    .is_some_and(|admitted| admitted["data"].is_null())
+                && matches!(receipt.state, SendState::NeedWake | SendState::Uncertain)
                 && self.transcript.pending(&receipt.id).is_none()
                 && let Some(message) = self.transcript.find(&receipt.id)
                 && message["time"]["consumed"].is_null()
@@ -6250,6 +6597,10 @@ impl App {
             {
                 receipt.epoch = self.epoch.clone();
                 self.send_error = None;
+                self.send_retry_at = None;
+                self.send_retries = 0;
+                self.promote_outbox();
+                return;
             } else if receipt.state == SendState::NeedWake && receipt.epoch != self.epoch {
                 receipt.state = SendState::Uncertain;
             }
@@ -6273,17 +6624,20 @@ impl App {
                 };
             }
         }
+        self.promote_outbox();
     }
 
     pub(crate) fn has_send_recovery(&self) -> bool {
-        self.receipt
-            .as_ref()
-            .is_some_and(|receipt| match receipt.state {
-                SendState::Uploading => self.upload.is_some(),
-                SendState::AwaitingUploadReconnect(_) => true,
-                SendState::Rejected | SendState::Uncertain => self.busy.is_none(),
-                _ => false,
-            })
+        !self.outbox.is_empty()
+            || self
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| match receipt.state {
+                    SendState::Uploading => self.upload.is_some(),
+                    SendState::Queued | SendState::AwaitingUploadReconnect(_) => true,
+                    SendState::Rejected | SendState::Uncertain => self.busy.is_none(),
+                    _ => false,
+                })
     }
 
     pub(crate) fn can_retry_send(&self) -> bool {
@@ -6349,11 +6703,14 @@ impl App {
         match result {
             Ok(result) if receipt.accept(session, result.clone()) => {
                 self.send_error = None;
+                self.send_retry_at = None;
+                self.send_retries = 0;
                 if waking {
                     receipt.state = SendState::Sent;
                     self.reconcile_receipt(false);
                 } else if receipt.prompt.skill.is_some() {
                     self.receipt = None;
+                    self.promote_outbox();
                     self.status("Skill loaded", false);
                 }
                 return true;
@@ -6361,16 +6718,23 @@ impl App {
             Err(Settlement::Rejected(reason)) => {
                 receipt.state = SendState::Rejected;
                 self.send_error = Some(reason);
+                self.schedule_send_retry(Instant::now());
                 return false;
             }
             Err(Settlement::Unsent) => {
-                receipt.state = SendState::Rejected;
-                self.send_error = Some("Prompt was not sent".into());
+                receipt.state = if receipt.admitted.is_some() {
+                    SendState::NeedWake
+                } else {
+                    SendState::Queued
+                };
+                self.send_error = None;
+                self.schedule_send_retry(Instant::now());
                 return false;
             }
             Ok(_) | Err(Settlement::Unknown) => {
                 receipt.state = SendState::Uncertain;
                 self.send_error = None;
+                self.schedule_send_retry(Instant::now());
             }
         }
         self.receipt_refreshed = false;
@@ -6798,20 +7162,9 @@ fn begin_session_creation(
     prompt: Option<Prompt>,
 ) -> io::Result<()> {
     let identity = create_identity(&app.location);
-    if app.uncertain.contains(&identity) {
+    if app.pending_create_id.is_none() && app.uncertain.contains(&identity) {
         app.status(
             "Session creation is uncertain; inspect the Session list before starting again",
-            true,
-        );
-        return Ok(());
-    }
-    if app
-        .receipt
-        .as_ref()
-        .is_some_and(|item| !matches!(item.state, SendState::Sent))
-    {
-        app.status(
-            "Resolve the current send receipt before switching Sessions",
             true,
         );
         return Ok(());
@@ -6820,7 +7173,16 @@ fn begin_session_creation(
     if let Some(workspace) = &app.location.workspace_id {
         location["workspaceID"] = json!(workspace);
     }
-    let id = new_id("ses")?;
+    let id = match app.pending_create_id.clone() {
+        Some(id) => id,
+        None => {
+            let id = new_id("ses")?;
+            if app.has_unsent_submissions() {
+                app.pending_create_id = Some(id.clone());
+            }
+            id
+        }
+    };
     let mut payload = json!({"id":id,"location":location});
     if let Some(model) = crate::target::model(app) {
         payload["model"] = model;
@@ -6876,6 +7238,64 @@ fn write(jobs: &mut JoinSet<Reply>, client: &Client, mutation: Mutation, call: C
         };
         Reply::Write(mutation, result)
     });
+}
+
+fn admit_head(
+    app: &mut App,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    session: String,
+) -> io::Result<()> {
+    let Some(prompt) = app.receipt.as_ref().map(|receipt| receipt.prompt.clone()) else {
+        return Ok(());
+    };
+    if prompt.skill.is_none()
+        && let Some(agent) = app.preferred_agents.get(&app.id)
+    {
+        if wire::field(&app.transcript.info, "agent") != Some(agent.as_str()) {
+            let identity = Identity::Agent(session.clone(), agent.clone());
+            let call = session_call("session.switchAgent", &session, json!({"agent":agent}));
+            let mutation = Mutation::Control(identity, "Switch agent");
+            app.busy = Some(mutation.clone());
+            write(jobs, client, mutation, call);
+            return Ok(());
+        }
+        app.preferred_agents.remove(&app.id);
+    }
+    if prompt.skill.is_none()
+        && let Some(model) = app.preferred_models.get(&app.id)
+    {
+        if app.transcript.info["model"] != *model {
+            let identity = Identity::Model(session.clone(), model.to_string());
+            let call = session_call("session.switchModel", &session, json!({"model":model}));
+            let mutation = Mutation::Control(identity, "Switch model");
+            app.busy = Some(mutation.clone());
+            write(jobs, client, mutation, call);
+            return Ok(());
+        }
+        let model = model.clone();
+        settled_model(app, &session, &model.to_string());
+    }
+    if let PromptAction::Editor(text, prompt) = prompt_action(app, prompt) {
+        let call = editor_context_call(&session, new_id("msg")?, text);
+        let epoch = app.epoch.clone();
+        let client = client.clone();
+        let target = session.clone();
+        let selection = app.editor_selection.clone().unwrap_or_default();
+        app.busy = Some(Mutation::EditorContext(selection.clone()));
+        jobs.spawn(async move {
+            let result = wire::read(&client, call.operation, call.scope, call.request).await;
+            Reply::EditorSent(target, epoch, selection, Box::new(prompt), result)
+        });
+        return Ok(());
+    }
+    let Some(mut submission) = app.receipt.take() else {
+        return Ok(());
+    };
+    submission.state = SendState::Admitting;
+    submission.epoch = app.epoch.clone();
+    launch_submission(app, jobs, client, session, submission, false);
+    Ok(())
 }
 
 fn admit(
@@ -7562,6 +7982,13 @@ async fn connected(
             sync = Some(SessionSync::default());
             app.fresh = false;
         }
+        if let Some(op) = crate::dot_thread::due(app, Instant::now()) {
+            let client = client.clone();
+            let location = app.location.clone();
+            jobs.spawn(async move {
+                Reply::DotThread(crate::dot_thread::perform(&client, &location, op).await)
+            });
+        }
         if app.resume_upload() {
             spawn_upload(app, &mut jobs, client);
         }
@@ -7593,12 +8020,35 @@ async fn connected(
                 if current {
                     admit(app, &mut jobs, client, prompt)?;
                 }
-            } else if let (Some(session), Some(receipt)) = (&app.id, &mut app.receipt)
-                && let Some(call) = receipt.wake(session, &app.epoch)
-            {
-                receipt.state = SendState::Waking;
-                app.busy = Some(Mutation::Woken);
-                write(&mut jobs, client, Mutation::Woken, call);
+            } else {
+                match app.prepare_retry_head(Instant::now()) {
+                    OutboxDispatch::None => {}
+                    OutboxDispatch::Sync => {
+                        if sync.is_none() {
+                            needs_sync = true;
+                        }
+                    }
+                    OutboxDispatch::Wake(call) => {
+                        write(&mut jobs, client, Mutation::Woken, call);
+                    }
+                    OutboxDispatch::AdmitHead(session) => {
+                        admit_head(app, &mut jobs, client, session)?;
+                    }
+                    OutboxDispatch::CreateSession => {
+                        if let Some(prompt) = app.receipt.as_ref().map(|r| r.prompt.clone())
+                            && let Ok(operation) = app.start_home_copy(prompt)
+                        {
+                            if let Some(op) = operation {
+                                let client = client.clone();
+                                jobs.spawn(async move {
+                                    Reply::Drafting(crate::drafting::perform(&client, op).await)
+                                });
+                            }
+                        } else {
+                            begin_session_creation(app, &mut jobs, client, None)?;
+                        }
+                    }
+                }
             }
         }
         tokio::select! {
@@ -7848,7 +8298,24 @@ async fn connected(
                         }
                     },
                     Reply::EditorSent(id,epoch,selection,prompt,result)=>{
-                        if let Some(prompt)=editor_settled(app,&id,&epoch,&selection,*prompt,result) {
+                        if app.receipt.as_ref().is_some_and(|r| r.state == SendState::Queued) {
+                            if app.id.as_deref() == Some(id.as_str()) && app.epoch == epoch {
+                                app.busy = None;
+                                match result {
+                                    Ok(_) => {
+                                        if app.editor_selection.as_ref().is_some_and(|latest| same_editor_selection(latest, &selection)) {
+                                            app.editor_sent = true;
+                                        }
+                                        if let Some(receipt) = app.receipt.as_mut() {
+                                            receipt.prompt.editor_done = true;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        app.schedule_send_retry(Instant::now());
+                                    }
+                                }
+                            }
+                        } else if let Some(prompt)=editor_settled(app,&id,&epoch,&selection,*prompt,result) {
                             admit(app,&mut jobs,client,prompt)?;
                         }
                     },
@@ -8075,7 +8542,8 @@ async fn connected(
                             let client=client.clone();
                             jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
                         } else if let Some(prompt) = app.take_home_copy_prompt() {
-                            begin_session_creation(app, &mut jobs, client, Some(prompt))?;
+                            let next = if app.has_unsent_submissions() { None } else { Some(prompt) };
+                            begin_session_creation(app, &mut jobs, client, next)?;
                         } else if app.location!=before {
                             return Ok(Flow::Resume);
                         }
@@ -8109,20 +8577,34 @@ async fn connected(
                         match (mutation,result) {
                             (Mutation::Create(_),Ok(result))=>{
                                 if matches_location(&result["data"],&app.location) && let Some(id)=wire::field(&result["data"],"id") {
+                                    app.pending_create_retry_at=None;
+                                    app.pending_create_retries=0;
                                     if app.id.is_none() && ["permissions","guardrails","answers"].iter().any(|&cat|app.home_autonomy[cat]!="manual"){
                                         app.setup_autonomy.insert(id.into(),app.home_autonomy.clone());
                                     }
                                     crate::actions::created(app,id);
                                     return Ok(Flow::Switch(id.to_owned()));
                                 }
-                                app.uncertain.insert(create_identity(&app.location));
-                                app.auto_prompt=None;
-                                app.status("Session creation was not confirmed; inspect the Session list",true);
+                                if app.has_unsent_submissions() {
+                                    let delay = send_retry_backoff(app.pending_create_retries);
+                                    app.pending_create_retries = app.pending_create_retries.saturating_add(1);
+                                    app.pending_create_retry_at = Some(Instant::now() + delay);
+                                } else {
+                                    app.uncertain.insert(create_identity(&app.location));
+                                    app.auto_prompt=None;
+                                    app.status("Session creation was not confirmed; inspect the Session list",true);
+                                }
                             }
                             (Mutation::Create(identity),Err(error))=>{
-                                if matches!(error,Settlement::Unknown) {app.uncertain.insert(identity);}
-                                app.auto_prompt=None;
-                                app.status(format!("Session creation {}",error.description()),true);
+                                if app.has_unsent_submissions() {
+                                    let delay = send_retry_backoff(app.pending_create_retries);
+                                    app.pending_create_retries = app.pending_create_retries.saturating_add(1);
+                                    app.pending_create_retry_at = Some(Instant::now() + delay);
+                                } else {
+                                    if matches!(error,Settlement::Unknown) {app.uncertain.insert(identity);}
+                                    app.auto_prompt=None;
+                                    app.status(format!("Session creation {}",error.description()),true);
+                                }
                             }
                             (mutation @ (Mutation::Admitted|Mutation::Woken),result)=>{
                                 needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
@@ -8152,6 +8634,11 @@ async fn connected(
                                 app.status(format!("{label} accepted"),false);
                             }
                             (Mutation::Control(identity,label),Err(error))=>{
+                                if app.has_unsent_submissions() && matches!(&identity, Identity::Model(..) | Identity::Agent(..)) {
+                                    app.schedule_send_retry(Instant::now());
+                                    needs_sync |= app.id.is_some();
+                                    continue;
+                                }
                                 if matches!(&identity,Identity::Model(..)|Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
                                 if let Identity::Decision(id) = &identity
                                     && let Some(draft) = app.decision_draft.as_mut()
@@ -8310,27 +8797,15 @@ async fn connected(
                                 jobs.spawn(async move {let result=snapshot(&client,&id,Some(&cursor)).await;Reply::Older(cursor,result)});
                             }
                         }
-                        Action::Send(prompt) if app.can_write()=>admit(app,&mut jobs,client,prompt)?,
+                        Action::Send(_)=>{},
                         Action::RetrySend if app.can_write()=>{
                             if let Some(session)=app.id.clone() && let Some(receipt)=app.retry_receipt() {
                                 launch_submission(app,&mut jobs,client,session,receipt,false);
                             }
                         },
-                        Action::Create(prompt) if app.can_write()=>{
-                            let prompt = match prompt {
-                                Some(prompt) => match app.start_home_copy(prompt) {
-                                    Ok(operation) => {
-                                        if let Some(op) = operation {
-                                            let client = client.clone();
-                                            jobs.spawn(async move {Reply::Drafting(crate::drafting::perform(&client,op).await)});
-                                        }
-                                        continue;
-                                    }
-                                    Err(prompt) => Some(*prompt),
-                                },
-                                None => None,
-                            };
-                            begin_session_creation(app, &mut jobs, client, prompt)?;
+                        Action::Create(Some(_))=>{},
+                        Action::Create(None) if app.can_write()=>{
+                            begin_session_creation(app, &mut jobs, client, None)?;
                         }
                         Action::Control(identity,call,label)=>{
                             let ready = match &identity {
@@ -8367,15 +8842,9 @@ async fn connected(
                             let version=crate::actions::goal_version(app,&op);
                             jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(id,op,result)});
                         },
-                        Action::Create(_)=>app.status("Waiting for Location or Session state; no Session was created",false),
+                        Action::Create(None)=>app.status("Waiting for Location or Session state; no Session was created",false),
                         Action::Home(directory)=>return Ok(Flow::Home(directory)),
-                        Action::Landing=>{
-                            if app.upload.is_none() && app.receipt.as_ref().is_some_and(|item|!matches!(item.state,SendState::Sent)) {
-                                app.status("Resolve the current send receipt before switching Sessions",true);
-                            } else {
-                                return Ok(Flow::Landing);
-                            }
-                        },
+                        Action::Landing=>return Ok(Flow::Landing),
                         Action::Projects=>{
                             let client=client.clone();
                             jobs.spawn(async move {Reply::Projects(crate::projects::load(&client).await)});
@@ -8528,49 +8997,6 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
         && (result != Event::Ignored || was_running != app.transcript.running)
     {
         app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
-    }
-    let current_session = event["sourceEpoch"].as_str() == Some(app.epoch.as_str())
-        && (wire::field(&event["data"], "sessionID") == Some(id)
-            || wire::field(&event["durable"], "aggregateID") == Some(id));
-    if current_session
-        && matches!(
-            kind,
-            "session.execution.failed" | "session.execution.started"
-        )
-        && let Some(receipt) = app.receipt.as_mut()
-        && receipt.admitted.is_some()
-    {
-        let after_admit = match (
-            event["durable"]["seq"].as_u64(),
-            receipt
-                .admitted
-                .as_ref()
-                .and_then(|value| value["admittedSeq"].as_u64()),
-        ) {
-            (Some(seq), Some(admitted)) => seq > admitted,
-            _ => true,
-        };
-        let unconsumed = !app.transcript.find(&receipt.id).is_some_and(|message| {
-            message["type"] == "user" && message["time"]["consumed"].is_number()
-        });
-        if after_admit && unconsumed {
-            if kind == "session.execution.failed"
-                && matches!(
-                    receipt.state,
-                    SendState::Sent | SendState::Waking | SendState::Rejected
-                )
-            {
-                receipt.state = SendState::Rejected;
-                app.send_error = Some(
-                    wire::field(&event["data"]["error"], "message")
-                        .unwrap_or("Session turn failed to start")
-                        .to_owned(),
-                );
-            } else if kind == "session.execution.started" && receipt.state == SendState::Rejected {
-                receipt.state = SendState::Sent;
-                app.send_error = None;
-            }
-        }
     }
     if result != Event::Ignored || kind == "form.created" {
         app.recall.event(event);
@@ -8773,7 +9199,11 @@ mod tests {
                 .is_none()
         );
         app.draft.insert("new draft");
-        assert!(image_frame(&app).contains("Image is unavailable · Retry send"));
+        app.transcript.still = true;
+        let frame = image_frame(&app);
+        assert!(frame.contains("⋯"), "{frame}");
+        assert!(!frame.contains("Image is unavailable"), "{frame}");
+        assert!(!frame.contains("Retry send"), "{frame}");
         let retry = app.retry_receipt().unwrap();
         assert_eq!(image_wire(retry.admission("ses_test")), first);
         assert_eq!(retry.prompt.files[0].bytes, IMAGE);
@@ -8857,8 +9287,9 @@ mod tests {
         assert_eq!(chunks, 2);
         assert!(interrupted.is_err());
         app.disconnected("Connection lost");
+        app.transcript.still = true;
         let frame = image_frame(&app);
-        assert!(frame.contains("Waiting to reconnect"), "{frame}");
+        assert!(frame.contains("⋯"), "{frame}");
         assert!(frame.contains("clipboard.png"));
         assert!(frame.contains("notes.txt"));
         assert!(!app.resume_upload());
@@ -9131,10 +9562,12 @@ mod tests {
             )
             .is_none()
         );
+        app.transcript.still = true;
         let failed = image_frame(&app);
         assert_eq!(failed.matches("Review [Image 1]").count(), 1);
-        assert!(failed.contains("Upload limit exceeded"));
-        assert!(failed.contains("Retry send"));
+        assert!(failed.contains("⋯"), "{failed}");
+        assert!(!failed.contains("Upload limit exceeded"), "{failed}");
+        assert!(!failed.contains("Retry send"), "{failed}");
         assert!(
             app.receipt
                 .as_ref()
@@ -16944,31 +17377,17 @@ mod tests {
         ));
         app.fresh = true;
 
-        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Rejected);
-        assert_eq!(
-            app.send_error.as_deref(),
-            Some("Selected model is unavailable")
-        );
-        assert!(app.can_retry_send());
-        let (_, _, commands) = crate::palette::options(&app, 110);
-        assert!(commands.contains(&Command::RetrySend));
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Sent);
         let receipt = crate::message::receipt(
             &app,
             &json!({"id":"msg_ping","type":"user","text":"ping","time":{"created":100}}),
+            0,
+            false,
         );
-        assert_eq!(receipt.label, "Selected model is unavailable");
-        assert!(receipt.retry);
+        assert_eq!(receipt.label, "✓");
+        assert!(!receipt.retry);
         let status = view::session_status(&app, 100, 0);
-        assert_ne!(status.label, "ready");
-        assert_eq!(status.label, "send error");
-
-        assert!(app.retry_receipt().is_none());
-        let retry = app.receipt.as_ref().unwrap();
-        assert_eq!(retry.state, SendState::NeedWake);
-        let wake = retry.wake("ses_test", "epoch").unwrap();
-        assert_eq!(wake.operation, "session.prompt");
-        assert_eq!(wake.request["payload"]["id"], "msg_ping");
-        assert_eq!(wake.request["payload"]["resume"], true);
+        assert_eq!(status.label, "ready");
 
         assert!(apply_event(
             &mut app,
@@ -16994,14 +17413,15 @@ mod tests {
         ));
         app.fresh = true;
         assert!(app.receipt.is_none());
-        let consumed = crate::message::receipt(&app, app.transcript.find("msg_ping").unwrap());
+        let consumed =
+            crate::message::receipt(&app, app.transcript.find("msg_ping").unwrap(), 0, false);
         assert_eq!(consumed.label, "✓✓");
         assert!(!consumed.retry);
         assert_eq!(view::session_status(&app, 100, 0).label, "ready");
     }
 
     #[test]
-    fn wake_failure_leaves_ready_status_and_offers_retry_send() {
+    fn wake_failure_keeps_subdued_loading_spinner_and_auto_retries_wake() {
         let mut app = App::new(
             Location {
                 directory: "/synthetic".into(),
@@ -17043,13 +17463,27 @@ mod tests {
         app.reconcile_receipt(true);
         assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
         assert!(app.can_retry_send());
-        assert_eq!(view::session_status(&app, 100, 0).label, "send error");
+        assert_ne!(view::session_status(&app, 100, 0).label, "send error");
         let receipt = crate::message::receipt(
             &app,
             &json!({"id":"msg_wake_fail","type":"user","text":"ping","time":{"created":10}}),
+            160,
+            false,
         );
-        assert!(receipt.retry);
-        assert_ne!(receipt.label, "✓");
+        assert!(!receipt.retry);
+        assert_eq!(receipt.label, ".●.");
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
+        let OutboxDispatch::Wake(call) =
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(1))
+        else {
+            panic!("expected automatic wake retry after backoff");
+        };
+        assert_eq!(call.operation, "session.prompt");
+        assert_eq!(call.request["payload"]["id"], "msg_wake_fail");
+        assert_eq!(call.request["payload"]["resume"], true);
     }
 
     #[test]
@@ -17130,5 +17564,337 @@ mod tests {
             .filter_map(|item| wire::field(item, "id").map(str::to_owned))
             .collect();
         assert_eq!(ids, ["ses_dots_exec", "ses_plain_titled"]);
+    }
+
+    #[test]
+    fn btw_creating_flag_resets_on_disconnect_and_session_switch() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_parent".into()),
+        );
+        app.drafting.creating = true;
+        app.disconnected("Connection lost");
+        assert!(!app.drafting.creating);
+
+        app.drafting.creating = true;
+        app.switch("ses_other".into());
+        assert!(!app.drafting.creating);
+    }
+
+    #[test]
+    fn prompt_submitted_offline_syncing_or_busy_clears_draft_and_shows_animated_spinner() {
+        let size = (100, 30);
+        for (case, online, fresh, catalog_ready, busy) in [
+            ("offline", false, false, false, false),
+            ("syncing", true, false, true, false),
+            ("catalog_loading", true, true, false, false),
+            ("busy", true, true, true, true),
+        ] {
+            let mut app = App::new(
+                Location {
+                    directory: "/synthetic".into(),
+                    workspace_id: None,
+                },
+                Selection::Exact("ses_test".into()),
+            );
+            app.online = online;
+            app.fresh = fresh;
+            app.epoch = "epoch".into();
+            app.transcript.info = json!({
+                "id": "ses_test",
+                "agent": "build",
+                "model": {"providerID": "test", "id": "test-model"}
+            });
+            app.agents = vec![json!({"id": "build", "mode": "primary"})];
+            app.models = vec![json!({"providerID": "test", "id": "test-model", "enabled": true})];
+            if catalog_ready {
+                app.catalog.settle(true, None);
+            }
+            if busy {
+                app.busy = Some(Mutation::Admitted);
+            }
+            app.draft.insert("hello queued");
+            let _ = app.edit(Key::Enter, size);
+            assert!(
+                app.draft.text().is_empty(),
+                "{case}: draft must clear immediately on submit"
+            );
+            app.transcript.still = false;
+            app.transcript.clock = Some(0);
+            let frame0 = image_frame(&app);
+            assert!(frame0.contains("hello queued"), "{case}: {frame0}");
+            assert!(frame0.contains("..●"), "{case}: {frame0}");
+            assert!(!frame0.contains("send error"), "{case}: {frame0}");
+            assert!(!frame0.contains("Send not confirmed"), "{case}: {frame0}");
+
+            app.transcript.clock = Some(160);
+            let frame1 = image_frame(&app);
+            assert!(frame1.contains(".●."), "{case}: {frame1}");
+
+            app.transcript.clock = Some(320);
+            let frame2 = image_frame(&app);
+            assert!(frame2.contains("●.."), "{case}: {frame2}");
+
+            app.transcript.still = true;
+            let still_frame = image_frame(&app);
+            assert!(still_frame.contains("⋯"), "{case}: {still_frame}");
+        }
+    }
+
+    #[test]
+    fn uncertain_send_never_renders_red_error_text_or_send_error_status() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({"id": "ses_test"});
+        app.draft.insert("timeout check");
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        let submission = Submission {
+            id: "msg_timeout".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        assert!(app.settle_prompt(false, Err(Settlement::Unknown)));
+        app.fresh = true;
+        app.reconcile_receipt(true);
+
+        assert_ne!(view::session_status(&app, 100, 0).label, "send error");
+        app.transcript.still = false;
+        app.transcript.clock = Some(160);
+        let rendered = image_frame(&app);
+        assert!(rendered.contains("timeout check"), "{rendered}");
+        assert!(rendered.contains(".●."), "{rendered}");
+        assert!(!rendered.contains("Send not confirmed"), "{rendered}");
+        assert!(!rendered.contains("Retry send"), "{rendered}");
+        assert!(!rendered.contains("send error"), "{rendered}");
+    }
+
+    #[test]
+    fn rapid_multiple_prompts_queue_in_order_and_render_optimistically() {
+        let size = (100, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = false;
+        app.fresh = false;
+        app.transcript.info = json!({"id": "ses_test"});
+        app.draft.insert("first queued message");
+        let _ = app.edit(Key::Enter, size);
+        assert!(app.draft.text().is_empty());
+
+        app.draft.insert("second queued message");
+        let _ = app.edit(Key::Enter, size);
+        assert!(app.draft.text().is_empty());
+
+        app.transcript.still = true;
+        let rendered = image_frame(&app);
+        let first_pos = rendered.find("first queued message").expect("first bubble");
+        let second_pos = rendered
+            .find("second queued message")
+            .expect("second bubble");
+        assert!(first_pos < second_pos, "{rendered}");
+        assert_eq!(rendered.matches('⋯').count(), 2, "{rendered}");
+    }
+
+    #[test]
+    fn uncertain_and_transient_send_failures_auto_retry_with_same_id_and_backoff() {
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({"id": "ses_test"});
+        app.draft.insert("idempotent retry");
+        let _ = app.edit(Key::Enter, (100, 30));
+        let original_id = app.receipt.as_ref().unwrap().id.clone();
+
+        app.receipt.as_mut().unwrap().state = SendState::Admitting;
+        assert!(!app.settle_prompt(false, Err(Settlement::Unsent)));
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Queued);
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(1)),
+            OutboxDispatch::AdmitHead(ref session) if session == "ses_test"
+        ));
+        assert_eq!(app.receipt.as_ref().unwrap().id, original_id);
+
+        app.receipt.as_mut().unwrap().state = SendState::Admitting;
+        assert!(app.settle_prompt(false, Err(Settlement::Unknown)));
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Uncertain);
+        app.fresh = true;
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::Sync
+        ));
+        app.reconcile_receipt(true);
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(2)),
+            OutboxDispatch::AdmitHead(ref session) if session == "ses_test"
+        ));
+        assert_eq!(app.receipt.as_ref().unwrap().id, original_id);
+        assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Queued);
+    }
+
+    #[test]
+    fn landing_prompt_accepts_offline_and_transfers_outbox_to_created_session() {
+        let size = (100, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = false;
+        app.fresh = false;
+        app.draft.insert("landing first");
+        assert!(matches!(
+            app.edit(Key::Enter, size),
+            Action::Create(Some(_))
+        ));
+        assert!(app.draft.text().is_empty());
+        assert!(app.reconnect_overlay_age(Instant::now()).is_none());
+
+        app.draft.insert("landing second");
+        assert!(matches!(
+            app.edit(Key::Enter, size),
+            Action::Create(Some(_))
+        ));
+        assert!(app.draft.text().is_empty());
+
+        let created_id = app.pending_create_id.clone().expect("stable create id");
+        let first_id = app.receipt.as_ref().unwrap().id.clone();
+        let second_id = app.outbox.front().unwrap().id.clone();
+
+        app.transcript.still = false;
+        app.transcript.clock = Some(0);
+        let rendered = image_frame(&app);
+        assert!(rendered.contains("landing first"), "{rendered}");
+        assert!(rendered.contains("landing second"), "{rendered}");
+        assert!(rendered.contains("..●"), "{rendered}");
+
+        app.switch(created_id);
+        assert_eq!(
+            app.receipt.as_ref().map(|r| r.id.as_str()),
+            Some(first_id.as_str())
+        );
+        assert_eq!(
+            app.outbox.front().map(|r| r.id.as_str()),
+            Some(second_id.as_str())
+        );
+    }
+
+    #[test]
+    fn rapid_prompts_advance_in_order_from_outbox_to_sent_and_consumed() {
+        let size = (100, 30);
+        let mut app = App::new(
+            Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_test".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch".into();
+        app.transcript.info = json!({"id": "ses_test"});
+
+        for text in ["prompt one", "prompt two", "prompt three"] {
+            app.draft.insert(text);
+            let _ = app.edit(Key::Enter, size);
+            assert!(app.draft.text().is_empty());
+        }
+        let id1 = app.receipt.as_ref().unwrap().id.clone();
+        let id2 = app.outbox[0].id.clone();
+        let id3 = app.outbox[1].id.clone();
+
+        app.receipt.as_mut().unwrap().state = SendState::Admitting;
+        assert!(app.settle_prompt(
+            false,
+            Ok(json!({"data":{"id":id1,"sessionID":"ses_test","type":"user","delivery":"steer","admittedSeq":1,"timeCreated":10}})),
+        ));
+        app.transcript.pending = vec![json!({
+            "id": id1,
+            "sessionID": "ses_test",
+            "type": "user",
+            "delivery": "steer",
+            "admittedSeq": 1,
+            "timeCreated": 10,
+            "data": {"text": "prompt one"}
+        })];
+        app.reconcile_receipt(true);
+        assert!(app.settle_prompt(
+            true,
+            Ok(json!({"data":{"id":id1,"sessionID":"ses_test","type":"user","delivery":"steer","admittedSeq":1,"timeCreated":10}})),
+        ));
+
+        assert_eq!(
+            app.receipt.as_ref().map(|r| r.id.as_str()),
+            Some(id2.as_str())
+        );
+        assert_eq!(app.outbox.len(), 1);
+        assert_eq!(app.outbox[0].id, id3);
+
+        let r1 = crate::message::receipt(
+            &app,
+            &json!({"id": id1, "type": "user", "text": "prompt one", "time": {}}),
+            0,
+            false,
+        );
+        assert_eq!(r1.label, "✓");
+        let r2 = crate::message::receipt(
+            &app,
+            &json!({"id": id2, "type": "user", "text": "prompt two", "time": {}}),
+            0,
+            false,
+        );
+        assert_eq!(r2.label, "..●");
+
+        app.transcript.messages.push(json!({
+            "id": id1,
+            "type": "user",
+            "text": "prompt one",
+            "time": {"created": 10, "consumed": 11}
+        }));
+        let consumed = crate::message::receipt(&app, &app.transcript.messages[0], 0, false);
+        assert_eq!(consumed.label, "✓✓");
+        assert_eq!(
+            consumed.color,
+            crossterm::style::Color::Rgb {
+                r: 121,
+                g: 184,
+                b: 255
+            }
+        );
     }
 }

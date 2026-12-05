@@ -21,6 +21,8 @@ impl Render for Shell {
                 thinking: true,
                 ..Default::default()
             },
+            ycoding_desktop::presentation::shell_palette("dark", true),
+            false,
             submit.clone(),
             Rc::new(|_, _, _, _| {}),
             Rc::new(|_| {}),

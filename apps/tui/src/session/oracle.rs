@@ -121,24 +121,22 @@ fn landing_prompt_waits_for_the_catalog_and_creates_with_the_default_agent_and_m
     let mut app = oracle_app(Selection::Home);
     app.catalog = crate::target::Catalog::default();
     typed(&mut app, "hello", size);
-    assert!(matches!(app.edit(Key::Enter, size), Action::None));
-    assert_eq!(app.draft.text(), "hello");
-    let toast = app.actions.toast.as_ref().unwrap();
-    assert_eq!(
-        toast.title.as_deref(),
-        Some("Model selection needs attention")
-    );
-    assert!(
-        toast
-            .message
-            .starts_with("The agent and model catalog is not available yet.")
-    );
-    app.catalog
-        .settle(true, Some(json!({"providerID":"test","id":"test-model"})));
-    app.actions.toast = None;
     assert!(matches!(
         app.edit(Key::Enter, size),
         Action::Create(Some(_))
+    ));
+    assert!(app.draft.text().is_empty());
+    assert!(app.actions.toast.is_none());
+    assert!(app.has_unsent_submissions());
+    assert!(matches!(
+        app.prepare_retry_head(Instant::now()),
+        OutboxDispatch::None
+    ));
+    app.catalog
+        .settle(true, Some(json!({"providerID":"test","id":"test-model"})));
+    assert!(matches!(
+        app.prepare_retry_head(Instant::now()),
+        OutboxDispatch::CreateSession
     ));
     assert_eq!(
         crate::target::agent(&app).and_then(|agent| wire::field(agent, "id")),
@@ -149,11 +147,7 @@ fn landing_prompt_waits_for_the_catalog_and_creates_with_the_default_agent_and_m
         Some(json!({"providerID":"test","id":"test-model"}))
     );
     let frame = view::frame(&app, size);
-    assert!(
-        frame.lines[1]
-            .text
-            .contains("main · Build · test/Test Model")
-    );
+    assert!(frame.lines.iter().any(|line| line.text.contains("hello")));
 }
 
 #[test]

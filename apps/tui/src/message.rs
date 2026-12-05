@@ -860,34 +860,37 @@ impl Frame<'_> {
     }
 }
 
+pub(crate) const DOT_SPINNER: [&str; 3] = ["..●", ".●.", "●.."];
+
+pub(crate) fn sending_spinner(now: u64, still: bool) -> &'static str {
+    if still {
+        "⋯"
+    } else {
+        DOT_SPINNER[((now / 160) % DOT_SPINNER.len() as u64) as usize]
+    }
+}
+
 pub(crate) struct Receipt {
     pub label: String,
     pub color: Color,
     pub retry: bool,
 }
 
-pub(crate) fn receipt(app: &App, message: &Value) -> Receipt {
+pub(crate) fn receipt(app: &App, message: &Value, now: u64, still: bool) -> Receipt {
     let id = field(message, "id");
-    if let Some(receipt) = app
-        .receipt
-        .as_ref()
-        .filter(|receipt| Some(receipt.id.as_str()) == id)
+    if let Some(receipt) = id.and_then(|id| app.submission(id))
         && message["time"]["consumed"].is_null()
     {
-        use crate::session::SendState;
+        use crate::session::{Delivery, SendState};
         let label = match receipt.state {
+            SendState::Sent if receipt.delivery() == Delivery::Queue => "✓ Queued",
             SendState::Sent => "✓",
-            _ => app.send_error.as_deref().unwrap_or_else(|| receipt.label()),
-        };
-        let color = if matches!(receipt.state, SendState::Uncertain | SendState::Rejected) {
-            ERROR
-        } else {
-            SUBDUED
+            _ => sending_spinner(now, still),
         };
         return Receipt {
             label: label.into(),
-            color,
-            retry: app.can_retry_send(),
+            color: SUBDUED,
+            retry: false,
         };
     }
     if message["time"]["consumed"].is_number() {
@@ -980,6 +983,7 @@ pub(crate) fn dot_activity(
     frame.lines
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn user(
     text: &str,
     files: &[Value],
@@ -988,13 +992,15 @@ pub(crate) fn user(
     root: bool,
     width: usize,
     theme: &str,
+    now: u64,
+    still: bool,
 ) -> Vec<Line> {
     let none = BTreeSet::new();
     let mut frame = Frame {
         width,
         lines: Vec::new(),
-        now: 0,
-        still: true,
+        now,
+        still,
         badge: None,
         message: "",
         toggled: &none,
@@ -3277,8 +3283,10 @@ pub(crate) fn clock_dependent(
     message: &Value,
     still: bool,
     shells: &[crate::shell::Shell],
+    sending: bool,
 ) -> bool {
     match field(message, "type") {
+        Some("user") => !still && sending,
         Some("shell") => field(message, "status").unwrap_or("running") == "running",
         Some("compaction") => true,
         Some("assistant") => message["content"].as_array().is_some_and(|parts| {
@@ -3956,7 +3964,7 @@ mod tests {
             retry: false,
         };
         let skills = [json!({"id":"review","name":"Review"})];
-        let rows = super::user(text, &[], &skills, &receipt, true, 100, "ycoding");
+        let rows = super::user(text, &[], &skills, &receipt, true, 100, "ycoding", 0, true);
         let (row, line) = rows
             .iter()
             .enumerate()
@@ -3982,7 +3990,7 @@ mod tests {
         let mut selected = crate::text_selection::Selection::new(frame, row, col, false);
         selected.update(row, col + 6);
         assert_eq!(selected.text(), "$review");
-        let plain = super::user(text, &[], &[], &receipt, true, 100, "ycoding");
+        let plain = super::user(text, &[], &[], &receipt, true, 100, "ycoding", 0, true);
         assert!(plain.iter().all(|line| line.skill_dollars.is_empty()));
     }
 
@@ -4008,6 +4016,8 @@ mod tests {
                 true,
                 70,
                 "ycoding",
+                0,
+                true,
             );
             let line = rows
                 .iter()
@@ -4121,7 +4131,7 @@ mod tests {
             color: super::INFO,
             retry: false,
         };
-        let rows = super::user(text, &files, &[], &receipt, true, 100, "ycoding");
+        let rows = super::user(text, &files, &[], &receipt, true, 100, "ycoding", 0, true);
         let line = rows.iter().find(|line| line.text.contains("bold")).unwrap();
         assert!(!line.text.contains("**"));
         let highlights = line
@@ -4170,7 +4180,7 @@ mod tests {
                 color: super::INFO,
                 retry: false,
             };
-            let rows = super::user(text, &files, &[], &receipt, true, 50, "ycoding");
+            let rows = super::user(text, &files, &[], &receipt, true, 50, "ycoding", 0, true);
             let highlighted = rows
                 .iter()
                 .flat_map(|line| super::terminal::cells(line, 80))

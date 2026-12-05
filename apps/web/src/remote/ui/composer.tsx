@@ -190,8 +190,7 @@ export function MiniComposer(props: {
   const selectedAgent = () => agent() ?? current()?.agent
   const requestedModel = () => model() ?? (sessionTarget() ? currentModel() : defaultComposerModel(catalog(), readPreferredModel()))
   const modelChoice = createMemo<ReturnType<typeof modelSelection>>(() => {
-    if (sessionTarget() && !current()) return { model: model(), blocked: true, warning: "The Session model has not been read yet." }
-    if (sessionTarget() && requestedModel() === undefined) return { blocked: true, warning: "The machine's default model is unreported. Choose a model before sending." }
+    if (sessionTarget() && (!current() || requestedModel() === undefined)) return { model: model() }
     return catalog()?.status === "ready" ? modelSelection(catalog()!.models, requestedModel()) : { model: requestedModel() }
   })
   const selectedModel = () => modelChoice().model

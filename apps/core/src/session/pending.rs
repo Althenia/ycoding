@@ -417,12 +417,16 @@ impl Service {
             message: "Session not found",
         })?;
         let user = matches!(request.input, session_pending::Message::User(_));
-        if user && !matches!(&admission, Some(CheckedAdmission::AppTurn { .. })) {
+        if session.revert.is_some()
+            && user
+            && !matches!(&admission, Some(CheckedAdmission::AppTurn { .. }))
+            && !self.has_existing_admission(&request.session_id, &request.id, "user")?
+        {
             super::revert::commit(self, &session, request.created).await?;
         }
         let id = request.session_id.clone();
         let (pending, fresh) = self.admit_record(request, caused_by, admission).await?;
-        let wake = user
+        let wake = (user && fresh)
             || self
                 .get(&id)?
                 .is_some_and(|session| session.revert.is_none());
@@ -431,6 +435,35 @@ impl Service {
             wake,
             fresh,
         })
+    }
+
+    fn has_existing_admission(
+        &self,
+        session: &session::Id,
+        id: &session_message::Id,
+        kind: &str,
+    ) -> Result<bool, Error> {
+        let snapshot = self.client.snapshot()?;
+        if snapshot
+            .get::<PendingTable>(&key(id.as_lossless()))?
+            .is_some()
+            || snapshot
+                .get::<MessageTable>(&key(id.as_lossless()))?
+                .is_some()
+        {
+            return Ok(true);
+        }
+        let Some(receipt) = snapshot.get::<AdmissionReceiptTable>(&key(id.as_lossless()))? else {
+            return Ok(false);
+        };
+        if receipt.session_id != *session.as_lossless() || receipt.type_.as_str() != Some(kind) {
+            return Ok(true);
+        }
+        Ok(!super::revert::committed_after(
+            &snapshot,
+            session,
+            receipt.admitted_seq,
+        )?)
     }
 
     pub async fn admit(&self, request: Request) -> Result<Pending, Error> {

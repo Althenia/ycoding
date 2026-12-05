@@ -1010,6 +1010,23 @@ async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
     let member = sessions.get(&created.session_id).unwrap().unwrap();
     assert_eq!(member.parent_id, None);
     assert_eq!(member.title.as_str(), Some("Owned lane"));
+    let created_events = store
+        .snapshot()
+        .unwrap()
+        .scan::<tables::EventTable>(Bound::Unbounded, Bound::Unbounded, 256)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.type_.as_str() == Some("session.created.2")
+                && event.aggregate_id == *created.session_id.as_lossless()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(created_events.len(), 1);
+    let created_json = ycoding_schema::stringify_json(&created_events[0].data);
+    assert!(
+        created_json.contains(r#""scope":"bound""#),
+        "{created_json}"
+    );
     assert_eq!(
         member.location.directory.as_lossless().as_str(),
         Some("/synthetic/lane-one")

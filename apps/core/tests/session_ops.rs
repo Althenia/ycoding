@@ -178,6 +178,109 @@ async fn synthetic_admission_is_first_wins_before_and_after_promotion_with_kind_
 }
 
 #[tokio::test]
+async fn user_admission_is_idempotent_while_pending_after_promotion_and_after_consumption() {
+    let store = support::store();
+    let sessions = Service::new(store.client());
+    let user_request = |event: &str, created: i64, text: &str, delivery: &str| Request {
+        session_id: id("ses_one"),
+        id: mid("msg_user_retry"),
+        created,
+        event_id: event::Id::new(event).unwrap(),
+        input: session_pending::Message::User(session_pending::UserMessage {
+            data: session_pending::UserData {
+                text: text.into(),
+                files: None,
+                agents: None,
+                metadata: None,
+            },
+            delivery: session_delivery::Delivery::decode(&JsonValue::String(delivery.into()))
+                .unwrap(),
+        }),
+    };
+
+    let first = sessions
+        .admit_input(user_request("evt_first", 10, "original", "steer"))
+        .await
+        .unwrap();
+    assert!(first.fresh);
+    let receipt = sessions
+        .admission(&id("ses_one"), &mid("msg_user_retry"), "user")
+        .unwrap()
+        .unwrap();
+
+    let pending_retry = sessions
+        .admit_input(user_request("evt_pending_retry", 11, "original", "steer"))
+        .await
+        .unwrap();
+    assert!(!pending_retry.fresh);
+    assert_eq!(pending_retry.pending, first.pending);
+    assert_eq!(sessions.pending_list(&id("ses_one")).unwrap().len(), 1);
+    assert_eq!(
+        sessions.log(&id("ses_one"), None, 10).unwrap().events.len(),
+        1
+    );
+    assert_eq!(
+        sessions
+            .admission(&id("ses_one"), &mid("msg_user_retry"), "user")
+            .unwrap(),
+        Some(receipt.clone())
+    );
+
+    assert_eq!(
+        sessions.promote_steers(&id("ses_one"), 20).await.unwrap(),
+        1
+    );
+    let promoted_retry = sessions
+        .admit_input(user_request("evt_promoted_retry", 21, "changed", "queue"))
+        .await
+        .unwrap();
+    assert!(!promoted_retry.fresh);
+    assert_eq!(promoted_retry.pending, first.pending);
+    assert!(sessions.pending_list(&id("ses_one")).unwrap().is_empty());
+    assert_eq!(
+        sessions.log(&id("ses_one"), None, 10).unwrap().events.len(),
+        2
+    );
+    assert_eq!(
+        sessions
+            .admission(&id("ses_one"), &mid("msg_user_retry"), "user")
+            .unwrap(),
+        Some(receipt.clone())
+    );
+
+    sessions
+        .publish(NewEvent {
+            id: "evt_consume".into(),
+            aggregate_id: "ses_one".into(),
+            created: 30,
+            type_: "session.input.consumed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", &id("ses_one"))
+                .field("inputIDs", &vec![mid("msg_user_retry")])
+                .finish(),
+        })
+        .await
+        .unwrap();
+    let consumed_retry = sessions
+        .admit_input(user_request("evt_consumed_retry", 31, "original", "steer"))
+        .await
+        .unwrap();
+    assert!(!consumed_retry.fresh);
+    assert_eq!(consumed_retry.pending, first.pending);
+    assert!(sessions.pending_list(&id("ses_one")).unwrap().is_empty());
+    assert_eq!(
+        sessions.log(&id("ses_one"), None, 10).unwrap().events.len(),
+        3
+    );
+    assert_eq!(
+        sessions
+            .admission(&id("ses_one"), &mid("msg_user_retry"), "user")
+            .unwrap(),
+        Some(receipt)
+    );
+}
+
+#[tokio::test]
 async fn fork_copies_before_boundary_resets_state_and_preserves_location_selection_ceiling_and_binding()
  {
     let store = support::store();

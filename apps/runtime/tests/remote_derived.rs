@@ -1041,6 +1041,32 @@ async fn direct_family_side_chats_reuse_ids_admit_context_and_reject_foreign_or_
         )
         .await;
     assert_eq!(first.data.id, second.data.id);
+    let created_row = world()
+        .store
+        .snapshot()
+        .unwrap()
+        .index_range::<tables::EventTable>(
+            "event_aggregate_seq_idx",
+            ycoding_core::ycoding_store::IndexQuery {
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                prefix: Some(&tuple_key(&[KeyPart::String(&btw.as_str().into())])),
+                order: ycoding_core::ycoding_store::IndexOrder::Ascending,
+                after: None,
+                limit: 16,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .find(|row| row.record.type_.as_str() == Some("session.created.2"))
+        .expect("stored btw session.created.2 event");
+    let JsonValue::Object(created_data) = &created_row.record.data else {
+        panic!("expected object data on session.created.2");
+    };
+    assert_eq!(
+        created_data.get(&"scope".into()),
+        Some(&JsonValue::String("bound".into()))
+    );
     let pending = world()
         .core
         .sessions

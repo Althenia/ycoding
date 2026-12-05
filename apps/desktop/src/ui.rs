@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 pub use crate::dot_thread::{
-    DotPendingRequest, DotQuestionOption, DotRequestQuestion, DotSendOutcome, DotThreadSummary,
-    DotThreadView, DotTurn, DotTurnItem,
+    DotOutboxMessage, DotPendingRequest, DotQuestionOption, DotRequestQuestion, DotSendOutcome,
+    DotThreadSummary, DotThreadView, DotTurn, DotTurnItem,
 };
 
 pub trait Application {
@@ -855,6 +855,23 @@ pub struct Chat {
     pub pending_input_busy: bool,
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
+    pub outbox: Vec<OutboxMessage>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DeliveryStatus {
+    Sending,
+    #[default]
+    Sent,
+    Read,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutboxMessage {
+    pub id: String,
+    pub session_id: String,
+    pub text: String,
+    pub status: DeliveryStatus,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -961,6 +978,7 @@ pub struct Message {
     pub author: String,
     pub text: String,
     pub from_user: bool,
+    pub delivery: DeliveryStatus,
     pub parts: Vec<MessagePart>,
 }
 

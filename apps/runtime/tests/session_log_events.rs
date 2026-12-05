@@ -1208,3 +1208,366 @@ async fn dots_and_invocation_events_reach_both_wire_operations_instead_of_closin
     .await
     .unwrap();
 }
+
+fn created_entry(session: &str, data: &str) -> Entry {
+    let event = session_event::DurableEvent::decode(
+        &parse_json(&format!(
+            r#"{{"id":"evt_wire_created","created":42,"type":"session.created","durable":{{"aggregateID":"{session}","seq":0,"version":2}},"data":{data}}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    Entry {
+        seq: 0,
+        version: 2,
+        event,
+    }
+}
+
+#[test]
+fn session_created_omitting_scope_defaults_to_bound() {
+    let id = session::Id::new(SESSION).unwrap();
+    let epoch = LosslessString::from("source-epoch-test");
+    let mut entry = created_entry(
+        SESSION,
+        r#"{"sessionID":"ses_wire_events","projectID":"prj_one","location":{"directory":"/project"},"parentID":"ses_parent","agent":"btw","title":"Side chat","created":42}"#,
+    );
+    without(&mut entry, "scope");
+    let record = log::record(&entry, &id, &epoch).expect("missing scope must default to bound");
+    let decoded = decode_strict::<v5::SessionLogItem>(&record.item.encode_to_vec()).unwrap();
+    let Some(v5::session_log_item::Kind::Value1(created)) = decoded.kind else {
+        panic!("expected session.created");
+    };
+    assert_eq!(created.data.scope, 1);
+
+    let standalone = created_entry(
+        SESSION,
+        r#"{"sessionID":"ses_wire_events","projectID":"prj_one","scope":"standalone","location":{"directory":"/project"},"title":"Standalone","created":42}"#,
+    );
+    let standalone_record = log::record(&standalone, &id, &epoch).unwrap();
+    let Some(v5::session_log_item::Kind::Value1(standalone_created)) = standalone_record.item.kind
+    else {
+        panic!("expected session.created");
+    };
+    assert_eq!(standalone_created.data.scope, 2);
+
+    let mut invalid = entry.clone();
+    invalid
+        .event
+        .0
+        .data
+        .0
+        .insert("scope".into(), JsonValue::String("unknown".into()));
+    assert!(log::record(&invalid, &id, &epoch).is_err());
+}
+
+#[test]
+fn task_updated_encodes_modern_and_legacy_launched_sources_and_supervising() {
+    use v5::session_log_item::Kind;
+    use v5::session_log_item_value24_data_change::Kind as ChangeKind;
+
+    let id = session::Id::new(SESSION).unwrap();
+    let epoch = LosslessString::from("source-epoch-test");
+    let base = r#""type":"launched","parentID":"ses_parent","inputID":"msg_input","description":"Investigate","agent":"explore","model":{"providerID":"openai","id":"gpt-5"},"promptDigest":"digest","background":true,"delivery":"steer""#;
+
+    for (label, extra, expected_message, expected_call) in [
+        (
+            "modern tool source",
+            r#","source":{"type":"tool","messageID":"msg_parent","callID":"call_modern"},"invocationID":"inv_modern""#,
+            "msg_parent",
+            "call_modern",
+        ),
+        (
+            "modern external source",
+            r#","source":{"type":"external","invocationID":"inv_external"},"invocationID":"inv_external""#,
+            "inv_external",
+            "inv_external",
+        ),
+        (
+            "legacy fields",
+            r#","parentAssistantMessageID":"msg_legacy","toolCallID":"call_legacy""#,
+            "msg_legacy",
+            "call_legacy",
+        ),
+    ] {
+        let data = format!(r#"{{"sessionID":"{SESSION}","change":{{{base}{extra}}}}}"#);
+        let entry = dots_entry(1, SESSION, "session.task.updated", &data);
+        let record =
+            log::record(&entry, &id, &epoch).unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        let decoded = decode_strict::<v5::SessionLogItem>(&record.item.encode_to_vec()).unwrap();
+        let Some(Kind::Value24(item)) = decoded.kind else {
+            panic!("{label}: expected session.task.updated");
+        };
+        let Some(ChangeKind::Value1(launched)) = item.data.change.kind else {
+            panic!("{label}: expected launched change");
+        };
+        assert_eq!(
+            units(&launched.parent_assistant_message_id),
+            expected_message,
+            "{label}"
+        );
+        assert_eq!(units(&launched.tool_call_id), expected_call, "{label}");
+    }
+
+    let mut bad_source = dots_entry(
+        1,
+        SESSION,
+        "session.task.updated",
+        &format!(
+            r#"{{"sessionID":"{SESSION}","change":{{{base},"source":{{"type":"tool","messageID":"msg_parent","callID":"call_modern"}},"invocationID":"inv_modern"}}}}"#
+        ),
+    );
+    within(
+        &mut bad_source,
+        "change",
+        "source",
+        parse_json(r#"{"type":"unknown"}"#).unwrap(),
+    );
+    assert!(log::record(&bad_source, &id, &epoch).is_err());
+
+    let supervising = dots_entry(
+        2,
+        SESSION,
+        "session.task.updated",
+        &format!(r#"{{"sessionID":"{SESSION}","change":{{"type":"supervising"}}}}"#),
+    );
+    let record = log::record(&supervising, &id, &epoch).expect("supervising must encode");
+    let decoded = decode_strict::<v5::SessionLogItem>(&record.item.encode_to_vec()).unwrap();
+    let Some(Kind::Value24(item)) = decoded.kind else {
+        panic!("expected session.task.updated");
+    };
+    assert_eq!(
+        item.data.change.kind,
+        Some(ChangeKind::Value14(
+            v5::SessionLogItemValue24DataChangeValue14 { r#type: 1 }
+        ))
+    );
+}
+
+#[test]
+fn guardrail_and_permission_sources_encode_tool_legacy_and_external_forms() {
+    use v5::session_log_item::Kind;
+
+    let id = session::Id::new(SESSION).unwrap();
+    let epoch = LosslessString::from("source-epoch-test");
+
+    for (label, source_json, expected_message, expected_call) in [
+        (
+            "tool",
+            r#"{"type":"tool","messageID":"msg_tool","callID":"call_tool"}"#,
+            "msg_tool",
+            "call_tool",
+        ),
+        (
+            "legacy",
+            r#"{"messageID":"msg_legacy","callID":"call_legacy"}"#,
+            "msg_legacy",
+            "call_legacy",
+        ),
+        (
+            "external",
+            r#"{"type":"external","invocationID":"inv_ext"}"#,
+            "inv_ext",
+            "inv_ext",
+        ),
+    ] {
+        for (kind, data) in [
+            (
+                "session.guardrail.dismissed",
+                format!(
+                    r#"{{"sessionID":"{SESSION}","reviewSessionID":"ses_child","ruleID":"standard.review.outside-repository","confidence":0.95,"source":{source_json}}}"#
+                ),
+            ),
+            (
+                "session.guardrail.escalated",
+                format!(
+                    r#"{{"sessionID":"{SESSION}","requestID":"grq_one","source":{source_json}}}"#
+                ),
+            ),
+            (
+                "session.guardrail.decided",
+                format!(
+                    r#"{{"sessionID":"{SESSION}","reviewSessionID":"ses_child","requestID":"grq_one","reply":"once","source":{source_json}}}"#
+                ),
+            ),
+            (
+                "session.permission.assessed",
+                format!(
+                    r#"{{"sessionID":"{SESSION}","requestID":"per_one","outcome":"allow","via":"baseline","source":{source_json}}}"#
+                ),
+            ),
+        ] {
+            let entry = dots_entry(1, SESSION, kind, &data);
+            let record = log::record(&entry, &id, &epoch)
+                .unwrap_or_else(|error| panic!("{kind}/{label}: {error:?}"));
+            let decoded =
+                decode_strict::<v5::SessionLogItem>(&record.item.encode_to_vec()).unwrap();
+            let source = match decoded.kind.unwrap() {
+                Kind::Value53(item) => item.data.source.unwrap(),
+                Kind::Value54(item) => item.data.source.unwrap(),
+                Kind::Value55(item) => item.data.source.unwrap(),
+                Kind::Value62(item) => item.data.source.unwrap(),
+                other => panic!("{kind}/{label}: unexpected {other:?}"),
+            };
+            assert_eq!(
+                units(&source.message_id),
+                expected_message,
+                "{kind}/{label}"
+            );
+            assert_eq!(units(&source.call_id), expected_call, "{kind}/{label}");
+        }
+    }
+
+    let mut invalid = dots_entry(
+        1,
+        SESSION,
+        "session.guardrail.escalated",
+        &format!(r#"{{"sessionID":"{SESSION}","requestID":"grq_one"}}"#),
+    );
+    invalid.event.0.data.0.insert(
+        "source".into(),
+        parse_json(r#"{"type":"external","invocationID":""}"#).unwrap(),
+    );
+    assert!(log::record(&invalid, &id, &epoch).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_and_btw_session_logs_hydrate_to_synced_without_closing_the_connection() {
+    let _serial = SERIAL.lock().await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let subagent = "ses_subagent_reconnect";
+        let btw = "ses_btw_reconnect";
+        seed(subagent).await;
+        seed(btw).await;
+
+        append(NewEvent {
+            id: "evt_sub_created".into(),
+            aggregate_id: subagent.into(),
+            created: 10,
+            type_: "session.created.2".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{subagent}","projectID":"prj_one","location":{{"directory":"/project"}},"parentID":"ses_parent","agent":"explore","title":"Subagent task","created":10}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+        append(NewEvent {
+            id: "evt_sub_launched".into(),
+            aggregate_id: subagent.into(),
+            created: 11,
+            type_: "session.task.updated.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{subagent}","change":{{"type":"launched","parentID":"ses_parent","source":{{"type":"tool","messageID":"msg_parent","callID":"call_sub"}},"invocationID":"inv_sub","inputID":"msg_sub_input","description":"Subagent task","agent":"explore","model":{{"providerID":"openai","id":"gpt-5"}},"promptDigest":"digest","background":true,"delivery":"steer"}}}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+        append(NewEvent {
+            id: "evt_sub_supervising".into(),
+            aggregate_id: subagent.into(),
+            created: 12,
+            type_: "session.task.updated.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{subagent}","change":{{"type":"supervising"}}}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+        append(NewEvent {
+            id: "evt_sub_guardrail".into(),
+            aggregate_id: subagent.into(),
+            created: 13,
+            type_: "session.guardrail.escalated.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{subagent}","requestID":"grq_sub","source":{{"type":"external","invocationID":"inv_ext"}}}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+
+        append(NewEvent {
+            id: "evt_btw_created".into(),
+            aggregate_id: btw.into(),
+            created: 20,
+            type_: "session.created.2".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{btw}","projectID":"prj_one","location":{{"directory":"/project"}},"parentID":"ses_parent","agent":"btw","title":"Side chat","created":20}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+        append(NewEvent {
+            id: "evt_btw_admitted".into(),
+            aggregate_id: btw.into(),
+            created: 21,
+            type_: "session.input.admitted.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{btw}","inputID":"msg_btw_1","input":{{"type":"user","data":{{"text":"Quick question"}},"delivery":"steer"}}}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+
+        let server = start(
+            support::services(LocalAuth::disabled(), true),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+
+        let subagent_live = subscribe(&mut client, subagent, false, None, true).await;
+        let subagent_replay = subscribe(&mut client, subagent, true, None, false).await;
+        let btw_replay = subscribe(&mut client, btw, true, None, false).await;
+
+        until(&mut client, |client| {
+            client.ended.contains(&subagent_replay) && client.ended.contains(&btw_replay)
+        })
+        .await;
+        assert!(client.close.is_none(), "stream closed: {:?}", client.close);
+
+        let subagent_records = durable_records(&client, &subagent_replay);
+        assert_eq!(subagent_records.len(), 4);
+        let subagent_terminal = records(&client, &subagent_replay);
+        let Some(v5::session_log_item::Kind::Value52(subagent_synced)) =
+            v5::SessionLogItem::decode(subagent_terminal.last().unwrap().event.payload.as_slice())
+                .unwrap()
+                .kind
+        else {
+            panic!("missing subagent synced marker");
+        };
+        assert_eq!(subagent_synced.seq, Some(3));
+
+        let btw_records = durable_records(&client, &btw_replay);
+        assert_eq!(btw_records.len(), 2);
+        let btw_terminal = records(&client, &btw_replay);
+        let Some(v5::session_log_item::Kind::Value52(btw_synced)) =
+            v5::SessionLogItem::decode(btw_terminal.last().unwrap().event.payload.as_slice())
+                .unwrap()
+                .kind
+        else {
+            panic!("missing btw synced marker");
+        };
+        assert_eq!(btw_synced.seq, Some(1));
+
+        append(NewEvent {
+            id: "evt_sub_live_supervising".into(),
+            aggregate_id: subagent.into(),
+            created: 14,
+            type_: "session.task.updated.1".into(),
+            data: parse_json(&format!(
+                r#"{{"sessionID":"{subagent}","change":{{"type":"supervising"}}}}"#
+            ))
+            .unwrap(),
+        })
+        .await;
+        until(&mut client, |client| {
+            !durable_records(client, &subagent_live).is_empty()
+        })
+        .await;
+        assert!(client.close.is_none(), "live stream closed: {:?}", client.close);
+
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

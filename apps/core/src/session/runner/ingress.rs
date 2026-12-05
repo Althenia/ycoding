@@ -240,21 +240,7 @@ impl Local {
         }) {
             return Ok(false);
         }
-        let text = resolver
-            .instructions(&info)
-            .await
-            .map_err(IngressError::Invalid)?;
-        self.activate_skill(&session, message, &info, &text).await?;
-        Ok(true)
-    }
-    pub(super) async fn activate_skill(
-        &self,
-        session: &session::Info,
-        message: Option<session_message::Id>,
-        info: &skill::Info,
-        text: &LosslessString,
-    ) -> Result<(), IngressError> {
-        let id = message
+        let event_id = message
             .as_ref()
             .map(|id| {
                 event::Id::new(format!(
@@ -266,8 +252,46 @@ impl Local {
                 ))
             })
             .transpose()
-            .map_err(|error| IngressError::Invalid(error.to_string()))?
-            .unwrap_or(projector::random_event_id()?);
+            .map_err(|error| IngressError::Invalid(error.to_string()))?;
+        if let Some(existing_id) = &event_id
+            && let Some(existing) = self
+                .0
+                .services
+                .store
+                .client
+                .snapshot()?
+                .get::<ycoding_store::session::EventTable>(
+                &crate::session::key(existing_id.as_lossless()),
+            )?
+            && existing.aggregate_id == *session.id.as_lossless()
+            && existing.type_.as_str() == Some("session.skill.activated.1")
+            && matches!(
+                &existing.data,
+                JsonValue::Object(fields)
+                    if fields.get(&"id".into()) == Some(&ycoding_schema::DomainEncode::encode(&info.id))
+            )
+        {
+            return Ok(false);
+        }
+        let text = resolver
+            .instructions(&info)
+            .await
+            .map_err(IngressError::Invalid)?;
+        self.activate_skill(&session, event_id, &info, &text)
+            .await?;
+        Ok(true)
+    }
+    pub(super) async fn activate_skill(
+        &self,
+        session: &session::Info,
+        event_id: Option<event::Id>,
+        info: &skill::Info,
+        text: &LosslessString,
+    ) -> Result<(), IngressError> {
+        let id = match event_id {
+            Some(id) => id,
+            None => projector::random_event_id()?,
+        };
         let event = NewEvent {
             id: id.as_lossless().clone(),
             aggregate_id: session.id.as_lossless().clone(),

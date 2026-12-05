@@ -242,10 +242,10 @@ test("only attention that is neither failed nor lost counts as a waiting Session
   expect(hasWaitingSession(status(["ses_a", "ses_b"], [], ["ses_b"]))).toBe(true)
 })
 
-test("prompt receipts distinguish sending from failed and unknown delivery", () => {
+test("prompt receipts keep sending state for any unsettled send mutation without red error labels", () => {
   expect(promptReceipt("pending", "steer", { state: "sending" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
-  expect(promptReceipt("pending", "queue", { state: "unknown" }).label).toBe("Outcome unknown")
-  expect(promptReceipt("pending", "queue", { state: "failed" }).label).toBe("Send failed")
+  expect(promptReceipt("pending", "queue", { state: "unknown" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
+  expect(promptReceipt("pending", "queue", { state: "failed" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
 })
 
 test("telemetry consent notice appears only for connected undecided machines", () => {

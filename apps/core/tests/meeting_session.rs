@@ -249,6 +249,27 @@ async fn session_backed_summary_sends_the_analysis_prompt_as_one_tool_free_reque
         let (seam, mut requests) =
             seam(&store, vec![sse(&extraction("Discussed authentication"))]).await;
         let session = seam.generator.create_session(None).await.unwrap();
+        let created_events = store
+            .snapshot()
+            .unwrap()
+            .scan::<ycoding_core::ycoding_store::session::EventTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                256,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.type_.as_str() == Some("session.created.2")
+                    && event.aggregate_id.as_str() == Some(session.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(created_events.len(), 1);
+        let created_json = ycoding_schema::stringify_json(&created_events[0].data);
+        assert!(
+            created_json.contains(r#""scope":"bound""#),
+            "{created_json}"
+        );
         let database = MeetingDatabase::open(&root.join("meetings.redb")).unwrap();
         database
             .create_meeting("meeting", "Meeting", &session)
@@ -412,6 +433,27 @@ async fn analysis_prompts_commit_a_staged_revert_before_running() {
             seam(&store, vec![sse("first answer"), sse("second answer")]).await;
         let sessions = SessionStore::new(store.client());
         let session = seam.generator.create_session(None).await.unwrap();
+        let created_events = store
+            .snapshot()
+            .unwrap()
+            .scan::<ycoding_core::ycoding_store::session::EventTable>(
+                std::ops::Bound::Unbounded,
+                std::ops::Bound::Unbounded,
+                256,
+            )
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.type_.as_str() == Some("session.created.2")
+                    && event.aggregate_id.as_str() == Some(session.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(created_events.len(), 1);
+        let created_json = ycoding_schema::stringify_json(&created_events[0].data);
+        assert!(
+            created_json.contains(r#""scope":"bound""#),
+            "{created_json}"
+        );
         assert_eq!(
             seam.generator
                 .generate(&session, "first question")

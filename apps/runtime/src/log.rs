@@ -127,7 +127,7 @@ pub fn record(
                 title: text(data, "title")?,
                 subpath: opt_text(data, "subpath")?,
                 origin: opt_literal(data, "origin", payload::SESSION_ORIGIN)?,
-                scope: literal(data, "scope", payload::SESSION_SCOPE)?,
+                scope: opt_literal(data, "scope", payload::SESSION_SCOPE)?.unwrap_or(1),
                 created: count(data, "created")?,
             }
         ),

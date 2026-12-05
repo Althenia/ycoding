@@ -577,6 +577,7 @@ impl ExecutorScopes {
                             data: ObjectEncoder::new()
                                 .field("sessionID", &created)
                                 .field("projectID", &project)
+                                .field("scope", &session::Scope::Bound)
                                 .field(
                                     "location",
                                     &ObjectEncoder::new()

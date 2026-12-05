@@ -4,7 +4,7 @@ use crate::{
 };
 use message::{count, literal, number, opt_count, opt_literal, opt_number, opt_text, text};
 use ycoding_core::ycoding_schema::{
-    DomainDecode, DomainEncode, JsonValue, guardrail, location, session_pending,
+    DomainDecode, DomainEncode, JsonValue, guardrail, location, session_pending, tool_invocation,
 };
 use ycoding_protocol::v5;
 
@@ -100,26 +100,43 @@ pub(super) fn change(json: J) -> R<v5::SessionLogItemValue24DataChange> {
         return Err(Unrepresentable("task change"));
     };
     let kind = match name.as_str() {
-        Some("launched") => Kind::Value1(v5::SessionLogItemValue24DataChangeValue1 {
-            usage_anchor: json.opt("usageAnchor").map(usage_anchor).transpose()?,
-            r#type: 1,
-            parent_id: text(json, "parentID")?,
-            parent_assistant_message_id: text(json, "parentAssistantMessageID")?,
-            tool_call_id: text(json, "toolCallID")?,
-            input_id: text(json, "inputID")?,
-            description: text(json, "description")?,
-            agent: text(json, "agent")?,
-            model: message::model_ref(json.field("model")?)?,
-            prompt_digest: text(json, "promptDigest")?,
-            background: json.field("background")?.boolean()?,
-            delivery: literal(json, "delivery", &[("steer", 1), ("queue", 2)])?,
-        }),
+        Some("launched") => {
+            let (parent_assistant_message_id, tool_call_id) = match json.opt("source") {
+                Some(source) => {
+                    let source = tool_invocation::Source::decode(source.0)
+                        .map_err(|_| Unrepresentable("source"))?;
+                    let (message_id, call_id) = source.identity();
+                    (convert::wire(message_id), convert::wire(call_id))
+                }
+                None => (
+                    text(json, "parentAssistantMessageID")?,
+                    text(json, "toolCallID")?,
+                ),
+            };
+            Kind::Value1(v5::SessionLogItemValue24DataChangeValue1 {
+                usage_anchor: json.opt("usageAnchor").map(usage_anchor).transpose()?,
+                r#type: 1,
+                parent_id: text(json, "parentID")?,
+                parent_assistant_message_id,
+                tool_call_id,
+                input_id: text(json, "inputID")?,
+                description: text(json, "description")?,
+                agent: text(json, "agent")?,
+                model: message::model_ref(json.field("model")?)?,
+                prompt_digest: text(json, "promptDigest")?,
+                background: json.field("background")?.boolean()?,
+                delivery: literal(json, "delivery", &[("steer", 1), ("queue", 2)])?,
+            })
+        }
         Some("started") => Kind::Value2(v5::SessionLogItemValue24DataChangeValue2 {
             r#type: 1,
             source: opt_client_reply_source(json, "source")?,
         }),
         Some("backgrounded") => {
             Kind::Value3(v5::SessionLogItemValue24DataChangeValue3 { r#type: 1 })
+        }
+        Some("supervising") => {
+            Kind::Value14(v5::SessionLogItemValue24DataChangeValue14 { r#type: 1 })
         }
         Some("progressed") => {
             let data = json.field("progress")?;
@@ -476,10 +493,8 @@ pub(super) fn escalation_reason(json: J) -> R<i32> {
 }
 
 pub(super) fn source(json: J) -> R<v5::GuardrailSource> {
-    Ok(v5::GuardrailSource {
-        message_id: text(json, "messageID")?,
-        call_id: text(json, "callID")?,
-    })
+    let source = guardrail::Source::decode(json.0).map_err(|_| Unrepresentable("source"))?;
+    Ok(convert::guardrail_source(&source))
 }
 
 pub(super) fn grades(json: J) -> R<Vec<v5::GuardrailGrade>> {
