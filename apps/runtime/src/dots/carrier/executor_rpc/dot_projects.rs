@@ -1372,7 +1372,9 @@ fn positive_integer_schema() -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dots::carrier::executor_rpc::dot_events::{DotMessenger, MessengerFuture};
+    use crate::dots::carrier::executor_rpc::dot_events::{
+        DotMessenger, MessengerError, MessengerFuture,
+    };
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
@@ -1432,7 +1434,7 @@ mod tests {
             &'a self,
             operation: conversation::Operation,
             _: JsonValue,
-        ) -> MessengerFuture<'a, Result<JsonValue, String>> {
+        ) -> MessengerFuture<'a, Result<JsonValue, MessengerError>> {
             Box::pin(async move {
                 match operation {
                     conversation::Operation::Threads => Ok(ObjectEncoder::new()

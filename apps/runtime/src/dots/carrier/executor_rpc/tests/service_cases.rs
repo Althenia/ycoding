@@ -1,6 +1,7 @@
 use super::support::*;
 use crate::dots::carrier::executor_rpc::{
-    control::{Signal, locked},
+    channel::{ChannelClosed, ChannelRpcError, RpcChannel, RunInput, RunResult, run_channel_rpc},
+    control::{Abort, Signal, locked},
     error::{CallError, HandlerError, RpcError, SendFailed},
     handler::*,
     service::{SessionBackend, SessionFactory, SupervisedHandler, environment_info_of, opener},
@@ -18,7 +19,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 use ycoding_core::ycoding_schema::{JsonValue, stringify_json};
 
 type Notes = Arc<Mutex<Vec<(String, JsonValue)>>>;
@@ -470,4 +471,263 @@ async fn ascii_initialize_errors_and_fixed_codes_are_unchanged_over_rpc() {
         (error_code(&missing), error_message(&missing)),
         (-32600, "unknown session id nope".to_string())
     );
+}
+
+struct ChannelTransport {
+    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    outbound: mpsc::UnboundedSender<Vec<u8>>,
+    closed: Signal,
+}
+
+impl RpcChannel for ChannelTransport {
+    fn send<'a>(&'a self, message: &'a [u8]) -> Boxed<'a, Result<(), ChannelClosed>> {
+        Box::pin(async move {
+            self.outbound
+                .send(message.to_vec())
+                .map_err(|_| ChannelClosed)
+        })
+    }
+
+    fn next(&self) -> Boxed<'_, Option<Vec<u8>>> {
+        Box::pin(async move { self.inbound.lock().await.recv().await })
+    }
+
+    fn closed(&self) -> Signal {
+        self.closed.clone()
+    }
+}
+
+struct TransportPeer {
+    to_executor: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    from_executor: mpsc::UnboundedReceiver<Vec<u8>>,
+    channel_abort: Abort,
+}
+
+impl TransportPeer {
+    fn send(&self, frame: &str) {
+        if let Some(sender) = &self.to_executor {
+            let _ = sender.send(frame.as_bytes().to_vec());
+        }
+    }
+
+    async fn recv(&mut self) -> JsonValue {
+        let bytes = tokio::time::timeout(Duration::from_secs(5), self.from_executor.recv())
+            .await
+            .expect("executor answered in time")
+            .expect("executor channel open");
+        parse(std::str::from_utf8(&bytes).expect("response is UTF-8"))
+    }
+
+    async fn recv_none(&mut self) {
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(150), self.from_executor.recv()).await;
+        assert!(outcome.is_err(), "unexpected frame: {outcome:?}");
+    }
+
+    async fn assert_closed_without_frames(&mut self) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), self.from_executor.recv())
+            .await
+            .expect("closed transport settled");
+        assert_eq!(frame, None);
+    }
+
+    fn end_input(&mut self) {
+        self.to_executor = None;
+    }
+
+    fn close_channel(&self) {
+        self.channel_abort.abort();
+    }
+}
+
+fn serve_supervised(
+    world: &World,
+) -> (
+    TransportPeer,
+    JoinHandle<Result<RunResult, ChannelRpcError>>,
+) {
+    let (to_executor, inbound) = mpsc::unbounded_channel();
+    let (outbound, from_executor) = mpsc::unbounded_channel();
+    let channel_abort = Abort::new();
+    let channel = ChannelTransport {
+        inbound: tokio::sync::Mutex::new(inbound),
+        outbound,
+        closed: channel_abort.signal(),
+    };
+    let handler = world.handler();
+    let info = environment_info_of(&handler);
+    let run = tokio::spawn(async move {
+        let outcome = run_channel_rpc(RunInput {
+            channel,
+            environment_info: info,
+            handler: handler.clone(),
+            signal: None,
+            on_diagnostic: None,
+        })
+        .await;
+        handler.detach();
+        outcome
+    });
+    (
+        TransportPeer {
+            to_executor: Some(to_executor),
+            from_executor,
+            channel_abort,
+        },
+        run,
+    )
+}
+
+async fn finished(
+    run: JoinHandle<Result<RunResult, ChannelRpcError>>,
+) -> Result<RunResult, ChannelRpcError> {
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("runner finished in time")
+        .expect("runner did not panic")
+}
+
+#[tokio::test]
+async fn resumed_session_routes_fresh_reverse_call_to_new_same_owner_transport_without_replaying_interrupted_call()
+ {
+    let owner = world(Backend::new());
+    let (mut first_peer, first_run) = serve_supervised(&owner);
+    first_peer.send(&request(1, "initialize", r#"{"clientName":"transport-1"}"#));
+    let init = first_peer.recv().await;
+    assert_eq!(num_of(at(&init, "id")) as i64, 1);
+    assert_eq!(str_of(at(at(&init, "result"), "sessionId")), SESSION_ID);
+    first_peer.send(&notification("initialized"));
+
+    let init_ctx = locked(&owner.backend.init_context)
+        .clone()
+        .expect("backend initialized");
+    assert!(!init_ctx.signal.is_aborted());
+
+    let interrupted = tokio::spawn(init_ctx.caller.call(
+        "network/policyRequest",
+        parse(r#"{"host":"one.example"}"#),
+        CallOptions::default(),
+    ));
+    let first_request = first_peer.recv().await;
+    assert_eq!(num_of(at(&first_request, "id")) as i64, 1);
+    assert_eq!(
+        str_of(at(&first_request, "method")),
+        "network/policyRequest"
+    );
+    assert_eq!(
+        stringify_json(at(&first_request, "params")),
+        r#"{"host":"one.example"}"#
+    );
+
+    first_peer.close_channel();
+    let interrupted_outcome = tokio::time::timeout(Duration::from_secs(5), interrupted)
+        .await
+        .expect("interrupted call settled")
+        .expect("interrupted task did not panic");
+    assert_eq!(interrupted_outcome, Err(CallError::Closed));
+    assert!(finished(first_run).await.is_ok());
+    assert_eq!(owner.closed(), 0);
+    assert!(!init_ctx.signal.is_aborted());
+    assert_eq!(
+        init_ctx
+            .caller
+            .call(
+                "network/policyRequest",
+                parse(r#"{"host":"detached.example"}"#),
+                CallOptions::default(),
+            )
+            .await,
+        Err(CallError::Closed)
+    );
+
+    let (mut second_peer, second_run) = serve_supervised(&owner);
+    second_peer.send(&request(
+        1,
+        "initialize",
+        &format!(r#"{{"clientName":"transport-2","resumeSessionId":"{SESSION_ID}"}}"#),
+    ));
+    let resumed = second_peer.recv().await;
+    assert_eq!(num_of(at(&resumed, "id")) as i64, 1);
+    assert_eq!(str_of(at(at(&resumed, "result"), "sessionId")), SESSION_ID);
+    second_peer.send(&notification("initialized"));
+    second_peer.recv_none().await;
+
+    let fresh = tokio::spawn(init_ctx.caller.call(
+        "network/policyRequest",
+        parse(r#"{"host":"two.example"}"#),
+        CallOptions::default(),
+    ));
+    let second_request = second_peer.recv().await;
+    let second_id = num_of(at(&second_request, "id")) as i64;
+    assert_eq!(second_id, 1);
+    assert_eq!(
+        str_of(at(&second_request, "method")),
+        "network/policyRequest"
+    );
+    assert_eq!(
+        stringify_json(at(&second_request, "params")),
+        r#"{"host":"two.example"}"#
+    );
+    first_peer.assert_closed_without_frames().await;
+    second_peer.send(&format!(
+        r#"{{"id":{second_id},"result":{{"decision":"allow","transport":2}}}}"#
+    ));
+    let fresh_result = tokio::time::timeout(Duration::from_secs(5), fresh)
+        .await
+        .expect("fresh call settled")
+        .expect("fresh task did not panic")
+        .expect("fresh call succeeded");
+    assert_eq!(
+        stringify_json(&fresh_result),
+        r#"{"decision":"allow","transport":2}"#
+    );
+
+    init_ctx
+        .notifier
+        .notify("network/policyChanged", parse(r#"{"transport":2}"#))
+        .await
+        .unwrap();
+    let second_note = second_peer.recv().await;
+    assert!(!has(&second_note, "id"));
+    assert_eq!(str_of(at(&second_note, "method")), "network/policyChanged");
+    assert_eq!(
+        stringify_json(at(&second_note, "params")),
+        r#"{"transport":2}"#
+    );
+    first_peer.assert_closed_without_frames().await;
+
+    let rotated = world(Backend::new());
+    let (mut rotated_peer, rotated_run) = serve_supervised(&rotated);
+    rotated_peer.send(&request(
+        1,
+        "initialize",
+        &format!(r#"{{"clientName":"rotated-owner","resumeSessionId":"{SESSION_ID}"}}"#),
+    ));
+    let rejected = rotated_peer.recv().await;
+    assert_eq!(num_of(at(&rejected, "id")) as i64, 1);
+    assert_eq!(
+        (error_code(&rejected), error_message(&rejected)),
+        (-32600, format!("unknown session id {SESSION_ID}"))
+    );
+    rotated_peer.end_input();
+    assert!(finished(rotated_run).await.is_ok());
+
+    owner.registry.shutdown().await.unwrap();
+    assert!(init_ctx.signal.is_aborted());
+    assert_eq!(owner.closed(), 1);
+    assert_eq!(
+        init_ctx
+            .caller
+            .call(
+                "network/policyRequest",
+                parse(r#"{"host":"after-shutdown.example"}"#),
+                CallOptions::default(),
+            )
+            .await,
+        Err(CallError::Closed)
+    );
+
+    second_peer.end_input();
+    assert!(finished(second_run).await.is_ok());
+    second_peer.assert_closed_without_frames().await;
 }

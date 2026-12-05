@@ -3127,7 +3127,8 @@ mod tests {
                     &'a self,
                     _: ycoding_core::dots::conversation::Operation,
                     _: JsonValue,
-                ) -> dot_events::MessengerFuture<'a, Result<JsonValue, String>> {
+                ) -> dot_events::MessengerFuture<'a, Result<JsonValue, dot_events::MessengerError>>
+                {
                     Box::pin(async { Ok(ObjectEncoder::new().finish()) })
                 }
             }
