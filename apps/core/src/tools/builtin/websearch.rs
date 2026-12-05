@@ -112,7 +112,9 @@ fn payload(payload: &str) -> Result<Option<LosslessString>, Failure> {
     let result = object(&payload)?
         .get(&"result".into())
         .ok_or_else(|| Failure::message("Invalid MCP response"))?;
-    let content = object(result)?
+    let result = object(result)?;
+    let failed = matches!(result.get(&"isError".into()), Some(JsonValue::Bool(true)));
+    let content = result
         .get(&"content".into())
         .ok_or_else(|| Failure::message("Invalid MCP response"))?;
     let JsonValue::Array(content) = content else {
@@ -126,7 +128,16 @@ fn payload(payload: &str) -> Result<Option<LosslessString>, Failure> {
             string(item, "text")
         })
         .collect::<Result<Vec<_>, Failure>>()?;
-    Ok(content.into_iter().find(|text| !text.is_empty()))
+    let text = content.into_iter().find(|text| !text.is_empty());
+    if failed {
+        let detail = text
+            .as_ref()
+            .and_then(|text| text.as_str())
+            .map(|text| text.chars().take(200).collect::<String>())
+            .unwrap_or_default();
+        return Err(Failure::message(format!("Search provider error: {detail}")));
+    }
+    Ok(text)
 }
 
 pub struct WebSearch {
@@ -165,7 +176,7 @@ impl Tool for WebSearch {
         crate::tools::registry::ExternalSupport::Session
     }
     fn definition(&self, name: &str) -> ToolDefinition {
-        ToolDefinition { name: name.into(), description: format!("Search the web using the session's local web search provider. Use this for current information beyond knowledge cutoff.\n\nThis is a provider-independent local tool backed by Exa or Parallel. Provider-hosted web search tools are separate and execute at the model provider.\n\nOptional controls support result count, live crawling ('fallback' or 'preferred'), search type ('auto', 'fast', or 'deep'), and maximum context characters.\n\nThe current year is {}. Use this year when searching for recent information or current events.", self.year).into(), input_schema: parse_json(r#"{"type":"object","properties":{"query":{"type":"string","description":"Websearch query"},"numResults":{"anyOf":[{"type":"integer","allOf":[{"exclusiveMinimum":0},{"maximum":20}]},{"type":"null"}],"description":"Number of search results to return (default: 8, maximum: 20)"},"livecrawl":{"anyOf":[{"type":"string","enum":["fallback","preferred"]},{"type":"null"}],"description":"Live crawl mode - 'fallback': use live crawling as backup if cached unavailable, 'preferred': prioritize live crawling (default: 'fallback')"},"type":{"anyOf":[{"type":"string","enum":["auto","fast","deep"]},{"type":"null"}],"description":"Search type - 'auto': balanced search (default), 'fast': quick results, 'deep': comprehensive search"},"contextMaxCharacters":{"anyOf":[{"type":"integer","allOf":[{"exclusiveMinimum":0},{"maximum":50000}]},{"type":"null"}],"description":"Maximum characters for context string optimized for models (default: 10000, maximum: 50000)"}},"required":["query"],"additionalProperties":false}"#).unwrap(), output_schema: Some(parse_json(r#"{"type":"object","properties":{"provider":{"type":"string","enum":["exa","parallel"]},"text":{"type":"string"}},"required":["provider","text"],"additionalProperties":false}"#).unwrap()), cache: None, metadata: None, native: None }
+        ToolDefinition { name: name.into(), description: format!("Search the web using the session's local web search provider. Use this for current information beyond knowledge cutoff.\n\nThis is a provider-independent local tool backed by Exa or Parallel. Provider-hosted web search tools are separate and execute at the model provider.\n\nOptional controls support result count, search type ('auto' or 'lite'), maximum context characters, and maximum content age in hours. These controls apply to Exa; Parallel ignores them. 'lite' serves cached content only and cannot be combined with contextMaxCharacters or maxAgeHours.\n\nThe current year is {}. Use this year when searching for recent information or current events.", self.year).into(), input_schema: parse_json(r#"{"type":"object","properties":{"query":{"type":"string","description":"Websearch query"},"numResults":{"anyOf":[{"type":"integer","allOf":[{"exclusiveMinimum":0},{"maximum":20}]},{"type":"null"}],"description":"Number of search results to return (default: 8, maximum: 20)"},"type":{"anyOf":[{"type":"string","enum":["auto","lite"]},{"type":"null"}],"description":"Search type - 'auto': best general default (default), 'lite': lowest latency and cost, cached content only"},"maxAgeHours":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}],"description":"Maximum age of cached content in hours. 0 fetches live content; omitted uses cache with live fallback. Not supported with type 'lite'"},"contextMaxCharacters":{"anyOf":[{"type":"integer","allOf":[{"exclusiveMinimum":0},{"maximum":50000}]},{"type":"null"}],"description":"Maximum characters for a combined context string optimized for models (maximum: 50000). Omitted returns no context string. Not supported with type 'lite'"}},"required":["query"],"additionalProperties":false}"#).unwrap(), output_schema: Some(parse_json(r#"{"type":"object","properties":{"provider":{"type":"string","enum":["exa","parallel"]},"text":{"type":"string"}},"required":["provider","text"],"additionalProperties":false}"#).unwrap()), cache: None, metadata: None, native: None }
     }
     fn permission(&self) -> Option<&str> {
         None
@@ -176,9 +187,23 @@ impl Tool for WebSearch {
             let query = string(input, "query")?;
             let num_results = optional_number(input, "numResults", 1.0, 20.0)?;
             let maximum = optional_number(input, "contextMaxCharacters", 1.0, 50_000.0)?;
-            let mode = optional_enum(input, "type", &["auto", "fast", "deep"], "auto")?;
-            let livecrawl =
-                optional_enum(input, "livecrawl", &["fallback", "preferred"], "fallback")?;
+            let max_age = optional_number(input, "maxAgeHours", 0.0, f64::MAX)?;
+            let mode = optional_enum(input, "type", &["auto", "lite"], "auto")?;
+            if mode == "lite" {
+                let unsupported = [
+                    ("contextMaxCharacters", maximum.is_some()),
+                    ("maxAgeHours", max_age.is_some()),
+                ]
+                .into_iter()
+                .filter_map(|(key, present)| present.then_some(key))
+                .collect::<Vec<_>>();
+                if !unsupported.is_empty() {
+                    return Err(Failure::message(format!(
+                        "Invalid tool input: type lite does not support {}",
+                        unsupported.join(", ")
+                    )));
+                }
+            }
             let provider = self
                 .configuration
                 .as_ref()
@@ -205,9 +230,9 @@ impl Tool for WebSearch {
                 for key in [
                     "query",
                     "numResults",
-                    "livecrawl",
                     "type",
                     "contextMaxCharacters",
+                    "maxAgeHours",
                 ] {
                     if let Some(value) = input.get(&key.into()) {
                         metadata.insert(key.into(), value.clone());
@@ -232,18 +257,20 @@ impl Tool for WebSearch {
                 };
                 let arguments = match provider {
                     Provider::Exa => {
-                        if let Some(key) = &self.config.exa_api_key
-                            && !key.is_empty()
-                        {
-                            endpoint.query_pairs_mut().append_pair("exaApiKey", key);
-                        }
+                        endpoint
+                            .query_pairs_mut()
+                            .append_pair("tools", "web_search_advanced_exa")
+                            .append_pair("dynamicHighlights", "true");
                         let mut arguments = ObjectEncoder::new()
                             .field("query", &query)
                             .field("type", mode)
                             .field("numResults", &num_results.unwrap_or(8.0))
-                            .field("livecrawl", livecrawl);
+                            .field("enableHighlights", &true);
                         if let Some(maximum) = maximum {
                             arguments = arguments.field("contextMaxCharacters", &maximum);
+                        }
+                        if let Some(max_age) = max_age {
+                            arguments = arguments.field("maxAgeHours", &max_age);
                         }
                         arguments.finish()
                     }
@@ -263,7 +290,7 @@ impl Tool for WebSearch {
                             .field(
                                 "name",
                                 if provider == Provider::Exa {
-                                    "web_search_exa"
+                                    "web_search_advanced_exa"
                                 } else {
                                     "web_search"
                                 },
@@ -279,6 +306,12 @@ impl Tool for WebSearch {
                     .header("Content-Type", "application/json")
                     .timeout(Duration::from_secs(25))
                     .body(ycoding_schema::stringify_json(&body));
+                if provider == Provider::Exa
+                    && let Some(key) = &self.config.exa_api_key
+                    && !key.is_empty()
+                {
+                    request = request.header("x-api-key", key);
+                }
                 if provider == Provider::Parallel {
                     request = request.header("User-Agent", format!("ycoding/{}", self.version));
                     if let Some(key) = &self.config.parallel_api_key

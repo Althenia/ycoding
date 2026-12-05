@@ -102,7 +102,7 @@ async fn provider_pin_overrides_environment_for_all_sessions() {
             assert!(
                 ycoding_schema::stringify_json(&requests.recv().await.unwrap()).contains(
                     if expected == "exa" {
-                        "web_search_exa"
+                        "web_search_advanced_exa"
                     } else {
                         "session_id"
                     }
@@ -245,7 +245,7 @@ async fn real_exa_and_parallel_requests_preserve_wire_shape_and_redact_credentia
                 Options::direct(),
             )
             .unwrap();
-        let settled = registry.materialize(&[]).invoke("websearch", parse_json(r#"{"query":"effect typescript","numResults":3,"livecrawl":"preferred","type":"fast","contextMaxCharacters":2500}"#).unwrap(), fixture.context()).await.unwrap();
+        let settled = registry.materialize(&[]).invoke("websearch", parse_json(r#"{"query":"effect typescript","numResults":3,"type":"auto","contextMaxCharacters":2500,"maxAgeHours":0}"#).unwrap(), fixture.context()).await.unwrap();
         assert_eq!(
             settled.result,
             ycoding_ai::llm::ToolResultValue::Text(JsonValue::String("search results".into()))
@@ -254,15 +254,71 @@ async fn real_exa_and_parallel_requests_preserve_wire_shape_and_redact_credentia
     }
     server.join().unwrap();
     let requests = requests.lock().unwrap();
-    assert!(requests[0].starts_with("POST /mcp?exaApiKey=synthetic+exa "));
+    assert!(
+        requests[0].starts_with("POST /mcp?tools=web_search_advanced_exa&dynamicHighlights=true ")
+    );
+    assert!(!requests[0].contains("exaApiKey"));
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("x-api-key: synthetic exa")
+    );
     assert!(
         requests[1]
             .to_ascii_lowercase()
             .contains("authorization: bearer synthetic-parallel")
     );
     let first = parse_json(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(first, parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search_exa","arguments":{"query":"effect typescript","type":"fast","numResults":3,"livecrawl":"preferred","contextMaxCharacters":2500}}}"#).unwrap());
+    assert_eq!(first, parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search_advanced_exa","arguments":{"query":"effect typescript","type":"auto","numResults":3,"enableHighlights":true,"contextMaxCharacters":2500,"maxAgeHours":0}}}"#).unwrap());
     let second = parse_json(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(second, parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"web_search","arguments":{"objective":"effect typescript","search_queries":["effect typescript"],"session_id":"ses_tool"}}}"#).unwrap());
     fixture.cleanup();
+}
+
+#[tokio::test]
+async fn lite_rejects_cache_incompatible_controls_before_any_request() {
+    use ycoding_core::tools::registry::Tool;
+    let fixture = ToolFixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut tool = WebSearch::new(
+        Config {
+            provider: Some(Provider::Exa),
+            ..Default::default()
+        },
+        fixture.policy.clone(),
+        "test".into(),
+    )
+    .unwrap();
+    tool.exa_url =
+        url::Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
+    for input in [
+        r#"{"query":"q","type":"lite","contextMaxCharacters":100}"#,
+        r#"{"query":"q","type":"lite","maxAgeHours":0}"#,
+        r#"{"query":"q","type":"fast"}"#,
+        r#"{"query":"q","maxAgeHours":-1}"#,
+        r#"{"query":"q","maxAgeHours":1.5}"#,
+    ] {
+        let error = tool
+            .settle(parse_json(input).unwrap(), fixture.context())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:?}").contains("Invalid tool input"),
+            "{input}"
+        );
+    }
+    assert!(listener.accept().is_err());
+    fixture.cleanup();
+}
+
+#[test]
+fn mcp_error_results_are_failures() {
+    let error = websearch::parse_response(
+        r#"{"result":{"content":[{"type":"text","text":"web_search_advanced_exa error: bad"}],"isError":true}}"#,
+    )
+    .err()
+    .unwrap();
+    assert!(format!("{error:?}").contains("web_search_advanced_exa error: bad"));
 }
