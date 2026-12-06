@@ -1,0 +1,1831 @@
+use crate::{
+    Core,
+    connection::event_streams::{event_record, item_type},
+    convert, log,
+};
+use prost::{Message, Name};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
+use tokio::sync::{Notify, watch};
+use ycoding_core::{
+    event_feed::{Data, Item, Payload, Scope},
+    ycoding_schema::{
+        DomainEncode, JsonValue, LosslessString, coordination, session, session_status_event,
+    },
+};
+use ycoding_moq::{PublishDoneCode, SubgroupPublisher, TrackPublisher};
+use ycoding_protocol::{limits, v5};
+
+const LOG_PAGE: usize = 64;
+
+pub(crate) const INDEX_EVENT_TYPES: &[&str] = &[
+    "session.created.2",
+    "session.deleted.2",
+    "session.updated.1",
+    "session.renamed.1",
+    "session.moved.1",
+    "session.archived.2",
+    "session.unarchived.2",
+    "session.pinned.1",
+    "session.unpinned.1",
+    "session.forked.2",
+    "session.lifecycle.recorded.1",
+    "session.execution.started.1",
+    "session.execution.succeeded.1",
+    "session.execution.failed.1",
+    "session.execution.interrupted.1",
+    "session.work.completed.1",
+    "session.task.updated.1",
+    "session.shell.started.1",
+    "session.shell.ended.1",
+    "session.review.deferred.1",
+    "session.review.decided.1",
+    "session.review.withdrawn.1",
+    "session.review.consumed.1",
+    "session.guardrail.escalated.1",
+    "session.guardrail.dismissed.1",
+    "session.guardrail.decided.1",
+    "session.status",
+    "session.idle",
+    "session.usage.updated",
+    "session.interaction.changed",
+    "permission.asked",
+    "permission.replied",
+    "permission.cancelled",
+    "permission.deferred",
+    "question.asked",
+    "question.replied",
+    "question.rejected",
+    "question.timed_out",
+    "question.deferred",
+    "guardrail.asked",
+    "guardrail.replied",
+    "guardrail.cancelled",
+    "guardrail.decided",
+    "guardrail.deferred",
+    "form.created",
+    "form.replied",
+    "form.cancelled",
+    "form.timed_out",
+    "form.deferred",
+    "form.assessed",
+    "coordination.updated",
+    "coordination.request.escalated",
+    "provider.quota.pace",
+    "mcp.status.changed",
+    "mcp.resources.changed",
+    "integration.updated",
+    "integration.connection.updated",
+    "project.directories.updated",
+    "vcs.branch.updated",
+    "catalog.updated",
+    "agent.updated",
+    "command.updated",
+    "config.updated",
+    "skill.updated",
+    "plugin.added",
+    "plugin.updated",
+    "models-dev.refreshed",
+    "reference.updated",
+    "installation.updated",
+    "installation.update-available",
+    "pty.created",
+    "pty.updated",
+    "pty.exited",
+    "pty.deleted",
+    "shell.created",
+    "shell.exited",
+    "shell.deleted",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrackName {
+    Index,
+    SessionLive(String),
+    SessionLog { session: String, sub_id: String },
+    Bulk(String),
+}
+
+impl TrackName {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        if name == "index" {
+            return Some(Self::Index);
+        }
+        if let Some(transfer_id) = name.strip_prefix("bulk/") {
+            if !transfer_id.is_empty() && !transfer_id.contains('/') {
+                return Some(Self::Bulk(transfer_id.to_owned()));
+            }
+            return None;
+        }
+        let rest = name.strip_prefix("session/")?;
+        let (session, tail) = rest.split_once('/')?;
+        if session.is_empty() {
+            return None;
+        }
+        if tail == "live" {
+            return Some(Self::SessionLive(session.to_owned()));
+        }
+        let sub_id = tail.strip_prefix("log/")?;
+        if !sub_id.is_empty() && !sub_id.contains('/') {
+            return Some(Self::SessionLog {
+                session: session.to_owned(),
+                sub_id: sub_id.to_owned(),
+            });
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LiveLane {
+    Durable,
+    TextDelta { message_id: String, ordinal: u64 },
+    ReasoningDelta { message_id: String, ordinal: u64 },
+    ToolDelta { call_id: String },
+    CompactionDelta,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SubgroupClosure {
+    Exact(LiveLane),
+    Message(String),
+    All,
+}
+
+pub(crate) fn classify_live(item: &Item) -> Option<LiveLane> {
+    match &item.payload {
+        Payload::Durable(event) => {
+            let type_ = event.type_.as_str()?;
+            if !type_.starts_with("session.") || log::excluded(type_) {
+                return None;
+            }
+            Some(LiveLane::Durable)
+        }
+        Payload::Ephemeral(event) => Some(match &event.data {
+            Data::SessionTextDelta(data) => LiveLane::TextDelta {
+                message_id: convert::readable(data.assistant_message_id.as_lossless()),
+                ordinal: data.ordinal.get() as u64,
+            },
+            Data::SessionReasoningDelta(data) => LiveLane::ReasoningDelta {
+                message_id: convert::readable(data.assistant_message_id.as_lossless()),
+                ordinal: data.ordinal.get() as u64,
+            },
+            Data::SessionToolInputDelta(data) => LiveLane::ToolDelta {
+                call_id: convert::readable(&data.call_id),
+            },
+            Data::SessionToolProgress(data) => LiveLane::ToolDelta {
+                call_id: convert::readable(&data.call_id),
+            },
+            Data::SessionCompactionDelta(_) => LiveLane::CompactionDelta,
+            _ => LiveLane::Durable,
+        }),
+    }
+}
+
+pub(crate) fn closed_subgroups(item: &Item) -> Vec<SubgroupClosure> {
+    let Payload::Durable(event) = &item.payload else {
+        return Vec::new();
+    };
+    let Some(type_) = event.type_.as_str() else {
+        return Vec::new();
+    };
+    match type_ {
+        "session.text.ended.1" => {
+            let Some(message_id) = json_string(&event.data, "assistantMessageID") else {
+                return Vec::new();
+            };
+            let Some(ordinal) = json_u64(&event.data, "ordinal") else {
+                return Vec::new();
+            };
+            vec![SubgroupClosure::Exact(LiveLane::TextDelta {
+                message_id,
+                ordinal,
+            })]
+        }
+        "session.reasoning.ended.1" => {
+            let Some(message_id) = json_string(&event.data, "assistantMessageID") else {
+                return Vec::new();
+            };
+            let Some(ordinal) = json_u64(&event.data, "ordinal") else {
+                return Vec::new();
+            };
+            vec![SubgroupClosure::Exact(LiveLane::ReasoningDelta {
+                message_id,
+                ordinal,
+            })]
+        }
+        "session.tool.success.1" | "session.tool.failed.1" => {
+            let Some(call_id) = json_string(&event.data, "callID") else {
+                return Vec::new();
+            };
+            vec![SubgroupClosure::Exact(LiveLane::ToolDelta { call_id })]
+        }
+        "session.compaction.ended.2" | "session.compaction.failed.2" => {
+            vec![SubgroupClosure::Exact(LiveLane::CompactionDelta)]
+        }
+        "session.step.ended.1" | "session.step.failed.1" => {
+            let Some(message_id) = json_string(&event.data, "assistantMessageID") else {
+                return Vec::new();
+            };
+            vec![SubgroupClosure::Message(message_id)]
+        }
+        "session.execution.succeeded.1"
+        | "session.execution.failed.1"
+        | "session.execution.interrupted.1" => vec![SubgroupClosure::All],
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn terminal_lifecycle(item: &Item) -> Option<&'static str> {
+    let Payload::Durable(event) = &item.payload else {
+        return None;
+    };
+    match event.type_.as_str() {
+        Some("session.deleted.2") => Some("session deleted"),
+        Some("session.archived.2") => Some("session archived"),
+        _ => None,
+    }
+}
+
+pub(crate) fn sanitize_title(value: &str) -> Option<String> {
+    let clean = value
+        .chars()
+        .map(|point| {
+            if point.is_control()
+                || matches!(
+                    point,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
+            {
+                ' '
+            } else {
+                point
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let limit = v5::CodePointLimit::AttentionDetailTitleMaxCodepoints as usize;
+    if clean.chars().count() <= limit {
+        return Some(clean);
+    }
+    Some(format!(
+        "{}…",
+        clean.chars().take(limit - 1).collect::<String>().trim_end()
+    ))
+}
+
+fn bounded_string(value: &str, max_utf16: usize) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in value.chars() {
+        let len = ch.len_utf16();
+        if units + len > max_utf16 {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn bounded_detail(value: &str, max_utf16: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in value.chars() {
+        let len = ch.len_utf16();
+        if units + len > max_utf16 {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    Some(out)
+}
+
+fn bounded_directory(value: &LosslessString) -> Option<v5::LosslessString> {
+    let count = value.code_units().count();
+    if count == 0 || count > 4096 {
+        return None;
+    }
+    Some(convert::wire(value))
+}
+
+fn encoded_id(value: &impl DomainEncode) -> Option<String> {
+    match value.encode() {
+        JsonValue::String(text) => bounded_string(&convert::readable(&text), 128),
+        _ => None,
+    }
+}
+
+fn json_string(value: &JsonValue, key: &str) -> Option<String> {
+    let JsonValue::Object(map) = value else {
+        return None;
+    };
+    let JsonValue::String(text) = map.get(&LosslessString::from(key))? else {
+        return None;
+    };
+    Some(convert::readable(text))
+}
+
+fn json_u64(value: &JsonValue, key: &str) -> Option<u64> {
+    let JsonValue::Object(map) = value else {
+        return None;
+    };
+    let JsonValue::Number(number) = map.get(&LosslessString::from(key))? else {
+        return None;
+    };
+    if number.is_finite() && *number >= 0.0 && number.fract() == 0.0 {
+        Some(*number as u64)
+    } else {
+        None
+    }
+}
+
+fn populate_session_context(
+    notice: &mut v5::IndexNotice,
+    core: &Core,
+    session_id: &str,
+    remote: bool,
+) {
+    notice.session_id = bounded_string(session_id, 128);
+    let Ok(id) = session::Id::new(session_id) else {
+        return;
+    };
+    let Ok(Some(info)) = core.sessions.get(&id) else {
+        return;
+    };
+    if notice.title.is_none() {
+        notice.title = sanitize_title(&convert::readable(&info.title)).map(|t| convert::text(&t));
+    }
+    if notice.updated_ms.is_none() {
+        notice.updated_ms = Some(info.time.updated.epoch_millis());
+    }
+    if !remote && notice.directory.is_none() {
+        notice.directory = bounded_directory(info.location.directory.as_lossless());
+    }
+    if notice.workspace_id.is_none() {
+        notice.workspace_id = info
+            .location
+            .workspace_id
+            .as_ref()
+            .and_then(|ws| bounded_string(&convert::readable(ws.as_lossless()), 128));
+    }
+    if let Some(parent) = &info.parent_id {
+        let parent_str = convert::readable(parent.as_lossless());
+        if notice.parent_id.is_none() {
+            notice.parent_id = bounded_string(&parent_str, 128);
+        }
+        if notice.root_session_id.is_none() {
+            notice.root_session_id = resolve_root_id(core, parent);
+        }
+    } else if notice.root_session_id.is_none() {
+        notice.root_session_id = bounded_string(session_id, 128);
+    }
+}
+
+fn resolve_root_id(core: &Core, start: &session::Id) -> Option<String> {
+    let mut current = start.clone();
+    let mut seen = BTreeSet::new();
+    for _ in 0..32 {
+        let current_str = convert::readable(current.as_lossless());
+        if !seen.insert(current_str.clone()) {
+            return None;
+        }
+        match core.sessions.get(&current) {
+            Ok(Some(info)) => match info.parent_id {
+                Some(parent) => current = parent,
+                None => return bounded_string(&current_str, 128),
+            },
+            _ => return bounded_string(&current_str, 128),
+        }
+    }
+    None
+}
+
+pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5::EventRecord> {
+    use v5::IndexNoticeKind as Kind;
+    use v5::IndexSessionState as State;
+
+    let (event_id, created_ms, notice) = match &item.payload {
+        Payload::Durable(event) => {
+            let type_ = event.type_.as_str()?;
+            let session_id = convert::readable(&event.aggregate_id);
+            let durable_seq = u64::try_from(event.seq).ok();
+            let mut notice = v5::IndexNotice {
+                kind: Kind::IndexNoticeSessionLifecycle as i32,
+                updated_ms: Some(event.created),
+                event_type: bounded_string(type_, 128),
+                durable_seq,
+                ..Default::default()
+            };
+            match type_ {
+                "session.execution.started.1" => {
+                    notice.kind = Kind::IndexNoticeSessionState as i32;
+                    notice.state = Some(State::Running as i32);
+                }
+                "session.execution.succeeded.1" | "session.execution.interrupted.1" => {
+                    notice.kind = Kind::IndexNoticeSessionState as i32;
+                    notice.state = Some(State::Idle as i32);
+                }
+                "session.execution.failed.1" => {
+                    notice.kind = Kind::IndexNoticeSessionState as i32;
+                    notice.state = Some(State::Failed as i32);
+                }
+                "session.work.completed.1" => {
+                    notice.kind = Kind::IndexNoticeSessionState as i32;
+                    notice.state = Some(State::Completed as i32);
+                    notice.unread = Some(true);
+                }
+                "session.created.2" => {
+                    notice.kind = Kind::IndexNoticeSessionLifecycle as i32;
+                    notice.state = Some(State::Idle as i32);
+                    if let Some(title) = json_string(&event.data, "title") {
+                        notice.title = sanitize_title(&title).map(|t| convert::text(&t));
+                    }
+                    if let Some(parent) = json_string(&event.data, "parentID") {
+                        notice.parent_id = bounded_string(&parent, 128);
+                    }
+                }
+                "session.renamed.1" => {
+                    notice.kind = Kind::IndexNoticeSessionLifecycle as i32;
+                    if let Some(title) = json_string(&event.data, "title") {
+                        notice.title = sanitize_title(&title).map(|t| convert::text(&t));
+                    }
+                }
+                "session.deleted.2" => {
+                    notice.kind = Kind::IndexNoticeSessionLifecycle as i32;
+                    notice.state = Some(State::Deleted as i32);
+                }
+                "session.moved.1"
+                | "session.archived.2"
+                | "session.unarchived.2"
+                | "session.pinned.1"
+                | "session.unpinned.1"
+                | "session.forked.2"
+                | "session.lifecycle.recorded.1"
+                | "session.updated.1" => {
+                    notice.kind = Kind::IndexNoticeSessionLifecycle as i32;
+                }
+                "session.review.deferred.1" => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.request_id =
+                        json_string(&event.data, "itemID").and_then(|s| bounded_string(&s, 128));
+                }
+                "session.review.decided.1"
+                | "session.review.withdrawn.1"
+                | "session.review.consumed.1" => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.request_id =
+                        json_string(&event.data, "itemID").and_then(|s| bounded_string(&s, 128));
+                }
+                "session.guardrail.escalated.1" => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                }
+                "session.guardrail.dismissed.1" | "session.guardrail.decided.1" => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                }
+                "session.task.updated.1" => {
+                    notice.kind = Kind::IndexNoticeTask as i32;
+                    if let Some(status) = json_string(&event.data, "status") {
+                        notice.task_completed = Some(matches!(
+                            status.as_str(),
+                            "completed" | "failed" | "cancelled" | "interrupted" | "lost"
+                        ));
+                        notice.detail = bounded_detail(&status, 256);
+                    }
+                    if let Some(child) = json_string(&event.data, "childSessionID") {
+                        notice.secondary_detail = bounded_detail(&child, 512);
+                    }
+                }
+                "session.shell.started.1" | "session.shell.ended.1" => {
+                    notice.kind = Kind::IndexNoticeShellChanged as i32;
+                }
+                _ => return None,
+            }
+            populate_session_context(&mut notice, core, &session_id, remote);
+            (convert::readable(&event.id), event.created, notice)
+        }
+        Payload::Ephemeral(event) => {
+            let type_ = event.data.name();
+            let mut notice = v5::IndexNotice {
+                kind: Kind::IndexNoticeSessionState as i32,
+                updated_ms: Some(event.created),
+                event_type: bounded_string(type_, 128),
+                ..Default::default()
+            };
+            let mut session_id: Option<String> = None;
+            match &event.data {
+                Data::SessionStatus(data) => {
+                    notice.kind = Kind::IndexNoticeSessionState as i32;
+                    notice.state = Some(match data.status {
+                        session_status_event::Info::Idle => State::Idle as i32,
+                        session_status_event::Info::Busy | session_status_event::Info::Retry(_) => {
+                            State::Running as i32
+                        }
+                    });
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::SessionIdle(data) => {
+                    notice.kind = Kind::IndexNoticeSessionState as i32;
+                    notice.state = Some(State::Idle as i32);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::PermissionAsked(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(v5::AttentionNeed::Permission as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    notice.detail = bounded_detail(&convert::readable(&data.action), 256);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::PermissionReplied(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Permission as i32);
+                    notice.request_id =
+                        bounded_string(&convert::readable(data.request_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::PermissionCancelled(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Permission as i32);
+                    notice.request_id =
+                        bounded_string(&convert::readable(data.request_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::PermissionDeferred(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Permission as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::QuestionAsked(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::QuestionReplied(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::QuestionRejected(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::QuestionTimedOut(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::QuestionDeferred(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::GuardrailAsked(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    notice.detail = bounded_detail(&convert::readable(&data.action), 256);
+                    notice.root_session_id =
+                        bounded_string(&convert::readable(data.root_session_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::GuardrailReplied(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    notice.root_session_id =
+                        bounded_string(&convert::readable(data.root_session_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::GuardrailCancelled(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    notice.root_session_id =
+                        bounded_string(&convert::readable(data.root_session_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::GuardrailDecided(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.detail = bounded_detail(&convert::readable(&data.action), 256);
+                    notice.root_session_id =
+                        bounded_string(&convert::readable(data.root_session_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::GuardrailDeferred(data) => {
+                    notice.kind = Kind::IndexNoticeAttention as i32;
+                    notice.attention_need = Some(v5::AttentionNeed::Review as i32);
+                    notice.request_id = encoded_id(&data.request_id);
+                    notice.root_session_id =
+                        bounded_string(&convert::readable(data.root_session_id.as_lossless()), 128);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::FormCreated(data) => {
+                    let is_global = data.form.session_id.as_str() == Some("global");
+                    notice.kind = if is_global {
+                        Kind::IndexNoticeGlobalForm as i32
+                    } else {
+                        Kind::IndexNoticeAttention as i32
+                    };
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.form.id);
+                    notice.title = sanitize_title(&convert::readable(&data.form.title))
+                        .map(|t| convert::text(&t));
+                    if !is_global {
+                        session_id = Some(convert::readable(&data.form.session_id));
+                    }
+                }
+                Data::FormReplied(data) => {
+                    let is_global = data.session_id.as_str() == Some("global");
+                    notice.kind = if is_global {
+                        Kind::IndexNoticeGlobalForm as i32
+                    } else {
+                        Kind::IndexNoticeAttention as i32
+                    };
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    if !is_global {
+                        session_id = Some(convert::readable(&data.session_id));
+                    }
+                }
+                Data::FormCancelled(data) => {
+                    let is_global = data.session_id.as_str() == Some("global");
+                    notice.kind = if is_global {
+                        Kind::IndexNoticeGlobalForm as i32
+                    } else {
+                        Kind::IndexNoticeAttention as i32
+                    };
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    if !is_global {
+                        session_id = Some(convert::readable(&data.session_id));
+                    }
+                }
+                Data::FormTimedOut(data) => {
+                    let is_global = data.session_id.as_str() == Some("global");
+                    notice.kind = if is_global {
+                        Kind::IndexNoticeGlobalForm as i32
+                    } else {
+                        Kind::IndexNoticeAttention as i32
+                    };
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    if !is_global {
+                        session_id = Some(convert::readable(&data.session_id));
+                    }
+                }
+                Data::FormDeferred(data) => {
+                    let is_global = data.session_id.as_str() == Some("global");
+                    notice.kind = if is_global {
+                        Kind::IndexNoticeGlobalForm as i32
+                    } else {
+                        Kind::IndexNoticeAttention as i32
+                    };
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    if !is_global {
+                        session_id = Some(convert::readable(&data.session_id));
+                    }
+                }
+                Data::FormAssessed(data) => {
+                    let is_global = data.session_id.as_str() == Some("global");
+                    notice.kind = if is_global {
+                        Kind::IndexNoticeGlobalForm as i32
+                    } else {
+                        Kind::IndexNoticeAttention as i32
+                    };
+                    notice.attention_need = Some(v5::AttentionNeed::Question as i32);
+                    notice.request_id = encoded_id(&data.id);
+                    if !is_global {
+                        session_id = Some(convert::readable(&data.session_id));
+                    }
+                }
+                Data::CoordinationUpdated(data) => {
+                    notice.kind = Kind::IndexNoticeCoordination as i32;
+                    notice.detail =
+                        bounded_detail(&convert::readable(data.group_id.as_lossless()), 256);
+                    notice.secondary_detail = bounded_detail(&data.revision.get().to_string(), 512);
+                    session_id = data
+                        .session_id
+                        .as_ref()
+                        .map(|id| convert::readable(id.as_lossless()));
+                }
+                Data::CoordinationRequestEscalated(data) => {
+                    notice.kind = Kind::IndexNoticeCoordination as i32;
+                    notice.state = Some(State::Attention as i32);
+                    notice.attention_need = Some(match data.kind {
+                        coordination::RequestKind::Question => v5::AttentionNeed::Question as i32,
+                        coordination::RequestKind::Permission => {
+                            v5::AttentionNeed::Permission as i32
+                        }
+                        coordination::RequestKind::Review => v5::AttentionNeed::Review as i32,
+                    });
+                    notice.request_id = bounded_string(&convert::readable(&data.request_id), 128);
+                    notice.root_session_id = data
+                        .root_session_id
+                        .as_ref()
+                        .and_then(|id| bounded_string(&convert::readable(id.as_lossless()), 128));
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::ProviderQuotaPace(data) => {
+                    notice.kind = Kind::IndexNoticeQuotaPace as i32;
+                    notice.detail = bounded_detail(&convert::readable(&data.provider_id.0), 256);
+                    notice.secondary_detail =
+                        bounded_detail(&convert::readable(&data.window_id), 512);
+                    notice.title =
+                        sanitize_title(&convert::readable(&data.title)).map(|t| convert::text(&t));
+                }
+                Data::InteractionChanged(data) => {
+                    notice.kind = Kind::IndexNoticeChromeInvalidated as i32;
+                    notice.detail = bounded_detail(&convert::readable(&data.generation.0), 256);
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                Data::McpStatusChanged(data) => {
+                    notice.kind = Kind::IndexNoticeMcpInvalidated as i32;
+                    notice.detail = bounded_detail(&convert::readable(&data.server), 256);
+                }
+                Data::McpResourcesChanged(data) => {
+                    notice.kind = Kind::IndexNoticeMcpInvalidated as i32;
+                    notice.detail = bounded_detail(&convert::readable(&data.server), 256);
+                }
+                Data::IntegrationUpdated(_) => {
+                    notice.kind = Kind::IndexNoticeMcpInvalidated as i32;
+                }
+                Data::IntegrationConnectionUpdated(data) => {
+                    notice.kind = Kind::IndexNoticeMcpInvalidated as i32;
+                    notice.detail =
+                        bounded_detail(&convert::readable(data.integration_id.as_lossless()), 256);
+                }
+                Data::ProjectDirectoriesUpdated(data) => {
+                    notice.kind = Kind::IndexNoticeProjectInvalidated as i32;
+                    notice.detail =
+                        bounded_detail(&convert::readable(data.project_id.as_lossless()), 256);
+                }
+                Data::VcsBranchUpdated(data) => {
+                    notice.kind = Kind::IndexNoticeProjectInvalidated as i32;
+                    notice.detail = data
+                        .branch
+                        .as_ref()
+                        .and_then(|b| bounded_detail(&convert::readable(b), 256));
+                }
+                Data::CatalogUpdated(_)
+                | Data::AgentUpdated(_)
+                | Data::CommandUpdated(_)
+                | Data::ConfigUpdated(_)
+                | Data::SkillUpdated(_)
+                | Data::PluginAdded(_)
+                | Data::PluginUpdated(_)
+                | Data::ModelsDevRefreshed(_)
+                | Data::ReferenceUpdated(_)
+                | Data::InstallationUpdated(_)
+                | Data::InstallationUpdateAvailable(_) => {
+                    notice.kind = Kind::IndexNoticeProjectInvalidated as i32;
+                }
+                Data::PtyCreated(data) | Data::PtyUpdated(data) => {
+                    notice.kind = Kind::IndexNoticePtyChanged as i32;
+                    notice.request_id = encoded_id(&data.info.id);
+                    session_id = Some(convert::readable(data.info.session_id.as_lossless()));
+                }
+                Data::PtyExited(data) => {
+                    notice.kind = Kind::IndexNoticePtyChanged as i32;
+                    notice.request_id = encoded_id(&data.id);
+                }
+                Data::PtyDeleted(data) => {
+                    notice.kind = Kind::IndexNoticePtyChanged as i32;
+                    notice.request_id = encoded_id(&data.id);
+                }
+                Data::ShellCreated(data) => {
+                    notice.kind = Kind::IndexNoticeShellChanged as i32;
+                    notice.request_id = encoded_id(&data.info.id);
+                }
+                Data::ShellExited(data) => {
+                    notice.kind = Kind::IndexNoticeShellChanged as i32;
+                    notice.request_id = encoded_id(&data.id);
+                }
+                Data::ShellDeleted(data) => {
+                    notice.kind = Kind::IndexNoticeShellChanged as i32;
+                    notice.request_id = encoded_id(&data.id);
+                }
+                Data::SessionUsageUpdated(data) => {
+                    notice.kind = Kind::IndexNoticeUsageUpdated as i32;
+                    session_id = Some(convert::readable(data.session_id.as_lossless()));
+                }
+                _ => return None,
+            }
+            if let Some(session_id) = session_id {
+                populate_session_context(&mut notice, core, &session_id, remote);
+            }
+            (convert::readable(&event.id), event.created, notice)
+        }
+    };
+
+    Some(v5::EventRecord {
+        event_id,
+        created_ms,
+        durable: None,
+        event: v5::TypedPayload {
+            type_name: v5::IndexNotice::full_name(),
+            payload: notice.encode_to_vec(),
+        },
+    })
+}
+
+fn event_batch_frame(
+    connection_epoch: &str,
+    subscription_id: &str,
+    scope: v5::Scope,
+    source_epoch: &str,
+    delivery_ordinal: Option<u64>,
+    record: v5::EventRecord,
+) -> Vec<u8> {
+    v5::Frame {
+        revision: limits::REVISION as u32,
+        connection_epoch: Some(connection_epoch.to_owned()),
+        ledger: Some(v5::LedgerClass::Event as i32),
+        delivery_ordinal,
+        tiny_consumed_through: None,
+        body: Some(v5::frame::Body::EventBatch(v5::EventBatch {
+            subscription_id: subscription_id.to_owned(),
+            scope,
+            source_epoch: source_epoch.to_owned(),
+            events: vec![record],
+        })),
+    }
+    .encode_to_vec()
+}
+
+fn close_matching_subgroups(
+    subgroups: &mut HashMap<LiveLane, SubgroupPublisher>,
+    closures: &[SubgroupClosure],
+) {
+    for closure in closures {
+        match closure {
+            SubgroupClosure::Exact(lane) => {
+                if let Some(delta) = subgroups.remove(lane) {
+                    delta.finish();
+                }
+            }
+            SubgroupClosure::Message(message_id) => {
+                let keys = subgroups
+                    .keys()
+                    .filter(|lane| match lane {
+                        LiveLane::TextDelta { message_id: id, .. }
+                        | LiveLane::ReasoningDelta { message_id: id, .. } => id == message_id,
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    if let Some(delta) = subgroups.remove(&key) {
+                        delta.finish();
+                    }
+                }
+            }
+            SubgroupClosure::All => {
+                for (_, delta) in subgroups.drain() {
+                    delta.finish();
+                }
+            }
+        }
+    }
+}
+
+async fn owner_matches(core: &Core, session_id: &session::Id, owner: &session::Info) -> bool {
+    let Ok((current, _)) = crate::remote_derived::target::verify_async(core, session_id).await
+    else {
+        return false;
+    };
+    current.parent_id == owner.parent_id
+        && current.location == owner.location
+        && current.project_id == owner.project_id
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_session_live_track(
+    publisher: TrackPublisher,
+    core: Core,
+    session_id: session::Id,
+    connection_epoch: String,
+    source_epoch: String,
+    remote_owner: Option<session::Info>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let session_text = convert::readable(session_id.as_lossless());
+    let track_name = format!("session/{session_text}/live");
+    let sub_id = format!("track:{track_name}");
+    let scope = v5::Scope {
+        target: Some(v5::scope::Target::Session(session_text)),
+    };
+    let source_epoch_lossless = LosslessString::from(source_epoch.as_str());
+    let wake = Arc::new(Notify::new());
+    let notify = wake.clone();
+    let Ok((subscriber, _)) =
+        core.events
+            .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
+                notify.notify_one()
+            })
+    else {
+        publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
+        return;
+    };
+    let mut next_ordinal = 1u64;
+    let mut subgroups: HashMap<LiveLane, SubgroupPublisher> = HashMap::new();
+
+    loop {
+        if *stop.borrow() {
+            for (_, delta) in subgroups.drain() {
+                delta.finish();
+            }
+            publisher.end(PublishDoneCode::GoingAway, "connection closing");
+            return;
+        }
+        if publisher.is_closed() {
+            return;
+        }
+        loop {
+            match subscriber.next() {
+                Ok(Some(item)) => {
+                    if let Some(owner) = &remote_owner
+                        && let Payload::Durable(event) = &item.payload
+                        && event.type_.as_str() == Some("session.moved.1")
+                        && !owner_matches(&core, &session_id, owner).await
+                    {
+                        for (_, delta) in subgroups.drain() {
+                            delta.finish();
+                        }
+                        publisher.end(PublishDoneCode::Unauthorized, "unauthorized");
+                        return;
+                    }
+                    let Some(lane) = classify_live(&item) else {
+                        continue;
+                    };
+                    let record = match event_record(&item, &source_epoch_lossless, Some(&core)) {
+                        Ok(Some(record)) => record,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(
+                                connection = %connection_epoch,
+                                track = %track_name,
+                                event_type = item_type(&item),
+                                reason = error.0,
+                                "event stream ended because an event has no wire shape"
+                            );
+                            for (_, delta) in subgroups.drain() {
+                                delta.finish();
+                            }
+                            publisher.end(PublishDoneCode::InternalError, "unrepresentable event");
+                            return;
+                        }
+                    };
+                    match lane {
+                        LiveLane::Durable => {
+                            let closures = closed_subgroups(&item);
+                            close_matching_subgroups(&mut subgroups, &closures);
+                            let ordinal = next_ordinal;
+                            next_ordinal += 1;
+                            let bytes = event_batch_frame(
+                                &connection_epoch,
+                                &sub_id,
+                                scope.clone(),
+                                &source_epoch,
+                                Some(ordinal),
+                                record,
+                            );
+                            if !publisher.send(bytes) {
+                                return;
+                            }
+                            if let Some(reason) = terminal_lifecycle(&item) {
+                                for (_, delta) in subgroups.drain() {
+                                    delta.finish();
+                                }
+                                publisher.end(PublishDoneCode::TrackEnded, reason);
+                                return;
+                            }
+                        }
+                        delta_lane => {
+                            let bytes = event_batch_frame(
+                                &connection_epoch,
+                                &sub_id,
+                                scope.clone(),
+                                &source_epoch,
+                                None,
+                                record,
+                            );
+                            let entry = match subgroups.entry(delta_lane.clone()) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let Ok(sub_pub) = publisher.open_subgroup(2) else {
+                                        return;
+                                    };
+                                    entry.insert(sub_pub)
+                                }
+                            };
+                            let sent = entry.send(bytes);
+                            if !sent && let Some(delta) = subgroups.remove(&delta_lane) {
+                                delta.reset_timeout();
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::info!(
+                        connection = %connection_epoch,
+                        track = %track_name,
+                        "event stream ended because its subscriber overflowed"
+                    );
+                    for (_, delta) in subgroups.drain() {
+                        delta.finish();
+                    }
+                    publisher.end(PublishDoneCode::TooFarBehind, "subscriber overflow");
+                    return;
+                }
+            }
+        }
+        tokio::select! {
+            _ = publisher.closed() => return,
+            _ = stop.wait_for(|stopped| *stopped) => {
+                for (_, delta) in subgroups.drain() {
+                    delta.finish();
+                }
+                publisher.end(PublishDoneCode::GoingAway, "connection closing");
+                return;
+            }
+            _ = wake.notified() => {}
+        }
+    }
+}
+
+pub(crate) async fn run_index_track(
+    publisher: TrackPublisher,
+    core: Core,
+    connection_epoch: String,
+    source_epoch: String,
+    remote: bool,
+    mut stop: watch::Receiver<bool>,
+) {
+    let sub_id = "track:index";
+    let scope = v5::Scope {
+        target: Some(v5::scope::Target::Machine(v5::Empty {})),
+    };
+    let wake = Arc::new(Notify::new());
+    let notify = wake.clone();
+    let Ok(subscriber) = core
+        .events
+        .subscribe_types(Scope::Global, INDEX_EVENT_TYPES, move || {
+            notify.notify_one()
+        })
+    else {
+        publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
+        return;
+    };
+    let mut next_ordinal = 1u64;
+
+    loop {
+        if *stop.borrow() {
+            publisher.end(PublishDoneCode::GoingAway, "connection closing");
+            return;
+        }
+        if publisher.is_closed() {
+            return;
+        }
+        loop {
+            match subscriber.next() {
+                Ok(Some(item)) => {
+                    let Some(record) = index_notice(&item, &core, remote) else {
+                        continue;
+                    };
+                    let ordinal = next_ordinal;
+                    next_ordinal += 1;
+                    let bytes = event_batch_frame(
+                        &connection_epoch,
+                        sub_id,
+                        scope.clone(),
+                        &source_epoch,
+                        Some(ordinal),
+                        record,
+                    );
+                    if !publisher.send(bytes) {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::info!(
+                        connection = %connection_epoch,
+                        track = "index",
+                        "index track ended because its subscriber overflowed"
+                    );
+                    publisher.end(PublishDoneCode::TooFarBehind, "subscriber overflow");
+                    return;
+                }
+            }
+        }
+        tokio::select! {
+            _ = publisher.closed() => return,
+            _ = stop.wait_for(|stopped| *stopped) => {
+                publisher.end(PublishDoneCode::GoingAway, "connection closing");
+                return;
+            }
+            _ = wake.notified() => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_session_log_track(
+    publisher: TrackPublisher,
+    core: Core,
+    session_id: session::Id,
+    sub_id: String,
+    next: Option<i64>,
+    follow: bool,
+    connection_epoch: String,
+    source_epoch: String,
+    remote_owner: Option<session::Info>,
+    stop: watch::Receiver<bool>,
+) {
+    run_session_log_track_with_subscribe(
+        publisher,
+        core,
+        session_id,
+        sub_id,
+        next,
+        follow,
+        connection_epoch,
+        source_epoch,
+        remote_owner,
+        stop,
+        |core, session_id, notify| {
+            core.events
+                .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
+                    notify.notify_one()
+                })
+                .map(|(sub, _)| sub)
+        },
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_log_track_with_subscribe<S>(
+    publisher: TrackPublisher,
+    core: Core,
+    session_id: session::Id,
+    sub_id: String,
+    mut next: Option<i64>,
+    follow: bool,
+    connection_epoch: String,
+    source_epoch: String,
+    remote_owner: Option<session::Info>,
+    mut stop: watch::Receiver<bool>,
+    subscribe: S,
+) where
+    S: Fn(
+        &Core,
+        &session::Id,
+        Arc<Notify>,
+    )
+        -> Result<ycoding_core::event_feed::Subscriber, ycoding_core::event_feed::ResumeError>,
+{
+    let session_text = convert::readable(session_id.as_lossless());
+    let track_name = format!("session/{session_text}/log/{sub_id}");
+    let scope = v5::Scope {
+        target: Some(v5::scope::Target::Session(session_text.clone())),
+    };
+    let source_epoch_lossless = LosslessString::from(source_epoch.as_str());
+    let wake = Arc::new(Notify::new());
+    let mut subscriber = if follow {
+        match subscribe(&core, &session_id, wake.clone()) {
+            Ok(sub) => Some(sub),
+            Err(_) => {
+                publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut next_ordinal = 1u64;
+    let mut last_created_ms = 0i64;
+    let mut dirty = true;
+    let mut hydrated = false;
+
+    loop {
+        if *stop.borrow() {
+            publisher.end(PublishDoneCode::GoingAway, "connection closing");
+            return;
+        }
+        if publisher.is_closed() {
+            return;
+        }
+        if dirty {
+            dirty = false;
+            loop {
+                if let Some(owner) = &remote_owner
+                    && !owner_matches(&core, &session_id, owner).await
+                {
+                    publisher.end(PublishDoneCode::Unauthorized, "unauthorized");
+                    return;
+                }
+                let page = match core.sessions.log(&session_id, next, LOG_PAGE) {
+                    Ok(page) => page,
+                    Err(ycoding_core::ycoding_store::Error::Domain {
+                        kind: "not_found", ..
+                    }) => {
+                        publisher.end(PublishDoneCode::TrackEnded, "session not found");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            connection = %connection_epoch,
+                            track = %track_name,
+                            "event stream ended because its Session log could not be read"
+                        );
+                        publisher.end(PublishDoneCode::InternalError, "session log unreadable");
+                        return;
+                    }
+                };
+                for entry in &page.events {
+                    let versioned = format!(
+                        "{}.{}",
+                        entry.event.0.event_type.as_str().unwrap_or(""),
+                        entry.version
+                    );
+                    if log::excluded(&versioned) {
+                        next = Some(entry.seq);
+                        continue;
+                    }
+                    let record = match log::record(entry, &session_id, &source_epoch_lossless) {
+                        Ok(record) => record,
+                        Err(error) => {
+                            tracing::warn!(
+                                connection = %connection_epoch,
+                                track = %track_name,
+                                event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
+                                reason = error.0,
+                                "event stream ended because an event has no wire shape"
+                            );
+                            publisher.end(PublishDoneCode::InternalError, "unrepresentable event");
+                            return;
+                        }
+                    };
+                    let event_record = v5::EventRecord {
+                        event_id: record.event_id,
+                        created_ms: record.created_ms,
+                        durable: Some(v5::DurablePosition {
+                            aggregate_id: session_text.clone(),
+                            sequence: record.seq,
+                            version: record.version,
+                        }),
+                        event: v5::TypedPayload {
+                            type_name: v5::SessionLogItem::full_name(),
+                            payload: record.item.encode_to_vec(),
+                        },
+                    };
+                    let ordinal = next_ordinal;
+                    next_ordinal += 1;
+                    let bytes = event_batch_frame(
+                        &connection_epoch,
+                        &sub_id,
+                        scope.clone(),
+                        &source_epoch,
+                        Some(ordinal),
+                        event_record,
+                    );
+                    if !publisher.send(bytes) {
+                        return;
+                    }
+                    next = Some(entry.seq);
+                    last_created_ms = record.created_ms;
+                }
+                if page.events.len() >= LOG_PAGE {
+                    continue;
+                }
+                if !hydrated {
+                    let synced_item =
+                        log::synced(&session_id, page.watermark, &source_epoch_lossless);
+                    let synced_record = v5::EventRecord {
+                        event_id: format!("log-synced-{}", page.watermark.unwrap_or(-1)),
+                        created_ms: last_created_ms,
+                        durable: Some(v5::DurablePosition {
+                            aggregate_id: session_text.clone(),
+                            sequence: page.watermark.map(|w| w as u64).unwrap_or(0),
+                            version: 1,
+                        }),
+                        event: v5::TypedPayload {
+                            type_name: v5::SessionLogItem::full_name(),
+                            payload: synced_item.encode_to_vec(),
+                        },
+                    };
+                    let ordinal = next_ordinal;
+                    next_ordinal += 1;
+                    let bytes = event_batch_frame(
+                        &connection_epoch,
+                        &sub_id,
+                        scope.clone(),
+                        &source_epoch,
+                        Some(ordinal),
+                        synced_record,
+                    );
+                    if !publisher.send(bytes) {
+                        return;
+                    }
+                    hydrated = true;
+                }
+                break;
+            }
+            if !follow {
+                publisher.end(PublishDoneCode::TrackEnded, "log complete");
+                return;
+            }
+        }
+        let mut overflowed = false;
+        if let Some(sub) = &subscriber {
+            loop {
+                match sub.next() {
+                    Ok(Some(item)) => {
+                        if matches!(item.payload, Payload::Durable(_)) {
+                            dirty = true;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        overflowed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if overflowed {
+            match subscribe(&core, &session_id, wake.clone()) {
+                Ok(sub) => subscriber = Some(sub),
+                Err(_) => {
+                    publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
+                    return;
+                }
+            }
+            dirty = true;
+            continue;
+        }
+        if dirty {
+            continue;
+        }
+        tokio::select! {
+            _ = publisher.closed() => return,
+            _ = stop.wait_for(|stopped| *stopped) => {
+                publisher.end(PublishDoneCode::GoingAway, "connection closing");
+                return;
+            }
+            _ = wake.notified() => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Configuration, SnapshotSettings};
+    use std::path::PathBuf;
+    use ycoding_core::{
+        event_feed::{
+            Ephemeral,
+            ephemeral::{CompactionFragment, Fragment, ToolFragment, ToolProgress},
+        },
+        process::guardrails::{Limits, Settings},
+        resources::agent,
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{ObjectEncoder, schema::NonNegativeInt, session_message},
+        ycoding_store::{Metadata, Options, Store, native, session::Event},
+    };
+    use ycoding_protocol::validate_binary;
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    fn test_core() -> (Core, Store) {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([11; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let execution = execution::Execution::global().unwrap_or_else(|| {
+            execution::Execution::install(
+                SessionStore::new(client.clone()),
+                Arc::new(NoLocations),
+                ycoding_core::job::Jobs::new(),
+                None,
+            )
+            .unwrap_or_else(|_| execution::Execution::global().unwrap())
+        });
+        let configuration = Configuration {
+            agents: Arc::new(agent::Service::new(vec![])),
+            publisher: Arc::new(|_| Ok(())),
+            helpers: None,
+            guardrails: Settings {
+                workdir: "/synthetic".into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            snapshots: SnapshotSettings {
+                git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                data: PathBuf::from("/synthetic"),
+                enabled: false,
+            },
+        };
+        let core = Core::new(
+            client,
+            execution,
+            configuration,
+            ycoding_core::generation_activity::Service::new(0, 0),
+            PathBuf::from("/synthetic"),
+        );
+        (core, store)
+    }
+
+    fn durable_item(type_: &str, data: JsonValue) -> Item {
+        Item {
+            position: 1,
+            payload: Payload::Durable(Event {
+                id: "evt_1".into(),
+                aggregate_id: "ses_1".into(),
+                seq: 7,
+                created: 1234,
+                type_: type_.into(),
+                data,
+            }),
+        }
+    }
+
+    fn ephemeral_item(data: Data) -> Item {
+        Item {
+            position: 2,
+            payload: Payload::Ephemeral(Ephemeral {
+                id: "evt_e1".into(),
+                created: 1235,
+                session: data.session().unwrap_or(None),
+                location: None,
+                metadata: None,
+                data,
+            }),
+        }
+    }
+
+    #[test]
+    fn track_name_parser_handles_all_valid_and_invalid_patterns() {
+        assert_eq!(TrackName::parse("index"), Some(TrackName::Index));
+        assert_eq!(
+            TrackName::parse("session/ses_1/live"),
+            Some(TrackName::SessionLive("ses_1".into()))
+        );
+        assert_eq!(
+            TrackName::parse("session/ses_1/log/sub_42"),
+            Some(TrackName::SessionLog {
+                session: "ses_1".into(),
+                sub_id: "sub_42".into(),
+            })
+        );
+        assert_eq!(
+            TrackName::parse("bulk/t1"),
+            Some(TrackName::Bulk("t1".into()))
+        );
+        for invalid in [
+            "",
+            "control",
+            "session//live",
+            "session/ses_1/live/extra",
+            "session/ses_1/log/",
+            "session/ses_1/log/a/b",
+            "bulk/",
+            "bulk/a/b",
+            "unknown/track",
+        ] {
+            assert_eq!(TrackName::parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn live_lane_classifier_and_subgroup_closures_follow_durable_boundaries() {
+        let ses = session::Id::new("ses_1").unwrap();
+        let msg = session_message::Id::new("msg_1").unwrap();
+        let text_delta = ephemeral_item(Data::SessionTextDelta(Box::new(Fragment {
+            session_id: ses.clone(),
+            assistant_message_id: msg.clone(),
+            ordinal: NonNegativeInt::new(2).unwrap(),
+            delta: "hello".into(),
+        })));
+        assert_eq!(
+            classify_live(&text_delta),
+            Some(LiveLane::TextDelta {
+                message_id: "msg_1".into(),
+                ordinal: 2,
+            })
+        );
+        let reasoning_delta = ephemeral_item(Data::SessionReasoningDelta(Box::new(Fragment {
+            session_id: ses.clone(),
+            assistant_message_id: msg.clone(),
+            ordinal: NonNegativeInt::new(0).unwrap(),
+            delta: "thinking".into(),
+        })));
+        assert_eq!(
+            classify_live(&reasoning_delta),
+            Some(LiveLane::ReasoningDelta {
+                message_id: "msg_1".into(),
+                ordinal: 0,
+            })
+        );
+        let tool_input = ephemeral_item(Data::SessionToolInputDelta(Box::new(ToolFragment {
+            session_id: ses.clone(),
+            assistant_message_id: msg.clone(),
+            call_id: "call_9".into(),
+            delta: "{}".into(),
+        })));
+        let tool_progress = ephemeral_item(Data::SessionToolProgress(Box::new(ToolProgress {
+            session_id: ses.clone(),
+            assistant_message_id: msg.clone(),
+            call_id: "call_9".into(),
+            structured: Default::default(),
+            content: vec![],
+        })));
+        assert_eq!(
+            classify_live(&tool_input),
+            Some(LiveLane::ToolDelta {
+                call_id: "call_9".into()
+            })
+        );
+        assert_eq!(
+            classify_live(&tool_progress),
+            Some(LiveLane::ToolDelta {
+                call_id: "call_9".into()
+            })
+        );
+        let compaction =
+            ephemeral_item(Data::SessionCompactionDelta(Box::new(CompactionFragment {
+                session_id: ses.clone(),
+                text: "summary".into(),
+            })));
+        assert_eq!(classify_live(&compaction), Some(LiveLane::CompactionDelta));
+
+        let tool_input_ended = durable_item(
+            "session.tool.input.ended.1",
+            ObjectEncoder::new()
+                .field("callID", &LosslessString::from("call_9"))
+                .finish(),
+        );
+        assert!(
+            closed_subgroups(&tool_input_ended).is_empty(),
+            "tool.input.ended must not close ToolDelta because tool.progress follows"
+        );
+        let tool_success = durable_item(
+            "session.tool.success.1",
+            ObjectEncoder::new()
+                .field("callID", &LosslessString::from("call_9"))
+                .finish(),
+        );
+        assert_eq!(
+            closed_subgroups(&tool_success),
+            vec![SubgroupClosure::Exact(LiveLane::ToolDelta {
+                call_id: "call_9".into()
+            })]
+        );
+        let text_ended = durable_item(
+            "session.text.ended.1",
+            ObjectEncoder::new()
+                .field("assistantMessageID", &msg)
+                .field("ordinal", &2.0)
+                .finish(),
+        );
+        assert_eq!(
+            closed_subgroups(&text_ended),
+            vec![SubgroupClosure::Exact(LiveLane::TextDelta {
+                message_id: "msg_1".into(),
+                ordinal: 2,
+            })]
+        );
+        assert_eq!(
+            terminal_lifecycle(&durable_item("session.deleted.2", JsonValue::Null)),
+            Some("session deleted")
+        );
+        assert_eq!(
+            terminal_lifecycle(&durable_item("session.archived.2", JsonValue::Null)),
+            Some("session archived")
+        );
+        assert_eq!(
+            terminal_lifecycle(&durable_item("session.renamed.1", JsonValue::Null)),
+            None
+        );
+    }
+
+    #[test]
+    fn index_notice_excludes_deltas_and_produces_valid_wire_notices() {
+        let (core, _store) = test_core();
+        let ses = session::Id::new("ses_1").unwrap();
+        let msg = session_message::Id::new("msg_1").unwrap();
+
+        let delta = ephemeral_item(Data::SessionTextDelta(Box::new(Fragment {
+            session_id: ses.clone(),
+            assistant_message_id: msg,
+            ordinal: NonNegativeInt::new(0).unwrap(),
+            delta: "secret transcript text".into(),
+        })));
+        assert!(index_notice(&delta, &core, false).is_none());
+
+        let renamed = durable_item(
+            "session.renamed.1",
+            ObjectEncoder::new()
+                .field("title", &LosslessString::from("\u{202e}  Hello\nWorld  "))
+                .finish(),
+        );
+        let record = index_notice(&renamed, &core, false).unwrap();
+        assert_eq!(record.event.type_name, v5::IndexNotice::full_name());
+        assert!(validate_binary("ycoding.v5.IndexNotice", &record.event.payload).is_ok());
+        let decoded = v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap();
+        assert_eq!(
+            decoded.kind,
+            v5::IndexNoticeKind::IndexNoticeSessionLifecycle as i32
+        );
+        assert_eq!(decoded.title, Some(convert::text("Hello World")));
+        assert_eq!(decoded.durable_seq, Some(7));
+
+        let completed = durable_item("session.work.completed.1", JsonValue::Null);
+        let record = index_notice(&completed, &core, true).unwrap();
+        assert!(validate_binary("ycoding.v5.IndexNotice", &record.event.payload).is_ok());
+        let decoded = v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap();
+        assert_eq!(
+            decoded.kind,
+            v5::IndexNoticeKind::IndexNoticeSessionState as i32
+        );
+        assert_eq!(decoded.state, Some(v5::IndexSessionState::Completed as i32));
+        assert_eq!(decoded.unread, Some(true));
+    }
+
+    #[test]
+    fn index_notice_treats_lost_task_status_as_terminal() {
+        let (core, _store) = test_core();
+        for (status, expected_completed) in [
+            ("completed", true),
+            ("failed", true),
+            ("cancelled", true),
+            ("interrupted", true),
+            ("lost", true),
+            ("running", false),
+            ("launched", false),
+        ] {
+            let task = durable_item(
+                "session.task.updated.1",
+                ObjectEncoder::new()
+                    .field("status", &LosslessString::from(status))
+                    .field("childSessionID", &LosslessString::from("ses_child_1"))
+                    .finish(),
+            );
+            let record = index_notice(&task, &core, false).unwrap();
+            assert!(validate_binary("ycoding.v5.IndexNotice", &record.event.payload).is_ok());
+            let decoded = v5::IndexNotice::decode(record.event.payload.as_slice()).unwrap();
+            assert_eq!(
+                decoded.kind,
+                v5::IndexNoticeKind::IndexNoticeTask as i32,
+                "status={status}"
+            );
+            assert_eq!(
+                decoded.task_completed,
+                Some(expected_completed),
+                "status={status}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_log_track_follow_ends_with_internal_error_on_subscribe_failure() {
+        use axum::{Router, extract::WebSocketUpgrade, routing::get};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use ycoding_moq::{PublishDoneStatus, TrackEvent};
+
+        let (server_tx, mut server_rx) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route(
+            "/moq",
+            get(move |upgrade: WebSocketUpgrade| {
+                let tx = server_tx.clone();
+                async move {
+                    upgrade.protocols([ycoding_moq::SUBPROTOCOL]).on_upgrade(
+                        move |socket| async move {
+                            if let Ok(carrier) =
+                                ycoding_moq::accept_websocket(socket, limits::CLIENT_FRAME_BYTES)
+                                    .await
+                            {
+                                let _ = tx.send(carrier).await;
+                            }
+                        },
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let request = format!("ws://{addr}/moq").into_client_request().unwrap();
+        let client_carrier = ycoding_moq::dial_websocket(request, limits::SERVER_FRAME_BYTES)
+            .await
+            .unwrap();
+        let mut server_carrier = tokio::time::timeout(Duration::from_secs(5), server_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut track_requests = server_carrier.take_track_requests().unwrap();
+
+        let mut receiver = client_carrier
+            .subscribe_track("session/ses_sub_fail/log/sub_1")
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), track_requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let publisher = request.accept(1);
+
+        let (core, _store) = test_core();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let session_id = session::Id::new("ses_sub_fail").unwrap();
+        let runner = tokio::spawn(run_session_log_track_with_subscribe(
+            publisher,
+            core,
+            session_id,
+            "sub_1".into(),
+            None,
+            true,
+            "conn-test".into(),
+            "source-test".into(),
+            None,
+            stop_rx,
+            |_, _, _| Err(ycoding_core::event_feed::ResumeError::Ahead { latest: 0 }),
+        ));
+
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = receiver.recv().await.expect("receiver closed unexpectedly");
+                if matches!(event, TrackEvent::Done { .. }) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("log track hung instead of ending with INTERNAL_ERROR");
+        assert!(
+            matches!(
+                done,
+                TrackEvent::Done {
+                    code: PublishDoneStatus::Known(PublishDoneCode::InternalError),
+                    ..
+                }
+            ),
+            "expected INTERNAL_ERROR, got {done:?}"
+        );
+        runner.await.unwrap();
+        drop((receiver, client_carrier, server_carrier));
+        server_task.abort();
+    }
+}

@@ -1,0 +1,68 @@
+# Runtime guide
+
+`ycoding-runtime` is the process that serves the v5 protocol: it opens the store, composes Core, listens on HTTP, WebSocket and WebTransport, maps each v5 operation to a Core service, and runs the outbound relay connector. It must never hold product rules that belong in Core, store anything outside Core's store, or let a remote peer choose its own authority.
+
+## Owns
+
+- Launch, channel and path selection, the service registration file, startup reconciliation and ordered shutdown (`launch.rs`, `production.rs`).
+- The eight HTTP routes, local authentication and the MoQ listeners (`server.rs`, `auth.rs`), and the per-connection v5 driver (`connection.rs`).
+- The operation `Dispatcher`, `Invocation`, `Failure` and every handler, plus the conversions between domain values and wire messages.
+- Location service sets (`locations.rs`), the relay connector (`connector/`), native Dots hosting (`dots/`), and the local MCP endpoint behind `POST /mcp`.
+
+It does not own Session behavior, tools, permissions, guardrails, recall or persistence (`apps/core`, `apps/store`), operation definitions (`protocol/ycoding/v5`), or the carrier (`apps/moq`).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, registration, signals, shutdown order |
+| `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools |
+| `src/server.rs` | Router, health, WebSocket upgrade, WebTransport accept, stop |
+| `src/connection.rs`, `src/connection/event_streams.rs`, `src/tracks.rs` | One v5 `Connection` per socket; `session.log`, `event.subscribe` and `index.subscribe` feeds; per-concern MoQ track publishers (`index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`) when `Mapping::Tracks` is negotiated |
+| `src/dispatch.rs`, `src/handlers.rs` | `Dispatcher` with role and type checks; `standard()` registers every handler |
+| `src/session_*.rs`, `src/permission.rs`, `src/question.rs`, `src/pty.rs`, `src/shell.rs` and similar | One module per operation group |
+| `src/*_convert.rs`, `src/convert.rs`, `src/log.rs` | Domain to wire conversion and the `session.log` item mapping |
+| `src/locations.rs` | Per-Location service sets and generation lifecycle |
+| `src/connector/` | Outbound relay connection ([guide](./src/connector/AGENTS.md)) |
+| `src/remote_derived/` | Operations derived from a Session or the workspace inventory (`workspace.list`, `catalog.get`, `session.status`, family and team reads) and `target::verify`, the placement check for remote callers |
+| `src/dots.rs`, `src/dots/` | Dots host, executor carrier and conversation socket |
+| `tests/*.rs`, `tests/support/` | One Cargo target per file; shared harness in `support/`; TypeScript helpers run through Bun |
+
+[`README.md`](./README.md) records per-feature contracts and their tests. [Architecture: Transport](../../docs/architecture.md#transport) and [Runtime](../../docs/runtime.md) specify the behavior.
+
+## Rules
+
+- Normal workspace dependencies are `ycoding-core`, `ycoding-moq` and `ycoding-protocol`; `ycoding-client` is a dev-dependency. Reach schema, store and AI types through Core's re-exports (`ycoding_core::ycoding_schema`), not new edges. `script/rust-workspace-check.py` enforces this.
+- Register a handler only through `Dispatcher::handle` with the descriptor's request and result types; a mismatch or duplicate fails registration. A handler gets a `Core` through `Invocation` and calls its services; it never opens storage itself.
+- A remote request reaches a handler only when the descriptor lists both `RELAY` and `REMOTE_CLIENT`. Remote requests decode with the compatible decoder, cannot name a Location, and resolve it from the Session's stored placement ([remote transport](../../docs/architecture.md#remote-transport)).
+- Each route has an explicit authentication rule: the local `Authorization` header (plus the CORS `Origin` check on the WebSocket upgrade), a one-use ticket for PTY sockets, and the extension origin and pairing handshake for the browser socket (`browser_stream.rs`). A new route needs its own rule and a line in the route list in Architecture.
+- Startup settles interrupted history before serving and never resumes or replays work; `recover_restart` runs only in managed service mode ([failure and recovery](../../docs/architecture.md#failure-and-recovery)).
+- Shutdown stops the connector, Meeting runtimes and Session execution before Core and the store close. Keep that order when adding an owner.
+- `Locations` exposes non-blocking async acquisition (`location_async`, `session_async`, `info_async`) and `Invocation` exposes `location_async`, `location_key_async`, and `location_info_async`: warm cache hits return without a thread hop, while cold boots deduplicate per Location key via an async `tokio::sync::Mutex` and run synchronous initialization in `tokio::task::spawn_blocking` so Tokio worker threads never block on cold boots. Async RPC handlers and `Dispatcher` authorization use these async paths.
+- Pending in-memory request list handlers (`form.request.list`, `permission.request.list`, `question.request.list`) resolve `location::Info` via `location_info_async` and read `policy_sets(&info)` without forcing a cold Location boot.
+- `event.subscribe` uses a strict feed queue: an overflowing stream ends alone and the client resynchronizes. Do not make it lossy or unbounded.
+- In `Mapping::Tracks` mode, `tracks.rs` serves dynamic `index` (treating `"lost"` alongside `"completed" | "failed" | "cancelled" | "interrupted"` as terminal task states), `session/<id>/live` (subgroup `0` reliable durable events, lazy priority-2 subgroups `>= 1` for droppable deltas that finish at durable boundaries and reset with `DELIVERY_TIMEOUT` only on transport backpressure/stalls, never on producer idle time), `session/<id>/log/<subID>` (emitting `log.synced` once on initial hydration and ending with `PUBLISH_DONE INTERNAL_ERROR` if `follow` subscription or re-subscription fails), and `bulk/<transferID>` tracks. Every per-track fault ends only that track (`PUBLISH_DONE` or `reset_track` on `Decision::TrackStalled`) and never closes the connection. `Mapping::Legacy` preserves the single-subgroup carrier path unchanged.
+- `connection.rs` buffers completed RPC responses in FIFO order when `NORMAL_QUEUE_BYTES` is full instead of closing `1002`, cleans up streams unsubscribed before acceptance without emitting `StreamEnd`, and retries finite `session.log` `emit_synced` and `StreamEnd` across `Limit` backpressure.
+- `log.rs` defaults missing `session.created.2` `scope` to `bound` (`1`), decodes both modern `source` (`tool` and `external`) and legacy `parentAssistantMessageID`/`toolCallID` fields on `session.task.updated.1` (`launched`), handles `supervising`, and decodes `guardrail::Source` through `Source::decode`.
+- `connection/event_streams.rs::event_record` and `log::record` return `Unrepresentable` for an item with no wire shape. The driver ends only that stream with `StreamEnd` and logs `event stream ended because an event has no wire shape`; it never closes the connection for it. `ProtocolError` closes are for the peer's frames and for state the whole connection shares ([Connections and streams](../../AGENTS.md#connections-and-streams)).
+- A new or changed durable event payload in Core gets its `log.rs` mapping in the same change, tested with an event produced by the canonical domain encoder.
+- Do not log or return credentials, passwords, raw provider payloads or headers.
+
+## Changing it
+
+1. For a new or changed operation, change `protocol/ycoding/v5` first (see its [guide](../../protocol/AGENTS.md)), then write the failing test in the group's `tests/*.rs` file or a new one.
+2. Add the handler in the group module and register it from `standard()` (or the module's `register`). Add conversions next to it.
+3. Update `specs/wire-operation-inventory.md`; `tests/coverage_manifest.rs` checks descriptor coverage and the connector allocations against it.
+4. Update `README.md` for the feature, and the page under `docs/` that owns the behavior.
+5. A new top-level `tests/<name>.rs` is its own Cargo target. Put shared helpers in `tests/support`, not in another test file.
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-runtime --test coverage_manifest --test wire_groups --test events --test session_log_events --test moq_tracks
+cargo test --locked -p ycoding-runtime --test launcher --test connector --test remote_placement
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-runtime --all-targets -- -D warnings
+```
+
+Add the named test file for the group you changed (for example `session_ingress`, `config_ops`, `catalog_ops` or `session_review_wire`). Run `python3 script/rust-workspace-check.py` when dependencies or the test layout change. `connector_relay` and tests that use `events_ts_client` need Bun and, for the relay, a local Worker runtime.
