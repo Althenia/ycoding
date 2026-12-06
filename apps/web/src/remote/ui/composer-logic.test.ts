@@ -4,9 +4,9 @@ import { readCatalog, type CatalogView, type ModelOption } from "../catalog"
 
 const models: ModelOption[] = [
   { providerID: "openai", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "medium", "high"] },
-  { providerID: "openai", id: "gpt-6-sol-fast", name: "GPT-6 Sol Fast", variants: ["low", "high"] },
+  { providerID: "openai", id: "gpt-6-sol-fast", name: "GPT-6 Sol Fast", variants: ["low", "high"], speed: { base: "gpt-6-sol", tier: "fast" } },
   { providerID: "anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", variants: ["high", "max"] },
-  { providerID: "anthropic", id: "claude-opus-5-5-fast", name: "Claude Opus 5.5 Fast", variants: ["medium", "high"] },
+  { providerID: "anthropic", id: "claude-opus-5-5-fast", name: "Claude Opus 5.5 Fast", variants: ["medium", "high"], speed: { base: "claude-opus-5-5", tier: "fast" } },
   { providerID: "openai", id: "gpt-6-lite", name: "GPT-6 Lite", variants: [] },
   { providerID: "openrouter", id: "router-fast-latest", name: "Router Fast Latest", variants: [] },
   { providerID: "openai", id: "quant-fp8-fast", name: "Quant FP8 Fast", variants: [] },
@@ -49,31 +49,50 @@ test("paired fast models hide from the picker and switch model identity without 
   expect(switchModelSpeed(models, { providerID: "openai", id: "gpt-6-lite" }, "fast")).toBeUndefined()
 })
 
-test("speed siblings group only exact offered provider IDs, including fast plus ultrafast without a standard entry", () => {
+test("speed siblings group by typed base metadata, never by ID suffix", () => {
   const catalog: ModelOption[] = [
     ...models,
-    { providerID: "openai", id: "gpt-6-sol-ultrafast", name: "GPT-6 Sol Ultrafast", variants: ["high"] },
-    { providerID: "openrouter", id: "gpt-6-sol-ultrafast", name: "Orphan Ultrafast", variants: [] },
-    { providerID: "openrouter", id: "pair-fast", name: "Pair Fast", variants: [] },
-    { providerID: "openrouter", id: "pair-ultrafast", name: "Pair Ultrafast", variants: [] },
+    { providerID: "openai", id: "gpt-6-sol-ultrafast", name: "GPT-6 Sol Ultrafast", variants: ["high"], speed: { base: "gpt-6-sol", tier: "ultrafast" } },
+    { providerID: "openrouter", id: "orphan-ultrafast", name: "Orphan Ultrafast", variants: [], speed: { base: "orphan", tier: "ultrafast" } },
+    { providerID: "openrouter", id: "pair-a", name: "Pair Fast", variants: [], speed: { base: "pair", tier: "fast" } },
+    { providerID: "openrouter", id: "pair-b", name: "Pair Ultrafast", variants: [], speed: { base: "pair", tier: "ultrafast" } },
   ]
   expect(visibleModels(catalog).map((item) => [item.providerID, item.id])).toEqual([
     ...visibleModels(models).map((item) => [item.providerID, item.id]),
-    ["openrouter", "gpt-6-sol-ultrafast"], ["openrouter", "pair-fast"],
+    ["openrouter", "orphan-ultrafast"], ["openrouter", "pair-a"],
   ])
   expect(modelSpeeds(catalog, { providerID: "openai", id: "gpt-6-sol-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Standard", "Fast", "Ultrafast"])
-  expect(modelSpeeds(catalog, { providerID: "openrouter", id: "pair-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Fast", "Ultrafast"])
-  expect(modelSpeeds(catalog, { providerID: "openrouter", id: "gpt-6-sol-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Ultrafast"])
-  expect(switchModelSpeed(catalog, { providerID: "openrouter", id: "gpt-6-sol-ultrafast" }, "standard")).toBeUndefined()
+  expect(modelSpeeds(catalog, { providerID: "openrouter", id: "pair-b" })?.options.map((entry) => entry.label)).toEqual(["Fast", "Ultrafast"])
+  expect(modelSpeeds(catalog, { providerID: "openrouter", id: "orphan-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Ultrafast"])
+  expect(switchModelSpeed(catalog, { providerID: "openrouter", id: "orphan-ultrafast" }, "standard")).toBeUndefined()
   expect(switchModelSpeed(catalog, { providerID: "openai", id: "gpt-6-sol", variant: "high" }, "ultrafast")).toEqual({ providerID: "openai", id: "gpt-6-sol-ultrafast", variant: "high" })
   expect(modelSpeeds(catalog.filter((item) => item.id !== "gpt-6-sol-fast"), { providerID: "openai", id: "gpt-6-sol" })?.options.map((entry) => entry.label)).toEqual(["Standard", "Ultrafast"])
   expect(switchModelSpeed(catalog, { providerID: "openai", id: "gpt-6-sol", variant: "medium" }, "ultrafast")).toEqual({ providerID: "openai", id: "gpt-6-sol-ultrafast" })
 })
 
+test("catalog rows without speed metadata are never grouped by name", () => {
+  const plain: ModelOption[] = [
+    { providerID: "openai", id: "gpt-6-sol", name: "Sol", variants: [] },
+    { providerID: "openai", id: "gpt-6-sol-fast", name: "Sol Fast", variants: [] },
+  ]
+  expect(visibleModels(plain).map((item) => item.id)).toEqual(["gpt-6-sol", "gpt-6-sol-fast"])
+  expect(modelSpeeds(plain, { providerID: "openai", id: "gpt-6-sol" })?.options.map((entry) => entry.speed)).toEqual(["standard"])
+  expect(switchModelSpeed(plain, { providerID: "openai", id: "gpt-6-sol" }, "fast")).toBeUndefined()
+})
+
+test("remote catalog reads typed speed metadata and drops malformed tiers", () => {
+  const catalog = readCatalog({ agents: [], commands: [], skills: [], references: [], resources: [], defaultModel: null, models: [
+    { providerID: "openai", id: "m", name: "M", variants: [] },
+    { providerID: "openai", id: "m-x", name: "M X", variants: [], speed: { base: "m", tier: "ultrafast" } },
+    { providerID: "openai", id: "m-y", name: "M Y", variants: [], speed: { base: "m", tier: "turbo" } },
+  ] })!
+  expect(catalog.models.map((item) => item.speed)).toEqual([undefined, { base: "m", tier: "ultrafast" }, undefined])
+})
+
 test("same-provider changes retain unavailable profile identity and block it while provider changes do not inherit it", () => {
   const profiled: ModelOption[] = [
     { providerID: "openai", id: "base", name: "Base", variants: ["low", "high"], profiles: [{ name: "work", active: true }] },
-    { providerID: "openai", id: "base-fast", name: "Base Fast", variants: ["low"], profiles: [{ name: "work", active: false }] },
+    { providerID: "openai", id: "base-fast", name: "Base Fast", variants: ["low"], profiles: [{ name: "work", active: false }], speed: { base: "base", tier: "fast" } },
     { providerID: "openai", id: "other", name: "Other", variants: [], profiles: [{ name: "private", active: false }] },
     { providerID: "anthropic", id: "claude", name: "Claude", variants: [], profiles: [{ name: "work", active: true }] },
   ]
@@ -85,7 +104,7 @@ test("same-provider changes retain unavailable profile identity and block it whi
   expect(modelSelection(profiled, { providerID: "openai", id: "other", profile: "private" }).blocked).toBeUndefined()
   const profileFast: ModelOption[] = [
     { providerID: "openai", id: "base", name: "Base", variants: ["high"], profiles: [{ name: "work", active: true, variants: ["high"] }] },
-    { providerID: "openai", id: "base-fast", name: "Base Fast", variants: ["low"], profiles: [{ name: "personal", active: false, variants: ["low"] }] },
+    { providerID: "openai", id: "base-fast", name: "Base Fast", variants: ["low"], profiles: [{ name: "personal", active: false, variants: ["low"] }], speed: { base: "base", tier: "fast" } },
   ]
   const fastSelection = switchModelSpeed(profileFast, { providerID: "openai", id: "base", variant: "high", profile: "work" }, "fast")
   expect(fastSelection).toBeUndefined()
@@ -131,7 +150,7 @@ test("model rows show available recents once before the selected provider and st
     { providerID: "openai", id: "gpt-a", name: "GPT A", variants: [] },
     { providerID: "anthropic", id: "claude-a", name: "Claude A", variants: [] },
     { providerID: "openai", id: "gpt-b", name: "GPT B", variants: [] },
-    { providerID: "openai", id: "gpt-b-fast", name: "GPT B Fast", variants: [] },
+    { providerID: "openai", id: "gpt-b-fast", name: "GPT B Fast", variants: [], speed: { base: "gpt-b", tier: "fast" } },
   ] satisfies ModelOption[]
   expect(orderedModelOptions(catalog, [
     { providerID: "openrouter", id: "router-a" },
@@ -303,4 +322,16 @@ describe("namespaced slash triggers", () => {
     const option = optionsForTrigger("/", "ui:rev", namespaced, [])[0]!
     expect(applyMention("/ui:rev", 0, 7, option, [])).toMatchObject({ text: "/ui:review ", cursor: 11 })
   })
+})
+
+test("a saved specialty pin absent from the picker stays exact, blocks sending and names the unavailable model", () => {
+  const offered = [{ providerID: "openai", id: "gpt-6.2-sol", name: "GPT-6.2 Sol", variants: ["high"] }]
+  const pin = { providerID: "openai", id: "gpt-6.2-sol-healthcare", variant: "high", profile: "work" }
+  const result = modelSelection(offered, pin)
+  expect(result.model).toEqual(pin)
+  expect(result.blocked).toBe(true)
+  expect(result.warning).toContain("gpt-6.2-sol-healthcare")
+  expect(result.warning).toContain("Choose another model")
+  expect(switchModelSpeed(offered, pin, "fast")).toBeUndefined()
+  expect(orderedModelOptions(offered, [pin], pin).map((item) => item.id)).toEqual(["gpt-6.2-sol"])
 })

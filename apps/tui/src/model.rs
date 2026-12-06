@@ -11,6 +11,7 @@ pub(crate) enum Stage {
         loading: bool,
     },
     Profile(Value),
+    Speed(Value),
     Variant(Value, Option<String>),
 }
 
@@ -20,7 +21,7 @@ fn model_ref(model: &Value) -> Value {
 
 impl Stage {
     fn model<'a>(&self, models: &'a [Value]) -> Option<&'a Value> {
-        let (Self::Profile(target) | Self::Variant(target, _)) = self else {
+        let (Self::Profile(target) | Self::Speed(target) | Self::Variant(target, _)) = self else {
             return None;
         };
         models.iter().find(|model| {
@@ -48,6 +49,41 @@ impl Stage {
                 }
         })
     }
+}
+
+fn selectable(model: &Value) -> bool {
+    model["status"] != "deprecated"
+        && (model["enabled"] == true || profiles(model).next().is_some())
+}
+
+fn speed_of(model: &Value) -> Option<(&str, &str)> {
+    Some((
+        model["speed"]["base"].as_str()?,
+        model["speed"]["tier"].as_str()?,
+    ))
+}
+
+fn speed_rows<'a>(models: &'a [Value], base: &Value) -> Vec<(&'static str, &'a Value)> {
+    if speed_of(base).is_some() {
+        return Vec::new();
+    }
+    [("fast", "Fast"), ("ultrafast", "Ultrafast")]
+        .into_iter()
+        .filter_map(|(tier, label)| {
+            models
+                .iter()
+                .find(|model| {
+                    model["providerID"] == base["providerID"]
+                        && speed_of(model) == base["id"].as_str().map(|id| (id, tier))
+                        && selectable(model)
+                })
+                .map(|model| (label, model))
+        })
+        .collect()
+}
+
+pub(crate) fn speed_stage(models: &[Value], base: &Value) -> Option<Stage> {
+    (!speed_rows(models, base).is_empty()).then(|| Stage::Speed(model_ref(base)))
 }
 
 pub(crate) enum Pick {
@@ -303,6 +339,7 @@ pub(crate) fn title<'a>(stage: &Stage, models: &[Value], providers: &'a [Value])
             .and_then(|provider| field(provider, "name"))
             .unwrap_or("Select model"),
         Stage::Profile(_) => "Select profile",
+        Stage::Speed(_) => "Select speed",
         Stage::Variant(..) => "Select variant",
     }
 }
@@ -781,7 +818,15 @@ fn catalog_rows(
             }
         }
     }
+    let bases = catalog
+        .iter()
+        .filter(|(_, _, model)| speed_of(model).is_none())
+        .map(|(provider, id, _)| (*provider, *id))
+        .collect::<std::collections::HashSet<_>>();
     for (provider, id, model) in catalog {
+        if speed_of(model).is_some_and(|(base, _)| bases.contains(&(provider, base))) {
+            continue;
+        }
         if !shown.insert((provider, id)) {
             continue;
         }
@@ -858,6 +903,15 @@ pub(crate) fn options(
                     name,
                     Pick::Profile(model.clone(), Some(name.into())),
                 ));
+            }
+        }
+        Stage::Speed(_) => {
+            let Some(model) = stage.model(models) else {
+                return rows;
+            };
+            rows.push(OptionRow::new("Standard", Pick::Model(model.clone())));
+            for (label, speed) in speed_rows(models, model) {
+                rows.push(OptionRow::new(label, Pick::Model(speed.clone())));
             }
         }
         Stage::Variant(_, profile) => {
@@ -1765,5 +1819,101 @@ mod tests {
         .await
         .expect_err("stalled model.profileLimits must time out");
         assert_eq!(error.to_string(), "model.profileLimits timed out");
+    }
+
+    fn speed_catalog() -> Vec<Value> {
+        vec![
+            json!({"providerID":"openai","id":"sol","name":"Sol","enabled":true,"time":{"released":2},"variants":[{"id":"high"}]}),
+            json!({"providerID":"openai","id":"sol-fast","name":"Sol Fast","enabled":true,"time":{"released":2},"variants":[{"id":"low"}],"speed":{"base":"sol","tier":"fast"}}),
+            json!({"providerID":"openai","id":"sol-ultrafast","name":"Sol Ultrafast","enabled":false,"time":{"released":2},"variants":[],"speed":{"base":"sol","tier":"ultrafast"}}),
+            json!({"providerID":"openai","id":"terra","name":"Terra","enabled":true,"time":{"released":1}}),
+            json!({"providerID":"openai","id":"plain-fast","name":"Plain Fast","enabled":true,"time":{"released":1}}),
+            json!({"providerID":"openai","id":"orphan-x","name":"Orphan","enabled":true,"time":{"released":1},"speed":{"base":"gone","tier":"fast"}}),
+        ]
+    }
+
+    fn titles(rows: &[OptionRow]) -> Vec<String> {
+        rows.iter().map(|row| row.title.clone()).collect()
+    }
+
+    #[test]
+    fn one_base_row_hides_only_metadata_grouped_speed_rows() {
+        let models = speed_catalog();
+        let providers = [json!({"id":"openai","name":"OpenAI"})];
+        let rows = options(&models, &Stage::List, "", None, &providers);
+        assert_eq!(
+            titles(&rows),
+            [
+                "OpenAI/Sol",
+                "OpenAI/Orphan",
+                "OpenAI/Plain Fast",
+                "OpenAI/Terra"
+            ]
+        );
+    }
+
+    #[test]
+    fn speed_stage_offers_only_genuinely_selectable_tiers_and_selects_that_exact_model() {
+        let models = speed_catalog();
+        let base = models[0].clone();
+        let stage = speed_stage(&models, &base).unwrap();
+        assert_eq!(title(&stage, &models, &[]), "Select speed");
+        let rows = options(&models, &stage, "", None, &[]);
+        assert_eq!(titles(&rows), ["Standard", "Fast"]);
+        let Pick::Model(fast) = &rows[1].pick else {
+            panic!("speed rows pick models")
+        };
+        assert_eq!(fast["id"], "sol-fast");
+        let selected = choose_catalog_model(fast.clone(), &Value::Null, None).unwrap_err();
+        assert!(matches!(selected, Stage::Variant(..)));
+        assert!(speed_stage(&models, &models[3]).is_none());
+        assert!(speed_stage(&models, &models[1]).is_none());
+    }
+
+    #[test]
+    fn speed_picker_panel_renders_base_row_and_selectable_speed_tiers() {
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_speed".into()),
+        );
+        app.providers = vec![json!({"id":"openai","name":"OpenAI"})];
+        app.models = speed_catalog();
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: Stage::List,
+        };
+        let size = (110, 50);
+
+        let list_panel = panel(&app, size).expect("list panel");
+        let list_text = list_panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(list_text.contains("Sol"), "{list_text}");
+        assert!(!list_text.contains("Sol Fast"), "{list_text}");
+        assert!(!list_text.contains("Sol Ultrafast"), "{list_text}");
+
+        app.modal = crate::session::Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: speed_stage(&app.models, &app.models[0]).unwrap(),
+        };
+        let speed_panel = panel(&app, size).expect("speed panel");
+        let speed_text = speed_panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(speed_text.contains("Select speed"), "{speed_text}");
+        assert!(speed_text.contains("Standard"), "{speed_text}");
+        assert!(speed_text.contains("Fast"), "{speed_text}");
+        assert!(!speed_text.contains("Ultrafast"), "{speed_text}");
     }
 }

@@ -4456,6 +4456,12 @@ impl App {
                                                 |id| json!({"providerID":"antigravity", "id":id}),
                                             )
                                         }
+                                    } else if !matches!(stage, Stage::Speed(_))
+                                        && let Some(next) =
+                                            crate::model::speed_stage(&self.models, &model)
+                                    {
+                                        *stage = next;
+                                        None
                                     } else {
                                         let current = self
                                             .preferred_models
@@ -19293,5 +19299,91 @@ mod tests {
         assert!(app.can_write());
         let recovered_frame = image_frame(&app);
         assert!(recovered_frame.contains("ready"), "{recovered_frame}");
+    }
+
+    #[test]
+    fn openai_speed_picker_and_saved_specialty_session_preserve_identity_on_escape_and_send() {
+        let size = (110, 50);
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_specialty".into()),
+        );
+        app.online = true;
+        app.fresh = true;
+        app.agents = vec![json!({"id":"build","name":"Build","mode":"primary","hidden":false})];
+        app.providers = vec![json!({"id":"openai","name":"OpenAI"})];
+        app.models = vec![
+            json!({"providerID":"openai","id":"gpt-6.2-sol","name":"GPT-6.2 Sol","enabled":true,"time":{"released":2},"variants":[{"id":"high"}]}),
+            json!({"providerID":"openai","id":"gpt-6.2-sol-fast","name":"GPT-6.2 Sol Fast","enabled":true,"time":{"released":2},"variants":[{"id":"low"}],"speed":{"base":"gpt-6.2-sol","tier":"fast"}}),
+            json!({"providerID":"openai","id":"gpt-6.2-sol-ultrafast","name":"GPT-6.2 Sol Ultrafast","enabled":false,"time":{"released":2},"variants":[],"speed":{"base":"gpt-6.2-sol","tier":"ultrafast"}}),
+        ];
+        app.catalog.settle(
+            true,
+            Some(json!({"providerID":"openai","id":"gpt-6.2-sol"})),
+        );
+        let saved = json!({
+            "providerID": "openai",
+            "id": "gpt-6.2-sol-healthcare",
+            "profile": "work",
+            "variant": "high",
+        });
+        app.transcript.info = json!({
+            "id": "ses_specialty",
+            "agent": "build",
+            "model": saved.clone(),
+        });
+
+        for c in "hello".chars() {
+            app.edit(Key::Char(c), size);
+        }
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert_eq!(app.draft.text(), "hello");
+        assert_eq!(app.transcript.info["model"], saved);
+        assert!(app.preferred_models.is_empty());
+        assert!(
+            app.actions
+                .toast
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("openai/gpt-6.2-sol-healthcare")
+        );
+
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: crate::model::Stage::List,
+        };
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::Speed(_),
+                ..
+            }
+        ));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.transcript.info["model"], saved);
+        assert!(app.preferred_models.is_empty());
+
+        app.modal = Modal::Models {
+            selected: 0,
+            filter: Default::default(),
+            stage: crate::model::Stage::List,
+        };
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.edit(Key::Down, size), Action::None));
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(
+            app.modal,
+            Modal::Models {
+                stage: crate::model::Stage::Profile(_),
+                ..
+            }
+        ));
     }
 }

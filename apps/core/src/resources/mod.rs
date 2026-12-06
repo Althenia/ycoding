@@ -19,6 +19,7 @@ pub mod instruction_discovery;
 pub mod mcp;
 pub mod memory;
 pub mod model;
+pub mod picker;
 pub mod provider_mcp;
 pub mod recall;
 pub mod reference;

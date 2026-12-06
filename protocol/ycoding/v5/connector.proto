@@ -689,6 +689,7 @@ message Connector_Catalog_modelsItem {
   required Connector_Catalog_modelsItem_variants variants = 5;
   optional bool enabled = 6;
   optional Connector_Catalog_modelsItem_profiles profiles = 7;
+  optional Model_Speed speed = 8;
 }
 
 message Connector_Catalog_modelsItem_variants {

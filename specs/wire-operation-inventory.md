@@ -10,6 +10,10 @@ Keep changes within a revision additive. Preserve operation IDs, names and types
 
 Ignore well-formed unknown optional fields without relaxing validation of known fields or authorization. A Remote request for an unknown operation or with an unrecognized request variant returns a `Result` for the original request ID and operation ID with `COMPLETED` and `Connector_Error` code `unknown_operation`. Do not dispatch the request or close the connection. Add variants only where older readers can reject the individual request or where the sender can establish support; an older peer cannot interpret a new mandatory control or result shape.
 
+### Model speed metadata
+
+`Model_Info` and `Connector_Catalog_modelsItem` carry the optional `Model_Speed` field `speed` (`base`: the base model's ID, `tier`: `fast` or `ultrafast`). It is additive: peers that predate it ignore it, and a peer that does not receive it treats every entry as an ordinary model and never infers a speed from a model ID. `model.list` sets it for OpenAI entries only; `catalog.get` sets it for every provider entry whose provider body carries a typed speed.
+
 ## Local native app-server operations
 
 | Descriptor | ID | Role | Scope | Mutation |

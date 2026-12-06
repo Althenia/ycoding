@@ -319,6 +319,170 @@ async fn location_catalogs_preserve_provider_model_fields_and_private_values_sta
     .await;
 }
 
+fn openai_picker_catalog() -> Catalog {
+    let model = |id: &str, model_id: &str, family: &str, released: u64, body: &str| {
+        ycoding_core::ycoding_schema::model::Info::decode(&parse_json(&format!(r#"{{"id":"{id}","modelID":"{model_id}","providerID":"openai","family":"{family}","name":"{id}","package":"@ycoding-ai/ai/providers/openai","body":{body},"capabilities":{{"tools":true,"input":["text"],"output":["text"]}},"variants":[],"time":{{"released":{released}}},"cost":[],"status":"active","enabled":true,"limit":{{"context":4096,"output":96}}}}"#)).unwrap()).unwrap()
+    };
+    let mut catalog = base_catalog();
+    catalog.providers[0].provider.id = provider::Id("openai".into());
+    catalog.providers[0].provider.integration_id = None;
+    catalog.providers[0].models = vec![
+        model(
+            "gpt-6.2-sol-healthcare",
+            "gpt-6.2-sol-healthcare",
+            "gpt-sol",
+            20,
+            "{}",
+        ),
+        model(
+            "gpt-6.2-sol-healthcare-fast",
+            "gpt-6.2-sol-healthcare",
+            "gpt-sol",
+            20,
+            r#"{"service_tier":"priority"}"#,
+        ),
+        model("gpt-5.5-pro", "gpt-5.5-pro", "gpt-pro", 19, "{}"),
+        model(
+            "text-embedding-3-large",
+            "text-embedding-3-large",
+            "text-embedding",
+            18,
+            "{}",
+        ),
+        model("sol", "sol", "gpt-sol", 12, "{}"),
+        model(
+            "sol-fast",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"service_tier":"priority"}"#,
+        ),
+        model(
+            "sol-ultrafast",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"service_tier":"ultrafast"}"#,
+        ),
+        model(
+            "sol-flex",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"service_tier":"flex"}"#,
+        ),
+        model(
+            "sol-pro",
+            "sol",
+            "gpt-sol",
+            12,
+            r#"{"reasoning":{"mode":"pro"}}"#,
+        ),
+        model("terra", "terra", "gpt-terra", 11, "{}"),
+        model("terra", "terra", "gpt-terra", 11, "{}"),
+    ];
+    catalog
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_model_list_offers_standard_openai_bases_with_supported_speeds_only() {
+    bounded(async {
+        let server = start(
+            settings(fixture(openai_picker_catalog(), task(Ok(()))), None),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let listed: v5::ModelListResult = ask(
+            &mut client,
+            "model.list",
+            location_scope("/project"),
+            v5::ModelListRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let mut ids = listed
+            .data
+            .items
+            .iter()
+            .map(|model| units(&model.id))
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["sol", "sol-fast", "sol-ultrafast", "terra"]);
+        let speeds = listed
+            .data
+            .items
+            .iter()
+            .filter_map(|model| {
+                model
+                    .speed
+                    .as_ref()
+                    .map(|speed| (units(&model.id), units(&speed.base), speed.tier))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            speeds,
+            [
+                ("sol-fast".to_owned(), "sol".to_owned(), 1),
+                ("sol-ultrafast".to_owned(), "sol".to_owned(), 2)
+            ]
+        );
+        let default: v5::ModelDefaultResult = ask(
+            &mut client,
+            "model.default",
+            location_scope("/project"),
+            v5::ModelDefaultRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let Some(v5::model_default_result_data::Kind::Value1(selected)) = default.data.kind else {
+            panic!("implicit default must select a standard OpenAI base model");
+        };
+        assert_eq!(units(&selected.model_id), "sol");
+        drop(client);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_default_preserves_configured_specialty_selection() {
+    bounded(async {
+        let mut catalog = openai_picker_catalog();
+        catalog.set_default(Some(ycoding_core::ycoding_schema::model::Ref {
+            provider_id: provider::Id("openai".into()),
+            id: "gpt-6.2-sol-healthcare".into(),
+            variant: None,
+            profile: None,
+        }));
+        let server = start(
+            settings(fixture(catalog, task(Ok(()))), None),
+            standard().unwrap(),
+        )
+        .await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let default: v5::ModelDefaultResult = ask(
+            &mut client,
+            "model.default",
+            location_scope("/project"),
+            v5::ModelDefaultRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let Some(v5::model_default_result_data::Kind::Value1(selected)) = default.data.kind else {
+            panic!("configured specialty default must stay intact");
+        };
+        assert_eq!(units(&selected.provider_id), "openai");
+        assert_eq!(units(&selected.model_id), "gpt-6.2-sol-healthcare");
+        drop(client);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_refresh_reloads_once()
 {

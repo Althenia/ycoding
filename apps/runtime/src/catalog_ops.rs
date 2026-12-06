@@ -261,7 +261,7 @@ async fn model_list(
         .all()
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = services.models.catalog();
-    let mut models = catalog.available(&saved);
+    let mut models = ycoding_core::resources::picker::standard(catalog.available(&saved));
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
         && let Ok(mut discovered) = linked.models_for(catalog.antigravity_route())
     {
@@ -275,8 +275,14 @@ async fn model_list(
         data: v5::ModelListResultData {
             items: models
                 .iter()
-                .map(catalog_convert::model)
-                .collect::<Result<_, _>>()?,
+                .map(|info| {
+                    let mut item = catalog_convert::model(info)?;
+                    if info.provider_id.0.as_str() == Some("openai") {
+                        item.speed = catalog_convert::speed(info);
+                    }
+                    Ok(item)
+                })
+                .collect::<Result<_, Failure>>()?,
         },
     })
 }

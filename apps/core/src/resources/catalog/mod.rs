@@ -746,7 +746,9 @@ impl Catalog {
             }
             return None;
         }
-        self.available(saved).into_iter().find(|m| m.enabled)
+        self.available(saved)
+            .into_iter()
+            .find(|m| m.enabled && super::picker::implicit_default(m))
     }
     pub fn default_selection(&self, saved: &[credential::Info]) -> Option<model::Ref> {
         if let Some(selection) = &self.default {

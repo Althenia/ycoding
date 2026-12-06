@@ -18,7 +18,7 @@ Not here: who may use a resource (permissions and guardrails: `apps/core/src/too
 | `config/` | JSONC loading, layer precedence, schema validation, `Roots`, provider and MCP writes |
 | `discovery/` | Frontmatter parsing, file scan, repository sources, `.well-known` configuration |
 | `agent/`, `command/`, `skill/`, `reference/`, `instruction_discovery/` | The authored-resource domains and their built-in assets |
-| `catalog/`, `model/` | Provider and model catalog, route resolution, quota |
+| `catalog/`, `model/`, `picker.rs` | Provider and model catalog, route resolution, quota, OpenAI picker filtering and typed speed metadata |
 | `auth/`, `credential/` | Sign-in flows per provider, the credential service and profile bindings |
 | `mcp/`, `provider_mcp*`, `downstream/`, `acp/` | MCP clients and OAuth; the private MCP server; ACP provider hosts |
 | `memory/`, `recall/` | OKF bundles and the Tantivy and embedding retrieval engine |
