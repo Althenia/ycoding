@@ -11,7 +11,7 @@ The request body is one UTF-8 JSON-RPC message. The endpoint returns 200 with th
 ## `ycoding mcp`
 
 ```sh
-ycoding mcp [--server <url> | --standalone]
+ycoding mcp [--stdio] [--server <url> | --standalone]
 ```
 
 The command resolves a runtime the way the terminal does (the managed service by default, an explicit `--server` origin, or a private runtime with `--standalone`) and bridges standard input to `POST /mcp`. It reads one JSON-RPC message per line, posts it with the runtime's Basic credential, and writes each reply to standard output as one line. A 202 produces no output. A non-200 status or a transport failure becomes a JSON-RPC error with code `-32001` when the request has an `id`. The bridge speaks plain `http` only, so `--server` must name an `http://` origin (`apps/tui/src/mcp_stdio.rs:59`, `apps/tui/src/mcp_stdio.rs:129`, `apps/tui/src/mcp_stdio.rs:153`, `apps/tui/src/mcp_stdio.rs:194`).

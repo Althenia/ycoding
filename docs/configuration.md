@@ -219,7 +219,7 @@ The terminal executable `ycoding` and the runtime executable `ycoding-runtime` a
 | `ycoding service <start\|stop\|restart\|status>` | Control the managed background runtime (macOS and Linux). | `apps/tui/src/launch/unix/service.rs:13` |
 | `ycoding api [--server <url> \| --standalone] [--param key=value] [-d <json>] [-H <name:value>] <operation>` | Call one v5 operation and print its result as JSON. | `apps/tui/src/api.rs:166` |
 | `ycoding decision <list\|watch>` | List pending decisions or observe a Session family. | `apps/tui/src/decision_cli/command.rs` |
-| `ycoding mcp [--server <url> \| --standalone]` | Bridge MCP stdio to the runtime's `POST /mcp`. | `apps/tui/src/mcp_stdio.rs:13` |
+| `ycoding mcp [--stdio] [--server <url> \| --standalone]` | Bridge MCP stdio to the runtime's `POST /mcp`. | `apps/tui/src/mcp_stdio.rs:13` |
 | `ycoding-runtime [serve] [--hostname <host>] [--port <port>] [--service \| --stdio] [--cors <origin>] [--meeting] [--frontend-executable <path>] [--paths]` | Run the runtime. | `apps/runtime/src/launch.rs:38` |
 | `ycoding-runtime harness report\|validate\|adopt\|rollback\|plugin-init` | Maintain recursive harness resources. | `apps/runtime/src/launch.rs:39` |
 

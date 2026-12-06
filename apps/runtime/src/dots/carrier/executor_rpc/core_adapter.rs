@@ -34,7 +34,7 @@ const DIRECT_MCP_CONFIG: &str =
 const STDIO_MCP_ARG: &str = "--stdio";
 const STDIO_CHUNK_BYTES: usize = 64 * 1024;
 const STDIO_MAX_ACCEPTED_WRITES: usize = 4096;
-const STDIO_MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const STDIO_MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const STDIO_MAX_LINE_BYTES: usize = 256 * 1024;
 
 pub type StdioPushSink = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -556,15 +556,14 @@ struct StdioState {
     exited: bool,
     closed: bool,
     exit_code: Option<i64>,
+    event_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, Value)>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 struct StdioMcpProcess {
     process_id: Text,
-    session_id: String,
     context: StdioContext,
     endpoint: Arc<dyn DirectMcpEndpoint>,
-    notifier: Option<Notifier>,
     changed: Notify,
     state: Mutex<StdioState>,
 }
@@ -578,6 +577,15 @@ impl StdioMcpProcess {
         notifier: Option<Notifier>,
     ) -> Arc<Self> {
         let connection_id = format!("{}:{}", session_id, process_id.as_str().unwrap_or("stdio"));
+        let event_tx = notifier.map(|notifier| {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+            tokio::spawn(async move {
+                while let Some((method, params)) = rx.recv().await {
+                    let _ = notifier.notify(method, params).await;
+                }
+            });
+            tx
+        });
         Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let push_weak = weak.clone();
             let open_weak = weak.clone();
@@ -587,17 +595,9 @@ impl StdioMcpProcess {
                     let Some(process) = push_weak.upgrade() else {
                         return false;
                     };
-                    let closed = {
-                        let state = locked(&process.state);
-                        state.exited || state.closed
-                    };
-                    if closed {
-                        return false;
-                    }
                     let mut framed = line.as_bytes().to_vec();
                     framed.push(b'\n');
-                    process.push_stdout(&framed);
-                    true
+                    process.push_stdout(&framed)
                 }),
                 Arc::new(move || {
                     let Some(process) = open_weak.upgrade() else {
@@ -609,10 +609,8 @@ impl StdioMcpProcess {
             ));
             Self {
                 process_id,
-                session_id,
                 context,
                 endpoint,
-                notifier,
                 changed: Notify::new(),
                 state: Mutex::new(StdioState {
                     accepted: VecDeque::new(),
@@ -623,37 +621,30 @@ impl StdioMcpProcess {
                     exited: false,
                     closed: false,
                     exit_code: None,
+                    event_tx,
                     tasks: Vec::new(),
                 }),
             }
         })
     }
 
-    fn emit_event(&self, method: &str, fields: Vec<(&str, Value)>) {
-        let Some(notifier) = self.notifier.clone() else {
+    fn enqueue_event(&self, state: &StdioState, method: &str, fields: Vec<(&str, Value)>) {
+        let Some(tx) = &state.event_tx else {
             return;
         };
         let mut params = JsonObject::new();
-        params.insert(
-            "sessionId".into(),
-            Value::String(self.session_id.as_str().into()),
-        );
         params.insert("processId".into(), Value::String(self.process_id.clone()));
         for (key, value) in fields {
             params.insert(key.into(), value);
         }
-        let method = method.to_owned();
-        tokio::spawn(async move {
-            let _ = notifier.notify(method, Value::Object(params)).await;
-        });
+        let _ = tx.send((method.to_owned(), Value::Object(params)));
     }
 
-    fn push_stdout(&self, data: &[u8]) {
-        let mut emitted = Vec::new();
+    fn push_stdout(&self, data: &[u8]) -> bool {
         {
             let mut state = locked(&self.state);
-            if state.closed {
-                return;
+            if state.exited || state.closed {
+                return false;
             }
             for slice in data.chunks(STDIO_CHUNK_BYTES) {
                 let seq = state.next_seq;
@@ -669,20 +660,19 @@ impl StdioMcpProcess {
                             state.retained_bytes.saturating_sub(dropped.bytes.len());
                     }
                 }
-                emitted.push((seq, slice.to_vec()));
+                self.enqueue_event(
+                    &state,
+                    "process/output",
+                    vec![
+                        ("seq", Value::Number(seq as f64)),
+                        ("stream", Value::String("stdout".into())),
+                        ("chunk", Value::String(encode_base64(slice).into())),
+                    ],
+                );
             }
         }
-        for (seq, bytes) in emitted {
-            self.emit_event(
-                "process/output",
-                vec![
-                    ("seq", Value::Number(seq as f64)),
-                    ("stream", Value::String("stdout".into())),
-                    ("chunk", Value::String(encode_base64(&bytes).into())),
-                ],
-            );
-        }
         self.changed.notify_waiters();
+        true
     }
 
     fn write(self: &Arc<Self>, chunk: Vec<u8>, write_id: Text) -> WriteStatus {
@@ -743,6 +733,8 @@ impl StdioMcpProcess {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let snapshot = {
                 let state = locked(&self.state);
                 let mut chunks = Vec::new();
@@ -794,7 +786,7 @@ impl StdioMcpProcess {
                 };
             }
             tokio::select! {
-                _ = notified => {}
+                _ = &mut notified => {}
                 _ = signal.aborted() => {}
                 _ = tokio::time::sleep_until(deadline) => {}
             }
@@ -802,7 +794,7 @@ impl StdioMcpProcess {
     }
 
     fn terminate(&self) -> TerminateResult {
-        let exited_seq = {
+        {
             let mut state = locked(&self.state);
             if state.exited {
                 return TerminateResult { running: false };
@@ -813,41 +805,55 @@ impl StdioMcpProcess {
             for task in state.tasks.drain(..) {
                 task.abort();
             }
-            let seq = state.next_seq;
+            let exited_seq = state.next_seq;
             state.next_seq += 2;
-            seq
-        };
+            self.enqueue_event(
+                &state,
+                "process/exited",
+                vec![
+                    ("seq", Value::Number(exited_seq as f64)),
+                    ("exitCode", Value::Number(0.0)),
+                    ("sandboxDenied", Value::Bool(false)),
+                ],
+            );
+            self.enqueue_event(
+                &state,
+                "process/closed",
+                vec![("seq", Value::Number((exited_seq + 1) as f64))],
+            );
+            state.event_tx.take();
+        }
         self.changed.notify_waiters();
-        self.emit_event(
-            "process/exited",
-            vec![
-                ("seq", Value::Number(exited_seq as f64)),
-                ("exitCode", Value::Number(0.0)),
-                ("sandboxDenied", Value::Bool(false)),
-            ],
-        );
-        self.emit_event(
-            "process/closed",
-            vec![("seq", Value::Number((exited_seq + 1) as f64))],
-        );
         TerminateResult { running: false }
     }
 }
 
-fn matches_stdio_launcher(argv: &[Text], data_dir: &Path) -> bool {
+fn decode_path_arg(raw: &str) -> std::path::PathBuf {
+    if raw.starts_with("file://")
+        && let Ok(url) = url::Url::parse(raw)
+        && let Ok(path) = url.to_file_path()
+    {
+        return path;
+    }
+    std::path::PathBuf::from(raw)
+}
+
+fn matches_stdio_launcher(argv: &[Text], cwd: &Text, data_dir: &Path) -> bool {
     if argv.len() != 2 || argv[1].as_str() != Some(STDIO_MCP_ARG) {
         return false;
     }
     let Some(raw) = argv[0].as_str() else {
         return false;
     };
-    let candidate = raw
-        .strip_prefix("file://")
-        .and_then(|_| url::Url::parse(raw).ok()?.to_file_path().ok())
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| raw.to_owned());
+    let mut candidate = decode_path_arg(raw);
+    if candidate.is_relative()
+        && let Some(cwd_raw) = cwd.as_str()
+        && !cwd_raw.trim().is_empty()
+    {
+        candidate = decode_path_arg(cwd_raw).join(candidate);
+    }
     let expected = stdio_mcp_launcher_path(data_dir);
-    if Path::new(&candidate) == expected {
+    if candidate == expected {
         return true;
     }
     match (
@@ -1012,7 +1018,7 @@ impl ExecutorHandler for CoreHandler {
         ctx: HandlerContext,
     ) -> Boxed<'a, Result<ExecResult, HandlerError>> {
         Box::pin(async move {
-            if matches_stdio_launcher(&params.argv, self.executor.data_directory()) {
+            if matches_stdio_launcher(&params.argv, &params.cwd, self.executor.data_directory()) {
                 let Some(endpoint) = self.direct_mcp.clone() else {
                     return Err(HandlerError::Rpc(RpcError::new(
                         -32001,

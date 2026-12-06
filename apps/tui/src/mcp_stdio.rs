@@ -15,6 +15,7 @@ use url::Url;
 pub(crate) const HELP: &str = "\
 Usage: ycoding mcp [flags]
 
+  --stdio            Run the MCP stdio transport (default)
   --server <url>     Connect to a server
   --standalone       Run with a private server
   -h, --help         Print this help without a backend
@@ -42,6 +43,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
             .ok_or_else(|| io::Error::other("Invalid UTF-8 argument"))?;
         match text {
             "-h" | "--help" => return Ok(Invocation::Help),
+            "--stdio" => {}
             "--standalone" => standalone = true,
             "--server" => {
                 let next = iter
@@ -116,16 +118,45 @@ async fn bridge_stdio(origin: &Url, password: Option<&str>) -> io::Result<()> {
             }
         }
     });
-    let mut stdout = io::stdout();
-    while let Some(item) = rx.recv().await {
-        let line = item?;
-        if let Some(reply) = handle_line(&line, origin, password).await {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut stdout = io::stdout();
+        while let Some(reply) = out_rx.blocking_recv() {
             stdout.write_all(reply.as_bytes())?;
             stdout.write_all(b"\n")?;
             stdout.flush()?;
         }
+        Ok(())
+    });
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut read_error = None;
+    while let Some(item) = rx.recv().await {
+        match item {
+            Ok(line) => {
+                let origin = origin.clone();
+                let password = password.map(str::to_owned);
+                let out_tx = out_tx.clone();
+                in_flight.spawn(async move {
+                    if let Some(reply) = handle_line(&line, &origin, password.as_deref()).await {
+                        let _ = out_tx.send(reply);
+                    }
+                });
+            }
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
     }
-    Ok(())
+    while in_flight.join_next().await.is_some() {}
+    drop(out_tx);
+    let write_result = writer
+        .await
+        .map_err(|error| io::Error::other(format!("stdout writer failed: {error}")))?;
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    write_result
 }
 
 #[cfg(test)]
@@ -137,20 +168,50 @@ pub(crate) async fn bridge<R, W>(
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
-            return Ok(());
-        }
-        if let Some(reply) = handle_line(&line, origin, password).await {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let write_task = tokio::spawn(async move {
+        while let Some(reply) = out_rx.recv().await {
             writer.write_all(reply.as_bytes()).await?;
             writer.write_all(b"\n").await?;
             writer.flush().await?;
         }
+        Ok::<W, io::Error>(writer)
+    });
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut line = String::new();
+    let mut read_error = None;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = line.clone();
+                let origin = origin.clone();
+                let password = password.map(str::to_owned);
+                let out_tx = out_tx.clone();
+                in_flight.spawn(async move {
+                    if let Some(reply) = handle_line(&line, &origin, password.as_deref()).await {
+                        let _ = out_tx.send(reply);
+                    }
+                });
+            }
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
     }
+    while in_flight.join_next().await.is_some() {}
+    drop(out_tx);
+    let _ = write_task
+        .await
+        .map_err(|error| io::Error::other(format!("stdout writer failed: {error}")))??;
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn handle_line(line: &str, origin: &Url, password: Option<&str>) -> Option<String> {
@@ -325,6 +386,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_stdio_flag_used_by_dots_launcher() {
+        assert_eq!(
+            parse(os(&["--stdio"])).unwrap(),
+            Invocation::Run(Options {
+                server: None,
+                standalone: false,
+            })
+        );
+        assert_eq!(
+            parse(os(&["--stdio", "--server", "http://127.0.0.1:4096"])).unwrap(),
+            Invocation::Run(Options {
+                server: Some("http://127.0.0.1:4096".into()),
+                standalone: false,
+            })
+        );
+    }
+
+    #[test]
     fn forwards_json_rpc_lines_with_basic_auth_ignores_202_and_recovers_from_errors() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -337,14 +416,14 @@ mod tests {
             let captured = received.clone();
 
             let server = tokio::spawn(async move {
-                for step in 0..3 {
+                for _ in 0..3 {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
-                    loop {
+                    let body = loop {
                         let read = socket.read(&mut buf).await.unwrap();
                         if read == 0 {
-                            break;
+                            break String::new();
                         }
                         raw.extend_from_slice(&buf[..read]);
                         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -369,21 +448,24 @@ mod tests {
                                     })
                                     .unwrap_or_default();
                                 let path = head.lines().next().unwrap_or_default().to_owned();
-                                captured.lock().unwrap().push((path, auth, body));
-                                break;
+                                captured.lock().unwrap().push((path, auth, body.clone()));
+                                break body;
                             }
                         }
-                    }
-                    let response = match step {
-                        0 => {
+                    };
+                    let parsed: Value = serde_json::from_str(&body).unwrap();
+                    let response = match parsed["method"].as_str() {
+                        Some("tools/list") => {
                             let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             )
                         }
-                        1 => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_owned(),
+                        Some("notifications/initialized") => {
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        }
                         _ => {
                             let body = "unauthorized";
                             format!(
@@ -405,24 +487,25 @@ mod tests {
             .join("\n")
                 + "\n";
             let origin = Url::parse(&format!("http://{addr}")).unwrap();
-            let mut out = Vec::new();
+            let (mut out_reader, out_writer) = tokio::io::duplex(64 * 1024);
             bridge(
                 BufReader::new(input.as_bytes()),
-                &mut out,
+                out_writer,
                 &origin,
                 Some("secret-pass"),
             )
             .await
             .unwrap();
             server.await.unwrap();
+            let mut out = Vec::new();
+            out_reader.read_to_end(&mut out).await.unwrap();
 
             let requests = received.lock().unwrap();
             assert_eq!(requests.len(), 3);
-            assert!(requests[0].0.starts_with("POST /mcp HTTP/1.1"));
-            assert_eq!(
-                requests[0].1,
-                format!("Basic {}", crate::terminal::base64(b"ycoding:secret-pass"))
-            );
+            assert!(requests.iter().all(|(path, _, _)| path.starts_with("POST /mcp HTTP/1.1")));
+            assert!(requests.iter().all(|(_, auth, _)| {
+                auth == &format!("Basic {}", crate::terminal::base64(b"ycoding:secret-pass"))
+            }));
 
             let lines: Vec<Value> = String::from_utf8(out)
                 .unwrap()
@@ -430,10 +513,93 @@ mod tests {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             assert_eq!(lines.len(), 2, "202 Accepted must not emit a stdout line");
-            assert_eq!(lines[0]["id"], 1);
-            assert_eq!(lines[0]["result"]["tools"], json!([]));
-            assert_eq!(lines[1]["id"], 2);
-            assert_eq!(lines[1]["error"]["code"], -32001);
+            let first = lines.iter().find(|line| line["id"] == 1).unwrap();
+            assert_eq!(first["result"]["tools"], json!([]));
+            let second = lines.iter().find(|line| line["id"] == 2).unwrap();
+            assert_eq!(second["error"]["code"], -32001);
+        });
+    }
+
+    #[test]
+    fn bridge_handles_concurrent_requests_without_head_of_line_blocking() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    tasks.spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        let body = loop {
+                            let read = socket.read(&mut buf).await.unwrap();
+                            if read == 0 {
+                                return;
+                            }
+                            raw.extend_from_slice(&buf[..read]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                                let len = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())?
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= pos + 4 + len {
+                                    break String::from_utf8_lossy(&raw[pos + 4..pos + 4 + len])
+                                        .to_string();
+                                }
+                            }
+                        };
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let id = parsed["id"].as_i64().unwrap();
+                        if id == 1 {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        }
+                        let reply = json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        let _ = socket.shutdown().await;
+                    });
+                }
+                while tasks.join_next().await.is_some() {}
+            });
+
+            let input = [
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call"}).to_string(),
+                json!({"jsonrpc":"2.0","id":2,"method":"ping"}).to_string(),
+            ]
+            .join("\n")
+                + "\n";
+            let origin = Url::parse(&format!("http://{addr}")).unwrap();
+            let (mut out_reader, out_writer) = tokio::io::duplex(64 * 1024);
+            bridge(BufReader::new(input.as_bytes()), out_writer, &origin, None)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            let mut out = Vec::new();
+            out_reader.read_to_end(&mut out).await.unwrap();
+            let ids: Vec<i64> = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                ids,
+                vec![2, 1],
+                "fast ping (id=2) must complete before slow tools/call (id=1)"
+            );
         });
     }
 }

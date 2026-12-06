@@ -1,10 +1,11 @@
 use super::{
+    control::Signal,
     core_adapter::{DirectMcpEndpoint, StdioContext},
     dot_events::{self, DotEventRouter},
     dot_projects::{self, DotProjects},
     error::{HandlerError, RpcError},
-    handler::{Boxed, HttpContext, HttpOutcome},
-    types::{HttpHeader, HttpRequestParams, HttpResponse},
+    handler::{BodyDeltaSink, Boxed, HttpBodyStream, HttpContext, HttpOutcome},
+    types::{HttpBodyDelta, HttpHeader, HttpRequestParams, HttpResponse},
 };
 use crate::{
     Dispatcher, Environment, Locations,
@@ -16,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use ycoding_core::{
@@ -304,7 +305,7 @@ impl Endpoint {
         arguments: &JsonValue,
         context: &StdioContext,
     ) -> (JsonValue, bool) {
-        let wire_id = stringify_json(request_id);
+        let wire_id = active_wire_id(context, request_id);
         let target = field(arguments, "sessionID")
             .and_then(text)
             .and_then(|id| session::Id::new(id).ok());
@@ -627,7 +628,7 @@ impl DirectTools for ScopedEndpoint<'_> {
 
     fn cancel<'a>(&'a self, request_id: &'a JsonValue) -> DirectFuture<'a, ()> {
         Box::pin(async move {
-            let wire_id = stringify_json(request_id);
+            let wire_id = active_wire_id(&self.context, request_id);
             let Some(active) = self.endpoint.active.cancel(&wire_id) else {
                 return;
             };
@@ -1231,26 +1232,153 @@ fn event_unavailable() -> ycoding_core::ycoding_schema::mcp_events::Failure {
     }
 }
 
+const DIRECT_HTTP_BODY_DELTA_BYTES: usize = 64 * 1024;
+
+struct DirectHttpBodyStream {
+    request_id: LosslessString,
+    body: Mutex<Option<Vec<u8>>>,
+    emit: BodyDeltaSink,
+    signal: Signal,
+    cancelled: AtomicBool,
+}
+
+impl DirectHttpBodyStream {
+    fn new(request_id: LosslessString, body: Vec<u8>, emit: BodyDeltaSink, signal: Signal) -> Self {
+        Self {
+            request_id,
+            body: Mutex::new(Some(body)),
+            emit,
+            signal,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+}
+
+impl HttpBodyStream for DirectHttpBodyStream {
+    fn start(&self) -> Boxed<'_, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let Some(body) = self
+                .body
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            else {
+                return Ok(());
+            };
+            if body.is_empty() {
+                if !self.cancelled.load(Ordering::Acquire) && !self.signal.is_aborted() {
+                    let _ = self
+                        .emit
+                        .emit(&HttpBodyDelta {
+                            request_id: self.request_id.clone(),
+                            seq: 0,
+                            delta: Vec::new(),
+                            done: true,
+                            error: None,
+                        })
+                        .await;
+                }
+                return Ok(());
+            }
+            let total_chunks = body.len().div_ceil(DIRECT_HTTP_BODY_DELTA_BYTES);
+            for (index, slice) in body.chunks(DIRECT_HTTP_BODY_DELTA_BYTES).enumerate() {
+                if self.cancelled.load(Ordering::Acquire) || self.signal.is_aborted() {
+                    break;
+                }
+                let done = index + 1 == total_chunks;
+                if self
+                    .emit
+                    .emit(&HttpBodyDelta {
+                        request_id: self.request_id.clone(),
+                        seq: index as u64,
+                        delta: slice.to_vec(),
+                        done,
+                        error: None,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn cancel(&self) -> Boxed<'_, Result<(), HandlerError>> {
+        Box::pin(async move {
+            self.cancelled.store(true, Ordering::Release);
+            let _ = self
+                .body
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            Ok(())
+        })
+    }
+}
+
+fn direct_http_outcome(
+    stream_response: bool,
+    request_id: LosslessString,
+    ctx: HttpContext,
+    status: u16,
+    headers: Vec<HttpHeader>,
+    body: Vec<u8>,
+) -> HttpOutcome {
+    if stream_response {
+        return HttpOutcome {
+            response: HttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            },
+            stream: Some(Box::new(DirectHttpBodyStream::new(
+                request_id, body, ctx.emit, ctx.signal,
+            ))),
+        };
+    }
+    HttpOutcome {
+        response: HttpResponse {
+            status,
+            headers,
+            body,
+        },
+        stream: None,
+    }
+}
+
+fn active_wire_id(context: &StdioContext, request_id: &JsonValue) -> String {
+    let scope = context
+        .push
+        .as_ref()
+        .map(|push| push.connection_id.as_str())
+        .unwrap_or("http");
+    format!("{scope}:{}", stringify_json(request_id))
+}
+
 impl DirectMcpEndpoint for Endpoint {
     fn request<'a>(
         &'a self,
         params: HttpRequestParams,
-        _: HttpContext,
+        ctx: HttpContext,
     ) -> Boxed<'a, Result<HttpOutcome, HandlerError>> {
         Box::pin(async move {
+            let stream_response = params.stream_response;
+            let request_id = params.request_id;
             if params.method.as_str() != Some("POST") {
-                return Ok(HttpOutcome {
-                    response: HttpResponse {
-                        status: 405,
-                        headers: vec![HttpHeader {
-                            name: "content-type".into(),
-                            value: "application/json".into(),
-                            value_env_var: None,
-                        }],
-                        body: br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Only POST is supported"}}"#.to_vec(),
-                    },
-                    stream: None,
-                });
+                return Ok(direct_http_outcome(
+                    stream_response,
+                    request_id,
+                    ctx,
+                    405,
+                    vec![HttpHeader {
+                        name: "content-type".into(),
+                        value: "application/json".into(),
+                        value_env_var: None,
+                    }],
+                    br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Only POST is supported"}}"#.to_vec(),
+                ));
             }
             let body = String::from_utf8(params.body.unwrap_or_default()).map_err(|_| {
                 HandlerError::Rpc(RpcError::invalid_params("MCP body is not UTF-8"))
@@ -1295,18 +1423,18 @@ impl DirectMcpEndpoint for Endpoint {
                 },
             )
             .await;
-            Ok(HttpOutcome {
-                response: HttpResponse {
-                    status: response.status,
-                    headers: vec![HttpHeader {
-                        name: "content-type".into(),
-                        value: response.content_type.into(),
-                        value_env_var: None,
-                    }],
-                    body: response.body.into_bytes(),
-                },
-                stream: None,
-            })
+            Ok(direct_http_outcome(
+                stream_response,
+                request_id,
+                ctx,
+                response.status,
+                vec![HttpHeader {
+                    name: "content-type".into(),
+                    value: response.content_type.into(),
+                    value_env_var: None,
+                }],
+                response.body.into_bytes(),
+            ))
         })
     }
 
@@ -3024,6 +3152,9 @@ mod tests {
                 stringify_json(&events_listed)
             );
 
+            verify_stdio_relative_launcher_and_request_id_isolation(harness, &ctx).await;
+            verify_direct_mcp_http_stream_response(harness).await;
+
             harness.host.access.set(false, 1).await.unwrap();
             send_line(
                 ObjectEncoder::new()
@@ -3404,6 +3535,633 @@ mod tests {
                 .await
                 .unwrap();
             harness.close().await;
+        }
+
+        struct NoopScopeProvider;
+
+        impl ScopeProvider for NoopScopeProvider {
+            fn scope_for(
+                &self,
+                _: Option<ycoding_core::cca::error::Attribution>,
+                _: ycoding_core::cca::error::ScopeContext,
+            ) -> ycoding_core::cca::error::BoxFuture<
+                '_,
+                Result<
+                    Arc<dyn ycoding_core::cca::executor::ExecutorScope>,
+                    ycoding_core::cca::error::ExecutorError,
+                >,
+            > {
+                Box::pin(async {
+                    Err(ycoding_core::cca::error::ExecutorError::new(
+                        -32603,
+                        "unused in synthetic stdio test",
+                    ))
+                })
+            }
+        }
+
+        fn lightweight_executor(root: &TempDir) -> (PathBuf, Executor) {
+            let home = root.0.join("home");
+            let data = root.0.join("data");
+            let ca = root.0.join("proxy-ca");
+            let startup = BTreeMap::from([("SHELL".into(), "/bin/sh".into())]);
+            let prepared = Arc::new(
+                prepare_executor(PrepareExecutorInput {
+                    home_directory: &home,
+                    data_directory: &data,
+                    network_proxy_ca_directory: &ca,
+                    startup_environment: &startup,
+                })
+                .unwrap(),
+            );
+            let executor = Executor::new_prepared(
+                ExecutorOptions {
+                    scope_provider: Arc::new(NoopScopeProvider),
+                    answer_process: None,
+                    base_env: Default::default(),
+                    session_id: None,
+                    process_timeout_ms: None,
+                    max_buffered_bytes_per_process: None,
+                    max_live_processes: None,
+                    network_proxy_ca_directory: Some(ca),
+                    network_proxy_upstream_trust: None,
+                    network_policy: None,
+                    environment: prepared.environment_overrides(),
+                    home_directory: home,
+                    data_directory: data.clone(),
+                    codex_home_env: None,
+                    system_config_path: None,
+                    system_requirements_path: None,
+                    managed_config_path: None,
+                },
+                &prepared,
+            )
+            .unwrap();
+            (data, executor)
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stdio_mcp_delivers_multi_chunk_and_concurrent_output_strictly_in_seq_order() {
+            struct LargeReplyEndpoint {
+                reply_bytes: usize,
+                push_slot:
+                    Arc<Mutex<Option<crate::dots::carrier::executor_rpc::core_adapter::StdioPush>>>,
+            }
+
+            impl DirectMcpEndpoint for LargeReplyEndpoint {
+                fn request<'a>(
+                    &'a self,
+                    _: HttpRequestParams,
+                    _: HttpContext,
+                ) -> Boxed<'a, Result<HttpOutcome, HandlerError>> {
+                    Box::pin(async { Err(HandlerError::Internal) })
+                }
+
+                fn stdio_message<'a>(
+                    &'a self,
+                    line: String,
+                    context: StdioContext,
+                ) -> Boxed<'a, Option<String>> {
+                    let reply_bytes = self.reply_bytes;
+                    let push_slot = self.push_slot.clone();
+                    Box::pin(async move {
+                        if let Some(push) = context.push {
+                            *push_slot.lock().unwrap() = Some(push);
+                        }
+                        let parsed = parse_json(&line).ok()?;
+                        let id = field(&parsed, "id")?.clone();
+                        let payload = "x".repeat(reply_bytes);
+                        let reply = ObjectEncoder::new()
+                            .field("jsonrpc", "2.0")
+                            .field("id", &id)
+                            .field(
+                                "result",
+                                &ObjectEncoder::new()
+                                    .field("payload", payload.as_str())
+                                    .finish(),
+                            )
+                            .finish();
+                        Some(stringify_json(&reply))
+                    })
+                }
+            }
+
+            let root = TempDir::new();
+            let (data, executor) = lightweight_executor(&root);
+            let launcher = data
+                .join("dots")
+                .join("plugins")
+                .join("ycoding-app-tools")
+                .join("ycoding-dots-mcp");
+            let push_slot = Arc::new(Mutex::new(None));
+            let endpoint: Arc<dyn DirectMcpEndpoint> = Arc::new(LargeReplyEndpoint {
+                reply_bytes: 220 * 1024,
+                push_slot: push_slot.clone(),
+            });
+            let handler = CoreHandler::new(executor, Some(endpoint));
+            let abort = Abort::new();
+            let active_notifies = Arc::new(AtomicUsize::new(0));
+            let max_concurrent_notifies = Arc::new(AtomicUsize::new(0));
+            let delivered = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let delivered_sink = delivered.clone();
+            let active_sink = active_notifies.clone();
+            let max_sink = max_concurrent_notifies.clone();
+            let init = handler
+                .initialize(
+                    InitializeParams {
+                        client_name: "dot-host".into(),
+                    },
+                    InitializeContext {
+                        signal: abort.signal(),
+                        notifier: Notifier::new(Arc::new(move |method, params| {
+                            let delivered_sink = delivered_sink.clone();
+                            let active_sink = active_sink.clone();
+                            let max_sink = max_sink.clone();
+                            Box::pin(async move {
+                                let in_flight = active_sink.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_sink.fetch_max(in_flight, Ordering::SeqCst);
+                                let seq = field(&params, "seq").and_then(|value| match value {
+                                    JsonValue::Number(n) => Some(*n as u64),
+                                    _ => None,
+                                });
+                                if seq == Some(1) || method == "process/exited" {
+                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                } else {
+                                    tokio::task::yield_now().await;
+                                }
+                                delivered_sink.lock().unwrap().push((method, params));
+                                active_sink.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            })
+                        })),
+                        caller: Caller::new(Arc::new(|_, _, _| {
+                            Box::pin(async {
+                                Err(crate::dots::carrier::executor_rpc::error::CallError::Closed)
+                            })
+                        })),
+                    },
+                )
+                .await
+                .unwrap();
+            let ctx = || HandlerContext {
+                signal: abort.signal(),
+                session_id: init.session_id.clone(),
+            };
+            handler
+                .start_process(
+                    ExecParams {
+                        process_id: "proc-order".into(),
+                        argv: vec![
+                            launcher.to_string_lossy().into_owned().into(),
+                            "--stdio".into(),
+                        ],
+                        cwd: root.0.join("home").to_string_lossy().into_owned().into(),
+                        env: vec![],
+                        tty: false,
+                        pipe_stdin: true,
+                        arg0: None,
+                        metadata: None,
+                        env_policy: None,
+                        shell_snapshot: None,
+                        sandbox: None,
+                        enforce_managed_network: None,
+                        managed_network: None,
+                        network_proxy: None,
+                    },
+                    ctx(),
+                )
+                .await
+                .unwrap();
+
+            let req = format!(
+                "{}\n",
+                stringify_json(
+                    &ObjectEncoder::new()
+                        .field("jsonrpc", "2.0")
+                        .field("id", &1.0)
+                        .field("method", "tools/call")
+                        .finish()
+                )
+            );
+            handler
+                .write_process(
+                    WriteParams {
+                        process_id: "proc-order".into(),
+                        chunk: encode_base64(req.as_bytes()),
+                        write_id: "w-1".into(),
+                    },
+                    ctx(),
+                )
+                .await
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if push_slot.lock().unwrap().is_some()
+                    && delivered
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(m, _)| m == "process/output")
+                        .count()
+                        >= 4
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let push = push_slot
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("push sink must be registered");
+            let pushed_note = stringify_json(
+                &ObjectEncoder::new()
+                    .field("jsonrpc", "2.0")
+                    .field("method", "notifications/message")
+                    .field(
+                        "params",
+                        &ObjectEncoder::new()
+                            .field("level", "notice")
+                            .field("data", "ping")
+                            .finish(),
+                    )
+                    .finish(),
+            );
+            assert!(push.send(&pushed_note));
+            handler
+                .terminate_process(
+                    TerminateParams {
+                        process_id: "proc-order".into(),
+                    },
+                    ctx(),
+                )
+                .await
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if delivered
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| m == "process/closed")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+
+            let events = delivered.lock().unwrap().clone();
+            assert_eq!(
+                max_concurrent_notifies.load(Ordering::SeqCst),
+                1,
+                "stdio MCP notifications must be serialized through a single ordered pipeline"
+            );
+            let seqs = events
+                .iter()
+                .map(|(_, params)| match field(params, "seq") {
+                    Some(JsonValue::Number(n)) => *n as u64,
+                    other => panic!("missing seq in {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            let expected_seqs = (1..=seqs.len() as u64).collect::<Vec<_>>();
+            assert_eq!(
+                seqs, expected_seqs,
+                "process notifications arrived out of seq order: {seqs:?}"
+            );
+            let methods = events.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>();
+            assert_eq!(
+                methods.get(methods.len().saturating_sub(2)..),
+                Some(&["process/exited", "process/closed"][..]),
+                "process/exited must precede process/closed after all output: {methods:?}"
+            );
+            for (_, params) in &events {
+                assert!(
+                    field(params, "sessionId").is_none(),
+                    "process notifications must match canonical CCA payload without sessionId"
+                );
+            }
+            let mut stdout = Vec::new();
+            for (method, params) in &events {
+                if method == "process/output" {
+                    let chunk = field(params, "chunk").and_then(text).unwrap();
+                    stdout.extend_from_slice(&lenient_base64(chunk));
+                }
+            }
+            let stdout = String::from_utf8(stdout).expect("reassembled stdout must be UTF-8");
+            let lines = stdout.lines().collect::<Vec<_>>();
+            assert_eq!(
+                lines.len(),
+                2,
+                "expected large reply line + notification line"
+            );
+            let first =
+                parse_json(lines[0]).expect("reassembled multi-chunk JSON-RPC line must parse");
+            assert_eq!(
+                at(&first, &["result", "payload"])
+                    .and_then(text)
+                    .map(str::len),
+                Some(220 * 1024)
+            );
+            let second =
+                parse_json(lines[1]).expect("pushed notification JSON-RPC line must parse");
+            assert_eq!(
+                field(&second, "method").and_then(text),
+                Some("notifications/message")
+            );
+            let _ = handler.close().await;
+        }
+
+        async fn verify_stdio_relative_launcher_and_request_id_isolation(
+            harness: &Harness,
+            ctx: &impl Fn() -> HandlerContext,
+        ) {
+            let plugin_dir = harness
+                .data
+                .join("dots")
+                .join("plugins")
+                .join("ycoding-app-tools");
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            let launcher = plugin_dir.join("ycoding-dots-mcp");
+            std::fs::write(&launcher, "#!/bin/sh\nexit 64\n").unwrap();
+            let cwd_uri = url::Url::from_directory_path(&plugin_dir)
+                .unwrap()
+                .to_string();
+
+            let started = harness
+                .handler
+                .start_process(
+                    ExecParams {
+                        process_id: "proc-rel-1".into(),
+                        argv: vec!["./ycoding-dots-mcp".into(), "--stdio".into()],
+                        cwd: cwd_uri.clone().into(),
+                        env: vec![],
+                        tty: false,
+                        pipe_stdin: true,
+                        arg0: None,
+                        metadata: None,
+                        env_policy: None,
+                        shell_snapshot: None,
+                        sandbox: None,
+                        enforce_managed_network: None,
+                        managed_network: None,
+                        network_proxy: None,
+                    },
+                    ctx(),
+                )
+                .await
+                .expect("relative ./ycoding-dots-mcp with plugin cwd must match stdio launcher");
+            assert_eq!(started.process_id, LosslessString::from("proc-rel-1"));
+
+            let _ = harness
+                .handler
+                .start_process(
+                    ExecParams {
+                        process_id: "proc-rel-2".into(),
+                        argv: vec!["ycoding-dots-mcp".into(), "--stdio".into()],
+                        cwd: cwd_uri.into(),
+                        env: vec![],
+                        tty: false,
+                        pipe_stdin: true,
+                        arg0: None,
+                        metadata: None,
+                        env_policy: None,
+                        shell_snapshot: None,
+                        sandbox: None,
+                        enforce_managed_network: None,
+                        managed_network: None,
+                        network_proxy: None,
+                    },
+                    ctx(),
+                )
+                .await
+                .expect("bare ycoding-dots-mcp with plugin cwd must match stdio launcher");
+
+            let slow_call = format!(
+                "{}\n",
+                stringify_json(
+                    &ObjectEncoder::new()
+                        .field("jsonrpc", "2.0")
+                        .field("id", &1.0)
+                        .field("method", "tools/call")
+                        .field(
+                            "params",
+                            &ObjectEncoder::new()
+                                .field("name", "events_wait")
+                                .field(
+                                    "arguments",
+                                    &ObjectEncoder::new().field("timeoutMs", &1000.0).finish(),
+                                )
+                                .finish(),
+                        )
+                        .finish()
+                )
+            );
+            for proc_id in ["proc-rel-1", "proc-rel-2"] {
+                harness
+                    .handler
+                    .write_process(
+                        WriteParams {
+                            process_id: proc_id.into(),
+                            chunk: encode_base64(slow_call.as_bytes()),
+                            write_id: format!("w-{proc_id}").into(),
+                        },
+                        ctx(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            for proc_id in ["proc-rel-1", "proc-rel-2"] {
+                let read = harness
+                    .handler
+                    .read_process(
+                        ReadParams {
+                            process_id: proc_id.into(),
+                            after_seq: Some(0),
+                            max_bytes: Some(2 * 1024 * 1024),
+                            wait_ms: Some(5_000),
+                        },
+                        ctx(),
+                    )
+                    .await
+                    .unwrap();
+                let mut text_out = String::new();
+                for chunk in &read.chunks {
+                    text_out.push_str(&String::from_utf8(lenient_base64(&chunk.chunk)).unwrap());
+                }
+                let parsed = parse_json(text_out.lines().next().expect("reply line")).unwrap();
+                assert_ne!(
+                    at(&parsed, &["result", "isError"]),
+                    Some(&JsonValue::Bool(true)),
+                    "concurrent same-id calls on distinct stdio processes must not collide ({proc_id}): {parsed:?}"
+                );
+            }
+
+            for proc_id in ["proc-rel-1", "proc-rel-2"] {
+                let _ = harness
+                    .handler
+                    .terminate_process(
+                        TerminateParams {
+                            process_id: proc_id.into(),
+                        },
+                        ctx(),
+                    )
+                    .await;
+            }
+        }
+
+        async fn verify_direct_mcp_http_stream_response(harness: &Harness) {
+            let connection = harness.handler.open_rpc_connection().unwrap().unwrap();
+            let deltas = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let sink = deltas.clone();
+            let emit = BodyDeltaSink::new(Notifier::new(Arc::new(move |method, params| {
+                sink.lock().unwrap().push((method, params));
+                Box::pin(async { Ok(()) })
+            })));
+            let abort = Abort::new();
+            let body = ObjectEncoder::new()
+                .field("jsonrpc", "2.0")
+                .field("id", &1.0)
+                .field("method", "tools/list")
+                .field(
+                    "params",
+                    &ObjectEncoder::new().field("_meta", &mcp_meta()).finish(),
+                )
+                .finish();
+            let outcome = connection
+                .http_request(
+                    HttpRequestParams {
+                        url: DIRECT_MCP_URL.into(),
+                        method: "POST".into(),
+                        headers: vec![
+                            HttpHeader {
+                                name: "content-type".into(),
+                                value: "application/json".into(),
+                                value_env_var: None,
+                            },
+                            HttpHeader {
+                                name: "mcp-protocol-version".into(),
+                                value: MCP_PROTOCOL.into(),
+                                value_env_var: None,
+                            },
+                            HttpHeader {
+                                name: "mcp-method".into(),
+                                value: "tools/list".into(),
+                                value_env_var: None,
+                            },
+                        ],
+                        body: Some(stringify_json(&body).into_bytes()),
+                        timeout_ms: None,
+                        redirect_policy: HttpRedirectPolicy::Stop,
+                        request_id: "direct-stream-1".into(),
+                        stream_response: true,
+                    },
+                    HttpContext {
+                        signal: abort.signal(),
+                        session_id: String::new(),
+                        emit,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(outcome.response.status, 200);
+            assert!(
+                outcome.response.body.is_empty(),
+                "streamResponse=true must return empty inline body"
+            );
+            let stream = outcome
+                .stream
+                .expect("streamResponse=true must return an HttpBodyStream");
+            stream.start().await.unwrap();
+
+            let captured = deltas.lock().unwrap().clone();
+            assert!(
+                captured.len() >= 2,
+                "tools/list body should stream across multiple deltas: {}",
+                captured.len()
+            );
+            let mut assembled = Vec::new();
+            for (index, (method, params)) in captured.iter().enumerate() {
+                assert_eq!(method, "http/request/bodyDelta");
+                assert_eq!(
+                    field(params, "requestId").and_then(text),
+                    Some("direct-stream-1")
+                );
+                assert_eq!(field(params, "seq"), Some(&JsonValue::Number(index as f64)));
+                let done = field(params, "done") == Some(&JsonValue::Bool(true));
+                assert_eq!(done, index + 1 == captured.len());
+                let chunk = field(params, "deltaBase64").and_then(text).unwrap();
+                assembled.extend_from_slice(&lenient_base64(chunk));
+            }
+            let parsed = parse_json(&String::from_utf8(assembled).unwrap()).unwrap();
+            assert!(
+                matches!(at(&parsed, &["result", "tools"]), Some(JsonValue::Array(tools)) if !tools.is_empty()),
+                "reassembled streamed HTTP response must contain tools list"
+            );
+        }
+
+        #[tokio::test]
+        async fn direct_mcp_http_body_stream_emits_ordered_deltas_and_empty_done() {
+            let deltas = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
+            let sink = deltas.clone();
+            let emit = BodyDeltaSink::new(Notifier::new(Arc::new(move |method, params| {
+                sink.lock().unwrap().push((method, params));
+                Box::pin(async { Ok(()) })
+            })));
+            let abort = Abort::new();
+            let payload = vec![b'a'; 140 * 1024];
+            let outcome = direct_http_outcome(
+                true,
+                "req-stream-multi".into(),
+                HttpContext {
+                    signal: abort.signal(),
+                    session_id: String::new(),
+                    emit: emit.clone(),
+                },
+                200,
+                vec![],
+                payload.clone(),
+            );
+            assert!(outcome.response.body.is_empty());
+            outcome.stream.unwrap().start().await.unwrap();
+            let multi = deltas.lock().unwrap().drain(..).collect::<Vec<_>>();
+            assert_eq!(multi.len(), 3);
+            let mut reassembled = Vec::new();
+            for (idx, (method, params)) in multi.iter().enumerate() {
+                assert_eq!(method, "http/request/bodyDelta");
+                assert_eq!(field(params, "seq"), Some(&JsonValue::Number(idx as f64)));
+                assert_eq!(
+                    field(params, "done") == Some(&JsonValue::Bool(true)),
+                    idx == 2
+                );
+                reassembled.extend_from_slice(&lenient_base64(
+                    field(params, "deltaBase64").and_then(text).unwrap(),
+                ));
+            }
+            assert_eq!(reassembled, payload);
+
+            let empty = direct_http_outcome(
+                true,
+                "req-stream-empty".into(),
+                HttpContext {
+                    signal: abort.signal(),
+                    session_id: String::new(),
+                    emit,
+                },
+                202,
+                vec![],
+                Vec::new(),
+            );
+            empty.stream.unwrap().start().await.unwrap();
+            let done_only = deltas.lock().unwrap().clone();
+            assert_eq!(done_only.len(), 1);
+            assert_eq!(field(&done_only[0].1, "done"), Some(&JsonValue::Bool(true)));
+            assert_eq!(
+                field(&done_only[0].1, "deltaBase64").and_then(text),
+                Some("")
+            );
         }
     }
 }
