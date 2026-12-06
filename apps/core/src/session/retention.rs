@@ -1,6 +1,9 @@
 use super::{key, removal, store::Service};
 use crate::resources::config::Configuration;
-use std::{collections::BTreeSet, ops::Bound};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+};
 use ycoding_schema::{JsonValue, LosslessString, session};
 use ycoding_store::{
     Error, IndexOrder, IndexQuery, KeyPart, TableSpec, Write, resources,
@@ -17,6 +20,12 @@ const DAY: i64 = 24 * 60 * 60 * 1000;
 const PAGE: usize = 200;
 const INSTRUCTION_CHUNK: usize = 500;
 const INSTRUCTIONS_UPDATED: &str = "session.instructions.updated.2";
+
+type SweepCandidates = (
+    Vec<session::Id>,
+    BTreeMap<LosslessString, Vec<LosslessString>>,
+    BTreeMap<LosslessString, BTreeSet<LosslessString>>,
+);
 
 #[derive(Debug, Default)]
 pub struct Sweep {
@@ -94,9 +103,18 @@ impl Service {
         let cutoff = now.saturating_sub(days.saturating_mul(DAY));
         let mut sweep = Sweep::default();
         let mut instructions = BTreeSet::new();
-        for root in self.idle_roots(cutoff)? {
+        let (roots, children, mut forks) = self.sweep_candidates(cutoff)?;
+        for root in roots {
+            if has_external_fork(root.as_lossless(), &children, &forks) {
+                continue;
+            }
             match self.remove_idle(&root, now, cutoff, active.clone()).await {
                 Ok(removal) => {
+                    for member in &removal.members {
+                        for targets in forks.values_mut() {
+                            targets.remove(member.as_lossless());
+                        }
+                    }
                     sweep.deleted += removal.members.len();
                     instructions.extend(removal.instructions);
                 }
@@ -108,6 +126,41 @@ impl Service {
             self.reclaim_history().await?;
         }
         Ok(sweep)
+    }
+
+    fn sweep_candidates(&self, cutoff: i64) -> Result<SweepCandidates, Error> {
+        let snapshot = self.client.snapshot()?;
+        let mut roots = Vec::new();
+        let mut children: BTreeMap<LosslessString, Vec<LosslessString>> = BTreeMap::new();
+        let mut forks: BTreeMap<LosslessString, BTreeSet<LosslessString>> = BTreeMap::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = snapshot.scan::<SessionTable>(
+                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+                PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(SessionTable::primary_key(last));
+            for row in page {
+                if let Some(parent_id) = row.parent_id {
+                    children.entry(parent_id).or_default().push(row.id.clone());
+                } else if row.time_updated < cutoff {
+                    roots.push((row.time_updated, row.id.clone()));
+                }
+                if let Some(source) = row.fork_session_id {
+                    forks.entry(source).or_default().insert(row.id);
+                }
+            }
+        }
+        roots.sort();
+        let roots = roots
+            .into_iter()
+            .map(|(_, id)| session::Id::new(id).map_err(|error| Error::Record(Box::new(error))))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((roots, children, forks))
     }
 
     pub fn idle_roots(&self, cutoff: i64) -> Result<Vec<session::Id>, Error> {
@@ -319,23 +372,54 @@ fn manifests(
                 .and_then(|row| row.manifest_digest),
         );
     }
-    let mut after: Option<Vec<u8>> = None;
+    let null_manifest = tuple_key(&[KeyPart::Null]);
+    let mut after = None;
     loop {
-        let page = tx.scan::<JobTable>(
-            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-            Bound::Unbounded,
-            PAGE,
+        let page = tx.index_range::<JobTable>(
+            "session_compaction_job_manifest_idx",
+            IndexQuery {
+                lower: Bound::Excluded(&null_manifest),
+                upper: Bound::Unbounded,
+                prefix: None,
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: PAGE,
+            },
         )?;
         let Some(last) = page.last() else {
             return Ok(digests);
         };
-        after = Some(JobTable::primary_key(last));
+        after = Some(last.cursor.clone());
         digests.extend(
             page.into_iter()
+                .map(|entry| entry.record)
                 .filter(|row| members.contains(&row.session_id))
                 .filter_map(|row| row.manifest_digest),
         );
     }
+}
+
+fn has_external_fork(
+    root: &LosslessString,
+    children: &BTreeMap<LosslessString, Vec<LosslessString>>,
+    forks: &BTreeMap<LosslessString, BTreeSet<LosslessString>>,
+) -> bool {
+    let mut members = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if members.insert(id)
+            && let Some(kids) = children.get(id)
+        {
+            stack.extend(kids.iter());
+        }
+    }
+    members.iter().any(|member| {
+        forks.get(*member).is_some_and(|targets| {
+            targets
+                .iter()
+                .any(|fork_child| !members.contains(fork_child))
+        })
+    })
 }
 
 fn provider_states(

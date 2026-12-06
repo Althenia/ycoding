@@ -809,7 +809,12 @@ impl Store {
             ))
             .await?;
         if !status.is_success() {
-            return Ok(None);
+            let classified = super::classify_token_error(status, Some(&tokens));
+            return if classified.is_transient() {
+                Err(classified)
+            } else {
+                Ok(None)
+            };
         }
         let access = tokens
             .get("access_token")

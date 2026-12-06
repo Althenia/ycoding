@@ -1177,3 +1177,54 @@ fn responses_multi_reasoning_retains_encrypted_content_delivered_in_completed() 
         "stateless replay dropped rs_2 encrypted_content: {replayed}"
     );
 }
+
+#[test]
+fn responses_error_type_fallback_and_configuration_update_after_compaction() {
+    use ycoding_ai::provider_error::Reason;
+
+    let route = Route::openai_responses();
+    let request = Request::new(route.model("gpt-6.2-sol"));
+
+    let mut parser = OpenAIResponses::parser(&request);
+    let err = parser
+        .push(
+            &parse_json(
+                r#"{"type":"error","error":{"type":"rate_limit_exceeded","message":"slow down"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(err.reason, Reason::RateLimit);
+    assert_eq!(err.code.as_deref(), Some("rate_limit_exceeded"));
+
+    let mut parser = OpenAIResponses::parser(&request);
+    let err = parser
+        .push(&parse_json(r#"{"type":"error","error":{"type":"error","message":"boom"}}"#).unwrap())
+        .unwrap_err();
+    assert_eq!(err.code, None);
+
+    let result = response(
+        &mut OpenAIResponses::parser(&request),
+        &[
+            r#"{"type":"response.output_item.done","item":{"type":"compaction","id":"cmp_1","encrypted_content":"sealed"}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"configuration_update","id":"cfg_1","reasoning":{"effort":"high"}}}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"compaction","id":"cmp_1","encrypted_content":"sealed"},{"type":"configuration_update","id":"cfg_1","reasoning":{"effort":"high"}}]}}"#,
+        ],
+    )
+    .unwrap();
+    let mut replay = Request::new(route.model("gpt-6.2-sol"));
+    replay.messages = vec![
+        Message::user("discard"),
+        result.message,
+        Message::user("keep"),
+    ];
+    let body: serde_json::Value =
+        serde_json::from_str(&route.prepare(&replay).unwrap().encoded_body).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3, "{body}");
+    assert_eq!(input[0]["type"], "compaction");
+    assert_eq!(input[0]["encrypted_content"], "sealed");
+    assert_eq!(input[1]["type"], "configuration_update");
+    assert_eq!(input[1]["reasoning"]["effort"], "high");
+    assert_eq!(input[2]["role"], "user");
+}

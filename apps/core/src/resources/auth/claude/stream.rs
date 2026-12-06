@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use ycoding_ai::Error;
+use ycoding_ai::{
+    Error,
+    provider_error::{AuthenticationKind, Reason},
+};
 
 pub(super) const CACHE_CREATION_BUCKETS: [&str; 2] =
     ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
@@ -475,60 +478,149 @@ impl Stream {
 
 fn provider_error(message: &Value) -> Error {
     let status = message["api_error_status"].as_u64();
+    let status_u16 = status
+        .filter(|status| (100..=599).contains(status))
+        .map(|status| status as u16);
     let kind = message["error"]
         .as_str()
         .or_else(|| message["error"]["type"].as_str());
-    let reason = match (kind, status) {
-        (Some("authentication_failed" | "cloud_credential_error" | "authentication_error"), _)
-        | (_, Some(401)) => "Claude Code subscription authentication failed",
+    let build =
+        |reason: Reason, text: &str, code: Option<&str>, auth_kind: Option<AuthenticationKind>| {
+            let mut error = Error::new(reason, text);
+            error.status = status_u16;
+            error.code = code.map(str::to_owned);
+            error.authentication_kind = auth_kind;
+            error
+        };
+    match (kind, status) {
         (
             Some(
-                "oauth_org_not_allowed"
+                code
+                @ ("authentication_failed" | "cloud_credential_error" | "authentication_error"),
+            ),
+            _,
+        ) => build(
+            Reason::Authentication,
+            "Claude Code subscription authentication failed",
+            Some(code),
+            Some(AuthenticationKind::Invalid),
+        ),
+        (_, Some(401)) => build(
+            Reason::Authentication,
+            "Claude Code subscription authentication failed",
+            None,
+            Some(AuthenticationKind::Invalid),
+        ),
+        (Some(code @ "billing_error"), _) => build(
+            Reason::QuotaExceeded,
+            "The selected subscription cannot run this request",
+            Some(code),
+            None,
+        ),
+        (_, Some(402)) => build(
+            Reason::QuotaExceeded,
+            "The selected subscription cannot run this request",
+            None,
+            None,
+        ),
+        (
+            Some(
+                code @ ("oauth_org_not_allowed"
                 | "account_on_hold"
                 | "verification_required"
-                | "billing_error"
-                | "permission_error",
+                | "permission_error"),
             ),
             _,
-        )
-        | (_, Some(402 | 403)) => "The selected subscription cannot run this request",
-        (Some("model_not_found" | "not_found_error"), _) | (_, Some(404)) => {
-            "The selected Claude model is unavailable on this subscription"
-        }
-        (Some("rate_limit" | "rate_limit_error"), _) | (_, Some(429)) => {
-            "The selected Claude subscription reached a usage limit"
-        }
+        ) => build(
+            Reason::Authentication,
+            "The selected subscription cannot run this request",
+            Some(code),
+            Some(AuthenticationKind::InsufficientPermissions),
+        ),
+        (_, Some(403)) => build(
+            Reason::Authentication,
+            "The selected subscription cannot run this request",
+            None,
+            Some(AuthenticationKind::InsufficientPermissions),
+        ),
+        (Some(code @ ("model_not_found" | "not_found_error")), _) => build(
+            Reason::InvalidRequest,
+            "The selected Claude model is unavailable on this subscription",
+            Some(code),
+            None,
+        ),
+        (_, Some(404)) => build(
+            Reason::InvalidRequest,
+            "The selected Claude model is unavailable on this subscription",
+            None,
+            None,
+        ),
+        (Some(code @ ("rate_limit" | "rate_limit_error")), _) => build(
+            Reason::RateLimit,
+            "The selected Claude subscription reached a usage limit",
+            Some(code),
+            None,
+        ),
+        (_, Some(429)) => build(
+            Reason::RateLimit,
+            "The selected Claude subscription reached a usage limit",
+            None,
+            None,
+        ),
         (
             Some(
-                "overloaded" | "server_error" | "overloaded_error" | "api_error" | "timeout_error",
+                code @ ("overloaded" | "server_error" | "overloaded_error" | "api_error"
+                | "timeout_error"),
             ),
             _,
-        )
-        | (_, Some(500..=599)) => "The Claude service could not complete the request",
-        _ if message["api_error"] == "effort_requires_thinking" => {
-            "The selected Claude effort requires thinking"
-        }
+        ) => build(
+            Reason::ProviderInternal,
+            "The Claude service could not complete the request",
+            Some(code),
+            None,
+        ),
+        (_, Some(500..=599)) => build(
+            Reason::ProviderInternal,
+            "The Claude service could not complete the request",
+            None,
+            None,
+        ),
+        _ if message["api_error"] == "effort_requires_thinking" => build(
+            Reason::InvalidRequest,
+            "The selected Claude effort requires thinking",
+            Some("effort_requires_thinking"),
+            None,
+        ),
         _ if message["api_error"] == "prompt_too_long"
             || message["terminal_reason"] == "prompt_too_long" =>
         {
-            let mut error =
-                Error::invalid("The Claude service rejected the request's context length");
+            let mut error = build(
+                Reason::InvalidRequest,
+                "The Claude service rejected the request's context length",
+                Some("prompt_too_long"),
+                None,
+            );
             error.context_overflow = true;
-            return error;
+            error
         }
         (Some("invalid_request" | "invalid_request_error" | "request_too_large"), _)
-        | (_, Some(400 | 413 | 422)) => {
-            return invalid_request(message, status);
-        }
+        | (_, Some(400 | 413 | 422)) => invalid_request(message, status),
         _ if message["api_error_type"] == "invalid_request_error" => {
-            return invalid_request(message, status);
+            invalid_request(message, status)
         }
-        _ if message["terminal_reason"] == "turn_setup_failed" => {
-            "Claude Code did not finish preparing the turn"
-        }
-        _ => "Claude Code returned an unsuccessful turn",
-    };
-    Error::output(reason)
+        _ if message["terminal_reason"] == "turn_setup_failed" => build(
+            Reason::InvalidProviderOutput,
+            "Claude Code did not finish preparing the turn",
+            Some("turn_setup_failed"),
+            None,
+        ),
+        _ => build(
+            Reason::InvalidProviderOutput,
+            "Claude Code returned an unsuccessful turn",
+            None,
+            None,
+        ),
+    }
 }
 
 fn invalid_request(message: &Value, status: Option<u64>) -> Error {
@@ -558,7 +650,7 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
         }
         _ => reason,
     };
-    let upstream_type = message["api_error_type"]
+    let recognized_type = message["api_error_type"]
         .as_str()
         .or_else(|| message["error"]["type"].as_str())
         .filter(|kind| {
@@ -575,8 +667,8 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
                     | "timeout_error"
                     | "overloaded_error"
             )
-        })
-        .unwrap_or("unknown");
+        });
+    let upstream_type = recognized_type.unwrap_or("unknown");
     let rejected_field = field.unwrap_or("unknown");
     tracing::debug!(
         http_status = status,
@@ -585,9 +677,12 @@ fn invalid_request(message: &Value, status: Option<u64>) -> Error {
         "Claude service rejected a request as invalid"
     );
     let http_status = status.map_or_else(|| "unknown".to_owned(), |status| status.to_string());
-    Error::invalid(format!(
+    let mut error = Error::invalid(format!(
         "{reason} (HTTP status: {http_status}; upstream type: {upstream_type}; rejected field: {rejected_field})"
-    ))
+    ));
+    error.status = status.map(|status| status as u16);
+    error.code = recognized_type.map(str::to_owned);
+    error
 }
 
 fn strip_api_error_prefix(raw: &str, status: Option<u64>) -> Option<&str> {
@@ -759,11 +854,20 @@ impl Message {
         tools: &BTreeMap<String, String>,
         output: &mut Vec<Value>,
     ) -> Result<(), Error> {
-        if let Some(usage) = receipt["usage"].as_object() {
-            self.merge_usage(usage, false, false);
-        }
         if self.stop.is_none() {
             self.stop = receipt["stop_reason"].as_str().map(str::to_owned);
+        }
+        let non_streamed_final = !self.streamed && self.stop.is_some();
+        if let Some(usage) = receipt["usage"].as_object() {
+            self.merge_usage(usage, non_streamed_final, false);
+        }
+        if non_streamed_final && self.thinking_tokens.is_none() {
+            let usage = &receipt["usage"];
+            self.thinking_tokens = usage["output_tokens_details"]["thinking_tokens"]
+                .as_u64()
+                .zip(usage["output_tokens"].as_u64())
+                .filter(|(thinking, output)| thinking <= output)
+                .map(|(thinking, _)| thinking);
         }
         let content = receipt["content"].as_array().ok_or_else(invalid)?;
         for (index, part) in content.iter().enumerate() {

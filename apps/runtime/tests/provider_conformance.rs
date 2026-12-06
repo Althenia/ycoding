@@ -1068,6 +1068,7 @@ acp)
   [ "$4" = --disable-telemetry ] && [ "$#" -eq 4 ] || exit 1
   case "$2" in
   *'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+  '{{"modelProvider":"","useG1Credits":false}}') ;;
   *) exit 1 ;;
   esac
   case "$PWD" in */ycoding-antigravity-*|{}|{}) ;; *) exit 1 ;; esac

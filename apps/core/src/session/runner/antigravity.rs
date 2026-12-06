@@ -8,10 +8,20 @@ use crate::{
     tools::{
         builtin::antigravity,
         context::{Context, policy::LeafPolicy},
+        policy::permissions,
+        registry::Failure,
     },
 };
 use std::{path::PathBuf, sync::Arc};
 use ycoding_schema::{model as schema, schema::Int};
+
+pub(crate) enum HostError {
+    Antigravity(antigravity::Error),
+    Cancelled,
+    Deferred {
+        item_id: ycoding_schema::session_review::Id,
+    },
+}
 
 pub struct AntigravityHost {
     catalog: antigravity::CatalogSource,
@@ -107,21 +117,29 @@ impl Local {
             .antigravity
             .as_ref()
             .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
-        let linked = host
+        let (linked, authorized_executable) = host
             .selection(selection, context)
             .await
-            .map_err(model_error)?;
+            .map_err(host_error)?;
         let choice = linked.resolve(selection).map_err(model_error)?;
-        host.capacity_for(route, &linked, selection, choice.id, choice.slug, context)
-            .await
-            .map(|reported| {
-                self.0.services.models.catalog().effective_context_window(
-                    &selection.provider_id,
-                    &selection.id,
-                    reported,
-                )
-            })
-            .map_err(model_error)
+        host.capacity_for(
+            route,
+            &linked,
+            Some(authorized_executable.as_path()),
+            selection,
+            choice.id,
+            choice.slug,
+            context,
+        )
+        .await
+        .map(|reported| {
+            self.0.services.models.catalog().effective_context_window(
+                &selection.provider_id,
+                &selection.id,
+                reported,
+            )
+        })
+        .map_err(host_error)
     }
 
     fn session_cwd(&self, context: &Context) -> Option<PathBuf> {
@@ -167,11 +185,11 @@ impl Local {
         if self.0.standalone.is_some() {
             return Err(resolve_error(antigravity::Error::ConfinementUnavailable));
         }
-        let linked = match host.selection(selection, context).await {
-            Ok(linked) => linked,
+        let (linked, authorized_executable) = match host.selection(selection, context).await {
+            Ok(result) => result,
             Err(error) => {
                 run.cancel().await;
-                return Err(resolve_error(error));
+                return Err(Unresolved::other(host_error(error)));
             }
         };
         let choice = match linked.resolve(selection) {
@@ -181,9 +199,11 @@ impl Local {
                 return Err(resolve_error(error));
             }
         };
-        if let Err(error) = host.authorize_unconfined(&linked.executable, context).await {
+        if linked.executable != authorized_executable
+            && let Err(error) = host.authorize_unconfined(&linked.executable, context).await
+        {
             run.cancel().await;
-            return Err(resolve_error(error));
+            return Err(Unresolved::other(host_error(error)));
         }
         let cwd = self.session_cwd(context);
         let (mut model, reported_context_window) = match route {
@@ -302,7 +322,7 @@ impl AntigravityHost {
         &self,
         executable: &std::path::Path,
         context: &Context,
-    ) -> Result<(), antigravity::Error> {
+    ) -> Result<(), HostError> {
         if self.execution_mode(&context.session_id) != ExecutionMode::Sandboxed {
             return Ok(());
         }
@@ -319,7 +339,21 @@ impl AntigravityHost {
             .await
         {
             Ok(Ok(())) => Ok(()),
-            _ => Err(antigravity::Error::EscalationRejected),
+            Err(Failure::Cancelled) => Err(HostError::Cancelled),
+            Ok(Err(permissions::Error::Deferred { item_id })) => {
+                Err(HostError::Deferred { item_id })
+            }
+            Ok(Err(permissions::Error::DeferredReview(review))) => match review.outcome {
+                crate::session::review::DeferOutcome::Open { item_id, .. } => {
+                    Err(HostError::Deferred { item_id })
+                }
+                _ => Err(HostError::Antigravity(
+                    antigravity::Error::EscalationRejected,
+                )),
+            },
+            _ => Err(HostError::Antigravity(
+                antigravity::Error::EscalationRejected,
+            )),
         }
     }
 
@@ -327,38 +361,49 @@ impl AntigravityHost {
         &self,
         selection: &schema::Ref,
         context: &Context,
-    ) -> Result<Arc<antigravity::LinkedCatalog>, antigravity::Error> {
-        let executable = self.catalog.executable_path()?;
+    ) -> Result<(Arc<antigravity::LinkedCatalog>, PathBuf), HostError> {
+        let executable = self
+            .catalog
+            .executable_path()
+            .map_err(HostError::Antigravity)?;
         self.authorize_unconfined(&executable, context).await?;
-        self.catalog
+        let linked = self
+            .catalog
             .selection_authorized(selection, &executable)
             .await
+            .map_err(HostError::Antigravity)?;
+        Ok((linked, executable))
     }
 
     pub(crate) fn catalog(&self) -> &antigravity::CatalogSource {
         &self.catalog
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn capacity_for(
         &self,
         route: antigravity::Route,
         catalog: &antigravity::LinkedCatalog,
+        authorized_executable: Option<&std::path::Path>,
         selection: &schema::Ref,
         choice_id: &str,
         slug: &str,
         context: &Context,
-    ) -> Result<i64, antigravity::Error> {
+    ) -> Result<i64, HostError> {
         if route == antigravity::Route::Headless
             && let Some(size) = catalog.capacity(choice_id).filter(|&size| size > 0)
         {
             return Ok(size);
         }
-        self.authorize_unconfined(&catalog.executable, context)
-            .await?;
+        if authorized_executable != Some(catalog.executable.as_path()) {
+            self.authorize_unconfined(&catalog.executable, context)
+                .await?;
+        }
         self.agent(catalog)
             .capacity(selection, slug, None, context)
             .await
             .inspect_err(|error| self.catalog.invalidate(catalog, error))
+            .map_err(HostError::Antigravity)
     }
 
     fn agent(&self, catalog: &antigravity::LinkedCatalog) -> antigravity::acp::Host {
@@ -407,4 +452,20 @@ pub(crate) fn launch_context(
 
 fn model_error(cause: antigravity::Error) -> Error {
     error("model.antigravity", &cause.to_string())
+}
+
+fn host_error(cause: HostError) -> Error {
+    match cause {
+        HostError::Antigravity(cause) => model_error(cause),
+        HostError::Cancelled => {
+            Error::Interrupted(crate::session::run_coordinator::InterruptReason::User)
+        }
+        HostError::Deferred { item_id } => error(
+            "permission.deferred",
+            &format!(
+                "Antigravity sandbox escalation was deferred for review ({}).",
+                item_id.as_lossless().to_utf8().unwrap_or_default()
+            ),
+        ),
+    }
 }

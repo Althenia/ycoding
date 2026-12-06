@@ -48,10 +48,12 @@ impl Local {
                 .usage
                 .as_ref()
                 .and_then(|report| {
-                    usage::estimated_cost(
+                    usage::estimated_cost_from_llm(
                         &recording.costs,
+                        report,
                         &tokens,
-                        usage::one_hour_cache_writes(Some(report)),
+                        &request.model.route.id,
+                        context_used.map(|value| value.get() as f64),
                     )
                 })
                 .map(Usd::new)

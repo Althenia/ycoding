@@ -375,18 +375,36 @@ fn latched_betas(
     current: Vec<String>,
     excluded: &BTreeSet<String>,
 ) -> Vec<String> {
-    type SessionBetas = BTreeMap<(String, String, String, bool), Vec<String>>;
-    static SESSION_BETAS: LazyLock<std::sync::Mutex<SessionBetas>> =
-        LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+    const MAX_SESSION_BETAS: usize = 1024;
+    type BetaKey = (String, String, String, bool);
+    struct SessionBetas {
+        entries: BTreeMap<BetaKey, Vec<String>>,
+        order: std::collections::VecDeque<BetaKey>,
+    }
+    static SESSION_BETAS: LazyLock<std::sync::Mutex<SessionBetas>> = LazyLock::new(|| {
+        std::sync::Mutex::new(SessionBetas {
+            entries: BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+        })
+    });
     let mut stored = SESSION_BETAS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let betas = stored.get(key).cloned().unwrap_or(current);
+    let betas = stored.entries.get(key).cloned().unwrap_or(current);
     let betas: Vec<_> = betas
         .into_iter()
         .filter(|beta| !excluded.contains(beta))
         .collect();
-    stored.insert(key.clone(), betas.clone());
+    if !stored.entries.contains_key(key) {
+        while stored.entries.len() >= MAX_SESSION_BETAS {
+            let Some(oldest) = stored.order.pop_front() else {
+                break;
+            };
+            stored.entries.remove(&oldest);
+        }
+        stored.order.push_back(key.clone());
+    }
+    stored.entries.insert(key.clone(), betas.clone());
     betas
 }
 

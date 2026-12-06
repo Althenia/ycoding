@@ -1747,6 +1747,38 @@ impl Locations {
         }
     }
 
+    pub(crate) async fn prune_idle_acp(&self) {
+        let runners = self
+            .sets()
+            .into_iter()
+            .filter_map(|services| {
+                services
+                    .production
+                    .as_ref()
+                    .map(|composed| composed.runner.clone())
+            })
+            .collect::<Vec<_>>();
+        for runner in runners {
+            runner.prune_idle_acp().await;
+        }
+    }
+
+    pub(crate) async fn retire_session(&self, session: &session::Id) {
+        let runners = self
+            .sets()
+            .into_iter()
+            .filter_map(|services| {
+                services
+                    .production
+                    .as_ref()
+                    .map(|composed| composed.runner.clone())
+            })
+            .collect::<Vec<_>>();
+        for runner in runners {
+            runner.retire_session(session).await;
+        }
+    }
+
     pub(crate) async fn release_controls(&self, session: &session::Id) -> Result<(), Failure> {
         let locations = self.clone();
         let cancelling = session.clone();

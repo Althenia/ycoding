@@ -96,24 +96,32 @@ impl Protocol for Interactions {
         Box<dyn std::future::Future<Output = Result<reqwest::Response, Error>> + Send + 'a>,
     > {
         Box::pin(async move {
-            executor.execute(prepared).await.map_err(|error| {
+            executor.execute(prepared).await.map_err(|mut error| {
                 let status = error.status;
-                let body = error.http.as_ref().and_then(|http| http.body.as_deref()).unwrap_or("");
+                let body = error
+                    .http
+                    .as_ref()
+                    .and_then(|http| http.body.as_deref())
+                    .unwrap_or("");
                 if matches!(status, Some(402 | 403)) {
-                    return Error::new(
-                        crate::provider_error::Reason::Authentication,
-                        if body.contains("AI Ultra") {
-                            "This Google account has no eligible AI plan. Reconnect an eligible account."
-                        } else {
-                            "The selected Antigravity plan account is not eligible for this request."
-                        },
-                    );
+                    error.reason = crate::provider_error::Reason::Authentication;
+                    error.authentication_kind = Some(if status == Some(403) {
+                        crate::provider_error::AuthenticationKind::InsufficientPermissions
+                    } else {
+                        crate::provider_error::AuthenticationKind::Invalid
+                    });
+                    error.message = if body.contains("AI Ultra") {
+                        "This Google account has no eligible AI plan. Reconnect an eligible account."
+                    } else {
+                        "The selected Antigravity plan account is not eligible for this request."
+                    }
+                    .into();
+                    return error;
                 }
                 if status == Some(429) && (body.contains("today's") || body.contains("PerDay")) {
-                    return Error::new(
-                        crate::provider_error::Reason::QuotaExceeded,
-                        "The selected Antigravity model reached its daily plan limit. Choose another plan model.",
-                    );
+                    error.reason = crate::provider_error::Reason::QuotaExceeded;
+                    error.message = "The selected Antigravity model reached its daily plan limit. Choose another plan model.".into();
+                    return error;
                 }
                 error
             })
@@ -290,11 +298,17 @@ fn lower(request: &Request) -> Result<JsonValue, Error> {
         json::set(&mut generation, "max_output_tokens", JsonValue::Number(max));
     }
     if let Some(variant) = request
-        .model
-        .defaults
         .provider_options
         .as_ref()
         .and_then(|value| get(value, "antigravity"))
+        .or_else(|| {
+            request
+                .model
+                .defaults
+                .provider_options
+                .as_ref()
+                .and_then(|value| get(value, "antigravity"))
+        })
         .and_then(|value| get(value, "thinkingLevel"))
         .and_then(json::string)
     {
@@ -336,6 +350,7 @@ fn signature(metadata: Option<&JsonValue>) -> Option<&LosslessString> {
 #[derive(Default)]
 struct Parser {
     blocks: BTreeMap<i64, Block>,
+    usage: Option<Usage>,
     started: bool,
     ended: bool,
 }
@@ -359,6 +374,11 @@ impl StreamParser for Parser {
             self.started = true;
             output.push(Event::StepStart { index: 0.0 });
         }
+        if let Some(reported) =
+            get(event, "interaction").and_then(|interaction| get(interaction, "usage"))
+        {
+            self.usage = Some(usage(reported));
+        }
         match kind {
             "step.start" => self.start(event, &mut output)?,
             "step.delta" => self.delta(event, &mut output)?,
@@ -379,7 +399,10 @@ impl StreamParser for Parser {
                         )));
                     }
                 };
-                let usage = get(interaction, "usage").map(usage);
+                let usage = get(interaction, "usage")
+                    .map(usage)
+                    .or_else(|| self.usage.clone());
+                self.usage = usage.clone();
                 let finish = Finish {
                     reason,
                     usage,
@@ -393,11 +416,10 @@ impl StreamParser for Parser {
                 self.ended = true;
             }
             "error" => {
-                return Err(Error::output(
-                    get(event, "error")
-                        .and_then(|value| get(value, "message"))
-                        .and_then(json::text)
-                        .unwrap_or("Antigravity stream failed"),
+                self.ended = true;
+                return Err(crate::provider_error::classify_json_error(
+                    event,
+                    "Antigravity stream failed",
                 ));
             }
             _ => {}
@@ -411,6 +433,10 @@ impl StreamParser for Parser {
         } else {
             Err(Error::missing_terminal())
         }
+    }
+
+    fn reported_usage(&self) -> Option<Usage> {
+        self.usage.clone()
     }
 }
 
@@ -562,18 +588,20 @@ fn usage(value: &JsonValue) -> Usage {
     let input = count("total_input_tokens");
     let output = count("total_output_tokens");
     let reasoning = count("total_thought_tokens");
+    let normalized = crate::route::normalize_input_usage(
+        input,
+        None,
+        cached,
+        None,
+        crate::route::InputUsageSemantics::Inclusive,
+    );
     Usage {
-        input_tokens: input,
-        non_cached_input_tokens: input
-            .zip(cached)
-            .map(|(input, cached)| (input - cached).max(0.0)),
-        cache_read_input_tokens: cached,
         output_tokens: output
             .zip(reasoning)
             .map(|(output, reasoning)| output + reasoning)
             .or(output),
         reasoning_tokens: reasoning,
         total_tokens: count("total_tokens"),
-        ..Default::default()
+        ..normalized
     }
 }

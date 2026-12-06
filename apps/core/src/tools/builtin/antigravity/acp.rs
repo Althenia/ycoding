@@ -14,6 +14,7 @@ use ycoding_ai::llm;
 use ycoding_schema::model;
 
 const SESSION_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"permissions":{"allow":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"],"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]}}"#;
+const DISCOVERY_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false}"#;
 
 #[derive(Clone)]
 pub(crate) struct Host {
@@ -130,7 +131,7 @@ pub(super) async fn verify_subscription_with_capacities(
     executable: &Path,
     models: &[String],
 ) -> Result<(Tier, std::collections::BTreeMap<String, i64>), Error> {
-    let spawn = spawn(executable, None)?;
+    let spawn = spawn_discovery(executable)?;
     let request = NewSessionRequest::new(&spawn.cwd);
     let inspection = acp::discover_capacities(&spawn, request, Some(validate_subscription), models)
         .await
@@ -152,7 +153,7 @@ async fn inspect(
     executable: &Path,
     selection: Option<(&model::Ref, &str)>,
 ) -> Result<(Tier, Option<i64>), Error> {
-    let spawn = spawn(executable, None)?;
+    let spawn = spawn_discovery(executable)?;
     let request = NewSessionRequest::new(&spawn.cwd);
     let selection = selection
         .map(|(selection, slug)| selected_options(selection, slug))
@@ -165,6 +166,18 @@ async fn inspect(
 }
 
 fn spawn(executable: &Path, cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
+    spawn_with_settings(executable, cwd, SESSION_SETTINGS)
+}
+
+fn spawn_discovery(executable: &Path) -> Result<acp::Spawn, Error> {
+    spawn_with_settings(executable, None, DISCOVERY_SETTINGS)
+}
+
+fn spawn_with_settings(
+    executable: &Path,
+    cwd: Option<&Path>,
+    settings: &str,
+) -> Result<acp::Spawn, Error> {
     let (cwd, lifetime): (PathBuf, Option<Arc<dyn Send + Sync>>) =
         if let Some(dir) = cwd.filter(|dir| dir.is_absolute() && dir.is_dir()) {
             (dir.to_owned(), None)
@@ -178,7 +191,7 @@ fn spawn(executable: &Path, cwd: Option<&Path>) -> Result<acp::Spawn, Error> {
         };
     Ok(acp::Spawn {
         executable: executable.to_owned(),
-        args: ["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
+        args: ["--settings", settings, "acp", "--disable-telemetry"]
             .map(str::to_owned)
             .into(),
         cwd,
@@ -382,5 +395,25 @@ mod tests {
             launched.args,
             vec!["--settings", SESSION_SETTINGS, "acp", "--disable-telemetry"]
         );
+    }
+
+    #[test]
+    fn spawn_discovery_uses_minimal_settings_without_native_tool_allows() {
+        let executable = Path::new("/usr/local/bin/agy");
+        let launched = spawn_discovery(executable).unwrap();
+        assert!(launched.cwd.is_absolute());
+        assert!(launched.cwd.is_dir());
+        assert!(launched.lifetime.is_some());
+        assert_eq!(
+            launched.args,
+            vec![
+                "--settings",
+                DISCOVERY_SETTINGS,
+                "acp",
+                "--disable-telemetry"
+            ]
+        );
+        assert!(!launched.args[1].contains("permissions"));
+        assert!(!launched.args[1].contains("allow"));
     }
 }

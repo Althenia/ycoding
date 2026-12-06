@@ -134,15 +134,17 @@ pub fn estimated_cost(
 ) -> Option<f64> {
     let usage = token_usage::Info::decode(tokens).expect("normalized tokens encode usage");
     let context = usage.input.get() + usage.cache.read.get() + usage.cache.write.get();
-    let cost = costs
-        .iter()
-        .filter(|cost| {
-            cost.tier
-                .as_ref()
-                .is_some_and(|tier| context > tier.size.get() as f64)
-        })
-        .min_by_key(|cost| std::cmp::Reverse(cost.tier.as_ref().expect("tier exists").size.get()))
-        .or_else(|| costs.iter().find(|cost| cost.tier.is_none()));
+    estimated_cost_with_context(costs, tokens, one_hour_writes, Some(context))
+}
+
+pub fn estimated_cost_with_context(
+    costs: &[model::Cost],
+    tokens: &JsonValue,
+    one_hour_writes: Option<f64>,
+    tier_context: Option<f64>,
+) -> Option<f64> {
+    let usage = token_usage::Info::decode(tokens).expect("normalized tokens encode usage");
+    let cost = select_cost_tier(costs, tier_context);
     cost.map(|cost| {
         let cache_write = match one_hour_writes.filter(|count| *count <= usage.cache.write.get()) {
             Some(one_hour) => {
@@ -157,6 +159,60 @@ pub fn estimated_cost(
             + cache_write)
             / 1_000_000.0
     })
+}
+
+pub fn estimated_cost_from_llm(
+    costs: &[model::Cost],
+    report: &llm::Usage,
+    tokens: &JsonValue,
+    route_id: &str,
+    context_used: Option<f64>,
+) -> Option<f64> {
+    if costs.is_empty() {
+        return None;
+    }
+    let finite_non_negative =
+        |value: Option<f64>| value.is_some_and(|value| value.is_finite() && value >= 0.0);
+    let tier_context = if super::cache_diagnostics::subscription_context(route_id) {
+        context_used.filter(|value| value.is_finite() && *value >= 0.0)
+    } else {
+        let usage = token_usage::Info::decode(tokens).expect("normalized tokens encode usage");
+        Some(usage.input.get() + usage.cache.read.get() + usage.cache.write.get())
+    };
+    let selected = select_cost_tier(costs, tier_context)?;
+    let zero_priced = selected.input.get() == 0.0
+        && selected.output.get() == 0.0
+        && selected.cache.read.get() == 0.0
+        && selected.cache.write.get() == 0.0;
+    if !zero_priced
+        && ((selected.input.get() > 0.0 && !finite_non_negative(report.non_cached_input_tokens))
+            || (selected.output.get() > 0.0 && !finite_non_negative(report.output_tokens)))
+    {
+        return None;
+    }
+    estimated_cost_with_context(
+        costs,
+        tokens,
+        one_hour_cache_writes(Some(report)),
+        tier_context,
+    )
+}
+
+fn select_cost_tier(costs: &[model::Cost], tier_context: Option<f64>) -> Option<&model::Cost> {
+    match tier_context {
+        Some(context) => costs
+            .iter()
+            .filter(|cost| {
+                cost.tier
+                    .as_ref()
+                    .is_some_and(|tier| context > tier.size.get() as f64)
+            })
+            .min_by_key(|cost| {
+                std::cmp::Reverse(cost.tier.as_ref().expect("tier exists").size.get())
+            })
+            .or_else(|| costs.iter().find(|cost| cost.tier.is_none())),
+        None => costs.iter().find(|cost| cost.tier.is_none()),
+    }
 }
 
 fn safe(value: Option<f64>) -> f64 {
@@ -196,4 +252,104 @@ pub(crate) fn apply(
     row.tokens_cache_read = add(row.tokens_cache_read, tokens.cache.read.get())?;
     row.tokens_cache_write = add(row.tokens_cache_write, tokens.cache.write.get())?;
     SessionTable::put(tx, &row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{estimated_cost_from_llm, tokens};
+    use ycoding_ai::llm;
+    use ycoding_schema::{DomainDecode, model, parse_json};
+
+    fn tiered_costs() -> Vec<model::Cost> {
+        vec![
+            model::Cost::decode(
+                &parse_json(r#"{"input":2,"output":6,"cache":{"read":0.5,"write":2.5}}"#).unwrap(),
+            )
+            .unwrap(),
+            model::Cost::decode(
+                &parse_json(
+                    r#"{"tier":{"type":"context","size":200000},"input":4,"output":12,"cache":{"read":1,"write":5}}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn multi_turn_routes_evaluate_pricing_tier_from_context_used_or_base_tier() {
+        let costs = tiered_costs();
+        let report = llm::Usage {
+            non_cached_input_tokens: Some(300_000.0),
+            output_tokens: Some(1_000.0),
+            ..Default::default()
+        };
+        let encoded = tokens(Some(&report));
+        for route in ["antigravity-acp", "antigravity-headless", "claude-agent"] {
+            let low_context =
+                estimated_cost_from_llm(&costs, &report, &encoded, route, Some(50_000.0))
+                    .expect("base tier cost");
+            let missing_context = estimated_cost_from_llm(&costs, &report, &encoded, route, None)
+                .expect("base tier cost when unsampled");
+            let high_context =
+                estimated_cost_from_llm(&costs, &report, &encoded, route, Some(250_000.0))
+                    .expect("long-context tier cost");
+            let expected_base = (300_000.0 * 2.0 + 1_000.0 * 6.0) / 1_000_000.0;
+            let expected_high = (300_000.0 * 4.0 + 1_000.0 * 12.0) / 1_000_000.0;
+            assert!((low_context - expected_base).abs() < 1e-12, "{route}");
+            assert!((missing_context - expected_base).abs() < 1e-12, "{route}");
+            assert!((high_context - expected_high).abs() < 1e-12, "{route}");
+        }
+    }
+
+    #[test]
+    fn missing_billable_tokens_return_none_on_priced_models_and_zero_on_free_models() {
+        let costs = tiered_costs();
+        let missing_input = llm::Usage {
+            non_cached_input_tokens: None,
+            output_tokens: Some(100.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            estimated_cost_from_llm(
+                &costs,
+                &missing_input,
+                &tokens(Some(&missing_input)),
+                "openai-responses",
+                None
+            ),
+            None
+        );
+        let missing_output = llm::Usage {
+            non_cached_input_tokens: Some(100.0),
+            output_tokens: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            estimated_cost_from_llm(
+                &costs,
+                &missing_output,
+                &tokens(Some(&missing_output)),
+                "openai-responses",
+                None
+            ),
+            None
+        );
+        let free = vec![
+            model::Cost::decode(
+                &parse_json(r#"{"input":0,"output":0,"cache":{"read":0,"write":0}}"#).unwrap(),
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            estimated_cost_from_llm(
+                &free,
+                &missing_input,
+                &tokens(Some(&missing_input)),
+                "antigravity-interactions",
+                None
+            ),
+            Some(0.0)
+        );
+    }
 }

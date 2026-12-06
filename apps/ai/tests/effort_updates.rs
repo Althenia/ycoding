@@ -175,3 +175,21 @@ fn subscription_and_external_process_routes_keep_top_level_effort() {
         );
     }
 }
+
+#[test]
+fn claude_5_2_models_support_mid_conversation_effort() {
+    let route = Route::anthropic();
+    for id in [
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-fable-5.2",
+        "claude-mythos-5.2",
+    ] {
+        assert!(effort::anthropic_model(id), "{id}");
+        assert_eq!(
+            effort::mechanism(&Request::new(route.model(id))),
+            Some(Provider::Anthropic),
+            "{id}"
+        );
+    }
+}

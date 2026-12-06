@@ -106,6 +106,10 @@ impl Protocol for AcpProtocol {
 
     fn lower(&self, request: &llm::Request) -> Result<JsonValue, ycoding_ai::Error> {
         let mut request = request.clone();
+        let tool_choice_none = request.tool_choice == Some(llm::ToolChoice::None);
+        if tool_choice_none {
+            request.tools.clear();
+        }
         let base_sections: Vec<String> = request
             .system
             .iter()
@@ -120,7 +124,7 @@ impl Protocol for AcpProtocol {
             downstream::ProviderKind::Antigravity,
             &base_sections,
             &tool_names,
-            request.tool_choice == Some(llm::ToolChoice::None),
+            tool_choice_none,
         );
         request.system = vec![llm::TextPart::from(LosslessString::from(composed))];
         let mut system_updates = Vec::new();
@@ -474,11 +478,20 @@ async fn run(
         _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
         slot = conversation.live.lock() => slot,
     };
+    let text_only = tools.is_empty();
+    let effective_host = if text_only {
+        host.for_text_only()
+    } else {
+        host.clone()
+    };
     let mut recycled = None;
     let reused = match slot.take() {
         Some(SessionSlot::Idle(provider)) => {
             if provider.connection.client.is_closed() {
                 let _ = provider.connection.shutdown().await;
+            } else if host.ensure_not_denied(&context).is_err() {
+                let _ = provider.connection.shutdown().await;
+                return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
             } else {
                 recycled = Some(provider);
             }
@@ -502,6 +515,10 @@ async fn run(
                 results,
                 deferred_context,
             }) => {
+                if host.ensure_not_denied(&context).is_err() {
+                    previous.cancel().await;
+                    return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                }
                 if let Err(reason) = previous
                     .pending
                     .deliver_matched(results, |mcp| previous.name_map.logical_from_mcp(mcp))
@@ -513,6 +530,10 @@ async fn run(
                 Some(previous)
             }
             Ok(Resume::Turn(text)) => {
+                if host.ensure_not_denied(&context).is_err() {
+                    previous.cancel().await;
+                    return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                }
                 previous.context = None;
                 previous.prompt = Some(prompt_text(
                     &previous.provider.connection.client,
@@ -529,6 +550,9 @@ async fn run(
                 }
                 if previous.provider.connection.client.is_closed() {
                     previous.cancel().await;
+                } else if host.ensure_not_denied(&context).is_err() {
+                    previous.cancel().await;
+                    return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
                 } else {
                     match previous.close().await {
                         Ok(provider) => recycled = Some(provider),
@@ -610,7 +634,20 @@ async fn run(
         let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
         let prepared_connection = match recycled {
             Some(connection) => Some(connection),
-            None => prepared.lock().await.take(),
+            None => match prepared.lock().await.take() {
+                Some(provider) if !provider.connection.client.is_closed() => {
+                    if host.ensure_not_denied(&context).is_err() {
+                        let _ = provider.connection.shutdown().await;
+                        return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                    }
+                    Some(provider)
+                }
+                Some(provider) => {
+                    let _ = provider.connection.shutdown().await;
+                    None
+                }
+                None => None,
+            },
         };
         let mut provider = match prepared_connection {
             Some(prepared) => prepared,
@@ -618,12 +655,15 @@ async fn run(
                 let (connection, capacity, initialized) = tokio::select! {
                     biased;
                     _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
-                    result = host.prepare(selection.clone(), &context) => {
+                    result = effective_host.prepare(selection.clone(), &context) => {
                         result.map_err(|cause| match cause {
                             Error::AuthenticationRequired => ycoding_ai::Error::new(
                                 ycoding_ai::provider_error::Reason::Authentication,
                                 "ACP provider authentication is required",
                             ),
+                            Error::Permission => {
+                                ycoding_ai::Error::output(Error::Permission.to_string())
+                            }
                             _ => failed("provider could not prepare a new connection"),
                         })?
                     }
@@ -1354,10 +1394,12 @@ fn permission_call(
             && name_map.logical_from_mcp(suffix).is_some()
         {
             suffix
-        } else if rest
-            .strip_prefix("app_")
-            .is_some_and(|tool| !tool.is_empty())
-        {
+        } else if rest.strip_prefix("app_").is_some_and(|tool| {
+            !tool.is_empty()
+                && tool
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) {
             return Some(PermissionAction::Passthrough);
         } else {
             return None;
@@ -1644,7 +1686,7 @@ async fn finish_pump_response(
         }
     }
     let response = response
-        .map_err(|_| failed("prompt was rejected"))
+        .map_err(classify_prompt_error)
         .and_then(|response| {
             if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
                 return Err(failed("prompt ended before permitted tools ran"));
@@ -1658,6 +1700,93 @@ async fn finish_pump_response(
         response,
         context: state.context,
     })
+}
+
+#[cfg(unix)]
+fn classify_prompt_error(error: agent_client_protocol::Error) -> ycoding_ai::Error {
+    use ycoding_ai::provider_error::{Failure, Reason, classify};
+
+    if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+        return ycoding_ai::Error::new(
+            Reason::Authentication,
+            "ACP provider authentication is required",
+        );
+    }
+    if error.code == agent_client_protocol::ErrorCode::REQUEST_CANCELLED {
+        return ycoding_ai::Error::interrupted();
+    }
+    let data_message = error.data.as_ref().and_then(|data| {
+        data.as_str()
+            .or_else(|| data.get("message").and_then(Value::as_str))
+            .or_else(|| data.get("error").and_then(Value::as_str))
+            .or_else(|| data.pointer("/error/message").and_then(Value::as_str))
+    });
+    let combined = match data_message {
+        Some(detail) if !detail.is_empty() && !error.message.contains(detail) => {
+            format!("{}: {detail}", error.message)
+        }
+        _ => error.message.clone(),
+    };
+    let lower = combined.to_ascii_lowercase();
+    let status = error
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.get("status")
+                .or_else(|| data.get("httpStatus"))
+                .or_else(|| data.get("http_status"))
+                .or_else(|| data.pointer("/error/status"))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (100..=599).contains(code));
+    let mut code = error
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.get("code")
+                .or_else(|| data.get("type"))
+                .or_else(|| data.pointer("/error/code"))
+                .or_else(|| data.pointer("/error/type"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if code.is_none() {
+        if lower.contains("insufficient quota")
+            || lower.contains("quota exceeded")
+            || lower.contains("credits exhausted")
+            || lower.contains("billing")
+        {
+            code = Some("insufficient_quota".into());
+        } else if lower.contains("not logged in")
+            || lower.contains("authentication required")
+            || lower.contains("please sign in")
+            || lower.contains("unauthenticated")
+        {
+            code = Some("authentication_error".into());
+        }
+    }
+    let mut classified = classify(Failure {
+        message: combined,
+        status,
+        code,
+        ..Failure::default()
+    });
+    if classified.reason == Reason::UnknownProvider {
+        return ycoding_ai::Error::output("ACP provider protocol failed: prompt was rejected");
+    }
+    classified.message = match classified.reason {
+        Reason::Authentication => "ACP provider authentication is required".into(),
+        Reason::QuotaExceeded => "ACP provider quota exceeded".into(),
+        Reason::RateLimit => "ACP provider rate limit exceeded".into(),
+        Reason::ProviderInternal => {
+            "ACP provider encountered an internal or overloaded error".into()
+        }
+        Reason::ContentPolicy => "ACP provider blocked the request by content policy".into(),
+        Reason::InvalidRequest => "ACP provider rejected the request as invalid".into(),
+        _ => "ACP provider protocol failed: prompt was rejected".into(),
+    };
+    classified
 }
 
 #[cfg(unix)]

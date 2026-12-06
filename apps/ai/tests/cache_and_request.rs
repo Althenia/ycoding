@@ -1175,3 +1175,108 @@ fn gpt_cache_eviction_does_not_count_disallowed_assistant_marks() {
         "disallowed assistant marks must not evict eligible user breakpoints"
     );
 }
+
+#[test]
+fn gemini_3_6_flash_profile_responses_12h_ttl_ultrafast_and_gpt62_stripping() {
+    assert_eq!(
+        cache::profile("gemini-3.6-flash"),
+        Some(cache::Profile {
+            minimum_tokens: 4096,
+            extended_ttl: false,
+        })
+    );
+
+    for route in [
+        Route::openai_responses(),
+        Route::openai_responses_websocket(),
+    ] {
+        let mut request = Request::new(route.model("gpt-5.6"));
+        request.provider_options = Some(
+            parse_json(
+                r#"{"openai":{"promptCacheOptions":{"mode":"explicit","ttl":"12h"},"serviceTier":"ultrafast"}}"#,
+            )
+            .unwrap(),
+        );
+        let body = route.prepare(&request).unwrap().encoded_body;
+        assert!(
+            body.contains(r#""prompt_cache_options":{"mode":"explicit","ttl":"12h"}"#),
+            "{body}"
+        );
+        assert!(body.contains(r#""service_tier":"ultrafast""#), "{body}");
+    }
+
+    let chat = Route::openai_chat();
+    let mut chat_req = Request::new(chat.model("gpt-5.6"));
+    chat_req.provider_options = Some(
+        parse_json(r#"{"openai":{"promptCacheOptions":{"mode":"explicit","ttl":"12h"}}}"#).unwrap(),
+    );
+    let chat_body = chat.prepare(&chat_req).unwrap().encoded_body;
+    assert!(
+        chat_body.contains(r#""prompt_cache_options":{"mode":"explicit"}"#),
+        "{chat_body}"
+    );
+    assert!(!chat_body.contains("\"12h\""), "{chat_body}");
+
+    let responses = Route::openai_responses();
+    let mut gpt62 = Request::new(responses.model("gpt-6.2-sol"));
+    gpt62.generation.temperature = Some(0.4);
+    gpt62.generation.top_p = Some(0.9);
+    gpt62.provider_options = Some(
+        parse_json(
+            r#"{"openai":{"reasoningEffort":"none","include":["reasoning.encrypted_content","message.output_text.logprobs"]}}"#,
+        )
+        .unwrap(),
+    );
+    let gpt62_body = responses.prepare(&gpt62).unwrap().encoded_body;
+    assert!(!gpt62_body.contains("\"temperature\""), "{gpt62_body}");
+    assert!(!gpt62_body.contains("\"top_p\""), "{gpt62_body}");
+    assert!(
+        !gpt62_body.contains("message.output_text.logprobs"),
+        "{gpt62_body}"
+    );
+    assert!(
+        gpt62_body.contains("reasoning.encrypted_content"),
+        "{gpt62_body}"
+    );
+
+    let mut gpt56 = Request::new(responses.model("gpt-5.6"));
+    gpt56.generation.temperature = Some(0.4);
+    gpt56.generation.top_p = Some(0.9);
+    gpt56.provider_options = Some(
+        parse_json(
+            r#"{"openai":{"reasoningEffort":"none","include":["reasoning.encrypted_content","message.output_text.logprobs"]}}"#,
+        )
+        .unwrap(),
+    );
+    let gpt56_body = responses.prepare(&gpt56).unwrap().encoded_body;
+    assert!(gpt56_body.contains("\"temperature\":0.4"), "{gpt56_body}");
+    assert!(gpt56_body.contains("\"top_p\":0.9"), "{gpt56_body}");
+    assert!(
+        gpt56_body.contains("message.output_text.logprobs"),
+        "{gpt56_body}"
+    );
+}
+
+#[test]
+fn anthropic_breakpoints_downgrade_1h_after_5m_and_sonnet_5_5_disabled_thinking() {
+    let route = Route::anthropic();
+    let mut request = Request::new(route.model("claude-sonnet-4-5"));
+    request.cache = Policy::None;
+    request.tools = vec![tool("lookup")];
+    request.tools[0].cache = Some(Hint::ephemeral(None));
+    request.system = vec!["prefix".into()];
+    request.system[0].cache = Some(Hint::ephemeral(Some(3600.0)));
+    request.messages = vec![Message::user("hello")];
+    let body = route.prepare(&request).unwrap().encoded_body;
+    assert_eq!(body.matches("cache_control").count(), 2, "{body}");
+    assert!(!body.contains(r#""ttl":"1h""#), "{body}");
+
+    let mut sonnet = Request::new(route.model("claude-sonnet-5-5"));
+    sonnet.provider_options =
+        Some(parse_json(r#"{"anthropic":{"thinking":{"type":"disabled"}}}"#).unwrap());
+    let body = route.prepare(&sonnet).unwrap().encoded_body;
+    assert!(
+        body.contains(r#""thinking":{"type":"between_tools"}"#),
+        "{body}"
+    );
+}

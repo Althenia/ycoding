@@ -560,6 +560,9 @@ fn fold_decoded(
             tx.delete::<ycoding_store::resources::KvTable>(&key(
                 &super::question_settlement::pending_key(&id),
             ))?;
+            tx.delete::<ycoding_store::resources::KvTable>(&key(
+                &super::runner::antigravity_headless_kv_key(&id),
+            ))?;
             super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             super::skill::remove_automatic(tx, &id)?;
             super::orchestration::delete_session(tx, &event.aggregate_id)?

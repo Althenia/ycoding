@@ -149,6 +149,7 @@ pub fn profile(model: &str) -> Option<Profile> {
         ("gemini-3-flash", 1024, false),
         ("gemini-3-1-pro", 4096, false),
         ("gemini-3-1-flash", 1024, false),
+        ("gemini-3-6-flash", 4096, false),
         ("gemini-3-8-flash", 4096, false),
         ("gemini-4-argon", 4096, false),
         ("gemini-4", 4096, false),
@@ -213,9 +214,13 @@ fn gpt_options(request: &Request) -> Option<JsonValue> {
     let mode = json::get(raw, "mode")
         .and_then(json::text)
         .filter(|mode| matches!(*mode, "implicit" | "explicit"));
+    let responses = matches!(
+        request.model.route.id.as_str(),
+        "openai-responses" | "openai-responses-websocket" | "openrouter-responses"
+    );
     let ttl = json::get(raw, "ttl")
         .and_then(json::text)
-        .filter(|ttl| *ttl == "30m");
+        .filter(|ttl| *ttl == "30m" || (responses && *ttl == "12h"));
     if mode.is_none() && ttl.is_none() {
         return None;
     }

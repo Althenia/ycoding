@@ -399,6 +399,42 @@ impl Service {
         }
         Ok(())
     }
+    pub async fn update_if_matching(
+        &self,
+        id: LosslessString,
+        expected_generation: i64,
+        expected_account_generation: i64,
+        value: Secret,
+        now: i64,
+    ) -> Result<Option<Info>, Error> {
+        let replaced = id.clone();
+        let updated = self
+            .0
+            .store
+            .submit(move |tx| {
+                let Some(mut row) = tx.get::<CredentialTable>(&identity(&id))? else {
+                    return Ok(None);
+                };
+                if row.generation != expected_generation
+                    || row.account_generation != expected_account_generation
+                {
+                    return Ok(None);
+                }
+                if row.value != value {
+                    row.generation = increment(tx, row.generation)?;
+                    row.account_generation = increment(tx, row.account_generation)?;
+                }
+                row.value = value;
+                row.time_updated = now;
+                CredentialTable::put(tx, &row)?;
+                Ok(Some(Info(row)))
+            })?
+            .await?;
+        if updated.is_some() {
+            self.record_failure(&replaced, None);
+        }
+        Ok(updated)
+    }
     pub async fn activate(&self, id: LosslessString, now: i64) -> Result<(), Error> {
         Ok(self
             .0
@@ -451,6 +487,48 @@ impl Service {
             .await?;
         self.record_failure(&removed, None);
         Ok(())
+    }
+
+    pub async fn remove_if_matching(
+        &self,
+        id: LosslessString,
+        expected_generation: i64,
+        expected_account_generation: i64,
+        now: i64,
+    ) -> Result<bool, Error> {
+        let removed = id.clone();
+        let deleted = self
+            .0
+            .store
+            .submit(move |tx| {
+                let Some(selected) = tx.get::<CredentialTable>(&identity(&id))? else {
+                    return Ok(false);
+                };
+                if selected.generation != expected_generation
+                    || selected.account_generation != expected_account_generation
+                {
+                    return Ok(false);
+                }
+                tx.delete::<CredentialTable>(&identity(&id))?;
+                if selected.integration_id.is_none() || selected.active != Some(1) {
+                    return Ok(true);
+                }
+                if let Some(mut remaining) = transaction_rows(tx)?
+                    .into_iter()
+                    .filter(|row| row.integration_id == selected.integration_id)
+                    .max_by_key(|row| row.time_created)
+                {
+                    remaining.active = Some(1);
+                    remaining.time_updated = now;
+                    CredentialTable::put(tx, &remaining)?;
+                }
+                Ok(true)
+            })?
+            .await?;
+        if deleted {
+            self.record_failure(&removed, None);
+        }
+        Ok(deleted)
     }
 
     pub async fn refresh(

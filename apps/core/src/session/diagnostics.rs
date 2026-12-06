@@ -242,13 +242,7 @@ pub(crate) fn has_measured_assistant(
     boundary: Option<&session_message::Id>,
 ) -> Result<bool, Error> {
     let end = match boundary {
-        Some(boundary) => match messages
-            .iter()
-            .map(history::message_id)
-            .collect::<Result<Vec<_>, _>>()?
-            .iter()
-            .position(|message| message == boundary)
-        {
+        Some(boundary) => match messages.iter().position(|message| message.id() == boundary) {
             Some(index) => index,
             None => return Ok(false),
         },
@@ -352,9 +346,11 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
     let cache_read = input.tokens.cache.read.get().max(0.0);
     let cache_write = input.tokens.cache.write.get().max(0.0);
     let eligible = uncached_input + cache_read + cache_write;
-    let total = input
-        .context_used
-        .map_or(eligible + output + reasoning, |used| used.get() as f64);
+    let total = match input.context_used {
+        Some(used) => used.get() as f64,
+        None if input.estimate_occupancy => eligible + output + reasoning,
+        None => 0.0,
+    };
     let limit = input
         .context_limit
         .filter(|_| input.context_used.is_some() || input.estimate_occupancy)

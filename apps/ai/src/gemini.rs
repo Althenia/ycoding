@@ -106,8 +106,13 @@ fn lower(request: &Request) -> Result<JsonValue, Error> {
         let mut parts = Vec::new();
         for part in &message.content {
             match (message.role, part) {
-                (Role::User, Part::Text(part)) | (Role::Assistant, Part::Text(part)) => {
-                    parts.push(text_part(part.text.clone()))
+                (Role::User, Part::Text(part)) => parts.push(text_part(part.text.clone())),
+                (Role::Assistant, Part::Text(part)) => {
+                    let mut lowered = text_part(part.text.clone());
+                    if let Some(signature) = signature(part.provider_metadata.as_ref()) {
+                        json::set(&mut lowered, "thoughtSignature", s(signature.clone()));
+                    }
+                    parts.push(lowered);
                 }
                 (Role::User, Part::Media(part)) => parts.push(gemini_media::lower(part)),
                 (Role::Assistant, Part::Reasoning(part)) => {
@@ -282,7 +287,7 @@ fn lower(request: &Request) -> Result<JsonValue, Error> {
     if let Some(thinking) = request
         .provider_options
         .as_ref()
-        .and_then(|options| get(options, "gemini"))
+        .and_then(|options| get(options, "gemini").or_else(|| get(options, "google")))
         .and_then(|options| get(options, "thinkingConfig"))
     {
         let mut config = json::empty();
@@ -290,6 +295,12 @@ fn lower(request: &Request) -> Result<JsonValue, Error> {
             get(thinking, "thinkingBudget").filter(|value| matches!(value, JsonValue::Number(_)))
         {
             json::set(&mut config, "thinkingBudget", value.clone());
+        }
+        if let Some(value) = get(thinking, "thinkingLevel")
+            .and_then(json::text)
+            .filter(|value| matches!(*value, "minimal" | "low" | "medium" | "high" | "xhigh"))
+        {
+            json::set(&mut config, "thinkingLevel", s(value));
         }
         if let Some(value) =
             get(thinking, "includeThoughts").filter(|value| matches!(value, JsonValue::Bool(_)))
@@ -310,6 +321,7 @@ fn lower(request: &Request) -> Result<JsonValue, Error> {
 struct Parser {
     started: bool,
     text: bool,
+    text_signature: Option<LosslessString>,
     reasoning: bool,
     reasoning_signature: Option<LosslessString>,
     next_tool_call: usize,
@@ -342,6 +354,13 @@ impl Parser {
 }
 impl StreamParser for Parser {
     fn push(&mut self, event: &JsonValue) -> Result<Vec<Event>, Error> {
+        if get(event, "error").is_some_and(|value| matches!(value, JsonValue::Object(_))) {
+            self.terminal = true;
+            return Err(crate::provider_error::classify_json_error(
+                event,
+                "Gemini stream failed",
+            ));
+        }
         let event = decode_event(event)?;
         if let Some(usage) = get(&event, "usageMetadata") {
             self.usage = Some(map_usage(usage));
@@ -363,10 +382,13 @@ impl StreamParser for Parser {
                 if thought && let Some(signature) = signature {
                     self.reasoning_signature = Some(signature.clone());
                 }
-                if let Some(text) = get(part, "text")
-                    .and_then(json::string)
-                    .filter(|value| !value.is_empty())
-                {
+                if let Some(text) = get(part, "text").and_then(json::string) {
+                    if !thought && let Some(signature) = signature {
+                        self.text_signature = Some(signature.clone());
+                    }
+                    if text.is_empty() {
+                        continue;
+                    }
                     self.start(&mut events);
                     if thought {
                         let metadata = signature.and_then(google_metadata);
@@ -385,17 +407,18 @@ impl StreamParser for Parser {
                         continue;
                     }
                     self.end_reasoning(&mut events);
+                    let metadata = signature.and_then(google_metadata);
                     if !self.text {
                         self.text = true;
                         events.push(Event::TextStart(BlockEvent {
                             id: "text-0".into(),
-                            provider_metadata: None,
+                            provider_metadata: metadata.clone(),
                         }));
                     }
                     events.push(Event::TextDelta(DeltaEvent {
                         id: "text-0".into(),
                         text: text.clone(),
-                        provider_metadata: None,
+                        provider_metadata: metadata,
                     }));
                     continue;
                 }
@@ -447,7 +470,11 @@ impl StreamParser for Parser {
         if self.text {
             events.push(Event::TextEnd(BlockEvent {
                 id: "text-0".into(),
-                provider_metadata: None,
+                provider_metadata: self
+                    .text_signature
+                    .take()
+                    .as_ref()
+                    .and_then(google_metadata),
             }));
             self.text = false;
         }
@@ -479,6 +506,9 @@ impl StreamParser for Parser {
         events.push(Event::Finish(finish));
         self.terminal = true;
         Ok(events)
+    }
+    fn reported_usage(&self) -> Option<Usage> {
+        self.usage.clone()
     }
 }
 fn map_usage(raw: &JsonValue) -> Usage {

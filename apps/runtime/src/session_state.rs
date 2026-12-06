@@ -13,7 +13,11 @@ pub async fn archive(
     invocation: Invocation,
     request: v5::SessionArchiveRequest,
 ) -> Result<v5::SessionArchiveResult, Failure> {
+    let id = invocation.session(&request.params.session_id)?;
     change(&invocation, &request.params.session_id, Change::Archive).await?;
+    if let Ok(core) = invocation.core() {
+        core.locations.retire_session(&id).await;
+    }
     Ok(v5::SessionArchiveResult { data: v5::Empty {} })
 }
 
@@ -237,6 +241,7 @@ pub async fn revert_commit(
         .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
     };
     committed.map_err(|error| session_revert::failure(error, &id))?;
+    core.locations.retire_session(&id).await;
     Ok(v5::SessionRevertCommitResult { data: v5::Empty {} })
 }
 

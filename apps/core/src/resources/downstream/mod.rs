@@ -14,7 +14,7 @@ use ycoding_schema::{DomainEncode, JsonValue, llm::ToolContent};
 /// subscription-backed downstream inference provider.
 pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use its available MCP tools for all external actions. Do not substitute provider-native execution, skills or subagents for YCoding capabilities. Delegate execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration.";
 
-pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the active session harness. Both YCoding's `ycoding` MCP tools (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) and Antigravity CLI's own built-in tools and configured MCP servers (such as `ycoding_app`) are available and permitted. Consume tool results and continue reasoning toward the assigned objective while respecting YCoding's session scope, permissions, and model-routing configuration.";
+pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the active session harness. YCoding mediates only bridged `ycoding` MCP tools (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers), applying YCoding permissions, guardrails, and transcript recording to those bridged calls. Antigravity CLI's own built-in tools and non-bridged MCP servers (such as `ycoding_app`) run inside Antigravity outside YCoding's per-call permission and guardrail enforcement. Consume tool results and continue reasoning toward the assigned objective while respecting YCoding's session scope and model-routing configuration.";
 
 pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
 pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
@@ -93,13 +93,32 @@ impl ProviderKind {
                 parallel_tool_calls: true,
                 structured_output_schema: true,
                 multimodal_tool_results: true,
-                dynamic_tool_list_changed: true,
-                inner_loop_owner: "provider-suspended-on-mcp-call (YCoding owns tool execution, permissions, guardrails, skills, subagents, and session continuation)",
+                dynamic_tool_list_changed: false,
+                inner_loop_owner: "split-ownership (YCoding mediates only bridged `ycoding` MCP calls with permissions, guardrails, skills, subagents, and transcript recording; `agy` owns its native tools and non-bridged MCP calls outside YCoding permissions, guardrails, and transcript)",
                 context_compaction_boundary: "YCoding owns selective compaction and reopens a fresh ACP session when compacted history diverges; provider retains live ACP session state between compatible turns",
                 prompt_cache_boundary: "Provider-controlled; YCoding preserves live ACP session affinity and reports only provider-reported cachedReadTokens and cachedWriteTokens",
                 usage_reporting_boundary: "Provider-reported PromptResponse.usage and session/update usage_update; missing fields stay unreported",
             },
         }
+    }
+}
+
+pub fn antigravity_headless_capability_boundary() -> CapabilityBoundary {
+    CapabilityBoundary {
+        provider: "antigravity-headless",
+        transport: "ndjson-stdio (agy --input-format stream-json --output-format stream-json)",
+        mcp_protocol_version: "none",
+        system_prompt_mode: "inline-prefix (prepended to initial user prompt)",
+        native_tools_disabled: false,
+        isolated_workspace: false,
+        parallel_tool_calls: false,
+        structured_output_schema: false,
+        multimodal_tool_results: false,
+        dynamic_tool_list_changed: false,
+        inner_loop_owner: "provider-owned (`agy` owns its inner loop, native tools, and MCP calls outside YCoding per-call permissions and guardrails; YCoding observes streamed tool progress and results)",
+        context_compaction_boundary: "YCoding owns selective compaction and starts a fresh headless process when history diverges; provider retains live or persisted --conversation state between compatible turns",
+        prompt_cache_boundary: "Provider-controlled; YCoding preserves warm process and --conversation affinity and reports usage deltas from cumulative provider counters",
+        usage_reporting_boundary: "Provider-reported cumulative NDJSON result usage converted to per-turn deltas and step_update context usage; missing fields stay unreported",
     }
 }
 
@@ -1304,10 +1323,26 @@ mod tests {
         let claude = ProviderKind::ClaudeCode.capability_boundary();
         assert!(claude.native_tools_disabled);
         assert!(claude.isolated_workspace);
+        assert!(claude.dynamic_tool_list_changed);
 
         let antigravity = ProviderKind::Antigravity.capability_boundary();
         assert!(!antigravity.native_tools_disabled);
         assert!(!antigravity.isolated_workspace);
+        assert!(!antigravity.dynamic_tool_list_changed);
+        assert!(antigravity.inner_loop_owner.contains("split-ownership"));
+        assert!(
+            antigravity
+                .inner_loop_owner
+                .contains("outside YCoding permissions, guardrails, and transcript")
+        );
+
+        let headless = antigravity_headless_capability_boundary();
+        assert_eq!(headless.provider, "antigravity-headless");
+        assert_eq!(headless.mcp_protocol_version, "none");
+        assert!(!headless.native_tools_disabled);
+        assert!(!headless.isolated_workspace);
+        assert!(!headless.dynamic_tool_list_changed);
+        assert!(headless.inner_loop_owner.contains("provider-owned"));
     }
 
     #[test]

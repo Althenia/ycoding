@@ -6,6 +6,7 @@ fi
 [ "$1" = --settings ] && [ "$3" = acp ] && [ "$4" = --disable-telemetry ] || exit 9
 case "$2" in
 *'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;
+'{"modelProvider":"","useG1Credits":false}') ;;
 *) exit 9 ;;
 esac
 marker_dir=$(dirname "$0")

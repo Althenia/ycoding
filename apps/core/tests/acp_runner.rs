@@ -216,8 +216,11 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             async move { coordinator.run(&id).await }
         });
         review("once").await;
-        review("once").await;
         run.await.unwrap().unwrap();
+        assert!(
+            asked.try_recv().is_err(),
+            "same executable must not ask sandbox_escalation twice in one turn"
+        );
         assert!(fixture.0.join("followup").exists());
         coordinator.shutdown().await.unwrap();
     });

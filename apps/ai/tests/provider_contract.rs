@@ -376,10 +376,99 @@ async fn antigravity_plan_billing_failure_is_terminal_authentication_without_api
         error.reason,
         ycoding_ai::provider_error::Reason::Authentication
     );
+    assert_eq!(error.status, Some(402));
+    assert!(error.http.is_some());
     let captured = replay.finish().await;
     assert_eq!(captured.len(), 1);
     let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
     assert!(body.get("system_instruction").is_none());
+}
+
+#[tokio::test]
+async fn antigravity_interactions_preserves_error_metadata_thinking_level_usage_and_sse_errors() {
+    let frames = concat!(
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_fixture\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":4,\"total_thought_tokens\":2,\"total_tokens\":16}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let sse_error = "data: {\"event_type\":\"error\",\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exceeded for requests per minute\",\"details\":[{\"retryDelay\":\"5s\"}]}}\n\n";
+    let replay = Replay::start(vec![
+        Reply::stream("/v1beta/interactions:createPerUserQuota", frames),
+        Reply {
+            headers: "X-Request-ID: ag-req-429\r\nRetry-After: 20\r\n",
+            ..Reply::json(
+                "POST",
+                "/v1beta/interactions:createPerUserQuota",
+                429,
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Reached today's PerDay quota"}}"#,
+            )
+        },
+        Reply::stream("/v1beta/interactions:createPerUserQuota", sse_error),
+    ])
+    .await;
+    let mut route =
+        ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+            access_token: Credential::value("fixture-access"),
+            identity: ycoding_ai::google_interactions::Identity {
+                user_agent: "fixture-user-agent".into(),
+                google_api_client: "fixture-api-client".into(),
+            },
+            defaults: Default::default(),
+        });
+    route.endpoint.base_url = format!("{}/v1beta", replay.base);
+
+    let mut input = Request::new(route.model("gemini-4-neon"));
+    input.provider_options =
+        Some(parse_json(r#"{"antigravity":{"thinkingLevel":"high"}}"#).unwrap());
+    input.messages.push(Message::user("check"));
+
+    let executor = Executor::new(replay.client());
+    let mut stream = executor.stream(&input).await.unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await.unwrap() {
+        events.push(event);
+    }
+    let reported = stream.reported_usage().expect("reported usage on stream");
+    assert_eq!(reported.input_tokens, Some(10.0));
+    assert_eq!(reported.non_cached_input_tokens, Some(10.0));
+    assert_eq!(reported.cache_read_input_tokens, None);
+    assert_eq!(reported.output_tokens, Some(6.0));
+    assert_eq!(reported.reasoning_tokens, Some(2.0));
+    let response = ycoding_ai::llm::Response::from_events(events).unwrap();
+    assert_eq!(response.usage, Some(reported));
+
+    let daily_err = executor.generate(&input).await.unwrap_err();
+    assert_eq!(
+        daily_err.reason,
+        ycoding_ai::provider_error::Reason::QuotaExceeded
+    );
+    assert_eq!(daily_err.status, Some(429));
+    assert_eq!(daily_err.code.as_deref(), Some("resource_exhausted"));
+    assert_eq!(daily_err.retry_after_ms, Some(20_000.0));
+    assert_eq!(
+        daily_err
+            .http
+            .as_ref()
+            .and_then(|http| http.request_id.as_deref()),
+        Some("ag-req-429")
+    );
+
+    let stream_err = executor.generate(&input).await.unwrap_err();
+    assert_eq!(
+        stream_err.reason,
+        ycoding_ai::provider_error::Reason::RateLimit
+    );
+    assert_eq!(stream_err.status, Some(429));
+    assert_eq!(stream_err.code.as_deref(), Some("RESOURCE_EXHAUSTED"));
+    assert_eq!(stream_err.retry_after_ms, Some(5_000.0));
+
+    let captured = replay.finish().await;
+    assert_eq!(captured.len(), 3);
+    let body: serde_json::Value = serde_json::from_str(&captured[0].body).unwrap();
+    assert_eq!(body["generation_config"]["thinking_level"], "high");
+    assert_eq!(body["generation_config"]["thinking_summaries"], "auto");
 }
 
 #[test]

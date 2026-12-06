@@ -5,7 +5,7 @@ use crate::{
     session::{
         compaction_policy, model_switch,
         prompt_cache::{canonical_json, sha256},
-        runner::{AntigravityHost, antigravity_launch_context, messages},
+        runner::{AntigravityHost, AntigravityHostError, antigravity_launch_context, messages},
         store,
     },
     tools::{builtin::antigravity, policy::permissions::Permissions},
@@ -369,6 +369,16 @@ impl ModelSwitch {
             ));
         }
         let unavailable = |cause: antigravity::Error| Error::ModelResolution(cause.to_string());
+        let host_unavailable = |cause: AntigravityHostError| match cause {
+            AntigravityHostError::Antigravity(cause) => unavailable(cause),
+            AntigravityHostError::Cancelled => {
+                Error::Authorization("Antigravity sandbox escalation was cancelled".into())
+            }
+            AntigravityHostError::Deferred { item_id } => Error::Authorization(format!(
+                "Antigravity sandbox escalation was deferred for review ({}).",
+                item_id.as_lossless().to_utf8().unwrap_or_default()
+            )),
+        };
         let host = self
             .antigravity
             .as_ref()
@@ -382,10 +392,10 @@ impl ModelSwitch {
                 .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
         );
         let context = antigravity_launch_context(&child.id, agent, message);
-        let linked = host
+        let (linked, authorized_executable) = host
             .selection(target, &context)
             .await
-            .map_err(unavailable)?;
+            .map_err(host_unavailable)?;
         let choice = linked.resolve(target).map_err(unavailable)?;
         let digest = sha256(&canonical_json(
             &ObjectEncoder::new()
@@ -398,9 +408,17 @@ impl ModelSwitch {
             prior.budget
         } else {
             let capacity = host
-                .capacity_for(route, &linked, target, choice.id, choice.slug, &context)
+                .capacity_for(
+                    route,
+                    &linked,
+                    Some(authorized_executable.as_path()),
+                    target,
+                    choice.id,
+                    choice.slug,
+                    &context,
+                )
                 .await
-                .map_err(unavailable)?;
+                .map_err(host_unavailable)?;
             self.models.catalog().effective_context_window(
                 &target.provider_id,
                 &target.id,

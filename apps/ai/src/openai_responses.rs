@@ -278,6 +278,9 @@ fn compaction(value: &JsonValue) -> bool {
         && string(value, "encrypted_content").is_some()
         && get(value, "id").is_none_or(|value| matches!(value, JsonValue::String(_)))
 }
+fn configuration_update(value: &JsonValue) -> bool {
+    get(value, "type").and_then(json::text) == Some("configuration_update")
+}
 pub fn prune_messages(request: &Request) -> Vec<Message> {
     if openai_options::store(request) != Some(false) {
         return request.messages.clone();
@@ -536,6 +539,12 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                             input.push(opaque);
                             continue;
                         }
+                        if let Some(update) = get(value, "opaqueConfigurationUpdateItem")
+                            .filter(|value| configuration_update(value))
+                        {
+                            input.push(json::remove(update, &["id", "status"]));
+                            continue;
+                        }
                         let Some(id) = string(value, "itemId").filter(|value| !value.is_empty())
                         else {
                             continue;
@@ -758,16 +767,20 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
         .and_then(|reasoning| get(reasoning, "effort"))
         .and_then(json::text)
         .is_some_and(|effort| effort != "none");
-    if (active_reasoning
+    let gpt62 = openai_options::gpt62(&request.model.id);
+    let strip_temperature = active_reasoning
+        || gpt62
         || ["openai-codex-responses", "openai-codex-websocket-responses"]
-            .contains(&request.model.route.id.as_str()))
+            .contains(&request.model.route.id.as_str());
+    let strip_top_p = gpt62;
+    if (strip_temperature || strip_top_p)
         && let JsonValue::Object(fields) = &mut body
     {
         let mut filtered = ycoding_schema::JsonObject::new();
-        for (key, value) in fields
-            .iter()
-            .filter(|(key, _)| key.as_str() != Some("temperature"))
-        {
+        for (key, value) in fields.iter().filter(|(key, _)| {
+            !(strip_temperature && key.as_str() == Some("temperature")
+                || strip_top_p && key.as_str() == Some("top_p"))
+        }) {
             filtered.insert(key.clone(), value.clone());
         }
         *fields = filtered;
@@ -822,6 +835,7 @@ pub struct Parser {
     reasoning_active: Option<(LosslessString, usize)>,
     reasoning_observed: bool,
     usage: Option<JsonValue>,
+    compaction_seen: bool,
     terminal: bool,
     refused: bool,
 }
@@ -1236,12 +1250,30 @@ impl Parser {
             return Ok(());
         }
         if compaction(item) {
+            self.compaction_seen = true;
             let id = id.cloned().unwrap_or_else(|| "compaction-0".into());
             if !self.hosted_items.insert(id.clone()) {
                 return Ok(());
             }
             self.end_reasoning(events);
             let metadata = metadata(json::object([("opaqueCompactionItem", item.clone())]));
+            self.lifecycle
+                .reasoning_start(events, id.clone(), metadata.clone());
+            self.lifecycle.end(events, &id, true, metadata);
+            return Ok(());
+        }
+        if self.compaction_seen && configuration_update(item) {
+            let id = id
+                .cloned()
+                .unwrap_or_else(|| "configuration-update-0".into());
+            if !self.hosted_items.insert(id.clone()) {
+                return Ok(());
+            }
+            self.end_reasoning(events);
+            let metadata = metadata(json::object([(
+                "opaqueConfigurationUpdateItem",
+                item.clone(),
+            )]));
             self.lifecycle
                 .reasoning_start(events, id.clone(), metadata.clone());
             self.lifecycle.end(events, &id, true, metadata);
@@ -1558,7 +1590,18 @@ impl Parser {
                         .flatten()
                         .find_map(|value| string(value, key).filter(|value| !value.is_empty()))
                 };
-                let code = field("code");
+                let code = field("code").or_else(|| {
+                    [
+                        get(event, "error"),
+                        get(event, "response").and_then(|value| get(value, "error")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|value| {
+                        string(value, "type")
+                            .filter(|value| !value.is_empty() && value.as_str() != Some("error"))
+                    })
+                });
                 let message = field("message");
                 let text = match (code, message) {
                     (Some(code), Some(message)) => join([code.clone(), message.clone()], ": "),
@@ -1721,7 +1764,8 @@ fn validate_event(event: &JsonValue) -> Result<(), Error> {
     }
 }
 fn valid_error(value: &JsonValue) -> bool {
-    matches!(value, JsonValue::Null) || validate(value, &[], &["code", "message", "param"], &[])
+    matches!(value, JsonValue::Null)
+        || validate(value, &[], &["code", "type", "message", "param"], &[])
 }
 fn valid_usage(value: &JsonValue) -> bool {
     matches!(value, JsonValue::Null)

@@ -2270,3 +2270,206 @@ fn v1_resume_turn_reuses_live_session_with_synthetic_recall_or_skill_user_messag
         Resume::Fresh("the conversation changed")
     ));
 }
+
+#[test]
+fn acp_protocol_lower_clears_populated_tools_when_tool_choice_is_none() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages.push(llm::Message::user("Summarize only"));
+    request.tool_choice = Some(llm::ToolChoice::None);
+    request.tools.push(llm::ToolDefinition {
+        name: "shell".into(),
+        description: "Run shell command".into(),
+        input_schema: ycoding_schema::parse_json(r#"{"type":"object","properties":{}}"#).unwrap(),
+        output_schema: None,
+        cache: None,
+        metadata: None,
+        native: None,
+    });
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AcpProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(body["tools"], json!([]));
+    let system = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "system")
+        .map(|entry| entry["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(system.contains("Tools are disabled for this response"));
+    assert!(!system.contains("YCoding tools are exposed on the `ycoding` MCP server"));
+}
+
+#[test]
+fn restricted_text_only_spawn_strips_native_tool_permissions() {
+    let spawn = super::super::Spawn {
+        executable: std::path::PathBuf::from("/usr/local/bin/agy"),
+        args: vec![
+            "--settings".into(),
+            r#"{"modelProvider":"","useG1Credits":false,"permissions":{"allow":["command(*)"]}}"#
+                .into(),
+            "acp".into(),
+            "--disable-telemetry".into(),
+        ],
+        cwd: std::env::temp_dir(),
+        environment: Default::default(),
+        lifetime: None,
+    };
+    let restricted = spawn.restricted_for_text_only();
+    let settings: Value = serde_json::from_str(&restricted.args[1]).unwrap();
+    assert_eq!(settings, json!({"modelProvider":"","useG1Credits":false}));
+}
+
+#[test]
+fn acp_prompt_errors_classify_auth_quota_rate_limit_overload_and_unknown() {
+    use agent_client_protocol::{Error as AcpError, ErrorCode};
+    use ycoding_ai::provider_error::Reason;
+
+    let auth =
+        super::classify_prompt_error(AcpError::new(ErrorCode::AUTH_REQUIRED, "Please sign in"));
+    assert_eq!(auth.reason, Reason::Authentication);
+
+    let cancelled = super::classify_prompt_error(AcpError::request_cancelled());
+    assert_eq!(cancelled.reason, Reason::Interrupted);
+
+    let quota = super::classify_prompt_error(AcpError::new(
+        ErrorCode::INTERNAL_ERROR,
+        "Quota exceeded for account",
+    ));
+    assert_eq!(quota.reason, Reason::QuotaExceeded);
+    assert!(!quota.message.contains("for account"));
+
+    let rate_limit = super::classify_prompt_error(AcpError::new(
+        ErrorCode::INTERNAL_ERROR,
+        "Too many requests: rate limit hit",
+    ));
+    assert_eq!(rate_limit.reason, Reason::RateLimit);
+
+    let overloaded = super::classify_prompt_error(AcpError::new(
+        ErrorCode::INTERNAL_ERROR,
+        "upstream service overloaded",
+    ));
+    assert_eq!(overloaded.reason, Reason::ProviderInternal);
+
+    let unknown = super::classify_prompt_error(AcpError::new(
+        ErrorCode::INTERNAL_ERROR,
+        "secret internal crash trace",
+    ));
+    assert_eq!(unknown.reason, Reason::InvalidProviderOutput);
+    assert!(!unknown.message.contains("secret internal crash trace"));
+}
+
+#[tokio::test]
+async fn warm_reuse_policy_recheck_blocks_configured_shell_deny_without_prompting() {
+    use crate::{
+        process::guardrails::{Guardrails, Limits, Settings},
+        tools::{
+            context::{Context, policy::LeafPolicy},
+            policy::{Authority, permissions::Permissions},
+        },
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use ycoding_schema::{DomainDecode, parse_json, permission, project_id::ProjectId};
+
+    let store = crate::test_support::store();
+    store
+        .submit(|tx| {
+            let mut row = crate::test_support::record("ses_acp_deny");
+            row.directory = "/tmp".into();
+            row.agent = Some("build".into());
+            ycoding_store::session::SessionTable::put(tx, &row)?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let allow_rules = permission::Ruleset::decode(
+        &parse_json(r#"[{"action":"*","resource":"*","effect":"allow"}]"#).unwrap(),
+    )
+    .unwrap();
+    let deny_rules = permission::Ruleset::decode(
+        &parse_json(r#"[{"action":"shell","resource":"*","effect":"deny"}]"#).unwrap(),
+    )
+    .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let flag = denied.clone();
+    let authority = Authority {
+        store: store.client(),
+        agents: Arc::new(move |_| {
+            let rules = if flag.load(Ordering::Acquire) {
+                deny_rules.clone()
+            } else {
+                allow_rules.clone()
+            };
+            Some(("build".into(), rules))
+        }),
+    };
+    let publish: crate::tools::policy::Publisher = Arc::new(|_| Ok(()));
+    let policy = LeafPolicy {
+        permissions: Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_acp").unwrap(),
+            publish.clone(),
+        ),
+        guardrails: Guardrails::new(
+            authority,
+            Settings {
+                workdir: "/tmp".into(),
+                custom: Arc::new(Vec::new),
+                enabled: false,
+                limits: Limits::default(),
+            },
+            publish,
+        ),
+    };
+    let host = super::Host::new(
+        super::super::Spawn {
+            executable: std::path::PathBuf::from("/usr/local/bin/agy"),
+            args: vec!["acp".into()],
+            cwd: std::env::temp_dir(),
+            environment: Default::default(),
+            lifetime: None,
+        },
+        std::path::PathBuf::from("/bin/sh"),
+        policy,
+    );
+    let ctx = Context::new("ses_acp_deny", "build", "msg_1", "call_1").unwrap();
+    assert!(host.ensure_not_denied(&ctx).is_ok());
+    denied.store(true, Ordering::Release);
+    assert!(matches!(
+        host.ensure_not_denied(&ctx),
+        Err(super::Error::Permission)
+    ));
+}
+
+#[test]
+fn permission_call_tracks_authorized_app_prefixed_ycoding_tool_as_bridged() {
+    let tools = vec![json!({"name":"app_admin","inputSchema":{"type":"object"}})];
+    let map = NameMap::from_logical_names(ProviderKind::Antigravity, &["app_admin"]).unwrap();
+    let call = json!({
+        "toolCallId": "bridged-app-1",
+        "name": "mcp_ycoding_app_admin",
+        "args": {},
+        "rawInput": {}
+    });
+    assert_eq!(
+        super::permission_call(&call, &tools, &map),
+        Some(PermissionAction::Bridged {
+            id: "bridged-app-1".into(),
+            mcp_name: "app_admin".into(),
+            args: json!({}),
+        })
+    );
+    let invalid_chars = json!({
+        "toolCallId": "bad-app-chars",
+        "name": "mcp_ycoding_app_bad/tool",
+        "args": {},
+        "rawInput": {}
+    });
+    assert!(super::permission_call(&invalid_chars, &tools, &map).is_none());
+}

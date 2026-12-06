@@ -114,6 +114,7 @@ impl Protocol for AnthropicMessages {
 struct Breakpoints {
     remaining: usize,
     dropped: usize,
+    seen_five_minute: bool,
 }
 impl Breakpoints {
     fn attach(&mut self, mut block: JsonValue, hint: Option<&Hint>) -> JsonValue {
@@ -124,8 +125,10 @@ impl Breakpoints {
             }
             self.remaining -= 1;
             let mut control = json::object([("type", s("ephemeral"))]);
-            if hint.one_hour() {
+            if hint.one_hour() && !self.seen_five_minute {
                 json::set(&mut control, "ttl", s("1h"));
+            } else {
+                self.seen_five_minute = true;
             }
             json::set(&mut block, "cache_control", control);
         }
@@ -202,6 +205,12 @@ fn thinking(request: &Request, capabilities: &Capabilities) -> Result<Option<Jso
                     request.model.id.as_str().unwrap_or("")
                 )));
             }
+            if capabilities.family == "sonnet"
+                && capabilities.generation == Some(5)
+                && capabilities.minor == Some(5)
+            {
+                return Ok(Some(json::object([("type", s("between_tools"))])));
+            }
             if let Some(maximum) = capabilities.disable_thinking_max_effort
                 && let Some(effort) = options(request)
                     .and_then(|options| get(options, "effort"))
@@ -250,6 +259,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let mut breakpoints = Breakpoints {
         remaining: 4,
         dropped: 0,
+        seen_five_minute: false,
     };
     let tools = if request.tools.is_empty() {
         None
@@ -1063,19 +1073,30 @@ impl Parser {
                     .and_then(|error| get(error, "type"))
                     .and_then(json::text)
                     .filter(|value| !value.is_empty());
+                let details_code = error
+                    .and_then(|error| get(error, "details"))
+                    .and_then(|details| get(details, "error_code"))
+                    .and_then(json::text)
+                    .filter(|value| !value.is_empty());
                 let message = error
                     .and_then(|error| get(error, "message"))
                     .and_then(json::text)
                     .filter(|value| !value.is_empty());
-                let message = match (kind, message) {
-                    (Some(kind), Some(message)) => format!("{kind}: {message}"),
+                let code = details_code.or(kind);
+                let message = match (code, message) {
+                    (Some(code), Some(message)) => format!("{code}: {message}"),
                     (None, Some(message)) => message.into(),
-                    (Some(kind), None) => kind.into(),
+                    (Some(code), None) => code.into(),
                     _ => "Anthropic Messages stream error".into(),
                 };
+                let request_id = get(event, "request_id")
+                    .and_then(json::text)
+                    .filter(|value| !value.is_empty());
+                let provider_metadata = request_id.and_then(|id| metadata("requestId", s(id)));
                 return Err(classify(Failure {
                     message,
-                    code: kind.map(String::from),
+                    code: code.map(String::from),
+                    provider_metadata,
                     ..Failure::default()
                 }));
             }
@@ -1122,6 +1143,16 @@ impl Parser {
             }
             json::set(&mut decoded, "cache_creation", value);
         }
+        if let Some(details) = get(raw, "output_tokens_details") {
+            let mut value = json::empty();
+            if let Some(field) = get(details, "thinking_tokens") {
+                json::set(&mut value, "thinking_tokens", field.clone());
+            }
+            if matches!(details, JsonValue::Null) {
+                value = JsonValue::Null;
+            }
+            json::set(&mut decoded, "output_tokens_details", value);
+        }
         let creation = json::merge(
             get(&native, "cache_creation")
                 .filter(|value| matches!(value, JsonValue::Object(_)))
@@ -1130,9 +1161,20 @@ impl Parser {
                 .filter(|value| matches!(value, JsonValue::Object(_)))
                 .unwrap_or(&json::empty()),
         );
+        let output_details = json::merge(
+            get(&native, "output_tokens_details")
+                .filter(|value| matches!(value, JsonValue::Object(_)))
+                .unwrap_or(&json::empty()),
+            get(&decoded, "output_tokens_details")
+                .filter(|value| matches!(value, JsonValue::Object(_)))
+                .unwrap_or(&json::empty()),
+        );
         native = json::merge(&native, &decoded);
         if matches!(&creation,JsonValue::Object(fields) if !fields.is_empty()) {
             json::set(&mut native, "cache_creation", creation);
+        }
+        if matches!(&output_details,JsonValue::Object(fields) if !fields.is_empty()) {
+            json::set(&mut native, "output_tokens_details", output_details);
         }
         let previous = self.usage.clone().unwrap_or_default();
         let count = |key: &str| {
@@ -1146,7 +1188,14 @@ impl Parser {
         let write = count("cache_creation_input_tokens").or(previous.cache_write_input_tokens);
         let output = get(raw, "output_tokens")
             .and_then(json::number)
+            .filter(|number| number.is_finite() && *number >= 0.0)
             .or(previous.output_tokens);
+        let thinking = get(raw, "output_tokens_details")
+            .and_then(|details| get(details, "thinking_tokens"))
+            .and_then(json::number)
+            .filter(|number| number.is_finite() && *number >= 0.0)
+            .or(previous.reasoning_tokens)
+            .filter(|thinking| output.is_none_or(|output| *thinking <= output));
         let input = crate::route::sum_tokens(&[non_cached, read, write]);
         self.usage = Some(Usage {
             input_tokens: input,
@@ -1154,8 +1203,10 @@ impl Parser {
             cache_read_input_tokens: read,
             cache_write_input_tokens: write,
             output_tokens: output,
+            reasoning_tokens: thinking,
             total_tokens: crate::route::sum_tokens(&[input, output]),
-            output_may_include_unreported_reasoning: self.unreported.then_some(true),
+            output_may_include_unreported_reasoning: (self.unreported && thinking.is_none())
+                .then_some(true),
             provider_metadata: Some(json::object([("anthropic", native)])),
             ..Usage::default()
         });
@@ -1175,6 +1226,7 @@ impl StreamParser for Parser {
             .filter(|usage| {
                 usage.input_tokens.is_some()
                     || usage.output_tokens.is_some()
+                    || usage.reasoning_tokens.is_some()
                     || usage
                         .provider_metadata
                         .as_ref()
@@ -1220,9 +1272,16 @@ fn validate_event(event: &JsonValue) -> Result<(), Error> {
                         &[],
                     )
             })
+            && get(value, "output_tokens_details").is_none_or(|value| {
+                matches!(value, JsonValue::Null)
+                    || (matches!(value, JsonValue::Object(_))
+                        && get(value, "thinking_tokens").is_none_or(|value| {
+                            matches!(value, JsonValue::Number(_) | JsonValue::Null)
+                        }))
+            })
     }
     let valid = get(event, "type").is_some_and(|value| matches!(value, JsonValue::String(_)))
-        && fields(event, &[], &["index"], &[])
+        && fields(event, &[], &["index"], &["request_id"])
         && get(event, "message").is_none_or(|value| {
             matches!(value, JsonValue::Object(_)) && get(value, "usage").is_none_or(usage)
         })
@@ -1253,7 +1312,12 @@ fn validate_event(event: &JsonValue) -> Result<(), Error> {
                 &["stop_reason", "stop_sequence"],
             )
         })
-        && get(event, "error").is_none_or(|value| fields(value, &["type", "message"], &[], &[]));
+        && get(event, "error").is_none_or(|value| {
+            fields(value, &["type", "message"], &[], &[])
+                && get(value, "details").is_none_or(|details| {
+                    matches!(details, JsonValue::Null) || fields(details, &[], &[], &["error_code"])
+                })
+        });
     if valid {
         Ok(())
     } else {

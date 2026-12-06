@@ -92,6 +92,7 @@ impl Analysis {
         request.system = vec![SYSTEM.into()];
         request.messages = vec![input];
         request.tools = Vec::new();
+        request.tool_choice = Some(llm::ToolChoice::None);
         Ok(())
     }
 }

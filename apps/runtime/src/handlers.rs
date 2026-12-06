@@ -725,6 +725,7 @@ fn remove_subtree<'a>(
                     .map_err(|_| Failure::Unavailable("Session interruption unavailable".into()))?;
                 core.execution.await_idle(&member).await;
                 core.locations.cancel_session(&member).await?;
+                core.locations.retire_session(&member).await;
                 stopped.insert(member.clone());
                 remove_subtree(core, root, stopped).await
             })

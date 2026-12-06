@@ -292,6 +292,19 @@ pub enum Compaction {
     FailedV1(CompactionFailedV1),
     Failed(CompactionFailed),
 }
+impl Compaction {
+    pub fn id(&self) -> &Id {
+        match self {
+            Self::Pending(value) => &value.base.id,
+            Self::RunningV1(value) => &value.base.id,
+            Self::Running(value) => &value.base.id,
+            Self::CompletedV1(value) => &value.base.id,
+            Self::Completed(value) => &value.base.id,
+            Self::FailedV1(value) => &value.base.id,
+            Self::Failed(value) => &value.base.id,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Info {
     AgentSelected(AgentSelected),
@@ -303,6 +316,21 @@ pub enum Info {
     Shell(Shell),
     Assistant(Box<Assistant>),
     Compaction(Compaction),
+}
+impl Info {
+    pub fn id(&self) -> &Id {
+        match self {
+            Self::AgentSelected(value) => &value.id,
+            Self::ModelSelected(value) => &value.id,
+            Self::User(value) => &value.id,
+            Self::Synthetic(value) => &value.id,
+            Self::System(value) => &value.id,
+            Self::Skill(value) => &value.id,
+            Self::Shell(value) => &value.id,
+            Self::Assistant(value) => &value.id,
+            Self::Compaction(value) => value.id(),
+        }
+    }
 }
 pub type Type = LosslessString;
 

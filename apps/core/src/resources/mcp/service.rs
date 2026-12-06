@@ -412,6 +412,36 @@ impl Service {
         }
         Ok(state.client.clone())
     }
+    async fn client_or_reconnect(&self, name: &str) -> Result<Option<Arc<Connection>>, Error> {
+        let slot = self.require(name)?;
+        ready(&slot).await?;
+        let mut state = slot.state.lock().await;
+        if state.removed {
+            return Err(Error::NotFound(name.into()));
+        }
+        if let Some(client) = &state.client
+            && !client.is_closed()
+        {
+            return Ok(Some(client.clone()));
+        }
+        let closed_connection = state
+            .client
+            .as_ref()
+            .is_some_and(|client| client.is_closed())
+            || matches!(
+                &slot.view.borrow().status,
+                Status::Failed(reason) if reason.as_str() == Some("Connection closed")
+            );
+        if !closed_connection
+            || disabled(&state.config)
+            || !self.0.definitions.capabilities.mcp.allows(&name.into())
+        {
+            return Ok(state.client.clone());
+        }
+        stop(&self.0, name, &slot, &mut state).await?;
+        start(&self.0, name, &slot, &mut state).await;
+        Ok(state.client.clone())
+    }
     pub async fn call_tool(
         &self,
         server: &str,
@@ -419,7 +449,10 @@ impl Service {
         args: Value,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<ToolResult, Error> {
-        self.client(server)
+        if signal.as_ref().is_some_and(|signal| *signal.borrow()) {
+            return Err(Error::Cancelled);
+        }
+        self.client_or_reconnect(server)
             .await?
             .ok_or_else(|| Error::Connect("MCP server is not connected".into()))?
             .call_tool(name, args, signal)
@@ -584,18 +617,17 @@ impl Service {
                 .await
                 .map(|result| (result, None));
         }
+        let connection = self
+            .client_or_reconnect(server)
+            .await?
+            .ok_or_else(|| Error::Connect("MCP server is not connected".into()))?;
         let slot = self.require(server)?;
-        ready(&slot).await?;
-        let (connection, uri) = {
+        let uri = {
             let state = slot.state.lock().await;
             if state.removed {
                 return Err(Error::NotFound(server.into()));
             }
-            let connection = state
-                .client
-                .clone()
-                .ok_or_else(|| Error::Connect("MCP server is not connected".into()))?;
-            let uri = if connection.app_available() && name.len() <= 256 {
+            if connection.app_available() && name.len() <= 256 {
                 let view = slot.view.borrow();
                 let mut matches = view
                     .tools
@@ -608,8 +640,7 @@ impl Service {
                     .map(str::to_owned)
             } else {
                 None
-            };
-            (connection, uri)
+            }
         };
         let input = uri.as_ref().and_then(|_| app::input(&args));
         let raw = connection.call_tool_response(name, args, None).await?;
@@ -726,21 +757,40 @@ impl Service {
         }
     }
     pub async fn resource_catalog(&self) -> Result<Value, Error> {
-        let mut resources = Vec::new();
-        let mut templates = Vec::new();
+        let mut tasks = JoinSet::new();
         for (name, _) in self.slots()? {
-            if let Some(client) = self.client(&name).await? {
+            let service = self.clone();
+            tasks.spawn(async move {
+                let Some(client) = service.client(&name).await? else {
+                    return Ok::<_, Error>((Vec::new(), Vec::new()));
+                };
                 let (listed, templated) =
                     tokio::join!(client.resources(), client.resource_templates());
-                resources.extend(listed.unwrap_or_default().into_iter().map(|mut value| {
-                    value["server"] = Value::String(name.clone());
-                    value
-                }));
-                templates.extend(templated.unwrap_or_default().into_iter().map(|mut value| {
-                    value["server"] = Value::String(name.clone());
-                    value
-                }));
-            }
+                let resources = listed
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut value| {
+                        value["server"] = Value::String(name.clone());
+                        value
+                    })
+                    .collect::<Vec<_>>();
+                let templates = templated
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut value| {
+                        value["server"] = Value::String(name.clone());
+                        value
+                    })
+                    .collect::<Vec<_>>();
+                Ok((resources, templates))
+            });
+        }
+        let mut resources = Vec::new();
+        let mut templates = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            let (server_resources, server_templates) = result.map_err(|_| Error::Closed)??;
+            resources.extend(server_resources);
+            templates.extend(server_templates);
         }
         resources.sort_by(|a, b| catalog_compare(a, b, "uri"));
         templates.sort_by(|a, b| catalog_compare(a, b, "uriTemplate"));
@@ -757,11 +807,19 @@ impl Service {
             .map_err(|_| Error::InvalidResult("resource catalog"))
     }
     pub async fn skill_catalog(&self) -> Result<Vec<mcp_skill::Entry>, Error> {
-        let mut entries = Vec::new();
+        let mut tasks = JoinSet::new();
         for (name, _) in self.slots()? {
-            if let Some(client) = self.client(&name).await? {
-                entries.extend(client.skill_entries().await.unwrap_or_default());
-            }
+            let service = self.clone();
+            tasks.spawn(async move {
+                let Some(client) = service.client(&name).await? else {
+                    return Ok::<_, Error>(Vec::new());
+                };
+                Ok(client.skill_entries().await.unwrap_or_default())
+            });
+        }
+        let mut entries = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            entries.extend(result.map_err(|_| Error::Closed)??);
         }
         entries.sort_by(|a, b| a.server.cmp(&b.server).then_with(|| a.uri.cmp(&b.uri)));
         Ok(entries)
@@ -1197,4 +1255,276 @@ fn compare(first: &str, second: &str) -> std::cmp::Ordering {
         &first.encode_utf16().collect::<Vec<_>>(),
         &second.encode_utf16().collect::<Vec<_>>(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::mcp::client::Content;
+    use serde_json::json;
+    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::Barrier,
+        task::JoinHandle,
+    };
+    use ycoding_schema::{DomainDecode, parse_json};
+
+    struct MockMcpHttpServer {
+        url: String,
+        init_count: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl MockMcpHttpServer {
+        async fn spawn(
+            name: &'static str,
+            resource_barrier: Option<Arc<Barrier>>,
+            skill_barrier: Option<Arc<Barrier>>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let init_count = Arc::new(AtomicUsize::new(0));
+            let inits = Arc::clone(&init_count);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let inits = Arc::clone(&inits);
+                    let resource_barrier = resource_barrier.clone();
+                    let skill_barrier = skill_barrier.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buffer = [0_u8; 2048];
+                        let headers_end = loop {
+                            let Ok(length) = stream.read(&mut buffer).await else {
+                                return;
+                            };
+                            if length == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buffer[..length]);
+                            if let Some(offset) =
+                                request.windows(4).position(|window| window == b"\r\n\r\n")
+                            {
+                                break offset + 4;
+                            }
+                        };
+                        let headers = String::from_utf8(request[..headers_end].to_vec()).unwrap();
+                        let method = headers.split_whitespace().next().unwrap_or("");
+                        let length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':')
+                                    .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        while request.len() < headers_end + length {
+                            let Ok(n) = stream.read(&mut buffer).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buffer[..n]);
+                        }
+                        let body = if length == 0 {
+                            Value::Null
+                        } else {
+                            serde_json::from_slice(&request[headers_end..headers_end + length])
+                                .unwrap_or(Value::Null)
+                        };
+                        let (status, payload) = if method != "POST" {
+                            (405, String::new())
+                        } else if body.get("id").is_none() {
+                            (202, String::new())
+                        } else {
+                            let rpc_method = body["method"].as_str().unwrap_or("");
+                            let result = match rpc_method {
+                                "initialize" => {
+                                    inits.fetch_add(1, Ordering::SeqCst);
+                                    Ok(json!({
+                                        "protocolVersion": "2025-11-25",
+                                        "serverInfo": {"name": name, "version": "1"},
+                                        "capabilities": {
+                                            "tools": {},
+                                            "resources": {},
+                                            "extensions": {
+                                                "io.modelcontextprotocol/skills": {"directoryRead": true}
+                                            }
+                                        }
+                                    }))
+                                }
+                                "tools/list" => Ok(json!({
+                                    "tools": [{
+                                        "name": "ping",
+                                        "inputSchema": {"type": "object"}
+                                    }]
+                                })),
+                                "tools/call" => Ok(json!({
+                                    "content": [{"type": "text", "text": format!("pong-{name}")}]
+                                })),
+                                "resources/list" => {
+                                    if let Some(barrier) = resource_barrier {
+                                        barrier.wait().await;
+                                    }
+                                    Ok(json!({
+                                        "resources": [{"name": name, "uri": format!("test://{name}")}]
+                                    }))
+                                }
+                                "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+                                "skills/list" => {
+                                    if let Some(barrier) = skill_barrier {
+                                        barrier.wait().await;
+                                    }
+                                    Ok(json!({
+                                        "resultType": "complete",
+                                        "ttlMs": 0,
+                                        "cacheScope": "server",
+                                        "skills": []
+                                    }))
+                                }
+                                _ => Err(-32601),
+                            };
+                            let response = match result {
+                                Ok(result) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": body["id"],
+                                    "result": result
+                                }),
+                                Err(code) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": body["id"],
+                                    "error": {"code": code, "message": "Method not found"}
+                                }),
+                            };
+                            (200, response.to_string())
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url,
+                init_count,
+                task,
+            }
+        }
+
+        fn config(&self) -> ServerConfig {
+            ServerConfig::decode(
+                &parse_json(
+                    &json!({"type": "remote", "url": self.url, "oauth": false}).to_string(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for MockMcpHttpServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn catalogs_fetch_connected_servers_concurrently() {
+        let resource_barrier = Arc::new(Barrier::new(2));
+        let skill_barrier = Arc::new(Barrier::new(2));
+        let first = MockMcpHttpServer::spawn(
+            "alpha",
+            Some(Arc::clone(&resource_barrier)),
+            Some(Arc::clone(&skill_barrier)),
+        )
+        .await;
+        let second =
+            MockMcpHttpServer::spawn("beta", Some(resource_barrier), Some(skill_barrier)).await;
+        let service = Service::new(
+            &[],
+            std::env::temp_dir(),
+            "1".into(),
+            BTreeMap::new(),
+            Hooks::default(),
+        )
+        .unwrap();
+        service.add("alpha", first.config()).await.unwrap();
+        service.add("beta", second.config()).await.unwrap();
+
+        let resources = tokio::time::timeout(Duration::from_secs(5), service.resource_catalog())
+            .await
+            .expect("resource_catalog must run concurrently across servers")
+            .unwrap();
+        assert_eq!(resources["resources"].as_array().unwrap().len(), 2);
+
+        let skills = tokio::time::timeout(Duration::from_secs(5), service.skill_catalog())
+            .await
+            .expect("skill_catalog must run concurrently across servers")
+            .unwrap();
+        assert!(skills.is_empty());
+
+        service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_tool_lazy_reconnects_after_connection_closed() {
+        let server = MockMcpHttpServer::spawn("reconn", None, None).await;
+        let service = Service::new(
+            &[],
+            std::env::temp_dir(),
+            "1".into(),
+            BTreeMap::new(),
+            Hooks::default(),
+        )
+        .unwrap();
+        service.add("reconn", server.config()).await.unwrap();
+        assert_eq!(server.init_count.load(Ordering::SeqCst), 1);
+
+        let slot = service.require("reconn").unwrap();
+        {
+            let mut state = slot.state.lock().await;
+            if let Some(client) = state.client.take() {
+                client.close().await.unwrap();
+            }
+            slot.view
+                .send_replace(empty_view(Status::Failed("Connection closed".into())));
+        }
+        assert_eq!(
+            service.servers().unwrap()[0].status,
+            Status::Failed("Connection closed".into())
+        );
+
+        let result = service
+            .call_tool("reconn", "ping", json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(result.content, vec![Content::Text("pong-reconn".into())]);
+        assert_eq!(server.init_count.load(Ordering::SeqCst), 2);
+        assert_eq!(service.servers().unwrap()[0].status, Status::Connected);
+
+        {
+            let mut state = slot.state.lock().await;
+            if let Some(client) = state.client.take() {
+                client.close().await.unwrap();
+            }
+            slot.view
+                .send_replace(empty_view(Status::Failed("Other failure".into())));
+        }
+        assert!(
+            service
+                .call_tool("reconn", "ping", json!({}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.init_count.load(Ordering::SeqCst), 2);
+
+        service.shutdown().await.unwrap();
+    }
 }

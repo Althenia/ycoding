@@ -37,7 +37,7 @@ The YCoding AI component owns provider request lowering, response normalization,
 
 Every model call leaves the YCoding runner through one `services.executor.stream(request)` call per physical attempt.[^arch-doc]
 
-A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, and a tool-result continuation starts a new logical request.[^runtime-doc]
+A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`, `antigravity-headless`) are never automatically replayed after streaming begins.[^runtime-doc]
 
 ## Inference and Tool Execution by Route
 
@@ -65,13 +65,13 @@ YCoding approves and records only the bridged Antigravity calls, so the native f
 
 The YCoding transcript shows the text and reasoning that `agy` reports and not the native actions behind them, because YCoding ignores ACP updates other than message and thought chunks and usage.[^acp-contract]
 
-YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission before launching it while the Session family's execution mode is `sandboxed`, and the runner never applies model fallback to an Antigravity ACP selection.[^arch-doc]
+YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission once per turn for the resolved `agy` executable while the Session family's execution mode is `sandboxed`, and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
 
-Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests, where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
+Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
 
-Antigravity headless runs its own inner loop and tools without bridging YCoding MCP tools; YCoding gates process launch and records its tool steps as provider-executed parts.[^arch-doc]
+Antigravity headless runs its own inner loop and tools without bridging YCoding MCP tools; YCoding gates process launch, sets `tool_choice: none` on restricted analysis turns, records its tool steps as provider-executed parts, and excludes provider-executed `shell` parts from Goal completion verification.[^arch-doc]
 
-Antigravity ACP reports usage per prompt, while headless reports cumulative usage that YCoding converts into increments across turns and resumes. Neither substitutes prompt token totals for context occupancy. The CLI routes price reported tokens only at the selected model's exact catalog rates, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
+Antigravity ACP reports usage per prompt, while headless reports cumulative usage that YCoding converts into increments across turns and resumes. Neither substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI routes price reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
 
 Claude Code ACP merges cache-write time-to-live buckets per message before summing them across the Step. The estimate applies the one-hour rate to that bucket without counting its tokens twice.[^efficiency-doc]
 

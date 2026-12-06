@@ -4,6 +4,7 @@ use std::{
     io,
     ops::Bound,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub(crate) struct Backend {
     budget: Budget,
     path: PathBuf,
     existing_only: bool,
+    cached_len: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -409,6 +411,7 @@ fn identity(path: &Path, file: Option<&File>, _: &Metadata) -> io::Result<(u64, 
 impl Backend {
     pub(crate) fn new(budget: Budget, path: &Path, file: File) -> io::Result<Self> {
         let path = budget.check_file(path, &file)?;
+        let len = file.metadata()?.len();
         let inner = FileBackend::new(file.try_clone()?).map_err(io::Error::other)?;
         Ok(Self {
             inner,
@@ -416,16 +419,34 @@ impl Backend {
             budget,
             path,
             existing_only: false,
+            cached_len: AtomicU64::new(len),
         })
     }
 
-    fn change(&self, end: u64, operation: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fn change(
+        &self,
+        end: u64,
+        exact: bool,
+        operation: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let _lock = self.budget.lock()?;
-        let current = check_identity(&self.path, &self.file)?.len();
+        let current = match check_identity(&self.path, &self.file) {
+            Ok(metadata) => metadata.len(),
+            Err(error) => {
+                self.cached_len.store(0, Ordering::Release);
+                return Err(error);
+            }
+        };
         if end > current {
             self.budget.check_growth(end - current)?;
         }
-        operation()
+        if exact && end < current {
+            self.cached_len.fetch_min(end, Ordering::AcqRel);
+        }
+        operation()?;
+        let updated = if exact { end } else { current.max(end) };
+        self.cached_len.store(updated, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -446,7 +467,7 @@ impl StorageBackend for Backend {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.change(len, || self.inner.set_len(len))
+        self.change(len, true, || self.inner.set_len(len))
     }
 
     fn sync_data(&self) -> io::Result<()> {
@@ -460,7 +481,10 @@ impl StorageBackend for Backend {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        self.change(end, || self.inner.write(offset, data))
+        if end <= self.cached_len.load(Ordering::Acquire) {
+            return self.inner.write(offset, data);
+        }
+        self.change(end, false, || self.inner.write(offset, data))
     }
 
     fn close(&self) -> io::Result<()> {
@@ -493,5 +517,58 @@ impl StorageBackend for Backend {
 
     fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
         self.inner.query_lock_range(start, end)
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn inplace_write_skips_budget_lock_and_extending_write_enforces_budget() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "storage-bounds-fast-path-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let budget = Budget::new(&path, 2048).unwrap();
+        let backend = Backend::new(budget.clone(), &path, file).unwrap();
+        backend.set_len(1024).unwrap();
+
+        let held_lock = budget.lock().unwrap();
+        backend.write(16, b"inplace-fast").unwrap();
+        drop(held_lock);
+
+        let mut out = [0_u8; 12];
+        backend.read(16, &mut out).unwrap();
+        assert_eq!(&out, b"inplace-fast");
+
+        backend.write(1024, &[7_u8; 1024]).unwrap();
+        assert_eq!(backend.len().unwrap(), 2048);
+
+        let error = backend.write(2048, &[1]).unwrap_err();
+        assert!(matches!(
+            crate::Error::from(error),
+            crate::Error::StorageBudgetExceeded
+        ));
+
+        backend.set_len(512).unwrap();
+        let error = backend.write(2048, &[1]).unwrap_err();
+        assert!(matches!(
+            crate::Error::from(error),
+            crate::Error::StorageBudgetExceeded
+        ));
+
+        drop(backend);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

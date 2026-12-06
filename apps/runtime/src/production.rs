@@ -1283,6 +1283,7 @@ impl Factory {
                     execution.await_idle(&session.id).await;
                 }
             }
+            composed.runner.shutdown().await;
             let isolated = composed
                 .isolated
                 .shutdown()
@@ -3401,9 +3402,18 @@ impl Maintenance {
                     if *eviction_stopped.borrow() {
                         break;
                     }
-                    if locations.evict_idle(Instant::now()).is_err() {
-                        tracing::error!("Location eviction failed");
+                    let locations_for_eviction = locations.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        locations_for_eviction.evict_idle(Instant::now())
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) | Err(_) => {
+                            tracing::error!("Location eviction failed");
+                        }
                     }
+                    locations.prune_idle_acp().await;
                     tokio::select! {
                         _ = eviction_stopped.changed() => break,
                         _ = clock.sleep(60 * 1000) => {},
@@ -3606,7 +3616,7 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
         orchestration,
         reviews,
     } = consumers;
-    let (session, services) = match locations.session(id) {
+    let (session, services) = match locations.session_async(id).await {
         Ok(located) => located,
         Err(error) => {
             tracing::warn!(?error, "Unable to locate autonomy consumers");
@@ -3743,6 +3753,7 @@ impl Composed {
         self.pending.shutdown();
         let tasks = self.stop_tasks().await;
         self.launch.cancellation.cancel();
+        self.runner.shutdown().await;
         self.activation.close().await;
         self.scope_view.drain().await;
         self.scope_view.clear();

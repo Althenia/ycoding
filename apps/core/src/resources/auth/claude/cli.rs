@@ -141,36 +141,50 @@ async fn output(
     prefix: &[String],
     args: &[&str],
 ) -> Result<(Vec<u8>, std::process::ExitStatus), Error> {
-    timeout(COMMAND_TIMEOUT, async {
-        let mut command = Command::new(executable);
-        command
-            .args(prefix)
-            .args(args)
-            .current_dir(directory)
-            .env_clear();
-        for key in [
-            "HOME",
-            "PATH",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-            "LC_CTYPE",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "XDG_RUNTIME_DIR",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
+    output_with_timeout(executable, directory, prefix, args, COMMAND_TIMEOUT).await
+}
+
+async fn output_with_timeout(
+    executable: &Path,
+    directory: &Path,
+    prefix: &[String],
+    args: &[&str],
+    deadline: Duration,
+) -> Result<(Vec<u8>, std::process::ExitStatus), Error> {
+    let mut command = Command::new(executable);
+    command
+        .args(prefix)
+        .args(args)
+        .current_dir(directory)
+        .env_clear();
+    for key in [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
         }
-        let mut child = command
-            .env("CLAUDE_CONFIG_DIR", directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| Error::ClaudeCliMissing)?;
-        let stdout = child.stdout.take().ok_or(Error::Rejected)?;
+    }
+    command
+        .env("CLAUDE_CONFIG_DIR", directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = crate::platform::process::tree::Owned::new(
+        command.spawn().map_err(|_| Error::ClaudeCliMissing)?,
+        cfg!(unix),
+    );
+    let stdout = child.stdout.take().ok_or(Error::Rejected)?;
+    let settled = timeout(deadline, async {
         let mut output = Vec::new();
         stdout
             .take(MAX_OUTPUT + 1)
@@ -180,16 +194,27 @@ async fn output(
         if output.len() as u64 > MAX_OUTPUT {
             return Err(Error::ClaudeCliIncompatible);
         }
-        Ok((
-            output,
-            child
-                .wait()
-                .await
-                .map_err(|_| Error::ClaudeCliIncompatible)?,
-        ))
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| Error::ClaudeCliIncompatible)?;
+        Ok((output, status))
     })
-    .await
-    .map_err(|_| Error::Rejected)?
+    .await;
+    let error = match settled {
+        Ok(Ok(result)) => return Ok(result),
+        Ok(Err(error)) => error,
+        Err(_) => Error::Rejected,
+    };
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    Err(error)
 }
 
 pub(super) async fn probe(
@@ -400,6 +425,52 @@ esac
             )
             .await,
             Err(Error::ClaudeCliNonSubscription)
+        );
+    }
+
+    #[tokio::test]
+    async fn output_timeout_kills_forked_descendant_process_group() {
+        let fixture = Fixture::new();
+        let profile = fixture.0.join("profile");
+        let pid_file = fixture.0.join("descendant-pid");
+        let path = fixture.0.join("hang-claude");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > \"{}\"\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = output_with_timeout(
+            &path,
+            &profile,
+            &[],
+            &["--version"],
+            Duration::from_millis(400),
+        )
+        .await;
+        assert_eq!(result, Err(Error::Rejected));
+        let descendant: u32 = std::fs::read_to_string(&pid_file)
+            .expect("descendant pid file must exist")
+            .trim()
+            .parse()
+            .expect("valid descendant pid");
+        let gone = tokio::time::timeout(Duration::from_secs(3), async {
+            while crate::platform::process::is_alive(descendant).unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if gone.is_err() {
+            unsafe {
+                libc::kill(descendant as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        assert!(
+            gone.is_ok(),
+            "forked descendant remained alive after timeout"
         );
     }
 }

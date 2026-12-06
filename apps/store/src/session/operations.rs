@@ -675,11 +675,32 @@ pub fn manifest_references(tx: &mut Write<'_>, digest: &LosslessString) -> Resul
             count += rows.iter().filter(|row| matches(row)).count();
         }
     }
+    fn count_index<T: TableSpec>(
+        tx: &mut Write<'_>,
+        name: &str,
+        index_key: &[u8],
+    ) -> Result<usize, Error> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut count = 0;
+        loop {
+            let rows = tx.index::<T>(name, index_key, after.as_deref(), 128)?;
+            if rows.is_empty() {
+                return Ok(count);
+            }
+            after = rows.last().map(T::primary_key);
+            count += rows.len();
+        }
+    }
+    let manifest_key = key(digest);
     Ok(
-        count::<JobTable>(tx, |row| row.manifest_digest.as_ref() == Some(digest))?
+        count_index::<JobTable>(tx, "session_compaction_job_manifest_idx", &manifest_key)?
             + count::<RevisionTable>(tx, |row| row.manifest_digest.as_ref() == Some(digest))?
             + count::<ContextStateTable>(tx, |row| row.manifest_digest.as_ref() == Some(digest))?
-            + count::<ExclusionTable>(tx, |row| &row.manifest_digest == digest)?,
+            + count_index::<ExclusionTable>(
+                tx,
+                "session_context_exclusion_manifest_idx",
+                &manifest_key,
+            )?,
     )
 }
 
