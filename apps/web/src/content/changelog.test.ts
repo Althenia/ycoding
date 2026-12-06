@@ -11,7 +11,7 @@ const test = (name: string, body: () => void | Promise<unknown>) => removedNoteT
 describe("release entries", () => {
   test("lists v0.14.1 first and matches its release notes", async () => {
     const entry = RELEASES[0]
-    expect(entry).toMatchObject({ version: "0.14.1", date: "2026-12-06", title: "Faster Session switching, model picker tiers, and Antigravity hardening", tags: ["Added", "Changed", "Fixed"] })
+    expect(entry).toMatchObject({ version: "0.14.1", date: "2026-12-07", title: "Faster Session switching, model picker tiers, and Antigravity hardening", tags: ["Added", "Changed", "Fixed"] })
     const notes = await Bun.file(new URL("../../../../docs/releases/v0.14.1.md", import.meta.url)).text()
     expect(notes).toStartWith("# YCoding v0.14.1\n")
     const changes = notes.split(/^## /m).flatMap((section) => {
