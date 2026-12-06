@@ -1,6 +1,6 @@
 # Repository agent guide
 
-Rules for coding agents working in this repository. Each rule is specific to YCoding. The linked page specifies the behavior; this file says what a change must not break. Read [`docs/architecture.md`](./docs/architecture.md) and the nearest package `AGENTS.md` or `DESIGN.md` before changing behavior that crosses components.
+Rules for coding agents working in this repository. Each rule is specific to YCoding. The linked page specifies the behavior; this file says what a change must not break. For repository knowledge and concept lookup, start with the OKF bundle at [`docs/okf/index.md`](./docs/okf/index.md); for full engineering documentation routing, use [`docs/README.md`](./docs/README.md). Read [`docs/architecture.md`](./docs/architecture.md) and the nearest package `AGENTS.md` or `DESIGN.md` before changing behavior that crosses components.
 
 ## Identity and direction
 
@@ -125,7 +125,7 @@ Run named test files or cases for the changed behavior and the contracts it touc
 | Anything the terminal displays | A TUI render, component or integration test that proves the displayed result |
 | A visual surface | The design-drift tests for that surface and `python3 ~/.agents/skills/daedalus/scripts/design_md.py lint <file> --strict` for each changed `DESIGN.md` |
 | Extension page marks | `bun test --cwd extensions/interaction-chrome ./test/favicon-cleanup.integration.test.js` with `YCODING_TEST_ISOLATED_BROWSER_CHROME` set |
-| Documentation | Every relative link and heading anchor resolves, each diagram renders, and each example command exists in source |
+| Documentation | Every relative link and heading anchor resolves, each diagram renders, each example command exists in source, and any affected [`docs/okf/`](./docs/okf/index.md) concept stays aligned with its source page |
 
 Test rules:
 
@@ -135,9 +135,15 @@ Test rules:
 - Never use live verification against a deployed system, a real account or real data unless the user authorizes it.
 - Before claiming completion, inspect `git diff`, run the checks, and report each command with its result.
 
-## Documentation
+## Documentation and knowledge
 
-Update documentation in the same change, in the page that owns the behavior, and keep every affected `AGENTS.md`, `CONTRIBUTING.md`, and `README.md` current whenever a change alters behavior, layout, ownership, commands, or checks. [`CONTRIBUTING.md`](./CONTRIBUTING.md#documentation) maps changes to pages and [`docs/README.md`](./docs/README.md) holds the authoring rules. In short: specify current behavior, do not narrate history, add no status banners, and keep proposals out of current-behavior pages.
+- **Repository knowledge (OKF):** Route questions and orientation about the repository to the OKF v0.3 knowledge bundle at [`docs/okf/index.md`](./docs/okf/index.md). Follow its concept links and source references into `docs/*`, `specs/*`, and live source whenever exact behavior or implementation details matter; `docs/okf/` summarizes `docs/` and never overrides source.
+- **Owning documentation (`docs/*`):** Use [`docs/README.md`](./docs/README.md) (`Current behavior`, `Where a topic lives`, and `Required updates`) and [`CONTRIBUTING.md`](./CONTRIBUTING.md#documentation) to route to the single page that owns a topic (`docs/architecture.md`, `docs/runtime.md`, `docs/configuration.md`, `docs/repository-resources.md`, `docs/memory.md`, `docs/cue-retrieval.md`, `docs/harness.md`, `docs/provider-efficiency.md`, `docs/releases/README.md`, `specs/*`, and package `AGENTS.md` / `DESIGN.md`).
+- **Keep docs synchronized with the codebase:**
+  - Update documentation in the same change as the code whenever behavior, public contracts, configuration, commands, folder layout, ownership, or checks change, covering the owning `docs/*` page plus every affected `specs/*`, `AGENTS.md`, `CONTRIBUTING.md`, and `README.md`.
+  - When a change alters a `docs/*` page or contract summarized by [`docs/okf/`](./docs/okf/index.md), update the matching OKF concept file (and `docs/okf/index.md` if entries change) in the same change so repository knowledge never drifts from code.
+  - Give each page one job and link to the owning page instead of duplicating contracts across files. Verify every statement, path, and command against live source before writing.
+  - Follow [`docs/README.md`](./docs/README.md#authoring-rules): specify current behavior directly, do not narrate history, add no status banners, and keep proposals out of current-behavior pages.
 
 ## Design rules
 
@@ -153,6 +159,7 @@ Update documentation in the same change, in the page that owns the behavior, and
 - Do not start GitHub Actions on branch pushes to `main`, `dev` or `v2`.
 - Keep CI tests file- or case-selected and limited to unit, stub and mock boundaries. Keep production builds, signing, archive-layout and checksum validation real.
 - Never delete a replaced release asset, and never add an ad-hoc signing fallback.
+- Fail closed on a broken release pipeline: as soon as any job in a release workflow run fails or times out, cancel the entire workflow run (`gh run cancel <run-id>`) instead of waiting for sibling jobs to finish, fix the root cause, and rerun.
 
 ## Branches and commits
 
