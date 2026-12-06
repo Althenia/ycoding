@@ -826,7 +826,7 @@ async fn run(
                         activity += 1;
                         if !fixture.fail_saved_session {
                             peer.report_neon_context();
-                        } else if activity == 1 {
+                        } else if activity <= 2 {
                             peer.reply(&request, operation, Err(json!({"_tag":"InvalidRequestError","message":"synthetic private detail"})));
                         } else {
                             peer.reply(&request, operation, Ok(json!({"data":{}})));

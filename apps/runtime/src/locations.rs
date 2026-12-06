@@ -243,7 +243,7 @@ struct BuildOptions<'a> {
 }
 
 impl Locations {
-    pub(crate) fn memory_counts(&self) -> (usize, usize, usize) {
+    pub fn memory_counts(&self) -> (usize, usize, usize) {
         let services = self
             .0
             .services
@@ -1764,6 +1764,48 @@ impl Locations {
     }
 
     pub(crate) fn policy_sets(&self, info: &location::Info) -> Vec<Arc<ServiceSet>> {
+        self.policy_sets_for_key(
+            info.directory.as_lossless(),
+            info.workspace_id.as_ref().map(WorkspaceId::as_lossless),
+        )
+    }
+
+    pub(crate) fn session_policy_sets(
+        &self,
+        id: &session::Id,
+    ) -> Result<Vec<Arc<ServiceSet>>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let info = self
+            .0
+            .sessions
+            .get(id)
+            .map_err(unavailable)?
+            .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
+        let directory = canonical(info.location.directory.as_lossless())?;
+        let workspace = info
+            .location
+            .workspace_id
+            .as_ref()
+            .map(WorkspaceId::as_lossless);
+        let mut sets = self.policy_sets_for_key(&directory, workspace);
+        if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+            && let Some(services) = self.cached_standalone(&info.id)?
+            && !sets
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &services.inner))
+        {
+            sets.push(services.inner.clone());
+        }
+        Ok(sets)
+    }
+
+    fn policy_sets_for_key(
+        &self,
+        directory: &LosslessString,
+        workspace: Option<&LosslessString>,
+    ) -> Vec<Arc<ServiceSet>> {
         let mut sets = self
             .0
             .services
@@ -1771,8 +1813,14 @@ impl Locations {
             .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter(|cached| {
-                cached.services.info.directory == info.directory
-                    && cached.services.info.workspace_id == info.workspace_id
+                cached.services.info.directory.as_lossless() == directory
+                    && cached
+                        .services
+                        .info
+                        .workspace_id
+                        .as_ref()
+                        .map(WorkspaceId::as_lossless)
+                        == workspace
             })
             .map(|cached| cached.services.clone())
             .collect::<Vec<_>>();
@@ -1783,8 +1831,13 @@ impl Locations {
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|services| {
-                    services.info.directory == info.directory
-                        && services.info.workspace_id == info.workspace_id
+                    services.info.directory.as_lossless() == directory
+                        && services
+                            .info
+                            .workspace_id
+                            .as_ref()
+                            .map(WorkspaceId::as_lossless)
+                            == workspace
                 })
                 .cloned(),
         );
@@ -1792,12 +1845,61 @@ impl Locations {
     }
 
     pub(crate) fn form_sets(&self, info: &location::Info) -> Vec<Forms> {
+        self.form_sets_for_key(
+            info.directory.as_lossless(),
+            info.workspace_id.as_ref().map(WorkspaceId::as_lossless),
+        )
+    }
+
+    pub(crate) fn form_sets_for_location(
+        &self,
+        directory: &LosslessString,
+        workspace: Option<&LosslessString>,
+    ) -> Result<Vec<Forms>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let directory = canonical(directory)?;
+        Ok(self.form_sets_for_key(&directory, workspace))
+    }
+
+    pub(crate) fn session_form_sets(&self, id: &session::Id) -> Result<Vec<Forms>, Failure> {
+        if self.0.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Failure::Unavailable("Location map is closed".into()));
+        }
+        let info = self
+            .0
+            .sessions
+            .get(id)
+            .map_err(unavailable)?
+            .ok_or_else(|| Failure::SessionNotFound(convert::readable(id.as_lossless())))?;
+        let directory = canonical(info.location.directory.as_lossless())?;
+        let workspace = info
+            .location
+            .workspace_id
+            .as_ref()
+            .map(WorkspaceId::as_lossless);
+        let mut forms = self.form_sets_for_key(&directory, workspace);
+        if info.scope == ycoding_core::ycoding_schema::session_scope::Scope::Standalone
+            && let Some(services) = self.cached_standalone(&info.id)?
+            && !self
+                .policy_sets_for_key(&directory, workspace)
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &services.inner))
+        {
+            forms.push(services.inner.forms.clone());
+        }
+        Ok(forms)
+    }
+
+    fn form_sets_for_key(
+        &self,
+        directory: &LosslessString,
+        workspace: Option<&LosslessString>,
+    ) -> Vec<Forms> {
         let key = (
-            canonical(info.directory.as_lossless())
-                .unwrap_or_else(|_| info.directory.as_lossless().clone()),
-            info.workspace_id
-                .as_ref()
-                .map(|id| id.as_lossless().clone()),
+            canonical(directory).unwrap_or_else(|_| directory.clone()),
+            workspace.cloned(),
         );
         let services = self
             .0
@@ -1817,8 +1919,14 @@ impl Locations {
         let mut forms = services
             .values()
             .filter(|cached| {
-                cached.services.info.directory == info.directory
-                    && cached.services.info.workspace_id == info.workspace_id
+                cached.services.info.directory.as_lossless() == directory
+                    && cached
+                        .services
+                        .info
+                        .workspace_id
+                        .as_ref()
+                        .map(WorkspaceId::as_lossless)
+                        == workspace
             })
             .map(|cached| cached.services.forms.clone())
             .collect::<Vec<_>>();
@@ -1826,8 +1934,13 @@ impl Locations {
             retired
                 .iter()
                 .filter(|services| {
-                    services.info.directory == info.directory
-                        && services.info.workspace_id == info.workspace_id
+                    services.info.directory.as_lossless() == directory
+                        && services
+                            .info
+                            .workspace_id
+                            .as_ref()
+                            .map(WorkspaceId::as_lossless)
+                            == workspace
                 })
                 .map(|services| services.forms.clone()),
         );

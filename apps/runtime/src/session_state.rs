@@ -194,21 +194,21 @@ pub async fn diagnostics(
     invocation: Invocation,
     request: v5::SessionDiagnosticsRequest,
 ) -> Result<v5::SessionDiagnosticsResult, Failure> {
-    let core = invocation.core()?;
+    let core = invocation.core()?.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let diagnostics = core
-        .sessions
-        .diagnostics(
-            &id,
-            core.sessions
-                .get(&id)
-                .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))?
-                .and_then(|session| session.revert)
-                .as_ref()
-                .map(|revert| &revert.message_id),
-            &core.generation,
-        )
-        .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))?;
+    let diagnostics = tokio::task::spawn_blocking(move || {
+        let boundary = core
+            .sessions
+            .get(&id)
+            .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))?
+            .and_then(|session| session.revert)
+            .map(|revert| revert.message_id);
+        core.sessions
+            .diagnostics(&id, boundary.as_ref(), &core.generation)
+            .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))??;
     Ok(v5::SessionDiagnosticsResult {
         data: diagnostics
             .as_ref()

@@ -73,13 +73,10 @@ pub async fn list(
     invocation: Invocation,
     request: v5::SessionFormListRequest,
 ) -> Result<v5::SessionFormListResult, Failure> {
-    let (session, services) = owner(&invocation, &request.params.session_id).await?;
+    let (session, sets) = owner_form_sets(&invocation, &request.params.session_id)?;
     Ok(v5::SessionFormListResult {
         data: v5::SessionFormListResultData {
-            items: invocation
-                .core()?
-                .locations
-                .form_sets(&services.info)
+            items: sets
                 .iter()
                 .flat_map(|forms| forms.list(Some(&session)))
                 .map(|info| info_wire(&info))
@@ -161,6 +158,41 @@ pub async fn cancel(
         .cancel(&id)
         .map_err(|error| failure(error, &request.params.form_id))?;
     Ok(v5::SessionFormCancelResult { data: v5::Empty {} })
+}
+
+fn owner_form_sets(
+    invocation: &Invocation,
+    id: &v5::LosslessString,
+) -> Result<
+    (
+        LosslessString,
+        Vec<ycoding_core::tools::policy::forms::Forms>,
+    ),
+    Failure,
+> {
+    if let Some(v5::scope::Target::GlobalForm(scope)) = &invocation.scope.target {
+        let requested = convert::domain(id)?;
+        if requested != LosslessString::from("global") {
+            return Err(Failure::Invalid(
+                "Global Form scope requires the global owner".into(),
+            ));
+        }
+        let workspace = scope
+            .workspace_id
+            .as_ref()
+            .map(convert::domain)
+            .transpose()?;
+        let sets = invocation
+            .core()?
+            .locations
+            .form_sets_for_location(&convert::domain(&scope.directory)?, workspace.as_ref())?;
+        return Ok((requested, sets));
+    }
+    let session = invocation.form_session(id)?;
+    let locations = &invocation.core()?.locations;
+    locations.check_form_checkpoint(&session)?;
+    let sets = locations.session_form_sets(&session)?;
+    Ok((session.as_lossless().clone(), sets))
 }
 
 async fn owner(

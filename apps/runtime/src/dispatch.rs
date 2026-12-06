@@ -1110,6 +1110,9 @@ async fn session_exists(
                         | "session.usageReport"
                         | "session.promptCosts"
                         | "session.taskCosts"
+                        | "session.permission.list"
+                        | "session.question.list"
+                        | "session.guardrail.request.list"
                 )
                 && info.scope != ycoding_core::ycoding_schema::session_scope::Scope::Standalone
             {

@@ -3,9 +3,9 @@ use crate::{
     terminal::{self, Hit, Ink, Line},
     wire,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+use ycoding_client::Client;
 pub(crate) use ycoding_client::recall::Recall;
-use ycoding_client::{Client, Scope};
 
 pub(crate) fn activation_ids(entry: &Value) -> impl Iterator<Item = &str> {
     entry["data"]["items"]
@@ -161,11 +161,7 @@ pub(crate) fn lines(event: &Value, expanded: bool, withheld: bool, width: usize)
 
 pub(crate) async fn load(client: &Client, id: &str) -> std::io::Result<Recall> {
     let mut stream = client
-        .subscribe(
-            "session.log",
-            Scope::Session(id.into()),
-            wire::encode(json!({"params":{"sessionID":id},"query":{"follow":false}})),
-        )
+        .subscribe_session_log(id)
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let mut recall = Recall::default();
@@ -183,6 +179,7 @@ pub(crate) async fn load(client: &Client, id: &str) -> std::io::Result<Recall> {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
+    use serde_json::json;
     use unicode_width::UnicodeWidthStr;
 
     #[test]

@@ -131,3 +131,32 @@ async fn native_client_connects_over_webtransport_with_pinned_certificate_and_se
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_client_burst_exceeding_pending_requests_queues_and_completes() {
+    timeout(Duration::from_secs(60), async {
+        let server = start(
+            services(LocalAuth::with_password("secret"), false),
+            standard().unwrap(),
+        )
+        .await;
+        let origin = format!("http://{}", server.address());
+        let client = Client::connect(Endpoint::explicit(&origin, Some("secret".into())).unwrap())
+            .await
+            .unwrap();
+        let request = || from_json(parse_json("{}").unwrap());
+        let burst = ycoding_protocol::limits::PENDING_REQUESTS as usize + 16;
+        let calls = (0..burst).map(|_| client.call("health.get", Scope::Machine, request()));
+        for (index, result) in futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            result.unwrap_or_else(|error| panic!("burst call {index} failed: {error}"));
+        }
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

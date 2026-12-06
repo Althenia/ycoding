@@ -67,6 +67,7 @@ struct LiveSub {
     sub_id: String,
     session: session::Id,
     scope: v5::Scope,
+    initial_after: Option<i64>,
     next: Option<i64>,
     follow: bool,
     accepted: bool,
@@ -520,7 +521,13 @@ impl Driver {
                             .environment
                             .subscriptions
                             .remove(&self.epoch, &sub.sub_id);
-                        (sub.next, sub.follow)
+                        if sub.accepted {
+                            let _ = self.connection.release_subscription(
+                                &sub.sub_id,
+                                ycoding_protocol::connection::Direction::Send,
+                            );
+                        }
+                        (sub.initial_after, sub.follow)
                     });
                 let (after, follow) = match bound {
                     Some(cursor) => cursor,
@@ -872,6 +879,7 @@ impl Driver {
             sub_id: sub,
             session: params.session,
             scope: params.scope,
+            initial_after: params.after,
             next: params.after,
             follow: params.follow,
             accepted: false,

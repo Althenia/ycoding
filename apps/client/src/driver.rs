@@ -9,7 +9,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -42,6 +42,7 @@ pub(crate) struct Owner {
     stop: Arc<Stop>,
     retired: watch::Receiver<bool>,
     tracks: bool,
+    next_log: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -83,6 +84,10 @@ impl Owner {
 
     pub(crate) fn supports_tracks(&self) -> bool {
         self.tracks
+    }
+
+    pub(crate) fn next_log_id(&self) -> String {
+        format!("log-{}", self.next_log.fetch_add(1, Ordering::Relaxed))
     }
 
     pub(crate) fn stopping(&self) -> bool {
@@ -158,10 +163,10 @@ impl Owner {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrackKind {
     Index,
     Session,
+    Log(StreamPlan),
 }
 
 pub(crate) struct TrackSubscription {
@@ -407,6 +412,7 @@ pub(crate) async fn open(carrier: Carrier, source_epoch: Arc<str>) -> Result<Own
         stop: stop.clone(),
         retired,
         tracks,
+        next_log: Arc::new(AtomicU64::new(1)),
     };
     let runtime =
         tokio::runtime::Handle::try_current().map_err(|_| Error::Transport("no Tokio runtime"))?;
@@ -510,11 +516,16 @@ impl Driver {
     ) -> Result<(), Error> {
         self.connection.start(0).map_err(Error::Protocol)?;
         loop {
-            self.cancel_abandoned()?;
-            self.drain_backlog();
-            self.flush(carrier, stop)?;
-            if *stop.lock() {
-                return Ok(());
+            loop {
+                self.cancel_abandoned()?;
+                let _ = self.drain_backlog();
+                self.flush(carrier, stop)?;
+                if *stop.lock() {
+                    return Ok(());
+                }
+                if !self.drain_backlog() {
+                    break;
+                }
             }
             if self.connection_epoch.is_some()
                 && let Some(ready) = self.ready.take()
@@ -583,10 +594,11 @@ impl Driver {
             return;
         }
         self.backlog.push_back(command);
-        self.drain_backlog();
+        let _ = self.drain_backlog();
     }
 
-    fn drain_backlog(&mut self) {
+    fn drain_backlog(&mut self) -> bool {
+        let mut admitted = false;
         while let Some(mut command) = self.backlog.pop_front() {
             if command.reply.abandoned(&command.sent) {
                 continue;
@@ -601,14 +613,16 @@ impl Driver {
                             reply: command.reply,
                         },
                     );
+                    admitted = true;
                 }
                 Err(ProtocolError::Limit) if !self.pending.is_empty() => {
                     self.backlog.push_front(command);
-                    return;
+                    return admitted;
                 }
                 Err(error) => command.reply.reject(Error::RequestRejected(error)),
             }
         }
+        admitted
     }
 
     fn subscribe_track(
@@ -628,7 +642,7 @@ impl Driver {
         };
         let desired = match kind {
             TrackKind::Index => INDEX_BUDGET_BYTES,
-            TrackKind::Session => SESSION_BUDGET_BYTES,
+            TrackKind::Session | TrackKind::Log(_) => SESSION_BUDGET_BYTES,
         };
         let Some(budget) = self.budgets.allocate(desired) else {
             let _ = reply.send(Err(Error::RequestRejected(ProtocolError::Limit)));
@@ -651,7 +665,7 @@ impl Driver {
                 let (tx, rx) = mpsc::channel(limits::EVENT_BATCH_COUNT as usize);
                 (Some(tx), Some(rx))
             }
-            TrackKind::Index => (None, None),
+            TrackKind::Index | TrackKind::Log(_) => (None, None),
         };
         let (end, terminal) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -1237,6 +1251,7 @@ async fn run_track(mut task: TrackTask) {
         .delta_tx
         .as_ref()
         .map(|_| Arc::new(Semaphore::new(DELTA_BUDGET_BYTES)));
+    let mut synced = false;
     let mut end = Some(task.end);
     let mut finish = |result: Result<(), Error>| {
         if let Some(end) = end.take() {
@@ -1283,11 +1298,11 @@ async fn run_track(mut task: TrackTask) {
                 match frame.body {
                     Some(v5::frame::Body::EventBatch(batch)) => {
                         let droppable = subgroup >= 1
-                            || (task.kind == TrackKind::Session
+                            || (matches!(task.kind, TrackKind::Session)
                                 && frame.delivery_ordinal.is_none()
                                 && batch.events.iter().all(|record| record.durable.is_none()));
                         if droppable {
-                            if task.kind != TrackKind::Session {
+                            if !matches!(task.kind, TrackKind::Session) {
                                 continue;
                             }
                             let (Some(delta_tx), Some(delta_budget)) =
@@ -1320,7 +1335,15 @@ async fn run_track(mut task: TrackTask) {
                                 finish(Err(Error::ResyncRequired("event buffer is full")));
                                 return;
                             };
-                            let events = match wire::decode_track_batch(batch, &task.source_epoch) {
+                            let decoded = match &mut task.kind {
+                                TrackKind::Log(plan) => {
+                                    plan.events(batch, &task.source_epoch, &mut synced)
+                                }
+                                TrackKind::Index | TrackKind::Session => {
+                                    wire::decode_track_batch(batch, &task.source_epoch)
+                                }
+                            };
+                            let events = match decoded {
                                 Ok(events) => events,
                                 Err(Error::ResyncRequired(reason)) => {
                                     finish(Err(Error::ResyncRequired(reason)));
@@ -1373,7 +1396,14 @@ async fn run_track(mut task: TrackTask) {
                 code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
                 ..
             } => {
-                finish(Ok(()));
+                match &task.kind {
+                    TrackKind::Log(plan) if !(plan.is_finite() && synced) => {
+                        finish(Err(Error::ResyncRequired(
+                            "stream ended without a complete replay",
+                        )));
+                    }
+                    _ => finish(Ok(())),
+                }
                 return;
             }
             TrackEvent::Done { code, .. } => {

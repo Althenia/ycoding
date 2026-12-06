@@ -336,6 +336,53 @@ impl Client {
         )
         .await
     }
+
+    pub async fn subscribe_session_log(
+        &self,
+        session_id: impl Into<String>,
+    ) -> Result<Subscription, Error> {
+        let session_id = session_id.into();
+        if session_id.is_empty() {
+            return Err(Error::Domain("invalid Session log Session"));
+        }
+        if self.supports_tracks() {
+            let sub_id = self.owner.next_log_id();
+            let track = self
+                .owner
+                .subscribe_track(
+                    format!("session/{session_id}/log/{sub_id}"),
+                    driver::TrackKind::Log(wire::StreamPlan::Log {
+                        session: session_id,
+                        after: None,
+                        follow: false,
+                    }),
+                )
+                .await?;
+            return Ok(Subscription {
+                owner: Some(self.owner.clone()),
+                receive: track.receive,
+                deltas: track.deltas,
+                terminal: Some(track.terminal),
+                connected: None,
+                batch: None,
+                cursor: None,
+                wake: self.owner.wake.clone(),
+                finished: false,
+            });
+        }
+        self.subscribe(
+            "session.log",
+            Scope::Session(session_id.clone()),
+            wire::object([
+                (
+                    "params",
+                    wire::object([("sessionID", wire::text(&session_id))]),
+                ),
+                ("query", wire::object([("follow", Domain::Bool(false))])),
+            ]),
+        )
+        .await
+    }
 }
 
 pub struct Subscription {
