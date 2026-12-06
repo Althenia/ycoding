@@ -101,7 +101,7 @@ jobs:
                 -p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol \
                 --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \
                 --test daily_workflows --test events --test service_failed_boot \
-                --test guardrail_decision --test session_compaction_policy --test session_lifecycle \
+                --test guardrail_service_decisions --test session_compaction_policy --test session_lifecycle \
                 --test coordination_admission --test goal_autonomy
               cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib
               ;;

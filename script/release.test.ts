@@ -78,7 +78,7 @@ test("the Linux runtime shard runs the exact native recovery cases after the exi
       `${cargo} --no-run \\`,
       "  --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \\",
       "  --test daily_workflows --test events --test service_failed_boot \\",
-      "  --test guardrail_decision --test session_compaction_policy --test session_lifecycle",
+      "  --test guardrail_service_decisions --test session_compaction_policy --test session_lifecycle",
       `${cargo} --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact`,
       `${cargo} --test autonomy_review`,
       `${cargo} --test wire_session`,
@@ -108,9 +108,9 @@ test("release source verification selects the native startup diagnostic regressi
 test("release source verification keeps native assessment boundaries", () => {
   const native = jobStep("verify-source", "Verify native assessment and compaction boundaries")
   expect(native.if).toBe("matrix.suite == 'tui-runtime'")
-  expect(native.run).toContain("qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance")
-  expect(native.run).toContain("unqualified_tied_or_conflicting_grades_escalate_with_their_provenance")
-  expect(native.run).toContain("refusal_invalid_grades_and_deadline_escalate_without_grades")
+  expect(native.run).toContain("manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_defer")
+  expect(native.run).toContain("deny_rules_block_in_every_mode_even_with_skip_review")
+  expect(native.run).toContain("guardrails_auto_does_not_change_manual_permission_asks_or_denies")
   expect(native.run).toContain("constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice --exact")
 })
 

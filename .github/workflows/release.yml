@@ -185,7 +185,7 @@ jobs:
           cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --no-run \
             --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \
             --test daily_workflows --test events --test service_failed_boot \
-            --test guardrail_decision --test session_compaction_policy --test session_lifecycle
+            --test guardrail_service_decisions --test session_compaction_policy --test session_lifecycle
           cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
           cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test autonomy_review
           cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test wire_session
@@ -209,7 +209,7 @@ jobs:
         if: matrix.suite == 'tui-runtime'
         run: |
           pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
-          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test guardrail_decision --test session_compaction_policy -- qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance unqualified_tied_or_conflicting_grades_escalate_with_their_provenance refusal_invalid_grades_and_deadline_escalate_without_grades constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice --exact
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test guardrail_service_decisions --test session_compaction_policy -- manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_defer deny_rules_block_in_every_mode_even_with_skip_review guardrails_auto_does_not_change_manual_permission_asks_or_denies constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice --exact
 
       - name: Verify Session pin durability
         if: matrix.suite == 'tui-runtime'
