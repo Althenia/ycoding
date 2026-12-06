@@ -1,13 +1,16 @@
 ---
 type: Architecture
-title: Package Architecture and Dependency Direction
-description: YCoding enforces a terminal-first package graph with directed Schema-to-Core/Protocol-to-Server
-  dependencies and explicit state scopes.
+title: Component Architecture and Ownership
+description: YCoding runs one authoritative Rust runtime that owns Sessions, storage,
+  tools and decisions, with presentation-only clients that reach it through the v5
+  protocol.
 tags:
-- packages
-- dependency
-- boundaries
+- component-ownership
+- dependency-direction
+- transport
+- recovery
 - state-scope
+- four-records
 sources:
 - id: arch-doc
   resource: repo:///docs/architecture.md
@@ -19,49 +22,87 @@ sources:
   resource: repo:///AGENTS.md
 - id: contrib
   resource: repo:///CONTRIBUTING.md
+- id: glossary
+  resource: repo:///docs/glossary.md
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
+## Components
 
+YCoding runs one authoritative runtime, `ycoding-runtime`, which owns Sessions, storage, model requests, tool execution and every decision, while clients and the relay hold no canonical state.[^arch-doc]
+
+The YCoding workspace is Rust crates under `apps/`, with TypeScript for the web client, the shared browser library, the relay and the extensions.[^arch-doc] The `ycoding` executable is the terminal client built from `apps/tui`, and it finds or starts `ycoding-runtime` next to itself.[^arch-doc] The browser and the relay own no repository, shell, tool, model or Session execution authority.[^product-dir]
+
+YCoding keeps four records with four owners: Session history for what happened (`apps/core/src/session`, `apps/store/src/session`), OKF memory for what was learned (`apps/core/src/resources/memory`), Recall for what belongs in one request (`apps/core/src/session/recall.rs`, `apps/core/src/resources/recall`), and Harness² for what guidance should improve (`apps/core/src/harness`).[^arch-doc] Each record has its own owner and storage, and none writes into another.[^readme]
+
+## Editions and Version
+
+The YCoding workspace builds one edition, the Rust edition, and the Bun runtime of the 0.12 release line is a separate edition whose source is not in this workspace and whose store is separate.[^arch-doc]
+The YCoding product guides specify the source on `main` at commit `0305860eb`, which is the `v0.14.0` release tag plus seven commits, and the `ycoding-tui` crate version at that commit is 0.14.1, so behavior added after `v0.14.0` is described but absent from the `v0.14.0` release binaries.[^arch-doc]
+
+## Ownership
+
+Each YCoding component has one source anchor: Schema `apps/schema/src/session_event.rs`, Protocol `protocol/ycoding/v5/foundation.proto`, Store `apps/store/src/engine.rs`, AI `apps/ai/src/route.rs`, the Core runner `apps/core/src/session/runner/mod.rs`, Core permissions `apps/core/src/tools/policy/permissions.rs`, Core guardrails `apps/core/src/process/guardrails/service.rs`, Core subagents `apps/core/src/session/orchestration/service.rs`, Core Projects `apps/core/src/coordination/service.rs`, Runtime dispatch `apps/runtime/src/handlers.rs` and the Relay `infra/cloudflare/src/router.ts`.[^arch-doc]
+YCoding gives every decision one owner: Core admission decides whether an input is admitted, the run coordinator and runner decide which inputs are promoted, the Core model route chooses the provider route except that the runner selects the Antigravity ACP route, permissions and then guardrails decide whether a tool call proceeds, orchestration sets a child's ceiling, Recall decides which references enter a request, the `memory` tool's permission and guardrail checks decide whether knowledge is written, the Harness² ceiling decides whether a guidance edit is probed and adopted, and startup reconciliation settles what a restart leaves interrupted.[^arch-doc]
 
 ## Dependency Direction
 
-Dependencies flow from Schema to Core and Protocol, then from Core and Protocol to Server, then to Client, CLI, and TUI; UI provides primitives to TUI, while AI and plugin packages are consumed by Core.[^arch-doc]
+In the YCoding workspace `ycoding-schema`, `ycoding-protocol` and `ycoding-moq` depend on no other workspace crate in a normal build, although `ycoding-moq` uses `ycoding-protocol` in tests, and `ycoding-core` depends on `ycoding-ai`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store`.[^arch-doc] `ycoding-runtime` depends on `ycoding-core`, `ycoding-moq` and `ycoding-protocol` and uses `ycoding-client` only in tests.[^arch-doc] `ycoding-client` depends on `ycoding-moq`, `ycoding-protocol` and `ycoding-schema`, `ycoding-tui` and `ycoding-desktop` depend on `ycoding-client`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`, and `native-executor` depends on `ycoding-client` and `ycoding-schema`.[^arch-doc] None of those client crates depends on Core or Runtime in a normal build, `native-executor` uses `ycoding-core` and `ycoding-runtime` only in tests, and they meet the runtime only through the v5 protocol.[^arch-doc] `python3 script/rust-workspace-check.py` fails when Schema, Protocol, Store, AI, Core or Runtime gains or loses a workspace dependency.[^contrib] Browser code under `apps/web` and `apps/shared` imports no Rust crate and uses bindings generated from the same protocol files.[^arch-doc]
 
-- **packages/schema** owns browser-safe branded IDs, public domain records, durable event payloads, and shared validation.[^arch-doc]
-- **packages/protocol** owns the public Effect HttpApi operation groups, transport schemas, middleware declarations, and OpenAPI assembly inputs.[^arch-doc]
-- **packages/core** owns session execution, instructions, permissions, filesystem, providers, subagent orchestration, and database schema.[^arch-doc]
-- **packages/server** maps Protocol operations to Core services and owns process lifecycle.[^arch-doc]
-- **packages/client** consumes the assembled Protocol through generated and handwritten API clients.[^arch-doc]
-- **packages/cli** owns the ycoding executable, command parsing, local-service discovery, and TUI startup.[^arch-doc]
-- **packages/tui** owns presentation and interaction, never canonical durable state.[^arch-doc]
-- **packages/ai** implements provider request lowering and response normalization across OpenAI, Anthropic, compatible-provider, and media protocols.[^arch-doc]
-- **packages/plugin** owns Effect and Promise plugin contracts, hooks, tools, and session extensions.[^arch-doc]
+## Transport
 
-## State Scopes
+YCoding stacks three transport layers: v5 is the application protocol of protobuf Frames and operations, MoQ draft-16 is the carrier, and WebTransport over QUIC or QMux over one WebSocket is the byte transport.[^arch-doc] A local YCoding client reads an authenticated health reply, pins the certificate digest it reports, and dials WebTransport to the runtime.[^arch-doc] The YCoding runtime's connector dials the relay outbound, the relay admits only operations whose descriptor lists the `REMOTE_CLIENT` role, and a remote request cannot name a Location.[^arch-doc] The YCoding relay Worker terminates MoQ on each leg and forwards decoded v5 Frames through its own connection state machines, and it never forwards MoQ objects opaquely.[^arch-doc] The YCoding runtime serves eight HTTP routes, and every other operation is a v5 operation.[^arch-doc]
 
-State is scoped to process-global, Location, Session durable, Project durable, Global durable, and UI resident.[^arch-doc] Process-local coordinators optimize execution but cannot become the sole owner of user-visible state.[^product-dir]
+## Events and Storage
 
-## Runtime Flow
+The YCoding event feed publishes every committed durable event and accepts live-only items such as streaming deltas and pending-request state, which are never stored.[^arch-doc] The YCoding core store is one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on `beta` and `ycoding-<channel>.redb` on any other channel, with a runtime lock file that follows the channel, and every write transaction commits with immediate durability.[^arch-doc] YCoding memory bundles and Harness² versions are authoritative files, the recall index and the vector cache are rebuildable caches, and the embedding model is installed only on request.[^arch-doc] A `session.snapshot` read returns a window of projected messages with a watermark, and a client that detects a gap reads a fresh snapshot because `event.subscribe` replays nothing.[^arch-doc]
 
-Terminal input flows through Client request, Protocol operation, Server handler, Location resolution, Core service, permission and guardrail mediation, durable admission, process-local execution wake, provider request through AI, durable events and projections, event feed, canonical Client reads, bounded TUI read model, and terminal render.[^arch-doc]
+## Failure and Recovery
 
-## Workspace Boundary
+At startup the YCoding runtime settles interrupted work as history: it records an open Step and its execution as failed, records a dispatched tool without a result as aborted with an unknown effect, and replays no provider request and no tool call.[^arch-doc] A pending permission, guardrail or question wait in YCoding is an in-memory entry that is lost with the process, while deferred review items are durable.[^arch-doc] Only the YCoding managed service recovers managed child Sessions, and a child with uncertain dispatched tools is held behind a durable `recovery` review item.[^arch-doc]
 
-The active package set is explicit and enforced by script/ycoding-workspace.ts.[^arch-doc] Electron, browser-product, console, website, statistics, hosted-application, and legacy SDK packages are outside the product boundary and must not be restored.[^contrib]
+## Recall, Harness² and Memory
+
+YCoding's runner meets Recall, Harness² and memory at fixed points: it selects skills at input promotion, recalls repository memories while it assembles each request, and appends enabled Harness² guidance as system text.[^arch-doc]
+A Harness² revision is guidance text that grants no tool access and activates no script or plugin, and revisions are keyed by the Git common directory so that every worktree of a repository shares them.[^arch-doc]
+Recall injects references or abstains and records a `session.recall.recorded` receipt, and clients render the receipt and never rank.[^arch-doc]
+Only the repository memory bundle is eligible for automatic recall, and knowledge enters memory only through explicit, permission-checked writes and Harness² reflection into its own experience collection.[^arch-doc]
+Compaction and the provider prompt cache are neither memory nor Recall.[^arch-doc]
+[Harness² Guidance Revisions](./harness.md), [Cue and Recall](./cue-recall.md) and [Repository Memory and OKF](./memory.md) specify each part.
+
+## Execution Ownership and Routes
+
+A YCoding Session is `bound` to a Location with its agent's full tool set, and a managed child is a bound Session with a `parentID`, or it is `standalone` on a reduced runner with only `question`, `todowrite`, `goal` and `task_complete`, which `session.create` refuses to create.[^arch-doc]
+[Provider Integration and Cache](./provider-integration.md) states which side performs inference and runs tools on each provider route, and [Durable Background Subagents](./subagents.md) states ownership of child Sessions and Projects.[^arch-doc]
+
+## Current Behavior and Proposals
+
+Unmerged branches, working-tree changes, plans, and proposals are not current behavior.[^arch-doc]
+YCoding runs shell commands in root-family `sandboxed` mode by default via the OS sandbox backend (macOS Seatbelt, Linux `bwrap`) with no silent fallback, or unconfined in `full_access` mode.[^arch-doc]
+YCoding stores permission `always` and guardrail `always` grants durably on the root Session tagged with the execution mode at grant time, with POSIX shell token-prefix splitting (`<token> *`), enforces only configuration-loaded guardrail rules, and continues active root Goals after a restart from durable events.[^arch-doc]
 
 ## Authority Order
 
-When sources disagree, the order is executable behavior and tests, Schema public shapes, Protocol operations, Core runtime behavior, docs documentation and specs contracts, package AGENTS.md, generated clients, and upstream material last.[^agents]
+When YCoding sources disagree, executable behavior and targeted tests win, then `apps/schema`, then `protocol/ycoding/v5`, then the runtime crates, then `docs/` and `specs/`, then package-level `AGENTS.md` and `DESIGN.md`, and plans and proposals never override them.[^agents] The YCoding glossary gives one definition per term with the page that specifies it.[^glossary]
 
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)
 - [Session Guardrails](./session-guardrails.md)
 - [Durable Background Subagents](./subagents.md)
+- [Session Operations and Durable Events](./session-protocol.md)
 - [Provider Integration and Cache](./provider-integration.md)
 - [Configuration Surfaces](./configuration.md)
+- [Harness² Guidance Revisions](./harness.md)
+- [Cue and Recall](./cue-recall.md)
+- [Repository Memory and OKF](./memory.md)
 
 [^arch-doc]: repo:///docs/architecture.md
 [^product-dir]: repo:///docs/product-direction.md
+[^readme]: repo:///README.md
 [^contrib]: repo:///CONTRIBUTING.md
 [^agents]: repo:///AGENTS.md
+[^glossary]: repo:///docs/glossary.md

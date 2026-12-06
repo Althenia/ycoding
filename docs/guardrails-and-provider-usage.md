@@ -57,27 +57,23 @@ The same fields can be configured in `ycoding.json` or `ycoding.jsonc`:
 
 A child Session also inherits deny rules from its parent permission ceiling. Child configuration cannot widen a parent denial.
 
-Child model requests materialize the same Location-registered tool catalog as primary requests, filtered by the child's ordered permissions and inherited ceiling. Subagents always receive final deny rules for `subagent` and `subagent_control`, so permissive child rules can enable shell and other registered tools without enabling nested orchestration.
+Child model requests materialize the same Location-registered tool catalog as primary requests, filtered by the child's ordered permissions and inherited ceiling. An agent whose mode is `subagent` also receives final deny rules for `subagent` and `subagent_control` (`apps/core/src/session/instruction_assembly.rs:113-121`), so permissive rules for such an agent can enable shell and other registered tools without enabling nested orchestration. Other agents launched as children keep their own `subagent` rules, and nesting is bounded by the subagent depth limit.
 
 ## Session guardrails
 
-Permissions decide whether an agent may attempt an action. Guardrails apply independently to the complete root Session family, including direct shell mode, the parent Session, and all descendant subagents.
+Permissions decide whether an agent may attempt an action. Guardrails apply independently to the complete root Session family, including direct shell mode, the parent Session, and all descendant subagents. YCoding enforces only the guardrail rules it loads from configuration; there is no built-in command classifier.
 
 Because a pending review blocks the family, the terminal surfaces the review prompt and transcript row in every Session view that the review can block, including a subagent chat and an autonomous Session. An autonomous Session cannot silently absorb its own review.
 
-Each category is independent: `manual` waits for a typed decision without a helper call; `auto` applies deterministic rules only; `yolo` removes every blocker in that category. Permissions YOLO immediately allows ask, explicit-decision, deny and ceiling requests with `via: yolo` and `reply: once`, while preserving Project coordinator separation. Guardrails YOLO reserves the action and emits an allow decision immediately, including hard, catastrophic, destructive, custom deny/review, invalid configuration, disabled guardrail configuration and prior rejections; no evaluator or human review can stop it. Answers YOLO settles option, multi-select, free-text, open, explicit-decision, Form and child questions with valid evaluator output or a deterministic valid fallback. Physical external OAuth redirects remain external when no synthetic answer is valid. Auto remains deterministic and model-free: permissions approve asking requests without overriding explicit denies, ceilings or explicit-decision requirements; guardrails approve ordinary standard reviews only while defer is off, never hard or custom-rule reviews; answers use a valid explicit default or exactly one Recommended option. Manual requests wait for a typed decision or, while defer is active, move to the review box. Goals add no permission or guardrail authority.
+Each autonomy category is `manual` or `auto`, and changing one changes no other. Guardrails Auto approves every `ask` review deterministically, including custom-rule and invalid-configuration reviews, with or without defer; a `deny` rule still blocks. Guardrails Manual waits for a typed decision or, while defer is on, moves the review to the review box. Changing the root family to guardrails Auto settles its pending reviews once and withdraws its open guardrail review-box items with reason `autonomy`, without replaying actions. Goals add no permission or guardrail authority.
 
-Outside guardrails YOLO, unresolved reviews await typed decisions or defer to the review box. Deferred actions are not replayed; approval covers one identical re-issued request. Historical graded outcomes retain their recorded provenance. Human **Session guardrail review** offers:
+Deferred actions are not replayed; an approval covers one identical re-issued request. Human **Session guardrail review** offers, for every review:
 
 - `Allow once`
 - `Allow for this session`
 - `Deny`
 
-**YOLO admission** reserves the action and records an immediate allow decision without evaluator verification or a human review, independent of guardrail configuration and prior rejection. Changing an effective category to YOLO immediately reconciles its pending requests once across affected family and managed-task descendants. Permission and guardrail waits are allowed once and stale category review items are withdrawn with reason `autonomy`, without replaying actions. Question, Form and child-question waits receive valid automatic answers; deferred answer delivery retains synthetic YOLO provenance rather than fabricating human input.
-
-**Hard reviews outside YOLO** offer only Allow once and Deny; `always` is invalid. Manual and Auto do not automatically approve them. Guardrails YOLO instead admits hard, catastrophic, destructive and custom rules directly. The TUI, Desktop, and Web require explicit in-dialog risk acceptance before enabling a new YOLO category. The warning states that YOLO disables all blockers in that category, including hard, catastrophic, and destructive guardrails, permission blocks, and all questions, free-text questions, and open questions, to push progression aggressively; the user assumes full responsibility for every resulting action. `Accept risk & enable YOLO` saves the selection; Cancel or Escape saves nothing. Manual and Auto apply directly. An unchanged YOLO category needs no new warning.
-
-The `always` reply, rendered as `Allow for this session`, approves the reviewed request's outside directories for the whole root Session family, including child Sessions: a directory target itself, otherwise its parent, including descendants. The approval is stored as a private durable `session.guardrail.approved` event on the root Session, so it survives restarts and applies in every process using the same database; it is not a tool-permission grant. Each action is freshly evaluated first; a later ordinary outside-repository review passes only when every outside target lies under an approved directory, and a deny or hard review is never settled by it. An `always` reply to a review with no outside directories, such as a custom ask rule, approves only that request. `once` is never reusable.
+`Allow for this session` (`always`) approves the reviewed request's rule IDs for the whole root Session family, including child Sessions. The approval is stored as a private durable `session.guardrail.approved` event on the root Session, so it survives restarts and applies in every process using the same database; it is not a tool-permission grant. A later review whose matched rule IDs are all approved passes without a request, while a `deny` rule is never bypassed. `once` is never reusable.
 
 ### Runtime configuration
 
@@ -95,26 +91,28 @@ The `always` reply, rendered as `Allow for this session`, approves the reviewed 
 
 Defaults are 8 running shells, 8 running subagents, and 16 pending reviews per root Session family. Reservations release after success, failure, cancellation, or interruption. A shell admitted while the family's shells are all running, including background shells, waits for a slot; released slots go to waiting shells in arrival order. Interrupting a waiting shell removes it from the queue without taking a slot. After `shell_wait_seconds` (default 60) the shell fails with `Shell limit reached: <running>/<limit> shells running in this session family (<tool call IDs>); waited <n>s. Wait for or stop a running shell, or raise guardrails.max_concurrent_shells.`, and the tool failure carries `reason: "capacity-exceeded"`. Subagents and reviews over their caps fail at once with the same form of message naming their setting.
 
-`guardrails.enabled` configures optional guardrail-service behavior. Agent permissions and shell sandbox configuration remain independent. Standard catastrophic denies and built-in hard reviews remain enforced when optional guardrails are disabled.
+`guardrails.enabled: false` turns off rule evaluation, including invalid-file reviews; the capacity caps still apply. Agent permissions remain independent. `guardrails` accepts only the keys shown above; an object with any other key, such as `decide_reviews`, `decide_hard_reviews`, or `hard_review_expiry_minutes`, fails closed to `{ "enabled": true }` with a `removed-keys` diagnostic.
 
-### Standard policy
+### Default rules
 
-The code-owned standard profile:
+On backend startup, and whenever the global config directory is initialized, YCoding creates the global `guardrails/` directory and each default rule file that is missing. It never modifies an existing file, so edits survive upgrades; a deleted default is recreated on the next start. To turn a default off, set `enabled: false` in its frontmatter.
 
-- hard-denies recognized catastrophic host-destruction commands before process creation, including recursive deletion of a filesystem root, the configured home, any exact `/Users/<name>` or `/home/<name>`, or system directories under `/System`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/opt`, `/Applications`, or `/var`;
-- excludes targets at or under `/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/var/folders`, and the process `TMPDIR` before every standard deletion rule; mixed commands evaluate only non-temporary targets;
-- requires hard human review, unoverrideable by custom allow rules, for destructive actions: recognized recursive deletion of a complete current project, its ancestors, or a direct home child; destructive Git (`git reset --hard`, `git clean -f`, `git checkout -- .`, `git restore --worktree`, `git branch -D`); force push; and destructive database statements;
-- never reviews `computer` and `browser` tool calls: their guardrail evaluations (desktop `computer`, iTerm text as `shell`, Finder moves as `file_mutation`, and Chrome `browser_owned_open`, `browser_mutation`, and `browser_profile_mutation`) admit ordinary and hard review decisions without a request, while catastrophic standard denies and custom `deny` rules still block them; their `computer` permission and Chrome site and control permissions still apply;
-- requires ordinary review, which the root family's awake guardrails `auto` mode auto-approves deterministically, only for work outside the repository: edits, writes, and patches outside it, and shell commands whose working directory, `cd` target, file operand, file-valued option, embedded file operation, or redirection resolves outside it (API routes, URLs, and other non-file argument values are not file operands); every checkout of this repository (the main checkout and every linked worktree sharing its Git common directory) and temporary roots count as inside, and recognized read-only shell commands and read tools are exempt. Paths under YCoding's global config, data, cache, state, temporary, bin, log, and repos directories, including descendants, are also inside. A path whose effective `external_directory` permission is `allow` for the calling Session is inside too, using the same directory-glob resource and `~` expansion as other path permissions from global and project `permissions` and from the agent; `ask` and `deny` do not exempt it. A shell command that also names a non-exempt outside path stays reviewed. Hard reviews and catastrophic denies are not exempted by these paths or by an `external_directory` allow;
-- has no standard rule for package publication, production deployment, security-policy changes, or MCP execution; tool permissions still govern them;
-- fails closed with a review for mutation actions when an enabled custom guardrail file is malformed;
-- evaluates shell, direct Session shell, edit, write, patch, subagent launch, and mutation-capable MCP tools at their side-effect boundary.
+| File | Decision | Matches shell commands containing |
+| --- | --- | --- |
+| `destructive-git.md` | `ask` | `git reset --hard`, `git clean -f` (also `-df`, `-xf`, `-xdf`, `-dxf`), `git checkout -- .`, `git restore` with `--worktree`, `git branch -D` |
+| `force-push.md` | `ask` | `git push` with `--force` (including `--force-with-lease`) or `-f` |
+| `destructive-sql.md` | `ask` | `drop table`, `drop database`, `drop schema`, `truncate `, `delete from`, in lowercase or uppercase |
+| `home-root-deletion.md` | `deny` | `rm -rf` or `rm -fr` of exactly `/`, `~`, `~/`, `$HOME`, or `$HOME/` |
+| `dangerous-removal.md` | `ask` | Recursive/force `rm` targeting variables (`$...`), parent/root/home globs (`/*`, `~/*`, `..*`), `find -delete`, `find -exec rm`, and `xargs rm` |
+| `inline-script-execution.md` | `ask` | Dynamic or inline script evaluation (`eval`, `sh -c`, `bash -c`, `zsh -c`, `dash -c`, `ksh -c`, `python -c`, `python3 -c`, `node -e`, `perl -e`, `ruby -e`, pipe to `sh`/`bash`/`zsh`) |
+| `shell-substitution-and-redirection.md` | `ask` | Process substitution (`<(...)`, `>(...)`), `/dev/tcp/*` or `/dev/udp/*` network redirects, and background `&` execution |
+| `privilege-and-system-mutation.md` | `ask` | Privilege escalation (`sudo`, `doas`, `pkexec`, `su`) and system-level mutations (`chmod 777`, `chown -R`, `dd ... of=/dev/`, `mkfs`, `fdisk`, `diskutil erase`, `shutdown`, `reboot`, `kill -9 -1`, `killall`) |
+| `remote-code-and-exfiltration.md` | `ask` | Piping `curl`/`wget` into a shell or interpreter, `curl` file uploads (`-d @`, `--data@`, `-F @`, `-T`), `scp`, remote `rsync`, `nc`, `ncat` |
+| `dangerous-sed.md` | `ask` | In-place `sed -i` mutations |
 
-The matcher is conservative rather than a complete shell-language interpreter. It tracks possible working directories across supported compound commands; `cd ... &&` establishes relocation only on success, while unconditional, fallback, pipeline and background execution cannot assume relocation succeeded. Aliases, functions, command substitution, `xargs`/`find` deletion, and symlink identity remain outside broad-deletion recognition. Approval does not make a denied agent permission valid, and a permission approval does not bypass a guardrail review.
+In `manual` mode, every matching `ask` rule (default or custom) prompts the user in the decision dock (or review box when defer is on). In `approve_for_me` mode, the hidden `decision` reviewer model evaluates matching default and custom `ask` reviews using `SessionDecisionContext` and bounded read-only workspace inspection tools (`inspect_read`, `inspect_list`, `inspect_search`), approving once only when confident (`>= 0.8`) and escalating fail-closed to the user on risk or uncertainty. In `auto` mode, every `ask` review (default, custom, or invalid configuration) approves automatically regardless of defer while `deny` rules block in every mode.
 
-Destructive text that a proven read-only pipeline only searches or prints — for example `rg`, `grep`, or `git grep` patterns naming `delete from`, `git reset --hard`, or `mkfs` — does not match the standard destructive rules. The exemption requires every segment of the pipeline to be a recognized read-only invocation; command substitution, pipes into interpreters or database clients, non-null output redirection, and execution-capable search options such as `rg --pre` or `git grep -O` keep the command classified; plain input redirection and the existing null-output (`/dev/null`) redirection exception remain read-only. Custom guardrail rules still apply to read-only searches.
-
-Catastrophic standard denies are unoverrideable. Built-in hard reviews that survive semantic match verification retain precedence over custom allow rules. For other actions, the first matching custom source layer decides before ordinary standard review or allow behavior. A source layer with enabled invalid configuration reviews mutation actions and retains its place in that ordering.
+Each Git and deletion pattern also has a `* `-prefixed form, so the command still matches after `cd dir &&` or another chained command. These rules cover policy that neither the shell sandbox nor approvals provide. They match command text with the permission wildcard; they are not a shell interpreter, so aliases, scripts, `git -C <dir>`, quoting variants, globs such as `/*`, and mixed-case SQL on macOS and Linux are not recognized.
 
 ### Custom guardrails
 
@@ -125,7 +123,7 @@ Custom files are direct Markdown children, not a recursive tree:
 <repository Config.Directory>/guardrails/*.md
 ```
 
-Every discovered repository `Config.Directory` contributes a source layer. After standard catastrophic denies and built-in hard reviews, the nearest repository directory is evaluated first, then broader repository directories, then the global config directory. The first source layer that matches decides; ordinary standard review and standard allow behavior apply only when no custom layer decides. Within one source layer, rules sort by descending numeric `priority`, then deterministic lexical file path and rule ID.
+Every discovered repository `Config.Directory` contributes a source layer. The nearest repository directory is evaluated first, then broader repository directories, then the global config directory with the default rules. The first source layer that matches decides; an action that no rule matches is allowed. Within one source layer, rules sort by descending numeric `priority`, then deterministic lexical file path and rule ID.
 
 Each enabled file defines one rule in YAML frontmatter. The Markdown body is operator-facing explanation and is not injected into the model prompt.
 
@@ -151,21 +149,21 @@ Fields:
 | --- | --- | --- |
 | `id` | yes | Stable rule identifier. |
 | `enabled` | no | Defaults to `true`. A disabled file is ignored. |
-| `decision` | yes | `allow`, `ask`, or `deny`. |
+| `decision` | yes | `allow`, `ask`, or `deny`. Any other value, including `hard_review`, makes the file invalid. |
 | `actions` | yes | Non-empty action pattern list. |
 | `resources` | yes | Non-empty resource pattern list. |
 | `reason` | yes | Operator-facing reason. |
 | `priority` | no | Integer, default `0`; higher values sort first within the same source layer. |
 
-An enabled invalid file is reported in guardrail status. It fails mutation actions closed with a review while preserving the source layer's priority; read-only actions remain available, and a valid matching deny in that layer remains a deny. A valid custom deny cannot weaken a catastrophic standard deny, and neither `once` nor `always` can bypass a deny.
+An enabled invalid file is reported in guardrail status. It fails mutation actions closed with a review (`configuration.invalid`) while preserving the source layer's priority; read-only actions remain available, and a valid matching deny in that layer remains a deny. Neither `once` nor `always` can bypass a deny.
 
-The Session sidebar displays the active profile, custom-rule count, approvals, blocked actions, family counters, and invalid-file count. It does not display raw rule files or command history.
+The Session sidebar displays the custom-rule count, approvals, blocked actions, family counters, and invalid-file count. It does not display raw rule files or command history.
 
 ### Workspace and user configuration
 
 Place a workspace rule in `.ycoding/guardrails/<rule-name>.md` under the project you open in YCoding. Place a user rule in `~/.config/ycoding/guardrails/<rule-name>.md` with the default configuration location, or under `guardrails/` in the configured global YCoding directory. Use one rule per file; nested directories are not scanned. See [configuration discovery](./configuration.md) for global-directory overrides.
 
-Workspace files can be reviewed and versioned with the repository. User files provide personal defaults across projects; they are not an organization-wide enforcement boundary. The source-layer order above means a matching nearer workspace rule can take precedence over an ordinary user rule. A high numeric `priority` changes ordering within its source layer, not across layers. Do not put credentials, account tokens, or private resource inventories in rule files.
+Workspace files can be reviewed and versioned with the repository. User files provide personal defaults across projects; they are not an organization-wide enforcement boundary. The source-layer order above means a matching nearer workspace rule takes precedence over a user rule, including a default rule. A high numeric `priority` changes ordering within its source layer, not across layers. Do not put credentials, account tokens, or private resource inventories in rule files.
 
 After changing a rule, inspect the Session guardrail sidebar for invalid files and check the next matching review before relying on the policy. A rule matches the action and resource strings presented by the tool; it is not an operating-system sandbox or a cloud authorization policy.
 
@@ -227,8 +225,6 @@ Named quota profiles remain visible even when only one profile is configured. Lo
 
 Unknown quota values render as `Not reported`; unreported report values render as `Unknown` rather than a bare placeholder, and an empty activity period reads `No usage yet`. Displayed report costs are catalog/provider estimates, not provider bills; unpriced requests contribute $0, and aggregates include cost and provenance when any request is priced.
 
-For Meta Model API credentials, YCoding sums the USD cost buckets reported for the adapter's current UTC calendar-month query into one **Current bill** row. When current-period cost data is present, the row labels the next UTC month boundary as **Bill due**, following Meta's documented automatic charge on the first of each month. Missing cost data or an unverified billing period leaves the amount or date unreported; YCoding does not estimate either from local Session tokens.
-
 ### Sources
 
 
@@ -236,18 +232,11 @@ For Meta Model API credentials, YCoding sums the USD cost buckets reported for t
 | --- | --- | --- |
 | OpenRouter | Current-key spend, optional account credits and balance with the configured key, capped-key limit | stable provider API |
 | OpenAI API | Organization usage and cost endpoints for an explicitly marked admin credential | stable provider API |
-| Meta Model API | Organization usage and USD cost buckets for the current-bill and weekly/monthly request and token views | stable provider API |
 | Claude subscription | Unified response headers from normal Claude Code requests | observed live state |
 | Claude subscription | OAuth usage snapshot for cold start and model-specific buckets | best-effort provider-internal API |
 | Codex / Spark | Configured Codex app-server `account/rateLimits/read` | official local client contract |
 | Codex / Spark | ChatGPT OAuth backend usage fallback | best-effort provider-internal API |
-| GitHub Copilot | Stored GitHub OAuth login: personal AI credits, enabled extra usage, finite Chat/Completions | best-effort provider-internal API |
-| GitHub Copilot org billing | Org-owner/billing-manager summaries for separate org-wide credits and billed spend | stable provider API |
-| Grok Build | Stored xAI OAuth login: shared weekly pool and pay-as-you-go cap | best-effort provider-internal API |
-| OpenCode Go | Stored Go key: Session, Weekly, Monthly account quotas | stable provider API |
-| Z.ai Coding Plan | Stored Z.ai key: Session, Weekly, Web Searches | best-effort provider-internal API |
-| Cursor | Stored Cursor key or OAuth account: Included, Auto, and API percent of the billing period used, with its reset time; plan name in the label | best-effort provider-internal API |
-| YCoding local Today spend | Retained priced provider requests for available Claude, OpenAI/Codex, Grok, OpenCode Go, and OpenCode Zen providers; separate from account quotas and credential profiles | stable local Session records |
+| YCoding local Today spend | Retained priced provider requests for available Claude and OpenAI/Codex providers; separate from account quotas and credential profiles | stable local Session records |
 
 Provider results are cached by provider and credential identity. Credentials, account email addresses, key fragments, OAuth tokens, and provider response bodies are not returned through Protocol or rendered in the Usage screen.
 
@@ -274,21 +263,21 @@ The client performs the app-server sequence `initialize`, `initialized`, then `a
 
 ## Public API
 
-Session guardrails:
+Session guardrails use these v5 operations:
 
 ```text
-GET  /api/session/:sessionID/guardrail
-GET  /api/session/:sessionID/guardrail/request
-POST /api/session/:sessionID/guardrail/request/:requestID/reply
+session.guardrail.status          sessionID
+session.guardrail.request.list    sessionID
+session.guardrail.request.reply   sessionID, requestID, payload { reply }
 ```
 
-The reply body uses the public union `once | always | reject`; `always` records the reviewed request's outside directories for the root Session family.
+The reply body uses the public union `once | always | reject`; `always` records the reviewed request's rule IDs for the root Session family.
 
-Provider usage:
+Provider usage uses these v5 operations:
 
 ```text
-GET /api/provider/usage
-GET /api/provider/:providerID/usage
+providerUsage.list
+providerUsage.get                 providerID
 ```
 
-Provider usage endpoints accept `refresh=true`. The list enumerates the current Location's available configured providers independently of Session/model selection, respecting disabled providers and provider policy. Provider refreshes run independently with concurrency bounded to four. Endpoints return normalized snapshots; provider authentication or refresh failures are represented by each snapshot's status rather than discarding other providers or failing coding Sessions.
+Both operations accept the query field `refresh: true` and an optional Location (`protocol/ycoding/v5/resources.proto:2539-2594`). The list enumerates the current Location's available configured providers independently of Session/model selection, respecting disabled providers and provider policy. Provider refreshes run independently with concurrency bounded to four. The operations return normalized snapshots; provider authentication or refresh failures are represented by each snapshot's status rather than discarding other providers or failing coding Sessions.

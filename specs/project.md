@@ -1,64 +1,17 @@
-## project
+# Repository Projects
 
-The goal is to let a single instance of YCoding run sessions for multiple projects and different worktrees per project.
+A repository Project is the unit that places Sessions: a Location resolves to a Project ID, a directory and a worktree strategy. One runtime serves many repository Projects and many worktrees per Project. A repository Project ID is distinct from a coordination group ID (`cgrp_`), which names a local Project of one Master and its members; [Projects and coordination](./coordination.md) specifies those.
 
-### api
+## Operations
 
-```
-GET /project -> Project[]
+The Protocol defines these Project operations in [`protocol/ycoding/v5/resources.proto`](../protocol/ycoding/v5/resources.proto):
 
-POST /project/init -> Project
+| Operation | Job |
+| --- | --- |
+| `project.current` | Read the Project that contains the requested Location. |
+| `project.list` | List known repository Projects. |
+| `project.inventory` | Page Project inventory entries with Session counts and active time (`limit` 1 to 200). |
+| `project.directories` | List the recorded directories of the Project at the requested Location. |
+| `project.forget` | Forget a recorded directory (machine scope; the only mutation). |
 
-
-GET /project/:projectID/session -> Session[]
-
-GET /project/:projectID/session/:sessionID -> Session
-
-POST /project/:projectID/session -> Session
-{
-  id?: string
-  parentID?: string
-  directory: string
-}
-
-DELETE /project/:projectID/session/:sessionID
-
-POST /project/:projectID/session/:sessionID/init
-
-POST /project/:projectID/session/:sessionID/abort
-
-POST /project/:projectID/session/:sessionID/share
-
-DELETE /project/:projectID/session/:sessionID/share
-
-POST /project/:projectID/session/:sessionID/compact
-
-GET /project/:projectID/session/:sessionID/message -> { info: Message, parts: Part[] }[]
-
-GET /project/:projectID/session/:sessionID/message/:messageID -> { info: Message, parts: Part[] }
-
-POST /project/:projectID/session/:sessionID/message -> { info: Message, parts: Part[] }
-
-POST /project/:projectID/session/:sessionID/revert -> Session
-
-POST /project/:projectID/session/:sessionID/unrevert -> Session
-
-POST /project/:projectID/session/:sessionID/permission/:permissionID -> Session
-
-GET /project/:projectID/session/:sessionID/find/file -> string[]
-
-GET /project/:projectID/session/:sessionID/file -> { type: "raw" | "patch", content: string }
-
-GET /project/:projectID/session/:sessionID/file/status -> File[]
-
-POST /log
-
-// These are awkward
-
-GET /provider?directory=<resolve path> -> Provider
-GET /config?directory=<resolve path> -> Config // think only tui uses this?
-
-GET /project/:projectID/agent?directory=<resolve path> -> Agent
-GET /project/:projectID/find/file?directory=<resolve path> -> File
-
-```
+All five operations list the `LOCAL_CLIENT` role only, so a remote caller cannot use them. `project.directories.updated` is the live event that invalidates a directory list. Sessions, messages, permissions and files belong to the Session operations in [`session.md`](./session.md), not to Project routes.

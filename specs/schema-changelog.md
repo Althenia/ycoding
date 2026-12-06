@@ -2,6 +2,14 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-12-05: Execution modes, YOLO removal, config-only guardrails, durable approvals, and Goal acceptance time
+
+- Add `SessionAutonomy_ExecutionMode` (`sandboxed` | `full_access`), optional `execution` on `SessionAutonomyView` (field 15) and `SessionAutonomyState` (field 13), required `execution` on `SessionAutonomyEffective` (field 14), and `SessionAutonomySetValue9 { execution }` (field 9) on `SessionAutonomySet`. Absent durable `execution` defaults to `sandboxed`.
+- Remove `SESSIONAUTONOMY_DECISIONMODE_YOLO` (reserved 2), `AUTONOMYDEFAULTS_MODE_YOLO`, `yoloAcceptedAt`, and `acceptYolo`, and add `SESSIONAUTONOMY_DECISIONMODE_APPROVE_FOR_ME = 4` (`approve_for_me`), `AUTONOMYDEFAULTS_MODE_APPROVE_FOR_ME = 4` (`approve_for_me`), `FORM_ASSESSMENT_MODE_APPROVE_FOR_ME = 4` (`approve_for_me`), `SESSIONLOGITEMVALUE62_DATA_VIA_APPROVE_FOR_ME = 5` (`approve-for-me`), and `FORM_REPLYSOURCEVALUE1_VIA_APPROVE_FOR_ME = 5` (`approve-for-me`). Persisted `yolo` categories decode as `auto`; historical provenance enum values remain decodable.
+- Remove `hardReview`/`standard`/`profile` guardrail wire fields (reserved on `Guardrail_Request`, `Guardrail_Status`, and `guardrail_asked_data`), remove `shell_sandbox` and `guardrails.{decide_reviews,decide_hard_reviews,hard_review_expiry_minutes}`, and add `sandbox.{writable_paths,network}`.
+- Add optional `execution` (`sandboxed` | `full_access`) to durable `session.guardrail.approved.1` and add private durable `session.permission.approved.1` (`{ sessionID, action, resources, execution? }`) for root-family `always` grants.
+- Add optional `SessionAutonomyGoal.accepted` (Protocol field 14, `uint64`, epoch milliseconds, at most 9007199254740991) and the matching `accepted` field in durable goal state. The runtime records it when a goal set or resume commits and keeps it through continuation and iteration updates. Goals stored without it decode unchanged. Regenerate the clients from Protocol.
+
 ## 2026-11-27: Record blocked subagent requests
 
 - Add the public durable event `coordination.subagent.request.blocked.1` on the `sessionID` aggregate. Data: `sessionID` (the requesting parent Session), `agent` (the requested agent name, 1 to 256 characters), `reason` (`concurrency-ceiling`, `agent-missing`, `permission-denied`, `project-paused` or `route-unavailable`) and `message` (the runtime's exact refusal text, 1 to 4096 characters). Add `PublicEvent` field 145 `coordination_subagent_request_blocked`. The event is additive; no child Session exists for a blocked request.

@@ -26,9 +26,11 @@ Standard input schemas validate model input into the handler value. Standard out
 
 Input and output codecs are self-contained. Schema conversion cannot require services. Tool dependencies are acquired during construction and captured by `execute`.
 
-## Every Call Has Durable Identity
+## Call identity
 
-Every local tool receives the same concrete invocation context:
+Core distinguishes a Session assistant from a Dots controller. In the server process, a native Dots `Channel` provides the authority to list and call controller tools. Neither operation accepts a caller-supplied identity. `session_list` and `session_create` require no Session ID. `session_inspect`, `session_prompt`, and `session_interrupt` take the ID of the root to act on. Calls enforce the Channel’s access and ownership rules without creating a local assistant message. These operations are not a public network endpoint.
+
+A Session assistant calls tools with this context:
 
 ```ts
 interface Tool.Context {

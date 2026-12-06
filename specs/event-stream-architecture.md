@@ -1,5 +1,7 @@
 # V2 Event Stream Architecture
 
+This record describes the HTTP and Server-Sent Events feed of the TypeScript server edition (`EventFeed`, `EventV2`, `/api/event`). This workspace contains no such feed or endpoint, and the paths, tools and measurements below do not describe the Rust runtime. The v5 runtime delivers events through `event.subscribe` and `session.log` on the v5 connection; its feed, its strict 4,096-item subscriber queue and its overflow behavior are specified in [Architecture: Events](../docs/architecture.md#events). The delivery law below, independent finite lag per connection, is the part that carries over.
+
 ## Decision
 
 The public HTTP event stream uses one Server-scoped encoded feed with one independently bounded queue per connection.

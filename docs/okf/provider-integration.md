@@ -1,15 +1,15 @@
 ---
 type: Architecture
 title: Provider Integration and Cache
-description: Provider integration optimizes cost and cache reuse without changing
-  semantic behavior, using stable prefixes, provider-native cache controls, normalized
-  usage, and bounded diagnostics.
+description: Provider integration assigns inference and tool execution per route,
+  makes one provider stream call per physical attempt, and optimizes cache reuse without
+  changing semantic behavior.
 tags:
-- providers
-- cache
-- usage
-- telemetry
-- efficiency
+- provider-routes
+- prompt-cache
+- tool-execution
+- acp-routes
+- cache-telemetry
 sources:
 - id: runtime-doc
   resource: repo:///docs/runtime.md
@@ -21,44 +21,101 @@ sources:
   resource: repo:///docs/configuration.md
 - id: product-dir
   resource: repo:///docs/product-direction.md
+- id: acp-contract
+  resource: repo:///docs/acp-agent-backends-plan.md
+- id: acp-lang
+  resource: repo:///apps/core/src/resources/acp/language.rs
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
 ## Provider Request Lowering
 
-packages/ai owns provider request lowering and response normalization across OpenAI, Anthropic, compatible-provider protocols, reasoning, tool calls, media, prompt-cache controls, and normalized usage telemetry; Core chooses policy and context while AI translates into provider wire formats.[^arch-doc]
+The YCoding AI component owns provider request lowering, response normalization, cache controls, and usage.[^arch-doc]
 
-Session titles and goal text are local by default and make no provider request; model-generated title and goal behavior requires explicit efficiency modes, while selective-compaction checkpoint generation remains model-assisted.[^runtime-doc]
+Every model call leaves the YCoding runner through one `services.executor.stream(request)` call per physical attempt.[^arch-doc]
+
+A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, and a tool-result continuation starts a new logical request.[^runtime-doc]
+
+## Inference and Tool Execution by Route
+
+OpenAI API-key requests use Responses with OpenAI performing inference and YCoding running tools, except provider-executed tool parts that the provider returns.[^arch-doc]
+
+OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs inference and YCoding runs tools.[^arch-doc]
+
+Anthropic API-key requests use Messages with Anthropic performing inference and YCoding running tools, except Anthropic server tools such as `web_search`, which run at the provider.[^arch-doc][^acp-contract]
+
+A managed Claude Code account whose model carries a native Anthropic model package uses Anthropic Messages over HTTP with the Claude Code request identity, where Anthropic performs inference and YCoding runs tools.[^arch-doc][^acp-contract]
+
+A managed Claude Code account whose model carries the package `@ycoding-ai/ai/providers/claude-agent` uses `claude-agent-acp`: Claude Code runs its inner loop in an isolated workspace with native tools disabled, the provider is suspended on each call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc]
+
+YCoding starts `claude-agent-acp` and `claude` from `PATH` on macOS and Linux only, and its ACP client answers a Claude Code permission request with `allow_once` only for a call on the `ycoding` server that is on the YCoding Session's authorized tool list and with `reject_once` for any other call.[^acp-contract]
+
+Antigravity over ACP is the default Antigravity route, and `agy` runs its inner loop and its own native tools in the working directory of the YCoding Session, or in an isolated temporary directory when no working directory exists.[^arch-doc][^acp-contract]
+
+On that route, calls through the `ycoding` MCP bridge run in YCoding, while the file, command, URL, subagent, and other-MCP tools of `agy` run in the `agy` process.[^arch-doc]
+
+The settings that YCoding passes to `agy` allow its native tools without asking and ask only for `mcp(ycoding/*)` and `mcp(ycoding*/*)`, and each ask reaches YCoding as an ACP `session/request_permission`.[^acp-contract]
+
+YCoding's ACP client answers that request with `allow_once` for a call to a tool on the step's advertised YCoding list or to an MCP server other than the bridged `ycoding` server, and with `reject_once` when the step advertises no YCoding tools or a bridged call does not match the list.[^acp-contract][^acp-lang]
+
+YCoding approves and records only the bridged Antigravity calls, so the native file, shell, URL, download and subagent actions of `agy` and its calls to MCP servers other than the bridged `ycoding` server bypass YCoding permissions and guardrails, open no YCoding review, and leave no YCoding tool record.[^arch-doc][^acp-contract]
+
+The YCoding transcript shows the text and reasoning that `agy` reports and not the native actions behind them, because YCoding ignores ACP updates other than message and thought chunks and usage.[^acp-contract]
+
+YCoding refuses the Antigravity ACP route for a standalone Session and while the Session family's execution mode is `sandboxed`, and the runner never applies model fallback to an Antigravity ACP selection.[^arch-doc]
+
+Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests, where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
+
+On every route except the two ACP routes, YCoding dispatches every tool other than provider-executed parts and mediates permissions and guardrails.[^arch-doc]
+On every route YCoding owns request assembly, Session history, the tool registry, permissions, guardrails and the durable record, and on the ACP routes the downstream agent also owns its inner loop.[^arch-doc]
 
 ## Stable Prefix and Namespace
 
-The prompt-cache namespace derives from the model-visible prefix and sharing boundaries including project and Location identity, provider and catalog model and variant, cache-policy revision, effective permissions, hooked system content, and provider-visible tool definitions; it excludes Session ID, context revision, and ordinary history.[^efficiency-doc]
+The prompt-cache namespace derives from project and Location identity, provider, catalog model, and account identity, cache-policy revision, effective permission rules, hooked system content, and provider-visible tool definitions.[^efficiency-doc]
 
-CodeMode keeps one fixed provider-visible execute definition; MCP catalog changes do not rewrite that schema and therefore do not invalidate the stable tool prefix.[^efficiency-doc]
+The baseline namespace excludes the YCoding Session ID, context revision, ordinary history, variant, and route ID.[^efficiency-doc]
+
+CodeMode keeps one fixed provider-visible `execute` definition, so a tool catalog change does not rewrite that schema.[^efficiency-doc]
 
 ## Anthropic and OpenAI Caching
 
-Anthropic-compatible requests use adaptive five-minute or one-hour TTL after two reusable provider reports within five minutes for the same stable namespace; missing telemetry neither creates nor erases an unexpired promotion, and recreated runtimes restore recent evidence from the durable provider-request ledger.[^efficiency-doc]
+Adaptive Anthropic TTL depends only on the request source: a root Session step uses one hour, while child Session steps and title, goal, and compaction helper requests use five minutes.[^efficiency-doc]
 
-Direct OpenAI GPT-5.6-and-later Responses requests combine explicit stable-prefix breakpoints with the managed implicit breakpoint under openai_mode auto; ChatGPT Codex models are key-only and emit no prompt-cache breakpoint, options, or retention fields.[^config-doc]
+Direct OpenAI Responses requests on GPT-5.6 and later use hybrid caching under `prompt_cache.openai_mode: "auto"`.[^config-doc]
 
-Cache optimization must not swallow provider errors, change tool semantics, or trade correctness for hit rate; missing provider cache telemetry means unreported, not zero.[^runtime-doc]
+ChatGPT Codex requests are key-only for every model and emit no `prompt_cache_breakpoint`, `prompt_cache_options`, or `prompt_cache_retention` field.[^config-doc]
 
-## Continuation, Diagnostics, and Privacy
+With `openai_responses_state` set to `stored`, direct OpenAI Responses requests send `store: true`, while `stateless` sends `store: false` and replays durable opaque state instead of response-ID continuation.[^efficiency-doc]
 
-Compatible stored OpenAI Responses continuation is durable and fingerprinted, while stateless mode replays durable opaque provider state instead of response-ID continuation.[^efficiency-doc]
+## Diagnostics and Telemetry
 
-Session diagnostics expose bounded request summaries including logical requests, transport attempts, helper calls, normalized tokens, estimated cost, and the latest cache-invalidation reason; only the first eight characters of the prompt-cache namespace are exposed.[^runtime-doc]
+Provider integration measures logical requests separately from physical transport attempts and reports raw provider tokens and catalog or provider cost estimates.[^efficiency-doc]
 
-Provider-usage refresh is read-only and best effort and never blocks Session startup or model execution; unknown quota values render as unreported and never expose credentials, account emails, headers, or raw payloads.[^runtime-doc]
+The public diagnostics response exposes only an eight-character prefix of the prompt-cache namespace.[^efficiency-doc]
+
+On the two ACP routes the downstream agent builds its own inference requests, so YCoding places no cache controls and sees only the usage the agent reports.[^efficiency-doc]
+
+Missing provider cache fields remain unreported, and the TUI Context rail shows `unreported` for a missing cache reading instead of zero.[^runtime-doc]
+
+A cache optimization is incomplete if it lowers correctness or hides provider errors.[^product-dir]
+
+Provider usage diagnostics must not block model execution or expose credentials.[^product-dir]
 
 ## Related Concepts
 
-- [Package Architecture](./architecture.md)
+- [Component Architecture and Ownership](./architecture.md)
 - [Session Execution and Autonomy](./session.md)
+- [Session Guardrails](./session-guardrails.md)
 - [Configuration Surfaces](./configuration.md)
 - [Provider Usage Snapshots](./provider-usage.md)
 
 [^arch-doc]: repo:///docs/architecture.md
 [^runtime-doc]: repo:///docs/runtime.md
+[^acp-contract]: repo:///docs/acp-agent-backends-plan.md
+[^acp-lang]: repo:///apps/core/src/resources/acp/language.rs
 [^efficiency-doc]: repo:///docs/provider-efficiency.md
 [^config-doc]: repo:///docs/configuration.md
+[^product-dir]: repo:///docs/product-direction.md

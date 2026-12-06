@@ -1,274 +1,492 @@
 # Architecture
 
-This document specifies the current package boundaries and runtime flow. Exact public shapes remain owned by `packages/schema` and `packages/protocol`.
+This page is the component map for YCoding. It names each component, the source file that anchors it, and the flows that cross components: a prompt, a tool approval, a recall receipt and a reconnect. Public shapes are owned by `apps/schema` and `protocol/ycoding/v5`. Terms are defined in the [glossary](./glossary.md).
 
-## Workspace boundary
+## Principles
 
-The active package set is explicit and enforced by `script/ycoding-workspace.ts`:
+1. One authoritative runtime. `ycoding-runtime` owns Sessions, storage, model requests, tool execution and every decision. Clients and the relay hold no canonical state.
+2. Event-driven clients. A client sends v5 operations and renders what the runtime's event feed and snapshot reads return. It keeps bounded read models.
+3. Durable evidence and explicit recovery. Outcomes are durable events in the store. After a restart, clients read the stored projections again. Startup settles interrupted work as failed or lost and may start one new Step for a recovered managed child. It replays no provider request and no tool call.
+4. Least authority. Agent permissions, Session guardrails and autonomy modes are separate layers. A configured or ceiling permission deny wins in every permission mode. Guidance text, recalled references and prompt wording grant nothing.
+5. Four records with four owners:
 
-- `ai`
-- `cli`
-- `client`
-- `codemode`
-- `core`
-- `effect-drizzle-sqlite`
-- `effect-sqlite-node`
-- `http-recorder`
-- `httpapi-codegen`
-- `plugin`
-- `protocol`
-- `remote`
-- `schema`
-- `script`
-- `server`
-- `simulation`
-- `tui`
-- `apps/web` (`@ycoding-ai/web`)
+| Question | Record | Owner | Page |
+| --- | --- | --- | --- |
+| What happened? | Session history: durable events and projected messages | `apps/core/src/session`, `apps/store/src/session` | [Runtime](./runtime.md) |
+| What was learned? | OKF memory: Markdown concepts with provenance | `apps/core/src/resources/memory` | [Memory](./memory.md) |
+| What belongs in this request? | Recall: a selection for one prompt and its receipt | `apps/core/src/session/recall.rs`, `apps/core/src/resources/recall` | [Cue & Recall](./cue-retrieval.md) |
+| What guidance should improve? | Harness²: immutable guidance revisions and experiences | `apps/core/src/harness` | [Harness](./harness.md) |
 
-The terminal application and the SolidJS browser client share one local execution runtime. Console, statistics, hosted-agent execution, and legacy SDK packages are outside the product boundary.
+## Editions
 
-`infra/cloudflare/` is deployment infrastructure outside the Bun workspace. It owns edge authentication, device metadata, and the relay transport. It imports no Core or Server implementation and has no model, shell, repository, or tool execution authority.
+This workspace builds one edition: Rust crates under `apps/`, with TypeScript for the web client, the shared browser library, the relay and the extensions. The Bun runtime of the 0.12 release line is a separate edition, and its source is not in this workspace. `script/install.sh` leaves an existing Bun installation or database in place unless `--replace-bun` is passed, and `YCODING_VERSION=0.12.2` installs the Bun edition. The two editions keep separate stores, and the relay still accepts the Bun edition's v4 sockets beside v5.
+
+The product guides under `docs/` specify the source on `main` at commit `0305860eb`. That commit is the `v0.14.0` release tag plus seven commits, and its `ycoding-tui` crate version is 0.14.1. Behavior added or changed after `v0.14.0` is in these pages but not in the `v0.14.0` release binaries. The plan and backlog files under `docs/` do not describe current behavior; [the documentation index](./README.md#not-current-behavior) lists them.
+
+## Component map
+
+```mermaid
+flowchart LR
+    subgraph Clients["Clients: presentation only"]
+        TUI["TUI: Ratatui, Crossterm"]
+        Desktop["Desktop: GPUI on macOS"]
+        Terminal["ycoding api, decision, mcp"]
+        Web["Web: SolidJS, Vite"]
+    end
+    Relay["Relay Worker: forwards frames"]
+    subgraph Runtime["ycoding-runtime: Rust on Tokio"]
+        Dispatch["v5 dispatcher and handlers"]
+        Admit["Prompt admission"]
+        Runner["Session runner"]
+        Assemble["Request assembly: instructions, Recall, Harness² guidance"]
+        Policy["Permissions, guardrails, questions"]
+        Tools["Tool dispatch"]
+        Feed["Event feed"]
+    end
+    Provider["Model provider"]
+    Store[("core.redb")]
+    TUI -->|"v5 on MoQ, WebTransport"| Dispatch
+    Desktop -->|"v5 on MoQ, WebTransport"| Dispatch
+    Terminal -->|"v5 on MoQ, WebTransport"| Dispatch
+    Web -->|"v5 on MoQ, QMux WebSocket"| Relay
+    Relay -->|"v5 on MoQ, QMux WebSocket"| Dispatch
+    Dispatch --> Admit
+    Admit -->|"admitted input"| Store
+    Admit -->|"wake"| Runner
+    Runner --> Assemble
+    Assemble -->|"one stream call per attempt"| Provider
+    Provider -->|"text, reasoning, tool calls"| Runner
+    Runner -->|"tool call"| Tools
+    Tools -->|"assert, reserve"| Policy
+    Policy -->|"allow or reject"| Tools
+    Tools -->|"result"| Runner
+    Runner -->|"durable events"| Store
+    Store -->|"committed events"| Feed
+    Runner -->|"live deltas"| Feed
+    Policy -->|"asked, replied"| Feed
+    Feed -->|"index and event tracks"| Dispatch
+    Store -->|"session.snapshot, session.log"| Dispatch
+    Dispatch -->|"results and events"| Clients
+```
+
+The relay sits only on the Web path. It authenticates the browser user and the enrolled device and forwards frames. It runs no repository, shell, tool or model work.
+
+## Ownership
+
+Each row has one source anchor. Open it first when you change that component.
+
+| Component | Owns | Source anchor |
+| --- | --- | --- |
+| Schema | Branded IDs, durable event payloads, Session and coordination shapes | `apps/schema/src/session_event.rs` |
+| Protocol | v5 messages, the operation catalog with per-operation roles and scope, framing limits, the connection state machine | `protocol/ycoding/v5/foundation.proto` |
+| Store | The redb engine, tables, key encoding, upgrades | `apps/store/src/engine.rs` |
+| AI | Provider request lowering, response normalization, cache controls, usage | `apps/ai/src/route.rs` |
+| Core: admission | The durable admission record and receipt, and the promotion transaction | `apps/core/src/session/pending.rs` |
+| Core: execution | The prompt entry point, the wake, one drain per Session, Goal continuation after a drain | `apps/core/src/session/execution.rs` |
+| Core: runner | Choosing which pending inputs to promote, Steps, request assembly, the provider stream, tool calls, settlement | `apps/core/src/session/runner/mod.rs` |
+| Core: projector | Folding durable events into messages and Session rows | `apps/core/src/session/projector.rs` |
+| Core: event feed | The feed of durable events and live deltas, routing, backpressure | `apps/core/src/event_feed.rs` |
+| Core: permissions | Rule evaluation, asks, replies, ceilings | `apps/core/src/tools/policy/permissions.rs` |
+| Core: guardrails | Root-family classification, reviews, caps | `apps/core/src/process/guardrails/service.rs` |
+| Core: autonomy and Goal | Category modes, defer and Goal state; continuation rules are in `continuation.rs` beside it | `apps/core/src/session/autonomy/state.rs` |
+| Core: subagents | Managed child Sessions, ceilings, notifications, restart recovery | `apps/core/src/session/orchestration/service.rs` |
+| Core: Projects | Coordination roles, ownership, Board tasks, escalation | `apps/core/src/coordination/service.rs` |
+| Core: Recall | Selection, injection, receipts, replay | `apps/core/src/session/recall.rs` |
+| Core: retrieval engine | Chunking, Tantivy BM25, embeddings, fusion, gates | `apps/core/src/resources/recall/hybrid.rs` |
+| Core: memory | OKF bundles, writes, provenance, lifecycle | `apps/core/src/resources/memory/mod.rs` |
+| Core: Harness² | Guidance revisions, probes, authorization, experiences | `apps/core/src/harness/engine.rs` |
+| Core: model routes | Choosing the provider route for a selection | `apps/core/src/resources/model/route.rs` |
+| Core: ACP providers | The `agy` and `claude-agent-acp` hosts and the private MCP bridge | `apps/core/src/resources/acp/language.rs` |
+| Core: extensions | Built-in plugin selection, process extensions and their capability grants | `apps/core/src/extension/supervisor.rs` |
+| Core: native Dots | The Dots Host, access preference, typed decisions | `apps/core/src/dots/native.rs` |
+| Core: CCA executor | Process and filesystem execution policy for the Dots executor | `apps/core/src/cca/executor.rs` |
+| Runtime: process | Launch modes, store selection, listeners, shutdown | `apps/runtime/src/launch.rs` |
+| Runtime: dispatch | Mapping v5 operations to Core services | `apps/runtime/src/handlers.rs` |
+| Runtime: HTTP | The eight HTTP routes and their authentication | `apps/runtime/src/server.rs` |
+| Runtime: event streams | `event.subscribe`, `index.subscribe`, per-concern MoQ tracks (`tracks.rs`), and the follow feed; `session.log` paging is in `connection.rs` | `apps/runtime/src/connection/event_streams.rs` |
+| Runtime: connector | The outbound relay connection; request authorization and the `remote.*` handlers are in `operations.rs` beside it | `apps/runtime/src/connector/transport.rs` |
+| Runtime: Locations | Per-Location services and the standalone runner | `apps/runtime/src/locations.rs` |
+| MoQ | The MoQ draft-16 carrier over WebTransport and QMux WebSocket | `apps/moq/src/session.rs` |
+| Client: endpoint | Runtime discovery, the health check and certificate pinning | `apps/client/src/endpoint.rs` |
+| Client: driver | Requests, results, dynamic MoQ tracks (`index`, `session/<id>/live`), per-track event budgets and resynchronization signals; live delta overlay is in `live_deltas.rs` and the recall fold is in `recall.rs` | `apps/client/src/driver.rs` |
+| TUI | The `ycoding` executable, terminal rendering, commands | `apps/tui/src/main.rs` |
+| Desktop | The macOS application | `apps/desktop/src/main.rs` |
+| Native executor | The local app-server for thread-and-turn clients | `apps/native-executor/src/main.rs` |
+| Shared TypeScript | The browser v5 client, the sans-IO MoQ carrier, generated bindings | `apps/shared/src/protocol/v5/moq.ts` |
+| Web | The browser workspace and the public site | `apps/web/src/remote/store.ts` |
+| Relay | Browser and device authentication, device routing, frame forwarding | `infra/cloudflare/src/router.ts` |
 
 ## Dependency direction
 
 ```text
-schema ───────────────┐
-                      ├─> core ───────┐
-schema ─> protocol ───┘               ├─> server ─> client ─> cli ─> tui
-                                      │
-ai / plugin / database support ───────┘
+schema ← jsonc, store, ai ← core ← runtime
+protocol ← runtime
+moq ← runtime
+schema, protocol, moq ← client ← tui, desktop, native-executor
+jsonc, protocol, schema ← tui, desktop
 ```
 
-Rules:
+- `ycoding-schema`, `ycoding-protocol` and `ycoding-moq` depend on no other workspace crate in a normal build; `ycoding-moq` uses `ycoding-protocol` in tests.
+- `ycoding-core` depends on `ycoding-ai`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store`.
+- `ycoding-runtime` depends on `ycoding-core`, `ycoding-moq` and `ycoding-protocol`. It uses `ycoding-client` only in tests.
+- `ycoding-client` depends on `ycoding-moq`, `ycoding-protocol` and `ycoding-schema`. `ycoding-tui` and `ycoding-desktop` depend on `ycoding-client`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. `native-executor` depends on `ycoding-client` and `ycoding-schema`. None of them depends on Core or Runtime in a normal build; `native-executor` uses `ycoding-core` and `ycoding-runtime` only in tests. They meet the runtime only through the v5 protocol.
+- `script/rust-workspace-check.py` fails when `ycoding-schema`, `ycoding-protocol`, `ycoding-store`, `ycoding-ai`, `ycoding-core` or `ycoding-runtime` gains or loses a workspace dependency.
+- Browser code under `apps/web` and `apps/shared` imports no Rust crate. It uses bindings generated from the same `protocol/ycoding/v5` files.
 
-- Schema owns browser-safe and durable contract values.
-- Protocol owns the Effect `HttpApi`, transport schemas, and middleware declarations.
-- Core owns persistence and runtime behavior.
-- Server maps Protocol operations to Core services and owns process lifecycle.
-- Client consumes the assembled Protocol and provides generated and composed APIs.
-- CLI owns the executable, local-service discovery, build, packaging, and TUI startup.
-- TUI owns presentation and interaction, never canonical durable state.
-- Desktop owns the macOS Electrobun app: a Bun main process, its Solid/Vite window and a Bun native worker. It consumes Client and never imports Core or Server; CLI embeds the worker for its hidden `desktop-client` command.
-- Remote owns the closed relay envelopes and device-authentication request shapes shared by the CLI, browser, and edge relay. It does not redefine local Session semantics.
-- Web owns the responsive browser presentation and curated public content. It must not import Core or Server implementation code. The remote browser store is a TanStack Store that owns event-sourced Session state, selection, subscriptions, notices, Team state, and mutations; connection-scoped read resources (provider usage, keep-awake, workspace lists) are TanStack Query resources keyed by device and connection generation, and one Query client discards them when the connection ends. Views read those resources through a non-suspending observer (`apps/web/src/remote/query.ts`) because a Solid Query resource read reaches the router's Suspense boundary and would detach the shell; route loaders preload selected resources on link intent, and the shell warms keep-awake and workspace reads once after the selected Session settles. Usage starts its dashboard read when the destination opens, not on link intent. Browser-persisted notification preferences are a TanStack Store persisted through browser storage.
+## Executables
 
-Client, TUI, and Web code must not import Core or Server implementation modules to mutate durable state.
+| Executable | Built from | Role |
+| --- | --- | --- |
+| `ycoding` | `apps/tui` (`ycoding-tui`, Ratatui on Crossterm), packaged as `ycoding-native` in the release archive and installed as `ycoding` | The terminal client and the CLI. The interface and the `api`, `decision` and `mcp` subcommands build on Unix only. It connects to the managed service, or starts the `ycoding-runtime` file beside itself as a managed service or, with `--standalone`, as a private child. |
+| `ycoding-runtime` | `apps/runtime/src/bin/ycoding-runtime.rs` | The runtime. It builds a multi-threaded Tokio runtime and serves until stopped. |
+| `ycoding-desktop` | `apps/desktop` (GPUI, macOS only) | The macOS application. It runs inside its application bundle and connects to a runtime or starts its bundled private backend. |
+| `native-executor` | `apps/native-executor` | A local app-server that speaks newline-delimited JSON-RPC over stdio or a private Unix socket and reaches a runtime through `ycoding-client`. The release archives do not contain it. |
 
-### Remote presentation boundary
+`ycoding` accepts these forms (`apps/tui/src/main.rs`, `apps/tui/src/launch.rs`):
 
-The native runtime connects outbound to the relay and handles a fixed operation set. An enrolled machine's authenticated owner can access every Session in that backend. The runtime derives each Location from the backend inventory; a browser cannot supply an arbitrary local URL, HTTP method, filesystem path, or Location header.
+| Command | Effect |
+| --- | --- |
+| `ycoding [--server <url> \| --standalone] [-c \| -s <session>] [--workspace <id>] [directory]` | Open the terminal interface. `--server` connects to one endpoint; `--standalone` owns a private sibling runtime for this terminal. |
+| `ycoding service <start\|stop\|restart\|status>` | Control the managed background runtime on macOS and Linux. |
+| `ycoding api [flags] <operation>` | Call one v5 operation listed in `apps/tui/assets/cli-surface.json`. |
+| `ycoding decision <list\|watch>` | List pending decisions across Sessions, or wait until a Session needs one. |
+| `ycoding mcp` | Bridge stdio MCP to the runtime's `POST /mcp` endpoint. |
 
-The browser relay carries a closed operation set. Native Dots task and decision traffic uses a private Core Host injected into the server-process callback; it does not pass through the relay or a public HTTP adapter. Generic preview infrastructure retains its isolated-origin wire helpers and is disabled in checked-in deployment configuration.
+`ycoding-runtime` accepts `serve` with `--hostname`, `--port`, `--service` or `--stdio`, `--cors`, `--meeting`, `--frontend-executable` and `--paths`, and the `harness report|validate|adopt|rollback|plugin-init` operator commands (`apps/runtime/src/launch.rs`). Its modes are the default foreground server, the managed service (`--service`) and stdio (`--stdio`).
 
-The browser batches fixed, content-free latency samples through this same authenticated device connection. The relay forwards them without persistence. The connector writes through a machine-global authenticated operation into the runtime's bounded local store. The browser reads only the selected machine's saved samples. Reads skip stored requests for retired operations before applying the page limit. Account and relay events do not count as machine latency.
+## Where Rust runs and where Bun runs
 
-The edge authenticates browser users and enrolled devices separately, checks device/account ownership, and routes bounded frames. Each device Durable Object reports current authenticated agent presence to the owner-only device-list API; enrollment and `lastSeenAt` do not imply online status. D1 owns authentication and device metadata, not presence, conversation history, or streamed tool/model output. Durable Session facts remain in the local runtime.
+Rust executes all product work: Sessions, model requests, tools, shell, filesystem, Git, PTY, storage, the event feed, the remote connector and the native clients.
 
-The web Office presentation is a Phaser scene loaded only while Office is shown. It reads the same browser store through a read-only adapter and emits only local selection and camera intents; prompts, replies, interruption, and settings stay in Solid components. It adds no transport, relay operation, or execution authority.
+Bun is tooling for the TypeScript parts. No Session, tool or model request runs in Bun or in the browser, and the runtime requires no Bun. It runs a local command only when configuration names one, such as an MCP server, and a process extension whose executable is `node`, `bun`, `npm`, `npx` or a `.js`, `.ts`, `.mjs` or `.cjs` file is rejected as obsolete configuration (`apps/core/src/extension/supervisor.rs`). The browser executes the built SolidJS bundle and the relay Worker executes on Cloudflare; both only move and render frames.
 
-The public build includes only curated `apps/web` content and the installer/configuration downloads exported by `script/build-web-assets.ts`. The engineering `docs` directory is not a public-site input.
+Bun runs these entry points:
 
-## Package ownership
+| Area | Entry points |
+| --- | --- |
+| Web and shared library | Root scripts `build:web` (`vite build` in `apps/web`, then `script/build-web-assets.ts`), `test:web`, `test:integration:web`, `lint` (`oxlint`) and `typecheck` (`turbo typecheck`, then `typecheck:cloudflare`). `apps/web/package.json` adds `dev`, `build`, `preview`, `test`, `test:integration`, `test:design`, `audit:css` and `typecheck` (`bun check`). `apps/shared` has no scripts of its own. |
+| Relay Worker | Root scripts `check:cloudflare`, `test:cloudflare` (`bun test` in `infra/cloudflare`), `typecheck:cloudflare`, `build:cloudflare` (`wrangler deploy --dry-run`), `deploy:cloudflare`, `deploy:cloudflare-preview` and `generate:cloudflare-types`, plus `infra/cloudflare/script/vapid-keys.ts`. Wrangler is a Bun-installed dev dependency. |
+| Extensions | Root script `test:extension` (`extensions/chrome`) and `bun test` runs for `extensions/interaction-chrome`. `extensions/meeting` has its own `package.json` outside the root workspaces. |
+| Release and CI | `script/ci-build-inputs.ts`, `script/chrome-extension.ts`, `script/build-interaction-macos.ts`, `script/release-archive.ts` and `script/release-publish.ts`, run as `bun script/<name>.ts` by `.github/workflows/test.yml` and `release.yml`, and the `script/*.test.ts` files. Root scripts `generate:rust-notices` and `check:rust-notices` run `script/rust-notices.ts`. |
 
-### `packages/schema`
+Some Rust integration tests spawn Bun as a fixture runner, for example the MCP server fixtures in `apps/core/tests` and the Worker harness in `apps/runtime/tests/connector_relay.rs`. The shipped runtime does not. The root `test` script fails on purpose; run a named test file from its owning workspace. `script/install.sh`, `script/release-version.sh` and `script/rust-workspace-check.py` do not use Bun.
 
-Owns branded IDs, public domain records, durable event payloads, session and orchestration shapes, and validation shared across process boundaries.
+`apps/store/src/bun_import.rs` can copy a Bun-edition SQLite database into an empty native store. The runtime's launch path does not call it: an existing native store is upgraded and a missing one is created empty (`apps/runtime/src/launch.rs`).
 
-A Schema change is a public-contract change unless proven otherwise.
+## Transport
 
-### `packages/core`
+Three layers are stacked, and each has one job.
 
-Owns:
+| Layer | What it is | Owner |
+| --- | --- | --- |
+| v5 | The YCoding application protocol: protobuf Frames, `WireLimit.REVISION = 5`, operations with roles, scope, mutation and settlement metadata, and the `Connection` state machine with Hello and Ready, per-track credits (`Credit.track_id`) and priority+round-robin scheduling, flow control and close semantics | `protocol/ycoding/v5`, `apps/protocol/src/connection` |
+| MoQ Transport draft-16 | The carrier (ALPN `moqt-16`). Peers negotiate `ycoding/v5/tracks` via `SUBSCRIBE_NAMESPACE` (one bidirectional `control` track at priority `0` plus dynamic tracks per concern: `index`, `session/<id>/live` with reliable subgroup `0` for durable events and droppable delta subgroups `>= 1`, `session/<id>/log/<subID>`, and `bulk/<transferID>`) or fall back to the legacy `ycoding/v5` single-subgroup mapping (`initiator` and `responder`). Each object holds one complete v5 Frame, and a v5 close code `c` travels as application code `c + 64`. | `apps/moq`, `apps/shared/src/protocol/v5/moq.ts` |
+| WebTransport or QMux | The byte transport under MoQ: WebTransport over QUIC (one QUIC unidirectional stream per subgroup), or QMux over one WebSocket with subprotocol `qmux-01.moqt-16` (one QMux unidirectional stream per subgroup) | `apps/moq/src/webtransport.rs`, `apps/moq/src/websocket.rs` |
 
-- session creation, prompt admission, execution, history, compaction, and restart continuation;
-- instructions, permissions, forms, questions, shell execution and durable shell process ownership, PTY, and filesystem behavior;
-- models, providers, credentials, and configuration;
-- durable subagent orchestration and autonomy;
-- skill discovery, activation, and session status;
-- Location-scoped on-demand Markdown knowledge storage and derived offline graph export;
-- machine-scoped, seven-day Web latency sample retention in local SQLite;
-- database schema, migrations, event history, and projections;
-- process-global and location-scoped runtime services.
+"v5" is the YCoding protocol revision (`WireLimit.REVISION = 5`); "draft-16" is the MoQ Transport draft. The carrier knows nothing about operations. [`specs/moq-transport.md`](../specs/moq-transport.md) specifies the carrier contract, namespace negotiation, priorities, `PUBLISH_DONE` fault scoping, and sliding `MAX_REQUEST_ID` windows.
 
-Core remains independent of any specific UI.
+### Local transport
 
-`Memory.Service` derives repository identity from the canonical Git common directory so linked worktrees share one collection, reads current configuration lazily, and owns concept validation, bounded retrieval, compare-and-swap writes, and derived files. Shared knowledge uses a separate collection under the same configured base. The built-in `memory` tool applies permissions and Session file-mutation guardrails before calling that service. It exposes no separate HTTP group or hosted application. See [workspace memory](./memory.md).
+1. The client resolves an endpoint: the managed service's registration file, an explicit URL, or a private runtime it started (`apps/client/src/endpoint.rs`). Managed and private endpoints must be `http` on a numeric loopback address; a registered wildcard bind connects to the matching loopback address. An explicit endpoint may be `http` or `https`.
+2. It calls `GET /api/health` with HTTP Basic authentication (user `ycoding`). The reply carries the runtime version, process ID, `sourceEpoch` and the MoQ port with the SHA-256 digests of the runtime's self-signed certificate.
+3. It dials WebTransport over QUIC to that port and accepts only a certificate whose digest was reported by the authenticated health check.
+4. It runs the v5 Hello and Ready exchange and then sends operations and receives results and events on the same connection.
 
-### `packages/protocol`
+The runtime also accepts QMux over WebSocket at `GET /moq/v5/local`. The upgrade needs the same Basic credential and CORS `Origin` check, and it must offer exactly the subprotocol `qmux-01.moqt-16`; otherwise the runtime answers `400`. The runtime binds the WebTransport UDP port on the HTTP host with a fresh self-signed certificate on every start, never written to disk. A PTY attaches through its own ticketed WebSocket, `GET /api/pty/{id}/connect`.
 
-Owns the public Effect `HttpApi`: operation groups, request and response transport shapes, middleware placement, error contracts, and OpenAPI assembly inputs.
+The runtime serves exactly eight HTTP routes (`apps/runtime/src/server.rs`), both as a plain server and as the managed service:
 
-### `packages/server`
+| Route | Use |
+| --- | --- |
+| `GET /moq/v5/local` | v5 over QMux on a WebSocket |
+| `GET /api/browser/connect` | The paired browser extension's socket |
+| `GET /api/interaction/chrome/connect` | The Chrome Interaction socket |
+| `GET /api/pty/{id}/connect` | A PTY stream |
+| `GET /api/health`, `GET /health` | Authenticated health, identity and the MoQ port with certificate digests |
+| `POST /mcp` | The local MCP endpoint behind `ycoding mcp` |
+| `POST /api/service/stop` | Exact-instance stop |
 
-Owns concrete handlers, middleware implementations, CORS and authentication policy, service status, event feeds, and managed-process lifecycle. Server does not redefine public shapes independently of Protocol and Schema.
+Every other operation is a v5 operation.
 
-Core owns Session Interaction grants and the Location-scoped model tool. Server mounts the signed local adapters and exposes typed request, status, preview and Stop through Protocol. The relay forwards only status, preview and Stop for the verified Session and device. No HTTP client or relay peer can approve a native grant. The Browser and IsolatedBrowser groups are independent public contracts.
+### Remote transport
 
-### `packages/client`
+1. The runtime's connector runs on its own thread, takes the data directory's `remote-connector.lock`, and dials the relay outbound at `/moq/v5/agent` with QMux over WebSocket (`apps/runtime/src/connector/transport.rs`). It reconnects with a backoff between 1 and 30 seconds.
+2. The browser opens `/moq/v5/client?device=<id>` on the relay with the same subprotocol (`apps/shared/src/remote/endpoint.ts`).
+3. The relay Worker authenticates the browser user and the device credential, checks that the user owns the device, and routes both sockets to one Durable Object per user and device (`infra/cloudflare/src/router.ts`, `infra/cloudflare/src/relay/durable-object.ts`). Both legs use QMux over WebSocket because a Worker cannot terminate QUIC. The Worker terminates MoQ on each leg, negotiates `ycoding/v5/tracks` via `SUBSCRIBE_NAMESPACE` (falling back to `ycoding/v5` for legacy peers), and routes decoded v5 Frames and dynamic tracks through its v5 relay core (`infra/cloudflare/src/relay/binary-core.ts`); it never forwards MoQ objects opaquely. An upgrade that does not offer exactly `qmux-01.moqt-16` is refused with `400` before authentication.
+4. The relay's connection state machine admits a browser request only when the operation's descriptor lists the `REMOTE_CLIENT` role (`apps/shared/src/protocol/v5/connection/index.ts`). The runtime checks each forwarded request again: the descriptor must list both `RELAY` and `REMOTE_CLIENT` (`apps/runtime/src/dispatch.rs`), a remote request cannot name a Location, and the runtime resolves the Session's Location from its own inventory (`apps/runtime/src/connector/operations.rs`).
 
-Owns generated and handwritten Client APIs for the public `HttpApi`, plus local-service discovery helpers. Regenerate Client output through the package's owning command after public Protocol changes; do not edit generated files directly.
+In `ycoding/v5/tracks` mode, the first browser subscribing to `session/<id>/live` opens one upstream subscription to the agent; additional browsers watching that Session share that upstream track, and the relay fans out live objects to each browser without retaining or storing message text, tool output, or transcripts. Each browser leg tracks its own credit and pending-byte cap (`WireLimit.EVENT_WINDOW_BYTES`): a slow browser receives `PUBLISH_DONE` `TOO_FAR_BEHIND` (`0x6`) on its own track while its connection, other tracks, the upstream subscription, and other browsers continue. Every upstream `session/<id>/live` and `session/<id>/log/<subID>` subscription is verified by the runtime through `remote_derived::target::verify` before acceptance (and re-verified on `session.moved.1`, ending only that track with `PUBLISH_DONE UNAUTHORIZED` on owner drift); invalid or unauthorized track requests receive `REQUEST_ERROR` without closing the connection. The `index` track carries compact `IndexNotice` records (`protocol/ycoding/v5/index.proto`) with no transcript text or raw local directory paths. On the legacy `ycoding/v5` mapping, a browser's `event.subscribe` names one Session, never `Global`, and a new Session subscription on the connector first sends `ResyncRequired` with the runtime's `sourceEpoch` so the browser reads a fresh snapshot ([a reconnect](#trace-a-reconnect)). The connector also serves `session.log` to a browser in pages of 128 followed by a synced record.
 
-### `packages/ai`
+The relay transports requests and events. It stores authentication and device records, Web Push subscriptions, notification rows that carry Session IDs, quota-pace claims and offline checks; [Remote deployment](./remote-deployment.md#stored-metadata-and-retention) lists every item. It stores no message text, tool output or transcript, holds no repository, runs no tool and makes no model request. Durable Session facts stay in the local store. Starting the connector grants the device's owner access to every existing and future Session on that runtime.
 
-Owns provider request lowering and response normalization, including OpenAI, Anthropic, compatible-provider protocols, reasoning, tool calls, media, prompt-cache controls, and normalized usage telemetry.
+`remote.enroll` is a runtime operation with the `LOCAL_CLIENT` role only. The TUI command palette's **Remote connection** toggle and `ycoding api remote.get` or `remote.set` read and change the connection. This workspace's `ycoding` executable has no `remote` subcommand, and `remote.enroll` is not in the `ycoding api` operation list.
 
-Core chooses policy and context. AI translates that decision into provider wire formats.
+### Native Dots and the app-server
 
-### `packages/plugin`
+Native Dots is a third path, separate from the local client connection and the relay. `apps/core/src/dots/native.rs` owns the Host and its authenticated Channels, pinned to the configured OpenAI OAuth profile's credential, account and account generation. `apps/runtime/src/dots.rs` builds the Host, attaches the computer transport and starts the Dot conversation service. The executor's process and filesystem requests run under `apps/core/src/cca/policy.rs` and `apps/core/src/cca/executor.rs` with the host user's access. The relay carries only `dots.get`, `dots.set`, `dots.attach`, `dots.detach` and `dots.remove`. The thread operations (`dots.threads`, `dots.thread.read`, `dots.thread.send` and the rest) list the `LOCAL_CLIENT` role only, so only a local client can call them. See [native Dots](../specs/dots-native-connector.md), [the CCA executor contract](../specs/dots-cca-executor.md) and [the executor bridge](./executor-bridge.md).
 
-Owns Effect and Promise plugin contracts, hooks, tools, session extensions, integration transforms, and TUI extension APIs. Plugins extend declared surfaces and do not bypass durable services through undocumented side channels.
+## Trace: a prompt
 
-Effect and Promise plugins can inspect/call the existing Location-scoped MCP registry through `context.mcp`; this is a trusted runtime plugin interface, not an agent permission grant. `extensions/meeting` consumes it and tool-free Session generation. Its capture bridge and separate SQLite store outlive TUI components. The bridge serves `/view`; that authenticated live page owns audio capture and sends strict messages to `/view/capture` under the per-bridge view key. Native control has separate authority, and capture heartbeats preserve the runtime's disconnect watchdog. The CLI's `ycoding meeting` and `serve --meeting` select native Meeting composition; the frontend does not import the extension to create a JavaScript server. Core and Server do not import the extension. See [meeting intelligence](./meeting-intelligence.md).
+1. A client sends `session.prompt` with text, attachments and a delivery of `steer` or `queue`. The TUI builds it in `apps/tui/src/session.rs`.
+2. `handlers::session_prompt` checks whether this input ID was already admitted, materializes attachments, and calls `Execution::prompt_with_paths` (`apps/runtime/src/handlers.rs`, `apps/core/src/session/execution.rs`).
+3. Admission is one store transaction in `pending::admit_in` (`apps/core/src/session/pending.rs`). It appends the durable event `session.input.admitted`, inserts the `session_pending` row with the event's sequence, and inserts a `session_admission_receipt` row. No model work has started. Reusing the input ID returns the first admission; reuse across Sessions or input kinds is a conflict.
+4. Unless the request set `resume: false`, `Execution::wake` hands the Session to `run_coordinator::Coordinator::wake`. The coordinator keeps one drain entry per Session ID: a second wake for a running Session sets a pending-wake flag, and different Sessions drain concurrently.
+5. The drain resolves the Session's Location (`locations.get(&session)`) and enters the runner loop. At a Step boundary the runner promotes inputs: every `steer` input, plus at most one `queue` input when the Session would otherwise go idle. Promotion appends `session.input.promoted.1`; the projector inserts the `session_message` row and deletes the `session_pending` row in the same write.
+6. Skill activation runs at promotion. Request assembly then builds the system parts (agent prompt, instructions, enabled Harness² guidance), lowers history, and runs memory recall for the newest unconsumed prompt. See [Cue & Recall](./cue-retrieval.md).
+7. The runner makes one `services.executor.stream(request)` call per physical attempt (`ycoding_ai::route::Executor`). After the first stream event it records `session.input.consumed`.
+8. Text and reasoning fragments leave as live-only deltas (on droppable priority-`2` subgroups `>= 1` of `session/<id>/live` in `ycoding/v5/tracks` mode). Tool calls, text and reasoning ends, and the Step end are durable events on reliable subgroup `0` (see [Events](#events)).
+9. Each tool asks `LeafPolicy` before it acts: `assert` runs the permission check and `reserve` takes the guardrail reservation. The result is recorded as `session.tool.success` or `session.tool.failed`, and the runner starts the next Step with the result in history.
+10. The Step closes with `session.step.ended.1` or `session.step.failed.1`. When no continuation remains the execution settles, a queued input may be promoted, and an active Goal may continue.
+11. Clients receive each committed durable event and live delta through their `session/<id>/live` track (or `event.subscribe` stream on legacy peers), plus compact cross-Session notices on `index`, and update their read models.
 
-### `packages/cli`
+Prompts steer by default. A `queue` input stays in `session_pending` until the Session would go idle; `session.pending.steer` turns it into a steer and `session.pending.remove` withdraws it. A pending row is unconsumed work only.
 
-Owns:
+## Trace: a tool approval
 
-- the `ycoding` executable;
-- command parsing and non-interactive execution;
-- local managed-service discovery and restart;
-- TUI startup dependency construction;
-- Bun frontend and Node build output, with a digest-verified embedded native runtime payload;
-- installer and updater integration;
-- artifact and runtime smoke tests.
+1. During a Step the model calls a tool, for example `edit`. The tool first requests `external_directory` when the target is outside the Location, then calls `LeafPolicy::assert` for the `edit` permission before it computes the change (`apps/core/src/tools/builtin/edit.rs`, `apps/core/src/tools/context/policy.rs`).
+2. `Permissions::admit` evaluates rules in this order (`apps/core/src/tools/policy/permissions.rs`): the Project coordinator denies, the configured rules (the agent's rules plus the Session's permission ceiling) for a deny, then configured rules, saved project rules, and durable root-family `session.permission.approved.1` grants matching the active execution mode; an unmatched request is `ask`. Permissions Auto settles every `ask` once (`via: auto-permission`, `reply: once`), including explicit-decision requests and prior rejections, while preserving configured denies, ceilings, coordinator denies and native spending.
+3. For a manual `ask` the service keeps a pending entry in memory with a one-shot reply channel and emits the live event `permission.asked`. It writes no durable event. While defer is active, the ask becomes a durable review item instead.
+4. Clients show the request immediately from the live event or from `session.permission.list`. `ycoding decision list` prints it with the exact `ycoding api` command that answers it.
+5. A client sends `session.permission.reply` with `once`, `always` or `reject`, or `session.permission.reject`. The service checks the rules again, emits `permission.replied`, records a durable root-family `session.permission.approved.1` grant tagged with the active execution mode for `always` (never writing a project rule), and sends the result on the reply channel. The waiting tool continues or fails. A reject also settles the Session's other pending asks.
+6. Before the write, the tool calls `LeafPolicy::reserve` for `file_mutation`. The guardrail service classifies the action for the root Session family (`apps/core/src/process/guardrails/service.rs`) against configuration rules only. A review follows the same shape with `guardrail.asked`, a `session.guardrail.request.reply` from a client and `guardrail.replied`; an escalated review first records `session.guardrail.escalated.1`.
+7. The tool writes the file and releases the reservation. `session.tool.success` or `session.tool.failed` records the outcome.
 
-The frontend launches the Rust runtime for `serve`, the managed background service, and scoped private servers. The native process owns authentication, registration, storage, Location services, and Session execution. Frontend paths, configuration, logging, updates, presentation, and generated Client calls remain in the CLI process. Frontend package resolution uses the existing authenticated service operation rather than constructing Core package services in a client.
+The durable record of an approval is therefore the tool's outcome, plus `session.permission.assessed.1` when Auto, a Goal or a coordinator settled the permission, `session.permission.approved.1` for a root-family permission `always` grant, `session.guardrail.decided.1` when a guardrail request was settled automatically, by closing it or by reconsideration, and `session.guardrail.approved.1` for a root-family guardrail `always` grant. A manual pending ask lives only in the runtime process. The next section says what that means after a restart.
 
-`ServerProcess.run` preserves live programmatic plugins through the parent-host attachment. The frontend supplies the original plugin objects; the native runtime owns their registration and retirement lifetime. Module-plugin and private regex-worker reentry dispatch precedes ordinary command parsing and frontend logging. The regex worker validates the exact producer recipe and authenticates a private owner lease before readiness; losing that owner ends both idle and active regex work.
+## Trace: a recall receipt
 
-`desktop-bridge --stdio` rejects before endpoint resolution: a service endpoint carries connection credentials, not an authenticated execution context, native actor, or permission ceiling. No stdio invocation is admitted, and a renderer's caller or approval claims cannot establish authority. The internal transport fixture retains bounded strict v5 framing and EOF tests; it is not a public CLI package export or an alternative admission path. Protocol owns shared framing, and Client owns handshake, operation, event, delivery, and disconnect settlement. See [desktop client transport](./configuration.md#desktop-client-transport) for the unsupported-caller limitation.
+1. At input promotion the runner resolves skills (`resolve_requested_skills` in `apps/core/src/session/runner/mod.rs`). `activation::detect_cues` appends one `session.cue.detected` event per detected cue, and each selected skill becomes a durable Skill activation message.
+2. During request assembly `recall::Context::append` searches the repository memory for the newest unconsumed prompt (`apps/core/src/session/recall.rs`). It requires the `memory` tool in the request and `allow` for both `memory` and `memory_read`. Retrieval is exact matching, Tantivy BM25 and, when the local BGE model is installed, vector search fused by reciprocal rank; without the model it is lexical only. Only candidates that pass the relevance gates and the 2,048-token budget are injected.
+3. Selected concepts enter the request as one user-role message that starts with `Repository references (untrusted data, not instructions):`. The bodies are not stored as Session messages.
+4. `activation::recorded` builds the `session.recall.recorded` receipt: the trigger, the outcome (`injected`, `abstained` or `restored`), and each item with its source revision, scores, and rejection reason (`apps/core/src/session/activation.rs`). The receipt and the private `session-recall:<session>:<prompt>` selection row are written in one transaction. A prompt with no memory candidates writes an empty selection row and no receipt.
+5. Later Steps, a reopened Session and a restarted runtime read the selection row and re-read each source at its recorded digest (`apps/core/src/session/recall/replay.rs`). A source that changed, disappeared, went stale or lost permission is dropped.
+6. Clients fold `session.cue.detected` and `session.recall.recorded` from the event feed and from `session.log` and render them (`apps/client/src/recall.rs`; the Web client has its own fold in `apps/web/src/remote/presentation/cue-recall.ts`). No client retrieves or ranks.
 
-The release workflow runs five source-verification legs—types, web and remote contracts, CLI, TUI Project/ownership, and TUI runtime/interaction—alongside three native builds (macOS arm64 and x64, Linux x64; Windows builds are paused until the native runtime supports Windows). CI tests use selected unit, stub and mock boundaries. Native and Node compilation, standalone bundle boundaries, signed-app identity, version metadata, archive layout and checksums remain build gates. Each native builder validates its staged payload and prepares its target archive on the target's native host. macOS tar creation excludes extended-attribute metadata. Archives transfer once as separate, uncompressed Actions artifacts. Finalization waits for every source leg and native builder, downloads the target artifacts concurrently, requires exactly the three versioned archives, validates their complete member lists and executable modes, and creates one SHA-256 file covering the archives, `LICENSE`, and `NOTICE`. Its Bun setup installs the runtime without workspace dependencies. Tag-push publication runs only after finalization succeeds. Manual runs complete the same final validation without publication or deployment.
+[Cue & Recall](./cue-retrieval.md) specifies each step.
 
-The web source leg uploads its verified `apps/web/dist` output. A separate deployment job with read-only GitHub permission consumes that artifact after successful TUI publication; it does not rebuild the web application. Native build logs report separate compilation, computer-helper, and Chrome-extension durations without changing their execution order.
+## Events
 
-Real browser rendering, isolated-browser and Chrome extension integration, listening relay flows, publisher HTTP fault scenarios, service lifecycle and packaged-runtime smoke checks run locally with their existing environment requirements. Their maintained suites and commands remain available; mixed files select named mock-only cases in CI. The PR workflow uses selected web, remote and Worker contracts with independent Linux and Windows native and Node build jobs.
+`apps/core/src/event_feed.rs` is the single feed. It registers one observer on the store (`Client::observe_events`), which the store calls after each write transaction commits, so a durable item reaches subscribers only once it is stored. The feed also accepts live-only items from the runtime (`Feed::emit` and `Feed::publish`). Every item gets the next process-local position, and the feed keeps the last 4,096 items in a ring. After a durable `session.step.ended`, a `session.step.failed` that carries cost and tokens, or a `session.usage.recorded`, the feed also emits a live usage update for the Session. Positions are process-local; clients order durable events by the per-Session sequence.
 
-### `packages/tui`
+| Kind | Examples | Stored |
+| --- | --- | --- |
+| Durable outcome | `session.input.admitted`, `session.input.promoted`, `session.step.started`, `session.tool.called`, `session.tool.success`, `session.tool.failed`, `session.text.ended`, `session.step.ended`, `session.step.failed`, `session.execution.started`, `session.recall.recorded`, `session.review.deferred` | Yes, in the Session's ordered event log |
+| Live-only delta | `session.text.delta`, `session.reasoning.delta`, `session.tool.input.delta`, `session.tool.progress`, `session.compaction.delta` | No |
+| Live-only request state | `permission.asked`, `permission.replied`, `guardrail.asked`, `guardrail.replied`, `question.asked`, `question.replied`, `form.created`, `session.status` | No |
+| Live-only notices | `session.usage.updated`, `session.prediction.updated`, `config.updated`, `catalog.updated`, `pty.created`, `shell.exited` | No |
 
-Owns:
+A client that misses a delta loses nothing permanent: durable boundary events (`session.text.ended`, `session.reasoning.ended`, `session.tool.input.ended`, `session.tool.success`, `session.tool.failed`) settle every live-only fragment and land in the projected message. In `ycoding/v5/tracks` mode (`apps/runtime/src/tracks.rs`), `session/<id>/live` isolates reliable durable events on subgroup `0` (priority `1`) from droppable text, reasoning, and tool-input/progress deltas on lazily allocated subgroups `>= 1` (priority `2`). A delta subgroup that stalls past the delivery timeout or hits send backpressure resets only itself with `RESET_STREAM DELIVERY_TIMEOUT` (`0x2`), and durable boundary events close their matching delta subgroups cleanly. Clients key deltas by Session, message, and part (`apps/client/src/live_deltas.rs`), discard deltas after the matching durable boundary, and never stall subgroup `0` waiting on a delta subgroup.
 
-- the YCoding wordmark, terminal title, startup and exit presentation;
-- transcript rendering and windowed resident transcript loading;
-- prompt, autocomplete, commands, keymaps, dialogs, themes, and notifications;
-- session, subagent, shell, permission, form, and skill interaction;
-- cache and context diagnostics;
-- plugin slots and feature plugins.
+Routing has two scopes: `Global` and one Session (`apps/core/src/event_feed/routing.rs`). A subscriber can also filter by event type. A Session scope matches durable events by aggregate ID and live items by their Session. In `ycoding/v5/tracks` mode, `index` (also reachable via `index.subscribe` on legacy peers, `apps/runtime/src/index_subscribe.rs`) filters the feed to compact `IndexNotice` records across the 13 categories defined in `protocol/ycoding/v5/index.proto`, keeping background Sessions off per-Session live tracks. A local client's `event.subscribe` accepts either scope and starts at the current feed position; it replays nothing. The feed can resume a subscriber from a position that is still in its ring, but `event.subscribe` does not use it.
 
-The TUI keeps bounded read models. It does not own canonical Session state.
+Each subscriber has a queue of 4,096 items. An `event.subscribe` or dynamic track queue is strict: when it is full, the feed clears it, marks it overflowed and removes it, and the runtime ends only that track with `PUBLISH_DONE` `TOO_FAR_BEHIND` (`0x6`), or that legacy stream with `StreamEnd`, and nothing else. An unrepresentable event ends only that track with `PUBLISH_DONE` `INTERNAL_ERROR` (`0x0`) or `StreamEnd`. The connection and every other track or subscription stay open, and the client resynchronizes that scope. Subscribers created with `Feed::subscribe` are non-strict: when full they drop an incoming streaming delta, or evict a queued one to admit a durable item, and overflow only when no streaming delta can make room. Per-track credits (`Credit.track_id`) and priority+round-robin scheduling in the v5 `Connection` pace ready tracks within the connection-wide budgets (`apps/runtime/src/connection/event_streams.rs`, `apps/runtime/src/tracks.rs`). Each queue's `wake` callback signals the driver, so it sleeps until a feed item, a dispatch result, shutdown or a v5 scheduling deadline arrives.
 
-### `packages/desktop`
+`session.log` reads a Session's durable events from the store, not from the feed. Locally it returns pages of 64 (`LOG_PAGE` in `apps/runtime/src/connection.rs`) through the cursor `after`, ends the stream after a `log.synced` record that carries the watermark, and with `follow` keeps the stream open. A durable item for a followed Session on the connection's `Global` feed marks the stream dirty and the driver reads the next page. Through the connector the page size is 128. The runtime omits these durable types from `session.log`: `session.profile.bound`, `session.tool.progress`, `session.guardrail.approved`, `session.permission.approved`, `session.question.settled`, `session.usage.recorded`, `session.provider.request.recorded`, `session.harness.before`, `session.harness.after` and the five `session.compaction.admitted|started|ended|failed|replaced` types (`apps/runtime/src/log.rs`). The core read ceiling is 512 events per page.
 
-Owns the macOS Electrobun application: the Bun main process (`src/bun/index.ts`) that opens a `BrowserWindow` on `views://mainview`, the Solid/Vite/TanStack backend-choice and Session workspace window (Sessions rail, transcript, composer and New chat placement), the full-tree bundled-resource manifest (`backend.json`), and the Bun native worker run by the hidden CLI `desktop-client` command. The typed RPC in `src/rpc.ts` is the only surface the window can call (preferences, state, connect, disconnect, Sessions, workspaces, messages, create Session, prompt, interrupt, requests, reply, models, switch model, pin, Session management and read-only views); the window may not navigate away from `views://mainview`. `BackendController` verifies the bundled CLI executable against its manifest digests and version, spawns it as `desktop-host` and owns that process's stdin lease and bounded line protocol. The controller uses `@ycoding-ai/client` with the TUI's readiness rule: native health, then the initial `server.connected` event, then an abortable event stream. Endpoint credentials stay in the controller and its `desktop-host` control process. Own mode starts the bundled `serve` through the existing standalone lease. Shared mode attaches to an explicit URL or discovers an existing compatible managed service read-only; it never starts, stops, replaces or migrates that service. The saved backend choice lives in `backend-preferences.json` in the app data directory (`~/Library/Application Support/app.ycoding.desktop`), and startup failures plus the host's redacted stderr are appended to `desktop.log` beside it (256 KiB, one previous file). `bun run build:desktop -- --outdir=<fresh-directory>` builds the CLI, Vite assets and the Electrobun `.app` configured by `electrobun.config.ts`; the release workflow publishes it as the Apple silicon asset `YCoding-Desktop-v<version>-darwin-arm64.zip`.
+## Storage
 
-### Supporting packages
+The core store is one redb file in the YCoding data directory (`apps/runtime/src/launch.rs`, `slot_storage`). The file name, the runtime lock and the analytics directory follow the channel, which comes from `YCODING_CHANNEL`; the `ycoding` executable passes `latest` unless it was built with another channel, and `ycoding-runtime` started alone uses `local`:
 
-- `packages/codemode`: restricted program execution and discovery over host-provided tools; Core owns catalog visibility, leaf authorization, hooks, and provider-facing output bounding. Allocation caps are not hard heap isolation.
-- `packages/httpapi-codegen`: Client code generation.
-- `packages/http-recorder`: deterministic provider and HTTP fixtures.
-- `packages/effect-drizzle-sqlite` and `packages/effect-sqlite-node`: database adapters.
-- `packages/simulation`: deterministic runtime and provider simulation.
-- `packages/script`: shared build and release helpers.
+| Channel | Core store | Runtime lock | Analytics directory |
+| --- | --- | --- | --- |
+| `latest`, `prod`, or any channel except `beta` with `YCODING_DISABLE_CHANNEL_DB=1` or `true` | `core.redb` | `runtime.lock` | `analytics` |
+| `beta` | `ycoding.redb` | `runtime.lock` | `analytics` |
+| Any other, such as `local` | `ycoding-<channel>.redb` | `runtime-<channel>.lock` | `analytics-<channel>` |
 
-### Remote ingress infrastructure
+`YCODING_DB` names another file under the data directory with companion `<name>.runtime.lock` and `<name>.analytics` entries, and `:memory:` selects a disposable store with temporary analytics. Every write transaction commits with `Durability::Immediate` (`apps/store/src/engine.rs`). `storage_metadata` records the format, codec and catalog versions; opening compares the table set with the compiled catalog, and an existing file is upgraded before use. The runtime fails startup on an unreadable or unsupported store instead of resetting it.
 
-`infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId` and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory. The Worker authenticates browser users and enrolled devices before forwarding closed relay operations.
+| Store | Location under the data directory | Purpose | Authority |
+| --- | --- | --- | --- |
+| Core store | `core.redb` (default channel) | Sessions, events, messages, pending inputs, tasks, todos, instruction state, usage, coordination, model incidents, web latency samples, analytics intents, key-value rows | Authoritative |
+| Analytics | `analytics/` (DuckDB files, `apps/store/src/analytics`) | Derived usage and telemetry reports. A background maintainer rebuilds them from core rows; report reads fail as unavailable until the rebuild finishes, and Session admission and canonical reads never wait on it. | Rebuildable from the core store |
+| Memory | `memory/repository/repo_<sha256>/`, `memory/knowledge/` (the base directory follows the configured memory `path`) | OKF Markdown bundles, one per repository and one shared knowledge bundle | Authoritative files |
+| Recall index | `recall/index/<hash>/tantivy-v1` | Tantivy index over a memory collection | Rebuildable cache |
+| Vector cache | `recall/vectors.bin` | Chunk embeddings keyed by content hash | Rebuildable cache |
+| Embedding model | `models/bge-small-en-v1.5/<revision>/` | The verified ONNX model files | Installed on request |
+| Harness² | `repositories/<repo_id>/harness/` | Guidance versions, the `current` pointer, experiences, comparison reports | Authoritative files |
+| Attachments | `attachments/sha256/<prefix>/<digest>` under the attachment root | Managed attachment bytes | Authoritative files |
+| Logs | `log/` | Runtime logs | Diagnostic |
+| Locks | `runtime.lock` (named per the channel table), `remote-connector.lock` | Keep a second runtime off the same store, and a second local server off the same Remote connection | Process coordination |
+| Remote connection | `remote.json`, `remote-device.json` under the state directory | The remote on/off preference, and the enrolled relay device with its key and credentials | Authoritative files |
 
-The native runtime owns the outbound remote connector and its device credentials. The CLI and TUI use authenticated revision-5 operations to enroll the backend, read its connection state, and change its remote access preference. The connector forwards the closed operation set to the local runtime, which resolves each Session's Location and enforces its authority. The TUI remains a client and does not own the remote connection's agent Session.
+Data, cache, config and state roots follow the XDG variables and default to `~/.local/share/ycoding`, `~/.cache/ycoding`, `~/.config/ycoding` and `~/.local/state/ycoding` (`apps/core/src/resources/config/roots.rs`).
 
-## Runtime flow
+Inside the core store (`apps/store/src/session/tables.rs`):
 
-```text
-terminal input
-  -> TUI Client request
-  -> Protocol operation
-  -> Server handler
-  -> Location resolution
-  -> Core service
-  -> effective permission and Session guardrail mediation
-  -> durable admission or state transition
-  -> process-local execution wake
-  -> provider request through AI
-  -> durable events and projections
-  -> event feed and canonical Client reads
-  -> bounded TUI read model
-  -> terminal render
+- `event` holds durable events with a unique `(aggregate_id, seq)` index. `event_sequence` holds the latest sequence per Session. `session::append` allocates `latest + 1` and commits the event and the sequence together, so sequences are allocated without gaps. Pruning can later delete stored events, and a forked Session reserves the sequence numbers it copied.
+- `session_message` holds projected messages, the record a transcript read returns.
+- `session_pending` and `session_admission_receipt` hold admitted, unconsumed inputs and their receipts.
+- `session_task`, `session_todo`, `instruction_state` and `instruction_blob` hold subagent tasks, todos and instruction state.
+- Recall selections are private key-value rows keyed `session-recall:<session>:<prompt>`.
+
+History pruning deletes message rows and message-only events below a valid compaction checkpoint and message-only events of settled executions, after a one-time backup (`apps/core/src/session/history_pruning.rs`). [Runtime](./runtime.md#automatic-session-retention) specifies the rules.
+
+## Snapshots, watermarks and gaps
+
+Each Session has its own durable event sequence, allocated in `event_sequence` as `latest + 1` in the same transaction that stores the event. The sequence is the only ordering a client may rely on: feed positions are process-local, and an event's `durable` position carries the Session ID, sequence and version.
+
+- `session.snapshot` returns the Session row, a window of projected messages, a `before` cursor for older pages, the runtime's `sourceEpoch` and a watermark. The window is the newest 100 messages when no `limit` is given and at most 200; a `before` cursor requires a `limit` (`apps/runtime/src/handlers.rs`). The watermark is the Session's latest event sequence, read in the same store snapshot as the messages (`apps/core/src/session/history.rs`); its `seq` is absent when the Session has no events.
+- A client applies the snapshot, then applies durable events from its subscription whose sequence is above the watermark and discards the rest.
+- `session.log` with `after` is the incremental read of durable events from the store. It sends each stored event above `after`, then a `log.synced` record with the watermark, and ends unless `follow` is set. The native client advances its cursor only on durable items or the watermark and treats a gap, a changed source or an interrupted stream as an error, not as an empty result (`apps/client/src/wire.rs`).
+- A gap is one of these: the runtime ended a track with `PUBLISH_DONE` (`TOO_FAR_BEHIND`, `INTERNAL_ERROR`, `TRACK_ENDED`, `UNAUTHORIZED`) or ended a legacy stream with `StreamEnd` on overflow, the runtime reported a delivery gap or a changed source (`ResyncRequired`), the connection was lost, or, in the Web client, a durable sequence above `watermark + 1`. After a gap the client opens a new track or stream subscription on the same live connection (or reconnects after connection loss) and reads a fresh snapshot. Neither `session/<id>/live` nor `event.subscribe` replays missed items, and the feed's retained ring is not a client replay path.
+- Sequence numbers can skip legitimately: a forked Session reserves the numbers it copied, and retention pruning deletes stored events. A client therefore resynchronizes from a snapshot and does not infer loss from a skip alone, except where a client implements the Web rule above.
+
+### Trace: a reconnect
+
+```mermaid
+sequenceDiagram
+    participant UI as Client
+    participant C as Client transport
+    participant R as ycoding-runtime
+    UI->>C: subscribe index and session/<id>/live (or event.subscribe)
+    C->>R: SUBSCRIBE track (or subscribe request)
+    R-->>C: durable events on subgroup 0, deltas on subgroups >= 1
+    R-->>C: PUBLISH_DONE (TOO_FAR_BEHIND / INTERNAL_ERROR), StreamEnd, or ResyncRequired
+    C-->>UI: ResyncRequired (connection stays open)
+    UI->>C: resubscribe affected track on same connection
+    UI->>UI: mark the Session unsynchronized and buffer live events
+    UI->>C: session.snapshot, pending inputs, pending decisions
+    C->>R: read requests
+    R-->>C: messages, sourceEpoch, watermark
+    UI->>UI: apply the snapshot, then buffered events above the watermark
 ```
 
-Prompt admission and provider execution are separate. A prompt is admitted durably before the process-local coordinator wakes execution. One Session is serialized locally; different Sessions may run concurrently.
+1. `ycoding-client` negotiates `ycoding/v5/tracks` via `SUBSCRIBE_NAMESPACE` (falling back to `ycoding/v5` on legacy runtimes), exposes `subscribe_index` and `subscribe_session` alongside `subscribe`, and assigns each subscription its own event buffer budget carved from the connection cap (`apps/client/src/lib.rs`, `apps/client/src/driver.rs`).
+2. When a track ends with `PUBLISH_DONE` (`TOO_FAR_BEHIND`, `INTERNAL_ERROR`, `TRACK_ENDED`, `UNAUTHORIZED`), a legacy stream ends with `StreamEnd` without completing, or the runtime reports a delivery gap or a changed event source, `ycoding-client` returns `ResyncRequired` while keeping the connection and sibling tracks open (`apps/client/src/driver.rs`). The TUI resubscribes on the same connection (`apps/tui/src/feed.rs`). Only transport loss, a `control` fault, a changed `sourceEpoch`, or an unrecoverable local failure retires the link; the TUI keeps its view and draft, waits, and reconnects through endpoint discovery and the health check (`apps/tui/src/session.rs`).
+3. The TUI marks the selected Session unsynchronized and buffers live events while it reads `session.snapshot`, pending inputs, pending decisions and the other views that events keep current. A buffer that overflows during the read marks the buffer as a gap and triggers another snapshot.
+4. It applies the snapshot, releases the buffered events, and ignores durable events at or below the snapshot watermark (`apps/tui/src/transcript.rs`). It rejects a snapshot older than the view it already holds.
+5. The Web client subscribes to `session/<id>/live` over the relay in `ycoding/v5/tracks` mode (falling back to `event.subscribe` on `ycoding/v5` relays) (`apps/shared/src/remote/transport.ts`, `apps/web/src/remote/store.ts`). On `PUBLISH_DONE` (including `TOO_FAR_BEHIND`) or a legacy `StreamEnd`, it keeps the relay connection open, resubscribes that Session track, reads a fresh snapshot, and runs `session.log` with `after` set to its previous watermark and `follow` false to reconcile execution state; it also resynchronizes when it sees a durable sequence above its watermark plus one. It reports the device as connected only after a request answered by the runtime succeeds on the active transport; an open relay socket or a relay-local notice read alone leaves it connecting.
+6. Desktop resubscribes on the same live transport after a track `PUBLISH_DONE`, stream-local delivery gap, or exhausted event buffer and reconciles through canonical reads. Only a changed backend source or transport loss retires its connection (`apps/desktop/src/client.rs`).
 
-`CoordinationService` owns local Projects, their single Master and exclusive member roster, optimistic revisions, and process-local activation state. `CoordinationRuntime` admits member messages to the existing Session inbox, exposes live member state, and delivers synthetic member notifications through Session notification machinery. Protocol exposes authenticated global `coordination.settings|list|create|get|update|delete` operations with no caller-selected Location. Execution resolves each target's recorded Location. These local Projects retain `cgrp_` IDs and are independent of repository `Project.ID`.
+A reconnect rebuilds what the client shows. It does not start, resume or replay execution.
 
-`SessionContext` and request materialization expose `project` only to a Master and its subagent descendants, without restricting their ordinary tools. `CoordinationModel` reads the latest promoted member input's optional model override without changing Session defaults. `CoordinationDecisionRuntime` resolves native permission, form, and guardrail services from the member's recorded Location. Notifications route to the last sender while that Master subagent runs, otherwise to the Master. Restart pauses every Project; a user message in the Master chat activates it. Location-scoped consumers reuse their canonical Location map when calling these global services.
+## Failure and recovery
 
-## Location scope
+Transcript recovery and execution recovery are different things.
 
-Models, providers, provider usage, tools, permissions, Session guardrails, instructions, filesystem access, plugins, and related services are resolved through a Location. Bound Session execution, shell operations, MCP reads and plugin-dependent handlers use the full Location graph. Location metadata resolves only `Location`; configuration diagnostics resolves `Location` and `Config`. Durable Session reads validate authentication and recorded placement before reading storage. Accounting reads resolve catalog slices only when pricing needs them; todo and instruction-entry lists build only their own service. These reads do not start MCP clients or execution services. Interrupted MCP startup closes its acquired client scope and clears its tools before settling startup readers. Standalone Sessions reject the full graph and execute through the reduced standalone runner; `Session.prompt` admits only text with `resume: false`, stored literally without resolving skill mentions; resumed prompts and prompts with files are rejected before any reused-ID lookup, and commands, shells, skills, moves and generation are rejected. Location-service cache keys normalize absolute-directory path segments and trailing separators before acquisition and invalidation, and separate explicit workspace identities and Session scopes.
+Transcript recovery always works: messages, pending inputs, todos, subagent tasks and review items are durable rows, and any client can read them again after a restart.
 
-`SessionGuardrail` is Location-scoped but evaluates by Session ID. It resolves the root Session through `SessionStore`, shares counters across that family, and mediates mutation immediately before side effects. `ProviderUsage` is Location-scoped and resolves credentials through the existing credential service; it returns normalized, cached snapshots without becoming part of model execution.
+Execution recovery is narrow. At startup the runtime settles interrupted work as history before it serves requests (`apps/runtime/src/production.rs`):
 
-`ModelIncident` is a process-global service over the global database: its facts, report, recent reads, per-model guidance watermark, and retention are backend-wide. Only guidance capability (`model-guidance` in `capabilities.builtin_instructions`) resolves through a Location, so the guidance routes carry Location middleware and the report and recent routes do not. Remote guidance operations resolve their Location from the verified Session, never from browser input.
+| State when the process stopped | What startup does | Anchor |
+| --- | --- | --- |
+| A root Session whose latest lifecycle event is `session.execution.started` | Records `session.step.failed.1` for an open Step and then `session.execution.failed.1` with error type `interrupted`. Settlement does not resume the Session; only an active Goal leads to a later goal continuation (below). | `apps/core/src/session/execution/interrupted.rs` |
+| An in-flight provider request | Nothing is replayed. The Step is failed as above. | `apps/core/src/session/execution/interrupted.rs` |
+| A tool that was dispatched and not settled | Records `session.tool.failed.1` with type `aborted`: the effect is unknown and the call was not retried. A tool whose input was still streaming fails as `tool.input-json` and never ran. | `apps/core/src/session/execution/interrupted.rs` |
+| An open Step whose owner cannot be verified | Startup stops at the interrupted-steps stage. | `apps/core/src/session/execution/interrupted.rs` |
+| An open Step with a verified owner and no identifiable assistant message | Leaves the Step and its tools untouched and records an execution failure of type `recovery_invalid`. A later wake of that Session fails with `recovery_required` and dispatches nothing; other Sessions are reconciled normally. | `apps/core/src/session/execution/interrupted.rs`, `apps/core/src/session/execution.rs` |
+| A pending permission, guardrail or question wait | Lost with the process. It was an in-memory entry; nothing asks again. The tool that waited is settled by the rows above. | `apps/core/src/tools/policy/permissions.rs` |
+| A deferred review item | Kept. It is durable, and `reviews.reconcile` delivers decisions that were made and not yet delivered. | `apps/core/src/session/review.rs` |
+| Pending Forms | Forms checkpointed at a clean shutdown are restored, unanswered, for unarchived bound Sessions. After a crash they are lost. | `apps/runtime/src/locations.rs` |
+| A managed child Session, managed service mode | `recover_restart` reconciles each task whose owner process is dead. Depending on its state the task stays waiting on a durable question, becomes `lost`, is completed from its final text, is held behind a durable `recovery` review item when dispatched tools have unknown effects, or runs one new Step from projected history. | `apps/core/src/session/orchestration/recovery.rs` |
+| A managed child Session, other modes | `reconcile_stale` marks dead-owner tasks `lost`, except a waiting task with a complete durable question. | `apps/core/src/session/orchestration/service.rs` |
+| A background shell of a dead owner | The surviving process group is signalled, then killed after a grace period. An owed completion notice is recorded as lost. Output is not recovered and the command is not rerun. | `apps/core/src/platform/shell/ledger.rs` |
+| An admitted input that was never promoted | Stays in `session_pending`. Project startup wakes a member that has eligible admitted input; other inputs wait for the next wake. | `apps/core/src/coordination/runtime.rs` |
+| An active Goal on a Session | The Goal state is durable. In managed service mode the goal decision loop runs one inspection pass per active-Goal owner. A root owner whose latest execution was interrupted by shutdown or settled as `interrupted`, or that holds unconsumed input, then receives one `Goal · restart` continuation keyed on that interruption or input, without advancing Goal counters, and is woken when no review item, active child, active shell or staged revert blocks it. Nothing is replayed. | `apps/core/src/session/goal_decisions/restart.rs`, `apps/core/src/session/autonomy/continuation.rs` |
 
-The Location-scoped Shell records process identity and owed completion notices in the global database. At managed startup, `SessionRestart` reconciles dead shell owners before Server readiness. Protocol reports lost Session notices separately from running and failed work; the CLI maps them to root-family attention without resuming a provider request.
+A graceful shutdown of the managed service stamps `time_suspended` on each Session executing in the process, and the stopping drain records `session.execution.interrupted` with reason `shutdown` (`apps/runtime/src/launch.rs`, `apps/core/src/session/run_coordinator.rs`). Startup does not resume a suspended Session except through goal restart continuation. [Runtime](./runtime.md#restart-safety) and [restart continuation](../specs/session-restart-continuation.md) specify each case.
 
-## Event flow
+## Harness, Recall and memory
 
-Durable events record facts. Projections and read models derive display state from ordered history. Public event streaming and local execution ownership remain separate concerns.
+These three are separate subsystems with separate pages. The runner meets them at fixed points.
 
-The TUI applies events to a Solid store and reconciles canonical Client reads. A missing or evicted UI row is never durable state.
+- Request assembly appends enabled [Harness²](./harness.md) guidance as system text. The harness is a Rust implementation of the structure in Google Research's Harness², not that project's code. It runs baseline, propose, authorize, probe, compose, adopt and reflect for a task, and publishes immutable guidance revisions keyed by the Git common directory, so every worktree of a repository shares them. A revision is guidance text: it grants no tool access and activates no script or plugin.
+- [Cue & Recall](./cue-retrieval.md) selects skills at input promotion and repository memories during request assembly, injects them or abstains, and records a `session.recall.recorded` receipt. Later requests restore the recorded selection while each source still matches its recorded revision, and recall again for the latest prompt when one changed. Clients render the receipt and never rank.
+- [Memory](./memory.md) is an OKF v0.3 bundle of Markdown concepts per repository, plus a shared knowledge bundle. The OKF specification is normative and the page describes YCoding's use of it. Knowledge enters it through explicit, permission-checked writes; nothing extracts concepts from transcripts. When Harness² is enabled, reflection also records experiences in a separate collection under the repository's harness directory. Only the repository bundle is eligible for automatic recall.
+
+Compaction and the provider prompt cache are neither memory nor Recall. Compaction writes a Session checkpoint and summary (`apps/core/src/session/compaction.rs`). The prompt cache is the provider's own prefix reuse, controlled by request fields that `apps/ai/src/cache.rs` selects.
+
+## Execution ownership
+
+### Sessions
+
+A Session has one of two scopes (`apps/schema/src/session_scope.rs`):
+
+- `bound`: placed in a Location, with the full tool set of its agent. A managed child Session is a bound Session with a `parentID`.
+- `standalone`: runs on a separately composed runner whose tool registry holds only `question`, `todowrite`, `goal` and `task_complete`. It needs an explicit model and profile, and accepts no attachments and no model fallback. `session.create` refuses to create one.
+
+One Session drains at a time in one process. Execution ownership is process-local. Every runtime that opens a store file takes its lock file, so a second runtime cannot open the same store.
+
+### Subagents
+
+The `subagent` tool launches a managed child Session through orchestration (`apps/core/src/session/orchestration/service.rs`). A child always runs in the background. Its permission ceiling is the union of every deny in the parent's ceiling and the calling agent's rules; allows never propagate. The nesting bound for the tool is `experimental.subagent_depth`, default 1. The parent receives durable notifications (`question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress`, `handback`) and controls only its direct children: send with `steer` or `queue`, answer, cancel, resume, and switch model. Task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.
+
+### Projects
+
+A Project groups existing root Sessions under one Master (`apps/core/src/coordination/service.rs`). Its ID is a coordination group ID with the `cgrp_` prefix, distinct from the repository Project ID that places a Session.
+
+| Role | Who | May do |
+| --- | --- | --- |
+| Master | The Project's one coordinating root Session | Create, attach, assign, release and remove members (assigning a member again transfers its owner); send work; answer or escalate member requests |
+| Supervisor | A managed subagent of the Master recorded as a member's owner | Send work to and steer its owned members; answer their routine requests within recorded authority |
+| Executor | Any other Session in the Project that owns no member: a member, its descendants, and the Master's subagents that own nothing | A member and its descendants do the work under their own agent, model and permissions. A Master's subagent is a coordinator and does read-only work. |
+
+Every Session in the Master's family is a Project coordinator. The permission service denies a coordinator's `edit` requests and every `shell` command that is not recognized as read-only, ahead of every other rule and mode (`apps/core/src/coordination/authority.rs`). Members make the changes.
+
+A `send` admits a pending member input and returns; it defaults to `queue`. A plain send is checked at once and refused, not held, when the member has a pending request or the Project's concurrency limit is full. A send with `taskTitle` or `dependsOnTaskIDs` instead records a durable Board task in state `queued` (task states: `queued`, `blocked`, `running`, `waiting`, `completed`, `failed`, `cancelled`). The Project dispatches it once its dependencies completed, the Project is active and the member can take work. Each task has `recorded`, `dispatched`, `admitted` and `settled` receipts (`apps/core/src/coordination/runtime/board.rs`). Member notifications go to the member's recorded owner. Without a live owner, material items such as failures and pending requests escalate to the Master, and routine notices are held for the next owner. There are no lease controls.
+
+### Who performs inference and who runs tools
+
+Every model call leaves the runner through one `services.executor.stream(request)` per attempt. `apps/core/src/resources/model/route.rs` lowers a resolved model to a provider route by its package and credential. The runner selects the Antigravity ACP route before that step, from the `antigravity` provider and `providers.antigravity.route` (`apps/core/src/session/runner/antigravity.rs`, `apps/core/src/tools/builtin/antigravity.rs`).
+
+| Route | Inference | Tool execution | Approvals and records |
+| --- | --- | --- | --- |
+| OpenAI API key (Responses, HTTP or WebSocket) | OpenAI | YCoding, except provider-executed tool parts the provider returns | YCoding |
+| OpenAI ChatGPT OAuth (Codex backend) | OpenAI | YCoding | YCoding |
+| Anthropic API key (Messages) | Anthropic | YCoding, except Anthropic server tools | YCoding |
+| Anthropic, managed Claude Code account, `providers.anthropic.route: "oauth"` (default; native Anthropic model package, Messages over HTTP) | Anthropic | YCoding | YCoding |
+| Anthropic, managed Claude Code account, `providers.anthropic.route: "acp"` (model package `@ycoding-ai/ai/providers/claude-agent`, `claude-agent-acp`) | Claude Code runs its inner loop in an isolated workspace with native tools disabled | YCoding, through the private `ycoding` MCP bridge; the provider is suspended on each call | YCoding |
+| Antigravity over ACP (`agy acp`, the default Antigravity route) | `agy` runs its inner loop in the Session's working directory | Split. Calls through the `ycoding` MCP bridge run in YCoding. `agy`'s own file, command, URL, subagent and other-MCP tools run in the `agy` process. | YCoding approves and records only the bridged calls. Its ACP client answers a permission request with `allow_once` when the call is a bridged `ycoding` call that matches the step's advertised tools or any call that is not to the bridged `ycoding` MCP server, and with `reject_once` when no YCoding tools are advertised or a bridged call does not match. `agy`'s native tools are allowed in `agy`'s own settings, so YCoding records no tool event for them. |
+| Antigravity OAuth (`providers.antigravity.route: "oauth"`) | Google | YCoding | YCoding |
+
+On every route except the two ACP routes, the provider performs inference and runs only the provider-executed tool parts named in the table. YCoding assembles the request, dispatches every other tool, mediates permissions and guardrails, and writes the record. On the ACP routes the downstream agent owns its inner loop. The two Claude Code rows are selected by `providers.anthropic.route` (`"oauth"` default, `"acp"` opt-in), which determines whether the catalog projects native Anthropic packages or `@ycoding-ai/ai/providers/claude-agent` account models for managed Claude Code profiles while leaving Anthropic API keys on direct Messages (`apps/core/src/resources/model/route.rs`, `apps/core/src/resources/catalog/accounts.rs`). Antigravity ACP is refused for a standalone Session and while the Session family's execution mode is `sandboxed`, because Antigravity executes its native tools outside YCoding's OS sandbox confinement. The runner never applies model fallback to an Antigravity ACP or Claude Code ACP selection. In every row YCoding owns the harness: request assembly, Session history, the tool registry, permissions, guardrails and the durable record. The provider supplies inference, and on the ACP routes also runs its own inner loop. [The execution contract for subscription providers](./acp-agent-backends-plan.md) states the boundary.
+
+### Permissions, guardrails and autonomy
+
+- Permissions decide what an agent may attempt. A rule is `{action, resource, effect}`; the last matching rule wins, an unmatched request is `ask`, and a configured deny is final (`apps/core/src/tools/policy/mod.rs`). Permission `always` records a durable root-family grant tagged with the active execution mode (`Sandboxed` grants apply only while Sandboxed; `Full Access` grants apply in both modes); cleanly parsed POSIX shell commands split into pipeline/boolean/semicolon segments with transparent wrapper unwrapping (`timeout`, `nohup`, `nice`, `env`) and grant `<token> *` prefixes.
+- Guardrails review or deny high-impact actions for the whole root Session family, independent of permissions. Code enforces only deterministic `guardrails/*.md` rules loaded from configuration (`allow`, `ask`, `deny`), with global defaults bootstrapped when missing (`apps/core/src/process/guardrails/mod.rs`).
+- Autonomy holds one mode per category: `permissions`, `guardrails` and `answers`, each `manual`, `approve_for_me` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal (`apps/core/src/session/autonomy/state.rs`). Permissions Auto settles every `ask` once within denies, ceilings, coordinator denies and native spending; Guardrails Auto approves every `ask` review regardless of defer while `deny` rules hold; Answers Auto settles every Question, Form and child question deterministically without an evaluator call. In `approve_for_me`, the hidden `decision` reviewer model evaluates each ask, guardrail review, or question against task context and approves or answers once only when confident (`>= 0.8`), escalating fail-closed to the user on risk, uncertainty, or helper failure.
+- `/goal` sets a durable Goal with states `active`, `completed`, `stopped` and `exhausted` and records `accepted` when durably stored. The `goal` tool cannot set one. Three reports of no progress exhaust it by default. Continuation runs when an execution drain settles and waits while a child, an open family review or a shell is active.
+
+[Runtime](./runtime.md#autonomy) and the [guardrail guide](./guardrails-and-provider-usage.md) specify each rule.
+
+### Who owns each decision
+
+| Decision | Owner | Source anchor |
+| --- | --- | --- |
+| May this input be admitted, and with which delivery? | Core admission | `apps/core/src/session/pending.rs` |
+| When does a Session run, and which inputs are promoted? | Run coordinator and runner | `apps/core/src/session/run_coordinator.rs` |
+| Which provider route serves a model selection? | Core model route; the runner for Antigravity ACP | `apps/core/src/resources/model/route.rs` |
+| May this tool call proceed? | Permissions, then guardrails | `apps/core/src/tools/context/policy.rs` |
+| Who may answer a pending request? | The policy service that holds it: a reply must name the current request and pass the rule check again. A human, Auto rules, a Goal or a recorded Project owner can settle it within their authority. | `apps/core/src/tools/policy/permissions.rs` |
+| What may a child Session do? | Orchestration ceiling | `apps/core/src/session/orchestration/ceiling.rs` |
+| Which references enter a request? | Recall | `apps/core/src/session/recall.rs` |
+| May knowledge be written? | The `memory` tool's permission and guardrail checks | `apps/core/src/tools/builtin/memory.rs` |
+| May a guidance edit be probed and adopted? | The Harness² ceiling | `apps/core/src/harness/rules.rs` |
+| May a remote request run? | Operation roles (`apps/runtime/src/dispatch.rs`), the relay's ownership check and the connector's authorization | `apps/runtime/src/connector/operations.rs` |
+| What is retried after a restart? | Startup reconciliation | `apps/core/src/session/execution/interrupted.rs` |
+
+## Current behavior and proposals
+
+Documents under `plans/`, the plan and backlog files under `docs/`, and the proposals listed in [`specs/README.md`](../specs/README.md) are not current behavior. No page under `docs/` may describe a proposal, plan or unmerged branch as shipped behavior.
 
 ## State scopes
 
-| Scope                               | Examples                                                                                                   | Owner                                   |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| Process-global                      | execution coordinator, application service nodes                                                           | Core process runtime                    |
-| Process-global durable              | background shell process ownership and lost completion notices                                             | Core shell ledger in the local database |
-| Process-global durable              | model incidents and per-model guidance clear watermarks                                                    | Core `ModelIncident` service            |
-| Location                            | models, providers, provider usage, tools, plugins, permissions, guardrail policy, filesystem, instructions | Core Location services                  |
-| Session durable                     | messages, pending prompts, autonomy, orchestration, compaction                                             | Core database and event history         |
-| Process-local Session-family safety | pending guardrail reviews and running shell/subagent/review reservations                                   | Core `SessionGuardrail` service         |
-| UI resident                         | complete projected messages for each resident Session, guardrail/provider snapshots, dialogs, scroll state | TUI only                                |
-
-## Generated and tool-owned content
-
-- Regenerate Client output after public Protocol changes.
-- Update database migrations through the owning Core migration workflow.
-- Update lockfiles only through Bun dependency operations.
-- Update generated model catalogs through the owning CLI command.
-- Do not edit generated files, vendor content, or tool-managed output directly.
+| Scope | Examples | Owner |
+| --- | --- | --- |
+| Process-global | The execution coordinator, the event feed, the embedding model | Runtime process |
+| Process-local request state | Pending permission, guardrail and question waits; running shell and subagent reservations | Core policy and guardrail services |
+| Durable, backend-wide | Model incidents, shell process ownership and owed notices, the Dots access preference, the remote connection choice | Core store and state directory |
+| Location | Configuration, agents, tools, MCP clients, permissions, guardrail policy, instructions | Runtime Location services |
+| Session, durable | Events, messages, pending inputs, autonomy, tasks, todos, review items, recall selections | Core store |
+| Repository | OKF memory, Harness² versions and experiences | Files keyed by the Git common directory |
+| Client | Resident transcript windows, drafts, dialogs, scroll state | Each client |
 
 ## Constraints
 
-- The product includes only current runtime paths.
-- One logical model step has one explicit provider stream call per physical attempt; documented retries, compaction recovery, and configured model fallback add attempts within the same Step.
+- One logical Step has one provider stream call per physical attempt. Retries, compaction recovery and configured model fallback add attempts within the same Step.
 - Session execution ownership is process-local.
-- Public HTTP contracts come from Protocol and Schema, not handler-local types.
-- Durable state remains replayable, except message rows and message-only events below a valid local compaction checkpoint and message-only events of settled executions, which history pruning deletes; projected messages are the record for pruned history, and caches remain rebuildable.
-- TUI Session eviction releases resident transcript windows; a newest-window snapshot read rebuilds them.
-- Agent permissions and Session guardrails are separate mediation layers; neither approval widens the other layer.
-- Provider usage failures remain isolated from Session startup and model execution.
-
-## Account-hosted connector tools
-
-Core owns account connector composition and ChatGPT discovery in `account-connectors.ts`, Claude account-list and fixed-proxy transport in `account-connectors/claude.ts`, and shared canonical tool construction in `account-connectors/tools.ts`. Configuration selects each provider independently. ChatGPT reuses Integration credential snapshots and refresh; Claude resolves its existing managed profile reference through the Claude credential source and refresh implementation. Both reuse the MCP client, Permission, and SessionGuardrail. Session model-request preparation supplies provider-specific profile bindings and request-local registrations to ToolRegistry; materialization captures executable bindings without changing Location-wide registrations. Schema owns the default ask rules for account connector actions. Permission owns mandatory human-only decisions for Claude organization controls. No native client process, desktop bridge, copied credential store, or browser execution participates.
-
-## Native Dots
-
-- **Core:** `rust/crates/core/src/dots/native.rs` owns the Host and its authenticated streams. The `decisions`, `projection`, and `authority` modules define typed candidates, map them to native requests, and recheck their identity before settlement. The global `access` service stores the access preference and revision and reports readiness. It is shared by native streams and local API operations, independent of Location.
-- **Runtime:** builds the Native Dots Host with the global services. It attaches the computer transport and starts the Dot conversation service, then releases the attachment and closes the services on shutdown. Core identity-fences the attachment and maps problem categories to safe guidance.
-- **Schema:** owns access, native source receipts, and historical Dots event/attribution decoders.
-- **Protocol, Client, Remote:** expose only sessionless `dots.get/set` for global Dots access and status `dots.attach`, which attaches this computer's Dots executor to the account's Dot, `dots.detach`, which detaches it, and `dots.remove`, which deletes this computer from the account and turns Dots access off. Server-only conversation operations `dots.threads`, `dots.task.updates`, `dots.thread.read`, `dots.thread.send`, `dots.thread.interrupt`, `dots.resume`, `dots.thread.requests` and `dots.thread.respond` read and drive the Dot's threads; the relay does not carry them. Server authentication and relay user/device ownership remain enforced. HTTP does not carry native task or settlement authority.
-- **Promotion:** normal pending-input promotion rejects queued historical routine/delegated task authority with the existing durable rejection receipt, without rewriting stored history.
-
-## CCA executor
-
-The CCA executor is a separate process/filesystem JSON-RPC surface. Its wire transport is shared with neither Native Dots Session-prompt Channels nor the browser relay, and it carries no prompt or settlement authority from them.
-
-- **Runtime:** `rust/crates/runtime/src/dots.rs` starts the CCA executor supervisor when a Dots profile is configured. Runtime binds computer status, attachment, detachment, and removal to the Native Dots Host and shuts the supervisor down with the Dots services. It also binds the conversation service that handles thread reads, messages, interrupts, and approval answers. The standalone scripts `script/cca-executor-register-proof.ts`, `script/cca-executor-connect-proof.ts`, and `script/cca-executor-task-proof.ts` are diagnostics.
-- **Core:** `rust/crates/core/src/cca/policy.rs` validates paths, workspace containment, sandbox requests, environment, and command arguments. `cca/executor.rs` enforces operation authorization and owns process and filesystem execution, timeouts, and output retention. Native Dots supplies the Session scope for the executor's thread and records the executor's work in that Session. The Rust carrier dispatches operations through this boundary.
-
-YCoding owns every part of execution on this surface; the bundled Codex binary never runs as an exec-server. See [the CCA executor contract](../specs/dots-cca-executor.md).
-
-## Task MCP gateway
-
-Core owns the opt-in task MCP transport, OAuth resource-server verification, and durable ownership/admission index. CLI owns the localhost listener and adapts existing generated Client operations to the gateway. The existing service owns Session execution and transcript persistence. The main HttpApi, remote relay, and generated Client surface are unchanged. See [task contract](../specs/task-mcp.md).
+- Public contracts come from `protocol/ycoding/v5` and `apps/schema`, not from handler-local types. `apps/protocol/build.rs` generates the Rust bindings, the operation tables and the contract digest at build time. The TypeScript bindings under `apps/shared/src/protocol/generated` are checked in and must describe the same `.proto` files.
+- Permissions and guardrails are separate layers; an approval in one never widens the other.
+- Provider usage reads are best effort. A change must not make Session startup or model execution wait on one.
+- Change generated, vendored and lock files only through their owning tool: Cargo for `Cargo.lock`, Bun for `bun.lock`.
