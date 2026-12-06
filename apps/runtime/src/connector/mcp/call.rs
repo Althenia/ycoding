@@ -65,6 +65,7 @@ pub(super) async fn run(cx: &Context, spec: &Spec, arguments: &JsonValue) -> (Js
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_direct(
     dispatcher: std::sync::Arc<crate::Dispatcher>,
     environment: std::sync::Arc<crate::Environment>,
@@ -163,6 +164,7 @@ pub(super) fn validate_direct(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_direct(
     dispatcher: std::sync::Arc<crate::Dispatcher>,
     environment: std::sync::Arc<crate::Environment>,
@@ -702,6 +704,7 @@ async fn directory(cx: &Context, input: Option<&JsonValue>) -> Result<JsonValue,
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn directory_with(
     environment: std::sync::Arc<crate::Environment>,
     connection_id: String,

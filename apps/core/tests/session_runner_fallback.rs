@@ -513,16 +513,18 @@ async fn a_content_policy_rejection_fails_the_step_as_content_filter_without_a_f
 
 #[tokio::test]
 async fn a_failure_after_observable_output_never_switches_models() {
+    let mut replies = vec![Reply::Truncated(PARTIAL); 10];
+    replies.push(Reply::Stream(TEXT));
     let mut fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
-        replies: vec![Reply::Truncated(PARTIAL), Reply::Stream(TEXT)],
+        replies,
         ..Setup::default()
     })
     .await;
     admit(&fixture.service, "input", "Fail after output").await;
     assert!(fixture.coordinator.run(&id()).await.is_err());
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&mut fixture.requests), vec!["fake-model"; 10]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
     assert_eq!(terminals(&events), ["session.step.failed"]);

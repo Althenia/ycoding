@@ -1277,6 +1277,12 @@ fn managed_claude_route_fails_closed_while_anthropic_api_key_stays_direct() {
         ));
         assert!(matches!(
             model::from_catalog_model_with_claude(&info, Some(&value), None, None),
+            Err(model::Error::ProfileUnavailable)
+        ));
+        let mut acp = info.clone();
+        acp.package = Some("@ycoding-ai/ai/providers/claude-agent".into());
+        assert!(matches!(
+            model::from_catalog_model_with_claude(&acp, Some(&value), None, None),
             Err(model::Error::ClaudeCliUnavailable)
         ));
         assert!(matches!(
@@ -2180,6 +2186,12 @@ async fn claude_code_betas_latch_per_profile_session_and_model() {
     route.endpoint.base_url = format!("{}/v1", fixture.endpoint);
     let mut request = Request::new(route.model("claude-opus-5"));
     request.cache = Policy::None;
+    request.system = vec![ycoding_ai::llm::TextPart {
+        text: "system".into(),
+        cache: Some(Hint::ephemeral(Some(3600.0))),
+        metadata: None,
+        provider_metadata: None,
+    }];
     request.messages = vec![Message::user("hello")];
     request
         .http

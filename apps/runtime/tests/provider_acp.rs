@@ -745,6 +745,7 @@ exec '{exe}' --ignored --exact fixture::provider_acp_fixture_login --nocapture 3
       "model_fallbacks":{"anthropic/claude-haiku-5-5":["antigravity/gemini-4-neon#low"]},
       "permissions":[
         {"action":"shell","resource":"*","effect":"allow"},
+        {"action":"sandbox_escalation","resource":"*","effect":"allow"},
         {"action":"subagent","resource":"worker","effect":"allow"},
         {"action":"skill","resource":"acp-sample","effect":"allow"},
         {"action":"skill","resource":"acp-second","effect":"allow"},

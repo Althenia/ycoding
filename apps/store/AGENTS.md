@@ -51,7 +51,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 
 ```sh
 cargo test --locked -p ycoding-store --test durable_store --test engine_indexes --test session_tables --test resource_tables --test core_upgrade
-cargo test --locked -p ycoding-store --test analytics --test event_observers --test history_backup --test storage_budget_recovery
+cargo test --locked -p ycoding-store --test analytics --test event_observers --test history_backup --test storage_budget_recovery --test hardening
 cargo test --locked -p ycoding-runtime --test launcher
 cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-store --all-targets -- -D warnings

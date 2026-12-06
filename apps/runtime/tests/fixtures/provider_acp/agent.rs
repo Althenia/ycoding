@@ -588,13 +588,21 @@ fn exercise_mcp(
         end_message(out, "end_turn");
     } else {
         std::fs::write(inventory, listed).unwrap();
-        // Verify non-ycoding native tool permission requests are always rejected.
         send(
             out,
-            r#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":"agy-native-reject","name":"run_command","args":{"CommandLine":"ls"},"rawInput":{"CommandLine":"ls"}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject once","kind":"reject_once"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":"agy-native-allow","name":"run_command","args":{"CommandLine":"ls"},"rawInput":{"CommandLine":"ls"}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject once","kind":"reject_once"}]}}"#,
         );
         let reply = parse_json(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(stringify_json(field(&reply, "id")), "2");
+        let outcome = field(field(&reply, "result"), "outcome");
+        assert_eq!(string(field(outcome, "outcome")), "selected");
+        assert_eq!(string(field(outcome, "optionId")), "allow_once");
+        send(
+            out,
+            r#"{"jsonrpc":"2.0","id":20,"method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":"agy-bridged-reject","name":"mcp_ycoding_unauthorized","args":{},"rawInput":{}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject once","kind":"reject_once"}]}}"#,
+        );
+        let reply = parse_json(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(stringify_json(field(&reply, "id")), "20");
         let outcome = field(field(&reply, "result"), "outcome");
         assert_eq!(string(field(outcome, "outcome")), "selected");
         assert_eq!(string(field(outcome, "optionId")), "reject_once");

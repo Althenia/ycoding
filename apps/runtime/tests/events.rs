@@ -223,6 +223,7 @@ async fn unsupported_or_unknown_targets_are_rejected_before_a_subscription_exist
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         for target in [
             machine(),
@@ -239,7 +240,7 @@ async fn unsupported_or_unknown_targets_are_rejected_before_a_subscription_exist
             let error = v5::InvalidRequestError::decode(payload.payload.as_slice()).unwrap();
             assert!(!units(&error.message).is_empty());
         }
-        assert_eq!(world().core.events.subscribers(), 0);
+        assert_eq!(world().core.events.subscribers(), baseline);
         server.shutdown().await.unwrap();
     })
     .await;
@@ -250,6 +251,7 @@ async fn unsubscribe_ends_the_stream_and_releases_the_feed_subscriber() {
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let id = client
             .send("event.subscribe", global(), subscribe_request(global()))
@@ -260,7 +262,7 @@ async fn unsubscribe_ends_the_stream_and_releases_the_feed_subscriber() {
             seen(client, "msg_ev_unsub_").len() == 1
         })
         .await;
-        assert_eq!(world().core.events.subscribers(), 1);
+        assert_eq!(world().core.events.subscribers(), baseline + 1);
 
         let _: v5::EventUnsubscribeResult = success(
             client
@@ -275,7 +277,7 @@ async fn unsubscribe_ends_the_stream_and_releases_the_feed_subscriber() {
                 .await,
         );
         until(&mut client, |client| client.ended == vec![sub.clone()]).await;
-        subscribers_settle_at(0).await;
+        subscribers_settle_at(baseline).await;
 
         admit(&mut client, "ses_auto", "msg_ev_unsub_2").await;
         client.run_for(Duration::from_millis(300)).await;
@@ -290,12 +292,13 @@ async fn disconnect_releases_the_feed_subscriber_and_a_reconnect_resumes_from_th
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let id = client
             .send("event.subscribe", global(), subscribe_request(global()))
             .await;
         client.subscribe_events(&id, global()).await;
-        subscribers_settle_at(1).await;
+        subscribers_settle_at(baseline + 1).await;
         admit(&mut client, "ses_interrupt", "msg_ev_resume_1").await;
         until(&mut client, |client| {
             seen(client, "msg_ev_resume_").len() == 1
@@ -304,7 +307,7 @@ async fn disconnect_releases_the_feed_subscriber_and_a_reconnect_resumes_from_th
         let cursor = seen(&client, "msg_ev_resume_")[0].sequence;
 
         drop(client);
-        subscribers_settle_at(0).await;
+        subscribers_settle_at(baseline).await;
 
         let mut other = Client::open(server.address(), &[]).await.unwrap();
         admit(&mut other, "ses_interrupt", "msg_ev_resume_2").await;
@@ -477,6 +480,7 @@ async fn log_follow_is_driven_by_the_feed_and_releases_it_on_disconnect() {
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let log = client
             .send(
@@ -486,7 +490,7 @@ async fn log_follow_is_driven_by_the_feed_and_releases_it_on_disconnect() {
             )
             .await;
         client.subscribe_log(&log, session_scope("ses_files")).await;
-        subscribers_settle_at(1).await;
+        subscribers_settle_at(baseline + 1).await;
 
         admit(&mut client, "ses_files", "msg_ev_follow_1").await;
         until(&mut client, |client| {
@@ -495,7 +499,7 @@ async fn log_follow_is_driven_by_the_feed_and_releases_it_on_disconnect() {
         .await;
 
         drop(client);
-        subscribers_settle_at(0).await;
+        subscribers_settle_at(baseline).await;
         server.shutdown().await.unwrap();
     })
     .await;
@@ -564,6 +568,7 @@ async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cur
             ..Budgets::default()
         };
         let server = start(configured, standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let mut slow = Client::open_with(
             server.address(),
             &[],
@@ -602,11 +607,11 @@ async fn an_overflowing_subscription_ends_alone_and_resumes_from_the_durable_cur
             )
             .await;
         let sibling = slow.subscribe_events(&id, scope.clone()).await;
-        subscribers_settle_at(2).await;
+        subscribers_settle_at(baseline + 2).await;
         for index in BEFORE_SIBLING..BEFORE_SIBLING + AFTER_SIBLING {
             world().core.events.publish(interaction(SESSION, index));
         }
-        subscribers_settle_at(1).await;
+        subscribers_settle_at(baseline + 1).await;
 
         slow.release_held_events();
         waits(
@@ -722,6 +727,7 @@ async fn delivery_during_concurrent_resubscription() {
     let _serial = SERIAL.lock().await;
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let baseline = world().core.events.subscribers();
         let address = server.address();
         let mut primary = Client::open(address, &[]).await.unwrap();
         let mut sibling = Client::open(address, &[]).await.unwrap();
@@ -803,7 +809,7 @@ async fn delivery_during_concurrent_resubscription() {
         };
         tokio::join!(churn, receive);
         drop((sibling, primary));
-        subscribers_settle_at(0).await;
+        subscribers_settle_at(baseline).await;
         server.shutdown().await.unwrap();
     })
     .await;

@@ -97,11 +97,10 @@ impl ProviderContext {
             let attempt = match attempt {
                 Some(attempt) => attempt,
                 None => {
-                    if info
-                        .package
-                        .as_ref()
-                        .is_some_and(|package| family(package).is_ok())
-                    {
+                    if info.package.as_ref().is_some_and(|package| {
+                        package.as_str() == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                            || family(package).is_ok()
+                    }) {
                         return Ok(None);
                     }
                     if activation

@@ -950,6 +950,7 @@ impl PromptAdmissionLog {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     entry: &Entry,
     environment: Arc<Environment>,

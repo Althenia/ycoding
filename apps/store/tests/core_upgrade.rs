@@ -247,8 +247,18 @@ fn task() -> session::Task {
     session::Task {
         session_id: s("ses_child"),
         parent_id: s("ses_root"),
-        parent_assistant_message_id: s("msg_assistant"),
-        tool_call_id: s("call_one"),
+        parent_assistant_message_id: Some(s("msg_assistant")),
+        tool_call_id: Some(s("call_one")),
+        source: Some(
+            Document::from_domain(&ycoding_schema::tool_invocation::Source::Assistant(
+                ycoding_schema::tool_invocation::AssistantSource {
+                    message_id: ycoding_schema::session_message::Id::new("msg_assistant").unwrap(),
+                    call_id: s("call_one"),
+                },
+            ))
+            .unwrap(),
+        ),
+        invocation_id: Some(s("call_one")),
         input_id: s("msg_input"),
         description: s("child"),
         agent: s("build"),

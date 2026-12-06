@@ -235,7 +235,7 @@ fn fold_decoded(
                     ))?;
             let revision: ycoding_schema::schema::NonNegativeInt =
                 object.field("revision").map_err(record_error)?;
-            let revision = revision.get() as i64;
+            let revision = revision.get();
             if revision > row.autonomy_revision {
                 let state: JsonValue = object.field("state").map_err(record_error)?;
                 if super::autonomy::State::read(Some(&state)).encode() != state {

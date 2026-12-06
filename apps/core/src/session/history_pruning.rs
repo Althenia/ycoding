@@ -13,7 +13,7 @@ use ycoding_schema::{
     session_pending, usage_anchor,
 };
 use ycoding_store::{
-    Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    Client, Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
     resources::{Migration, MigrationTable},
     session::{
         AdmissionReceiptTable, AttachmentRetirement, AttachmentRetirementTable, ContextState,
@@ -228,6 +228,8 @@ pub const ERROR_RETENTION: i64 = 7 * DAY;
 const SESSION_PAGE: usize = 200;
 const MESSAGE_BATCH: usize = 50;
 const EVENT_BATCH: usize = 100;
+const RETIREMENT_PAGE: usize = 256;
+const RETIREMENT_DELETE_CHUNK: usize = 500;
 const ADMISSION_MIGRATION: &str = "session-admission-receipts-v1";
 const CONTEXT_OBSERVED: &str = "session.context.observed.1";
 const LATEST_TYPES: [&str; 8] = [
@@ -625,6 +627,13 @@ impl Service {
             after = Some(cursor);
             tokio::task::yield_now().await;
         }
+    }
+
+    pub async fn sweep_retired_attachments(
+        &self,
+        attachments: &attachment_store::Store,
+    ) -> Result<usize, attachment_store::Error> {
+        sweep_retired_attachments(&self.client, attachments).await
     }
 
     pub async fn backfill_admissions(&self) -> Result<(), Error> {
@@ -1043,4 +1052,194 @@ fn field<'a>(value: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
         JsonValue::Object(object) => object.get(&name.into()),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+enum LiveTable {
+    Message,
+    Event,
+    Pending,
+}
+
+#[derive(Clone)]
+struct LiveWitness {
+    table: LiveTable,
+    primary_key: Vec<u8>,
+}
+
+pub async fn sweep_retired_attachments(
+    client: &Client,
+    attachments: &attachment_store::Store,
+) -> Result<usize, attachment_store::Error> {
+    if client
+        .snapshot()?
+        .scan::<AttachmentRetirementTable>(Bound::Unbounded, Bound::Unbounded, 1)?
+        .is_empty()
+    {
+        return Ok(0);
+    }
+    let scan_client = client.clone();
+    let scan_attachments = attachments.clone();
+    let (lease, unlinked, live, removed) =
+        tokio::task::spawn_blocking(move || -> Result<_, attachment_store::Error> {
+            let lease = scan_attachments.retirement_lease()?;
+            let snapshot = scan_client.snapshot()?;
+            let mut candidates = BTreeSet::new();
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let rows = snapshot.scan::<AttachmentRetirementTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    RETIREMENT_PAGE,
+                )?;
+                let Some(last) = rows.last() else {
+                    break;
+                };
+                after = Some(AttachmentRetirementTable::primary_key(last));
+                for row in rows {
+                    if let Some(digest) = row.digest.as_str() {
+                        candidates.insert(digest.to_owned());
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return Ok((lease, Vec::new(), Vec::new(), 0));
+            }
+            let mut remaining = candidates;
+            let mut live = Vec::new();
+            scan_live_table::<MessageTable>(
+                &snapshot,
+                LiveTable::Message,
+                &mut remaining,
+                &mut live,
+                |row| &row.data,
+            )?;
+            scan_live_table::<PendingTable>(
+                &snapshot,
+                LiveTable::Pending,
+                &mut remaining,
+                &mut live,
+                |row| &row.data,
+            )?;
+            scan_live_table::<EventTable>(
+                &snapshot,
+                LiveTable::Event,
+                &mut remaining,
+                &mut live,
+                |row| &row.data,
+            )?;
+            drop(snapshot);
+            let mut unlinked = Vec::with_capacity(remaining.len());
+            let mut removed = 0usize;
+            for digest in remaining {
+                match scan_attachments.remove_blob(&digest) {
+                    Ok(deleted) => {
+                        if deleted {
+                            removed += 1;
+                        }
+                        unlinked.push(digest);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "deferred managed attachment removal failed");
+                    }
+                }
+            }
+            Ok((lease, unlinked, live, removed))
+        })
+        .await
+        .map_err(|_| attachment_store::Error::Storage(Error::WriterPanicked))??;
+    for chunk in unlinked.chunks(RETIREMENT_DELETE_CHUNK) {
+        let chunk = chunk.to_vec();
+        client
+            .submit(move |tx| {
+                for digest in chunk {
+                    tx.delete::<AttachmentRetirementTable>(&key(&digest.into()))?;
+                }
+                Ok(())
+            })?
+            .await?;
+    }
+    for chunk in live.chunks(RETIREMENT_DELETE_CHUNK) {
+        let chunk = chunk.to_vec();
+        client
+            .submit(move |tx| {
+                for (digest, witness) in chunk {
+                    if witness_still_references(tx, &witness, &digest)? {
+                        tx.delete::<AttachmentRetirementTable>(&key(&digest.into()))?;
+                    }
+                }
+                Ok(())
+            })?
+            .await?;
+    }
+    drop(lease);
+    Ok(removed)
+}
+
+fn scan_live_table<T: TableSpec>(
+    snapshot: &Snapshot,
+    table: LiveTable,
+    remaining: &mut BTreeSet<String>,
+    live: &mut Vec<(String, LiveWitness)>,
+    data_of: impl Fn(&T::Record) -> &JsonValue,
+) -> Result<(), Error> {
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let rows = snapshot.scan::<T>(
+            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            Bound::Unbounded,
+            RETIREMENT_PAGE,
+        )?;
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
+        after = Some(T::primary_key(last));
+        for row in rows {
+            let digests = attachment_store::migration::managed_digests(data_of(&row));
+            if digests.is_empty() {
+                continue;
+            }
+            let mut primary_key = None;
+            for digest in digests {
+                if remaining.remove(&digest) {
+                    let key = primary_key
+                        .get_or_insert_with(|| T::primary_key(&row))
+                        .clone();
+                    live.push((
+                        digest,
+                        LiveWitness {
+                            table,
+                            primary_key: key,
+                        },
+                    ));
+                    if remaining.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn witness_still_references(
+    tx: &mut Write<'_>,
+    witness: &LiveWitness,
+    digest: &str,
+) -> Result<bool, Error> {
+    let data = match witness.table {
+        LiveTable::Message => tx
+            .get::<MessageTable>(&witness.primary_key)?
+            .map(|row| row.data),
+        LiveTable::Event => tx
+            .get::<EventTable>(&witness.primary_key)?
+            .map(|row| row.data),
+        LiveTable::Pending => tx
+            .get::<PendingTable>(&witness.primary_key)?
+            .map(|row| row.data),
+    };
+    Ok(data
+        .is_some_and(|data| attachment_store::migration::managed_digests(&data).contains(digest)))
 }

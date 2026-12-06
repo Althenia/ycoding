@@ -530,6 +530,7 @@ impl Local {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn external_current(
         &self,
         session: &session::Info,

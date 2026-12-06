@@ -22,7 +22,7 @@ It does not own tool execution or permission decisions (`../tools`), guardrail c
 | `compaction*.rs`, `context_*.rs`, `prompt_cache.rs` | Checkpoints, summaries, admission estimates, prompt-cache identity. |
 | `autonomy/`, `goal*.rs`, `review*.rs` | Autonomy, Goal, decision loop and its startup restart pass (`goal_decisions/restart.rs`), review box ([autonomy guide](./autonomy/AGENTS.md)). |
 | `orchestration/` | Subagent launch, ceilings, notifications, child recovery ([guide](./orchestration/AGENTS.md)). |
-| `retention.rs`, `history_pruning*`, `removal.rs` | Retention sweep, pruning, deletion. |
+| `retention.rs`, `history_pruning*`, `removal.rs` | Retention sweep, pruning, retired attachment blob sweep, deletion. |
 | `recall.rs`, `skill*.rs`, `instruction_*.rs`, `system_prompt/` | Recall selection, skill activation, instruction entries, model-family prompt text. |
 | `standalone.rs` | Standalone scope state; only `question`, `todowrite`, `goal` and `task_complete` are registered. |
 
@@ -48,4 +48,4 @@ cargo fmt --all -- --check
 cargo clippy --locked -p ycoding-core --all-targets -- -D warnings
 ```
 
-Other targets by area: `session_compaction_runner`, `session_history_pruning`, `session_revert`, `session_snapshot`, `session_goal`, `session_orchestration`.
+Other targets by area: `session_compaction_runner`, `session_history_pruning`, `attachment_retirement_gc`, `session_revert`, `session_snapshot`, `session_goal`, `session_orchestration`.

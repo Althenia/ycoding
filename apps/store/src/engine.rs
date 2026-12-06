@@ -205,7 +205,6 @@ struct Shared {
     writer: ThreadId,
     closed: AtomicBool,
     fenced: Arc<AtomicBool>,
-    reclaim_pending: AtomicBool,
     stamp: Arc<Stamp>,
     snapshots: Arc<AtomicUsize>,
     options: Options,
@@ -345,7 +344,6 @@ impl Store {
                     writer: writer.thread().id(),
                     closed: AtomicBool::new(false),
                     fenced,
-                    reclaim_pending: AtomicBool::new(false),
                     stamp: Arc::new(Stamp {
                         epoch: AtomicU64::new(0),
                         tables: TableVersions::new(catalog),
@@ -687,7 +685,6 @@ impl Client {
         });
         let owned_completion = Arc::clone(&completion);
         let storage_budget = self.0.storage_budget.clone();
-        let shared = Arc::downgrade(&self.0);
         let request = Box::new(
             move |database: &mut Arc<Database>, fenced: &AtomicBool, metadata: &Metadata| {
                 {
@@ -703,16 +700,6 @@ impl Client {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     if fenced.load(Ordering::Acquire) {
                         return Err(Error::WriterFenced);
-                    }
-                    if admission
-                        && let Some(shared) = shared.upgrade()
-                        && shared.reclaim_pending.load(Ordering::Acquire)
-                        && shared.snapshots.load(Ordering::Acquire) == 0
-                    {
-                        let _ = try_compact(&shared, database, fenced);
-                        if fenced.load(Ordering::Acquire) {
-                            return Err(Error::WriterFenced);
-                        }
                     }
                     if admission && let Some(budget) = &storage_budget {
                         budget.admit()?;
@@ -882,24 +869,14 @@ fn try_compact(
     *slot = Some(Arc::clone(database));
     drop(slot);
     match compacted {
-        None => {
-            shared.reclaim_pending.store(true, Ordering::Release);
-            Ok(false)
-        }
-        Some(Ok(())) => {
-            shared.reclaim_pending.store(false, Ordering::Release);
-            Ok(true)
-        }
-        Some(Err(
+        None
+        | Some(Ok(()))
+        | Some(Err(
             CompactionError::TransactionInProgress
             | CompactionError::EphemeralSavepointExists
             | CompactionError::PersistentSavepointExists,
-        )) => {
-            shared.reclaim_pending.store(true, Ordering::Release);
-            Ok(false)
-        }
+        )) => Ok(matches!(compacted, Some(Ok(())))),
         Some(Err(CompactionError::Storage(error))) => {
-            shared.reclaim_pending.store(false, Ordering::Release);
             fenced.store(true, Ordering::Release);
             Err(
                 if matches!(&error, redb::StorageError::Io(source)
@@ -911,10 +888,7 @@ fn try_compact(
                 },
             )
         }
-        Some(Err(_)) => {
-            shared.reclaim_pending.store(false, Ordering::Release);
-            Err(Error::Rejected("compaction refused"))
-        }
+        Some(Err(_)) => Err(Error::Rejected("compaction refused")),
     }
 }
 
@@ -3126,7 +3100,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_pending_compacts_after_held_snapshot_drops() {
+    fn skipped_reclaim_does_not_compact_on_ordinary_writes_until_explicit_reclaim() {
         struct Blob;
         impl TableSpec for Blob {
             type Record = (u64, Vec<u8>);
@@ -3157,7 +3131,7 @@ mod tests {
         const BLOB_CATALOG: Catalog = Catalog::new(1, &[crate::TableDeclaration::of::<Blob>()]);
 
         let dir = std::env::temp_dir().join(format!(
-            "ycoding-store-reclaim-pending-{}",
+            "ycoding-store-reclaim-explicit-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3197,25 +3171,22 @@ mod tests {
 
         let held = store.snapshot().unwrap();
         store.reclaim().unwrap().wait().unwrap();
-        assert!(store.client.0.reclaim_pending.load(Ordering::Acquire));
-        assert!(std::fs::metadata(&path).unwrap().len() >= high_water);
-
-        store
-            .submit(|tx| tx.put::<Blob>(&(34, b"during-snapshot".to_vec())))
-            .unwrap()
-            .wait()
-            .unwrap();
-        assert!(store.client.0.reclaim_pending.load(Ordering::Acquire));
+        let after_skipped_reclaim = std::fs::metadata(&path).unwrap().len();
+        assert!(after_skipped_reclaim >= high_water);
 
         drop(held);
 
         store
-            .submit(|tx| tx.put::<Blob>(&(35, b"after-snapshot".to_vec())))
+            .submit(|tx| tx.put::<Blob>(&(34, b"after-snapshot".to_vec())))
             .unwrap()
             .wait()
             .unwrap();
-        assert!(!store.client.0.reclaim_pending.load(Ordering::Acquire));
-        assert!(std::fs::metadata(&path).unwrap().len() < high_water);
+        let after_ordinary_write = std::fs::metadata(&path).unwrap().len();
+        assert!(after_ordinary_write > high_water / 2);
+
+        store.reclaim().unwrap().wait().unwrap();
+        let after_explicit_reclaim = std::fs::metadata(&path).unwrap().len();
+        assert!(after_explicit_reclaim < after_ordinary_write / 2);
         assert_eq!(
             store
                 .snapshot()

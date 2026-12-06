@@ -407,8 +407,18 @@ fn session_request_task_and_compaction_rows_keep_an_optional_anchor_and_sessions
                 &tables::Task {
                     session_id: "ses_two".into(),
                     parent_id: "ses_one".into(),
-                    parent_assistant_message_id: "assistant".into(),
-                    tool_call_id: "call".into(),
+                    parent_assistant_message_id: Some("assistant".into()),
+                    tool_call_id: Some("call".into()),
+                    source: Some(Document::from_domain(
+                        &ycoding_schema::tool_invocation::Source::Assistant(
+                            ycoding_schema::tool_invocation::AssistantSource {
+                                message_id: ycoding_schema::session_message::Id::new("assistant")
+                                    .unwrap(),
+                                call_id: "call".into(),
+                            },
+                        ),
+                    )?),
+                    invocation_id: Some("call".into()),
                     input_id: "input".into(),
                     description: "task".into(),
                     agent: "build".into(),

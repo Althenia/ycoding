@@ -73,6 +73,7 @@ fn relative_path(digest: &str) -> String {
     format!("attachments/sha256/{}/{digest}", &digest[..2])
 }
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
 }
@@ -205,6 +206,32 @@ impl Store {
         };
         self.read(&content)?;
         Ok(content)
+    }
+    pub fn remove_blob(&self, digest: &str) -> Result<bool, Error> {
+        if !valid_digest(digest) {
+            return Err(Error::InvalidReference);
+        }
+        let target = self.root.join(relative_path(digest));
+        let metadata = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.is_symlink() || !metadata.is_file() {
+            return Err(Error::InvalidReference);
+        }
+        let parent = target.parent().ok_or(Error::InvalidReference)?;
+        self.inspect_directory(parent)?;
+        if !fs::canonicalize(&target)?.starts_with(fs::canonicalize(&self.root)?) {
+            return Err(Error::InvalidReference);
+        }
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let _ = fs::remove_dir(parent);
+        Ok(true)
     }
     fn verify_file(&self, target: &Path) -> Result<(), Error> {
         let metadata = fs::symlink_metadata(target)?;

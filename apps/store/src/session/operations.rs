@@ -1,17 +1,18 @@
-use super::codec::key;
+use super::codec::{digest as valid_digest, key};
 use super::{
-    ContextStateTable, Event, EventTable, ExclusionTable, FileChangeTable, InstructionEntryTable,
-    InstructionStateTable, JobTable, ManifestTable, Message, MessageTable, Notification,
-    NotificationTable, Pending, PendingTable, RevisionTable, Sequence, SequenceTable, SessionTable,
-    Task, TaskTable, TodoStateTable, TodoTable,
+    AttachmentRetirement, AttachmentRetirementTable, ContextStateTable, Event, EventTable,
+    ExclusionTable, FileChangeTable, InstructionEntryTable, InstructionStateTable, JobTable,
+    ManifestTable, Message, MessageTable, Notification, NotificationTable, Pending, PendingTable,
+    RevisionTable, Sequence, SequenceTable, SessionTable, Task, TaskTable, TodoStateTable,
+    TodoTable,
 };
 use crate::project::remove_children;
 use crate::{
     Error, IndexCursor, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
     tuple_key,
 };
-use std::ops::Bound;
-use ycoding_schema::{JsonValue, LosslessString};
+use std::{collections::BTreeSet, ops::Bound};
+use ycoding_schema::{DomainDecode, JsonValue, LosslessString, prompt::ManagedAttachmentContent};
 
 fn reject(tx: &mut Write<'_>, kind: &'static str, message: &'static str) -> Error {
     tx.reject(Error::Domain { kind, message })
@@ -181,25 +182,9 @@ pub fn claim_sequence(
 
 pub fn delete_aggregate(tx: &mut Write<'_>, aggregate: &LosslessString) -> Result<bool, Error> {
     let prefix = key(aggregate);
-    loop {
-        let rows = tx.index_range::<EventTable>(
-            "event_aggregate_seq_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: None,
-                limit: 128,
-            },
-        )?;
-        if rows.is_empty() {
-            break;
-        }
-        for row in rows {
-            tx.delete::<EventTable>(&EventTable::primary_key(&row.record))?;
-        }
-    }
+    remove_index_prefix_retiring::<EventTable>(tx, "event_aggregate_seq_idx", &prefix, |row| {
+        &row.data
+    })?;
     tx.delete::<SequenceTable>(&prefix)
 }
 
@@ -521,8 +506,18 @@ pub fn delete(tx: &mut Write<'_>, id: &LosslessString) -> Result<bool, Error> {
             delete_task(tx, &row.record.session_id)?;
         }
     }
-    remove_index_prefix::<MessageTable>(tx, "session_message_session_seq_idx", &prefix)?;
-    remove_index_prefix::<PendingTable>(tx, "session_pending_session_admitted_seq_idx", &prefix)?;
+    remove_index_prefix_retiring::<MessageTable>(
+        tx,
+        "session_message_session_seq_idx",
+        &prefix,
+        |row| &row.data,
+    )?;
+    remove_index_prefix_retiring::<PendingTable>(
+        tx,
+        "session_pending_session_admitted_seq_idx",
+        &prefix,
+        |row| &row.data,
+    )?;
     remove_index_prefix::<super::AdmissionReceiptTable>(
         tx,
         "session_admission_receipt_session_idx",
@@ -604,6 +599,73 @@ pub fn delete_revision(
             return Ok(deleted);
         }
         current = next;
+    }
+}
+
+fn remove_index_prefix_retiring<T: TableSpec>(
+    tx: &mut Write<'_>,
+    name: &str,
+    prefix: &[u8],
+    data_of: impl Fn(&T::Record) -> &JsonValue,
+) -> Result<(), Error> {
+    let retire = tx.registered::<AttachmentRetirementTable>();
+    let mut seen = BTreeSet::new();
+    loop {
+        let rows = tx.index_range::<T>(
+            name,
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(prefix),
+                order: IndexOrder::Ascending,
+                after: None,
+                limit: 128,
+            },
+        )?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if retire {
+            let mut batch = BTreeSet::new();
+            for row in &rows {
+                collect_managed_digests(data_of(&row.record), &mut batch);
+            }
+            for digest in batch {
+                if seen.insert(digest.clone()) {
+                    AttachmentRetirementTable::put(
+                        tx,
+                        &AttachmentRetirement {
+                            digest: digest.into(),
+                        },
+                    )?;
+                }
+            }
+        }
+        for row in rows {
+            tx.delete::<T>(&T::primary_key(&row.record))?;
+        }
+    }
+}
+
+fn collect_managed_digests(value: &JsonValue, digests: &mut BTreeSet<String>) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            JsonValue::Object(object) => {
+                if let Some(content) = object.get(&"content".into())
+                    && let Ok(content) = ManagedAttachmentContent::decode(content)
+                    && valid_digest(&content.digest.0)
+                    && let Some(digest) = content.digest.0.as_str()
+                    && content.path.as_str()
+                        == Some(format!("attachments/sha256/{}/{digest}", &digest[..2]).as_str())
+                {
+                    digests.insert(digest.to_owned());
+                }
+                pending.extend(object.iter().map(|(_, child)| child));
+            }
+            JsonValue::Array(values) => pending.extend(values.iter()),
+            _ => {}
+        }
     }
 }
 

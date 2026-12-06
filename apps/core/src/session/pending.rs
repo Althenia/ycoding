@@ -398,6 +398,33 @@ impl Service {
         self.admit_input_attributed(request, None).await
     }
 
+    pub async fn admit_with_paths(
+        &self,
+        request: Request,
+        paths: Vec<super::attachment_admission::VerifiedPath>,
+    ) -> Result<Admitted, Error> {
+        super::autonomy::Service::new(self.client.clone())
+            .admit_checked(
+                self,
+                request,
+                None,
+                super::autonomy::Origin::User,
+                None,
+                (!paths.is_empty()).then_some(super::runner::InputCue {
+                    command: None,
+                    paths,
+                }),
+            )
+            .await
+            .map_err(|error| match error {
+                super::autonomy::Error::Store(error) => error,
+                super::autonomy::Error::NotFound(_) => Error::Domain {
+                    kind: "not_found",
+                    message: "Session not found",
+                },
+            })
+    }
+
     pub async fn admit_input_attributed(
         &self,
         request: Request,
@@ -693,17 +720,17 @@ pub(crate) fn receipt(
                 );
             }
             selected.insert("candidate".into(), JsonValue::Object(candidate_selected));
-            if let Some(JsonValue::Object(source)) = value.get(&"source".into()) {
-                if let (Some(message), Some(call)) = (
+            if let Some(JsonValue::Object(source)) = value.get(&"source".into())
+                && let (Some(message), Some(call)) = (
                     string(source, "messageID", 128)
                         .filter(|id| session_message::Id::new(id.clone()).is_ok()),
                     string(source, "callID", 128),
-                ) {
-                    let mut source_selected = ycoding_schema::JsonObject::new();
-                    source_selected.insert("messageID".into(), JsonValue::String(message));
-                    source_selected.insert("callID".into(), JsonValue::String(call));
-                    selected.insert("source".into(), JsonValue::Object(source_selected));
-                }
+                )
+            {
+                let mut source_selected = ycoding_schema::JsonObject::new();
+                source_selected.insert("messageID".into(), JsonValue::String(message));
+                source_selected.insert("callID".into(), JsonValue::String(call));
+                selected.insert("source".into(), JsonValue::Object(source_selected));
             }
             Some(JsonValue::Object(selected))
         });

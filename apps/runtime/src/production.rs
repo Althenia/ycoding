@@ -3305,6 +3305,7 @@ impl Maintenance {
             let retention = async {
                 #[cfg(unix)]
                 let mut stages = ycoding_core::resources::staging::Sweep::default();
+                let attachments = attachment_store::Store::new(factory.options.roots.data.clone());
                 loop {
                     if *stopped.borrow() {
                         break;
@@ -3386,6 +3387,24 @@ impl Maintenance {
                         ),
                         Err(error) => {
                             tracing::error!(%error, "Session history sweep failed")
+                        }
+                    }
+                    match &attachments {
+                        Ok(attachments) => {
+                            if let Err(error) =
+                                sessions.sweep_retired_attachments(attachments).await
+                            {
+                                tracing::error!(
+                                    %error,
+                                    "Retired managed attachment sweep failed"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                "Managed attachment store unavailable for retirement sweep"
+                            );
                         }
                     }
                     if *stopped.borrow() {
