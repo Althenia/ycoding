@@ -14,8 +14,9 @@ It does not own consent, grants, permissions or enrollment authority (the signed
 
 | Path | Responsibility |
 | --- | --- |
-| `manifest.json` | Permissions (`alarms`, `debugger`, `storage`, `tabs`, `tabGroups`), `http://127.0.0.1/*` only, `incognito: not_allowed`, CSP with `connect-src ws://127.0.0.1:*`. |
+| `manifest.json` | Permissions (`alarms`, `debugger`, `nativeMessaging`, `storage`, `tabs`, `tabGroups`), `http://127.0.0.1/*` only, `incognito: not_allowed`, CSP with `connect-src ws://127.0.0.1:*`. |
 | `service-worker.js` | Socket to `/api/interaction/chrome/connect` on the loopback service, pairing and match code, reconnect alarm and backoff, Chrome event listeners, request routing, the `safeCodes` error vocabulary. |
+| `discovery.js` | One memoized `service.address` request to the `com.ycoding.extension` native host; anything else discovers nothing. |
 | `controller.js` | Grant lifecycle: approval, leases, pause, resume, stop, revocation; `ChromeFault` codes; `storedLink` validation. |
 | `kernel.js` | Every debugger command and tab-group mutation; the `scriptMethods` allowlist; marker and group commands. |
 | `page.js` | Functions injected into the page: marker `MARK`, accessibility tree projection, preview frames. |
@@ -36,6 +37,7 @@ It does not own consent, grants, permissions or enrollment authority (the signed
 - The popup shows the match code and local address before Connect; secondary help stays keyboard reachable. Visual values live in `DESIGN.md` first, then in CSS, and `test/design-md.test.js` enforces both directions.
 - `service-worker.js` is bundled by `script/chrome-extension.ts` from its imports. A new static file (HTML, CSS, icon) must be added to `interactionExtensionFiles` in `script/release-layout.ts`, which `script/install.test.ts` asserts against the installed folder.
 - The wire to the service is defined in `specs/interaction.md` and `apps/core/src/platform/interaction`; change both sides in one change.
+- Discovery never overrides a stored link and never pairs. The native host name, its single method and the reply shape are shared with `apps/runtime/src/bin/ycoding-chrome-host.rs` and the manifest `script/install.sh` registers; change all three in one change.
 
 ## Changing it
 

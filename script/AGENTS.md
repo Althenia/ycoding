@@ -16,7 +16,7 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 | --- | --- |
 | `release-layout.ts` | Shared archive layout: extension file lists, helper application names, version cutoffs (`usesInteractionLayout`, `usesNativeReleaseLayout`). |
 | `release-archive.ts`, `release-publish.ts`, `release-version.sh` | Create and finalize archives and checksums; publish with replacement; resolve target, tag and version. |
-| `install.sh` | The published installer; verifies archives before it replaces anything. |
+| `install.sh` | The published installer; verifies archives before it replaces anything, and registers the `ycoding-chrome-host` native messaging manifest for Chrome and Chromium profile directories that already exist. |
 | `build-web-assets.ts`, `ycoding.schema.json` | Add the installer, config example, fonts, licenses and the checked-in configuration schema to `apps/web/dist`. |
 | `chrome-extension.ts`, `build-interaction-macos.ts`, `interaction-macos/`, `computer-use/` | Bundle `extensions/interaction-chrome`; build the macOS helper apps from the Swift sources. |
 | `ci-build-inputs.ts` | Maps a PR's changed paths to the `web`, `native`, `clients`, `appkit`, `tui` and `rust-audit` build selections. |

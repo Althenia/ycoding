@@ -22,6 +22,7 @@ include!(concat!(env!("OUT_DIR"), "/antigravity_identity.rs"));
 
 pub const BETA_NAMESPACE: &str = "ycoding-beta";
 pub(crate) const FRONTEND_EXECUTABLE_KEY: &str = "YCODING_FRONTEND_EXECUTABLE";
+pub const CHROME_DISCOVERY_FILENAME: &str = "chrome-service.json";
 
 pub fn namespace(channel: &str) -> &'static str {
     if channel == "beta" {
@@ -1148,13 +1149,12 @@ impl ManagedLaunch {
             config.cors.clone(),
         )
         .await?;
-        let url = format!("http://{}", server.address());
         let registration = (if config.password_generated {
             persist_service_password(config)
         } else {
             Ok(())
         })
-        .and_then(|()| Registration::write(config, &identity, &url));
+        .and_then(|()| Registration::write(config, &identity, server.address()));
         let registration = match registration {
             Ok(registration) => registration,
             Err(error) => {
@@ -1517,11 +1517,17 @@ async fn wait_for_shutdown(mode: Mode, stop: Arc<Notify>, signals: Signals) {
 #[derive(Clone)]
 struct Registration {
     file: PathBuf,
+    discovery: Option<PathBuf>,
     info: JsonValue,
 }
 
 impl Registration {
-    fn write(config: &LaunchConfig, identity: &Identity, url: &str) -> Result<Self, LaunchError> {
+    fn write(
+        config: &LaunchConfig,
+        identity: &Identity,
+        address: std::net::SocketAddr,
+    ) -> Result<Self, LaunchError> {
+        let url = format!("http://{address}");
         let file = config.state_dir.join(service_filename(&config.channel));
         let mut object = JsonObject::new();
         object.insert(
@@ -1534,7 +1540,7 @@ impl Registration {
         );
         object.insert(
             LosslessString::from("url"),
-            JsonValue::String(LosslessString::from(url)),
+            JsonValue::String(LosslessString::from(url.as_str())),
         );
         object.insert(
             LosslessString::from("pid"),
@@ -1546,9 +1552,34 @@ impl Registration {
         );
         let info = JsonValue::Object(object);
         let contents = stringify_json(&info);
-        let registration = Self { file, info };
+        let published = matches!(address.ip(), std::net::IpAddr::V4(value) if value.is_loopback());
+        let discovery = published.then(|| config.state_dir.join(CHROME_DISCOVERY_FILENAME));
+        let registration = Self {
+            file,
+            discovery: discovery.clone(),
+            info,
+        };
         if let Err(error) = write_private(&registration.file, contents.as_bytes()) {
             return Err(followed_by(error.into(), registration.remove_if_owned()));
+        }
+        if let Some(path) = &discovery {
+            let mut record = JsonObject::new();
+            record.insert(
+                LosslessString::from("address"),
+                JsonValue::String(LosslessString::from(url.as_str())),
+            );
+            record.insert(
+                LosslessString::from("channel"),
+                JsonValue::String(LosslessString::from(config.channel.as_str())),
+            );
+            record.insert(
+                LosslessString::from("pid"),
+                JsonValue::Number(identity.pid as f64),
+            );
+            let contents = stringify_json(&JsonValue::Object(record));
+            if let Err(error) = write_private(path, contents.as_bytes()) {
+                return Err(followed_by(error.into(), registration.remove_if_owned()));
+            }
         }
         Ok(registration)
     }
@@ -1559,6 +1590,13 @@ impl Registration {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
+            }
+            if let Some(path) = &self.discovery {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Ok(())

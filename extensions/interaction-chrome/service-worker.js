@@ -1,4 +1,5 @@
 import { ChromeFault, createChromeController, storedLink, validAddress } from "./controller.js"
+import { createDiscovery } from "./discovery.js"
 import { createChromeKernel } from "./kernel.js"
 
 const maxFrame = 262_144
@@ -11,6 +12,7 @@ const closeRejected = 4401
 const closeBusy = 4409
 const api = chrome
 const kernel = createChromeKernel(api)
+const discover = createDiscovery(api)
 const controller = createChromeController(kernel, {
   revoked: (event) => send(channel, { type: "revoked", ...event }),
   paused: (event) => send(channel, { type: "paused", ...event }),
@@ -282,7 +284,7 @@ async function onLocal(message, page) {
   const state = controller.localState(selection)
   if (message?.type === "status") {
     const saved = await load()
-    return { status, matchCode, address: saved.address ?? defaultAddress, authorized: !!saved.credential, ...state }
+    return { status, matchCode, address: saved.address ?? await discover() ?? defaultAddress, authorized: !!saved.credential, ...state }
   }
   if (!current?.ready) throw new ChromeFault("unavailable")
   if (message?.type === "approve") {

@@ -849,6 +849,8 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
     'codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"',
     'shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"',
     `printf 'receipt-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`,
+    `install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"`,
+    `codesign --sign ${signer} --force --timestamp=none --identifier app.ycoding.chrome-host "$host"`,
   ].map((command) => stage.indexOf(command))
   expect(stage).toContain(`requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"${signer}"'`)
   expect(stages.every((index) => index >= 0)).toBe(true)
@@ -858,7 +860,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(upload).toContain("name: release-runtime-darwin-arm64-${{ github.run_attempt }}")
   expect(upload).toContain("if-no-files-found: error")
   expect(jobStep(darwinJob, "Upload Apple Silicon release runtime").with?.path).toBe(
-    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/release-runtime/receipt.json\n",
+    "${{ runner.temp }}/release-runtime/ycoding-runtime\n${{ runner.temp }}/release-runtime/ycoding-chrome-host\n${{ runner.temp }}/release-runtime/receipt.json\n",
   )
   const order = prerequisites.map((name) => darwinBuild.indexOf(`- name: ${name}\n`))
   expect(order).toEqual([...order].sort((a, b) => a - b))
@@ -874,6 +876,8 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
   expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"`)
   expect(darwinStep("Build desktop app")).toContain("YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime\n")
   expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
+  expect(darwinStep("Verify packaged macOS signatures")).toContain('cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/release-runtime/ycoding-chrome-host"')
+  expect(darwinStep("Stage native executables")).toContain(String.raw`codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"`)
   expect(darwinStep("Verify archived Desktop signatures")).toContain('cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"')
 })
 
@@ -903,7 +907,7 @@ test.each(["complete", "missing executable", "wrong architecture"] as const)("a 
     const output = path.join(directory, "output")
     fs.writeFileSync(output, "")
     fs.mkdirSync(path.join(directory, "launchers"))
-    for (const binary of ["ycoding-runtime", "launchers/ycoding-desktop", "launchers/ycoding-tui"]) {
+    for (const binary of ["ycoding-runtime", "ycoding-chrome-host", "launchers/ycoding-desktop", "launchers/ycoding-tui"]) {
       if (state === "missing executable" && binary.endsWith("ycoding-tui")) continue
       fs.writeFileSync(path.join(directory, binary), state === "wrong architecture" && binary.endsWith("ycoding-runtime") ? "x86_64\n" : "arm64\n", { mode: 0o755 })
     }

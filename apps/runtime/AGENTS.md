@@ -16,6 +16,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 | Path | Responsibility |
 | --- | --- |
 | `src/launch.rs`, `src/bin/ycoding-runtime.rs` | Flags, channel and store selection, registration, signals, shutdown order |
+| `src/bin/ycoding-chrome-host.rs` | The Chrome Native Messaging host: answers `service.address` from `chrome-service.json` and nothing else |
 | `src/production.rs`, `src/production/` | Production composition: startup reconciliation, owner scopes, global services, tools |
 | `src/server.rs` | Router, health, WebSocket upgrade, WebTransport accept, stop |
 | `src/connection.rs`, `src/connection/event_streams.rs`, `src/tracks.rs` | One v5 `Connection` per socket; `session.log`, `event.subscribe` and `index.subscribe` feeds; per-concern MoQ track publishers (`index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`) when `Mapping::Tracks` is negotiated |
