@@ -1563,3 +1563,43 @@ async fn tracks_terminal_endings_distinguish_clean_end_and_rejections_from_trans
         Error::ResyncRequired("track fell behind")
     ));
 }
+
+#[tokio::test]
+async fn queued_backlog_requests_settle_unsent_on_shutdown() {
+    let (client, mut peer) = boot(SOURCE, SOURCE).await;
+    let client = client.unwrap();
+    let pending_budget = limits::PENDING_REQUESTS as usize;
+    let total = pending_budget + 6;
+    let mut handles = Vec::with_capacity(total);
+    for _ in 0..total {
+        let client = client.clone();
+        handles.push(tokio::spawn(async move {
+            client
+                .call("health.get", Scope::Machine, wire::object([]))
+                .await
+        }));
+    }
+    let mut received = Vec::new();
+    while received.len() < pending_budget {
+        for decision in peer.receive().await {
+            if let Decision::Request(request) = decision {
+                received.push(request);
+            }
+        }
+    }
+    assert_eq!(received.len(), pending_budget);
+    tokio::task::yield_now().await;
+    client.shutdown().await.unwrap();
+    let mut unsent = 0usize;
+    for handle in handles {
+        match timeout(GUARD, handle).await.unwrap().unwrap() {
+            Err(Error::Unsent) => unsent += 1,
+            Err(Error::Unknown) => {}
+            other => panic!("unexpected backlog shutdown outcome: {other:?}"),
+        }
+    }
+    assert!(
+        unsent >= 6,
+        "all queued backlog requests must settle as Error::Unsent on shutdown, got {unsent}"
+    );
+}

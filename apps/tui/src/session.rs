@@ -2950,6 +2950,7 @@ impl App {
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
         crate::dot_thread::disconnected(self);
+        crate::switcher::disconnected(self);
         self.drafting.creating = false;
         self.frontend_manifests.clear();
         self.frontend_route = None;
@@ -7001,6 +7002,43 @@ fn copy_selection(terminal: &mut Terminal, app: &mut App, text: &str) {
     app.actions.toast = Some(crate::actions::clipboard_feedback(result, None, None));
 }
 
+fn refresh_switcher(
+    state: &mut LiveState,
+    jobs: &mut JoinSet<Reply>,
+    client: &Client,
+    app: &mut App,
+    reload: bool,
+) {
+    if reload && !state.listing {
+        state.listing = true;
+        let location_gen = state.location_gen;
+        let client = client.clone();
+        let location = app.location.clone();
+        jobs.spawn(
+            async move { Reply::List(location_gen, sessions(&client, &location, None).await) },
+        );
+    }
+    for op in crate::switcher::follow(app) {
+        if op == crate::switcher::Op::Activity {
+            if state.activity_reading {
+                state.activity_dirty = true;
+                continue;
+            }
+            state.activity_reading = true;
+        }
+        let location_gen = state.location_gen;
+        let client = client.clone();
+        let location = app.location.clone();
+        let known = crate::switcher::known_roots(app);
+        jobs.spawn(async move {
+            Reply::Switcher(
+                location_gen,
+                crate::switcher::perform(&client, &location, op, known).await,
+            )
+        });
+    }
+}
+
 fn present(terminal: &mut Terminal, app: &mut App, size: (usize, usize)) -> io::Result<()> {
     terminal.mouse(app.settings.mouse())?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
@@ -7653,6 +7691,8 @@ struct LiveState {
     decision_reads: [(decision::Kind, DecisionRead); decision::Kind::ALL.len()],
     buffered: Backlog,
     listing: bool,
+    activity_reading: bool,
+    activity_dirty: bool,
     loading_shell: Option<u64>,
     next_output: Instant,
     reading_changes: bool,
@@ -7762,6 +7802,8 @@ fn on_location_changed(
     state.needs_forms = true;
     state.reading_forms = false;
     state.listing = false;
+    state.activity_reading = false;
+    state.activity_dirty = false;
     state.frontend_specs = VecDeque::from(app.settings.frontend_manifest_specs());
     next_frontend_manifest(
         jobs,
@@ -7964,6 +8006,8 @@ async fn connected(
         decision_reads: decision::Kind::ALL.map(|kind| (kind, DecisionRead::default())),
         buffered: Backlog::default(),
         listing: false,
+        activity_reading: false,
+        activity_dirty: false,
         loading_shell: None,
         next_output: Instant::now(),
         reading_changes: false,
@@ -8018,6 +8062,9 @@ async fn connected(
             let recall = crate::recall::load(&client, &id).await;
             Reply::Recall(session_gen, id, recall)
         });
+    }
+    if matches!(app.modal, Modal::Sessions(_)) {
+        refresh_switcher(&mut state, &mut jobs, client, app, true);
     }
     for (id, attention) in &mut app.attention.states {
         let key = (id.clone(), attention.initial_generation());
@@ -8513,6 +8560,10 @@ async fn connected(
                 match event {
                     Feed::Lost(reason) => return Ok(Flow::Lost(reason)),
                     Feed::IndexResubscribed => {
+                        crate::switcher::disconnected(app);
+                        if matches!(app.modal, Modal::Sessions(_)) {
+                            refresh_switcher(&mut state, &mut jobs, client, app, true);
+                        }
                         app.forms_fresh = false;
                         state.needs_forms = true;
                         state.needs_mcp = true;
@@ -8588,6 +8639,9 @@ async fn connected(
                         {
                             app.forms_fresh = false;
                             state.needs_forms = true;
+                        }
+                        if crate::switcher::observe(app, &event) {
+                            refresh_switcher(&mut state, &mut jobs, client, app, true);
                         }
                         let reads = app.project_event(&event);
                         if matches!(
@@ -9144,16 +9198,19 @@ async fn connected(
                     Reply::Skills(location_gen,outcome)=>if location_gen==state.location_gen {crate::skills::apply(app,outcome);},
                     Reply::Switcher(location_gen,outcome)=>{
                         if location_gen != state.location_gen { continue; }
+                        let activity=matches!(outcome,crate::switcher::Outcome::Activity(_));
+                        if activity {state.activity_reading=false;}
+                        if activity && std::mem::take(&mut state.activity_dirty) {
+                            if let crate::switcher::Outcome::Activity(partial) = outcome {
+                                crate::switcher::apply_stale_activity(app, partial);
+                            }
+                            if matches!(app.modal,Modal::Sessions(_)) {
+                                refresh_switcher(&mut state,&mut jobs,client,app,false);
+                            }
+                            continue;
+                        }
                         if crate::switcher::apply(app,outcome) {
-                            if !state.listing {
-                                let client=client.clone(); let location=app.location.clone();
-                                state.listing=true;
-                                jobs.spawn(async move {Reply::List(location_gen,sessions(&client,&location,None).await)});
-                            }
-                            for op in crate::switcher::follow(app) {
-                                let client=client.clone(); let location=app.location.clone();
-                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
-                            }
+                            refresh_switcher(&mut state,&mut jobs,client,app,true);
                         }
                     },
                     Reply::DotThread(outcome)=>{
@@ -9322,9 +9379,7 @@ async fn connected(
                         if !app.fresh && app.busy.is_none() {state.needs_sync|=state.sync.is_none();}
                         if matches!(app.modal,Modal::Decisions(_)|Modal::Decision) {state.needs_sync|=state.sync.is_none();}
                         if matches!(app.modal,Modal::Sessions(_)) {
-                            let client=client.clone(); let location=app.location.clone();
-                            let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,crate::switcher::Op::Activity).await)});
+                            refresh_switcher(&mut state,&mut jobs,client,app,false);
                         }
                     }
                 }
@@ -9342,20 +9397,14 @@ async fn connected(
                             let client=client.clone(); let location=app.location.clone();
                             jobs.spawn(async move {Reply::DotThread(crate::dot_thread::perform(&client,&location,op).await)});
                         }
-                        Action::List if !state.listing=>{
-                            state.listing=true;
-                            let location_gen=state.location_gen;
-                            {let client=client.clone(); let location=app.location.clone();
-                            jobs.spawn(async move {Reply::List(location_gen,sessions(&client,&location,None).await)});}
-                            for op in crate::switcher::follow(app) {
-                                let client=client.clone(); let location=app.location.clone();
-                                jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
-                            }
+                        Action::List=>{
+                            refresh_switcher(&mut state,&mut jobs,client,app,true);
                         }
                         Action::Manage(op)=>{
                             let client=client.clone(); let location=app.location.clone();
                             let location_gen=state.location_gen;
-                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op).await)});
+                            let known=crate::switcher::known_roots(app);
+                            jobs.spawn(async move {Reply::Switcher(location_gen,crate::switcher::perform(&client,&location,op,known).await)});
                         }
                         Action::Integrations=>{
                             let client=client.clone(); let location=app.location.clone();
@@ -9782,6 +9831,16 @@ fn normalize_index_notice(notice: &Value, epoch: &str) -> Value {
         }
     }
 
+    if event_type == "session.status" {
+        let status = match wire::field(notice, "state") {
+            Some("INDEX_SESSION_STATE_RUNNING") => Some("busy"),
+            Some("INDEX_SESSION_STATE_IDLE") => Some("idle"),
+            _ => None,
+        };
+        if let Some(status) = status {
+            data.insert("status".into(), json!({"type": status}));
+        }
+    }
     if notice["task_completed"] == true {
         data.insert("taskCompleted".into(), json!(true));
     }
@@ -19052,5 +19111,187 @@ mod tests {
             "data": {"sessionID": "ses_active"}
         });
         assert!(!is_index_notice(&legacy_event));
+
+        let status_running = json!({
+            "kind": "INDEX_NOTICE_SESSION_STATE",
+            "session_id": "ses_bg",
+            "root_session_id": "ses_bg",
+            "state": "INDEX_SESSION_STATE_RUNNING",
+            "event_type": "session.status",
+            "updated_ms": 501
+        });
+        let normalized_status = normalize_index_notice(&status_running, "epoch_1");
+        assert_eq!(normalized_status["type"], "session.status");
+        assert_eq!(normalized_status["data"]["status"]["type"], "busy");
+        assert_eq!(normalized_status["data"]["rootSessionID"], "ses_bg");
+    }
+
+    #[test]
+    fn switch_preserves_session_identity_staged_data_and_never_renders_stale_state_as_live() {
+        let mut app = staged_prompt_app();
+        app.online = true;
+        app.fresh = true;
+        app.epoch = "epoch_live".into();
+        app.id = Some("ses_a".into());
+        app.transcript.info = json!({
+            "id": "ses_a",
+            "title": "Alpha session",
+            "location": {"directory": "/synthetic"},
+            "agent": "God",
+            "model": {"providerID": "p", "id": "m"}
+        });
+        app.draft.insert("keep alpha draft");
+        app.list = vec![
+            json!({"id": "ses_a", "title": "Alpha session", "time": {"updated": 10}}),
+            json!({"id": "ses_b", "title": "Beta session", "time": {"updated": 20}}),
+        ];
+        if let Some(upload) = &mut app.upload {
+            upload.session = "ses_a".into();
+        }
+        let staged_id = app.receipt.as_ref().unwrap().id.clone();
+
+        app.switch("ses_b".into());
+        assert_eq!(app.id.as_deref(), Some("ses_b"));
+        assert!(!app.fresh);
+        assert!(!app.can_write());
+        let loading_frame = image_frame(&app);
+        assert!(
+            loading_frame.contains("Loading session…"),
+            "{loading_frame}"
+        );
+        assert!(!loading_frame.contains("ready"), "{loading_frame}");
+        assert!(!loading_frame.contains("Alpha session"), "{loading_frame}");
+
+        let mismatched = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_a",
+                "title": "Alpha session",
+                "location": {"directory": "/synthetic"}
+            },
+            "watermark": {"aggregateID": "ses_a", "seq": 1},
+            "messages": []
+        });
+        assert!(
+            app.establish_snapshot(mismatched, "epoch_live", "ses_b")
+                .is_err()
+        );
+        assert_eq!(app.id.as_deref(), Some("ses_b"));
+        assert!(!app.fresh);
+
+        let beta_snapshot = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_b",
+                "title": "Beta session",
+                "location": {"directory": "/synthetic"},
+                "agent": "God",
+                "model": {"providerID": "p", "id": "m"}
+            },
+            "watermark": {"aggregateID": "ses_b", "seq": 3},
+            "messages": [
+                {"id": "msg_b1", "type": "user", "text": "Hello beta", "time": {"created": 1000, "consumed": 1001}}
+            ]
+        });
+        app.establish_snapshot(beta_snapshot, "epoch_live", "ses_b")
+            .unwrap();
+        let syncing_frame = image_frame(&app);
+        assert!(
+            syncing_frame.contains("Synchronizing session…"),
+            "{syncing_frame}"
+        );
+        assert!(!syncing_frame.contains("ready"), "{syncing_frame}");
+
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        assert!(app.fresh);
+        assert!(app.can_write());
+        let beta_frame = image_frame(&app);
+        assert!(beta_frame.contains("ready"), "{beta_frame}");
+        assert!(beta_frame.contains("Hello beta"), "{beta_frame}");
+
+        app.switch("ses_a".into());
+        assert_eq!(app.id.as_deref(), Some("ses_a"));
+        assert!(!app.fresh);
+        assert!(app.draft.text().contains("keep alpha draft"));
+        let alpha_snapshot = json!({
+            "sourceEpoch": "epoch_live",
+            "session": {
+                "id": "ses_a",
+                "title": "Alpha session",
+                "location": {"directory": "/synthetic"},
+                "agent": "God",
+                "model": {"providerID": "p", "id": "m"}
+            },
+            "watermark": {"aggregateID": "ses_a", "seq": 2},
+            "messages": []
+        });
+        app.establish_snapshot(alpha_snapshot, "epoch_live", "ses_a")
+            .unwrap();
+        assert_eq!(
+            app.receipt.as_ref().map(|receipt| receipt.id.as_str()),
+            Some(staged_id.as_str())
+        );
+
+        crate::switcher::observe(
+            &mut app,
+            &normalize_index_notice(
+                &json!({
+                    "kind": "INDEX_NOTICE_SESSION_STATE",
+                    "session_id": "ses_b",
+                    "root_session_id": "ses_b",
+                    "state": "INDEX_SESSION_STATE_RUNNING",
+                    "event_type": "session.status",
+                    "updated_ms": 1000
+                }),
+                "epoch_live",
+            ),
+        );
+        crate::switcher::open(&mut app);
+        let open_running = crate::switcher::options(&app, "", 1000);
+        assert!(
+            open_running
+                .iter()
+                .any(|option| option.title == "Beta session" && option.category == "Running")
+        );
+
+        app.disconnected("Connection lost · retaining this view and draft");
+        assert!(!app.online);
+        assert!(!app.fresh);
+        assert_eq!(app.id.as_deref(), Some("ses_a"));
+        assert!(app.draft.text().contains("keep alpha draft"));
+        assert_eq!(
+            app.receipt.as_ref().map(|receipt| receipt.id.as_str()),
+            Some(staged_id.as_str())
+        );
+        let offline_switcher = crate::switcher::options(&app, "", 1000);
+        assert!(
+            offline_switcher
+                .iter()
+                .all(|option| option.category != "Running"),
+            "disconnected switcher must not show stale Running as live"
+        );
+        app.modal = Modal::None;
+        let offline_frame = image_frame(&app);
+        assert!(offline_frame.contains("Reconnecting…"), "{offline_frame}");
+        assert!(!offline_frame.contains("ready"), "{offline_frame}");
+
+        app.online = true;
+        let resync_frame = image_frame(&app);
+        assert!(
+            resync_frame.contains("Synchronizing session…"),
+            "{resync_frame}"
+        );
+        assert!(!app.can_write());
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        assert!(app.fresh);
+        assert!(app.can_write());
+        let recovered_frame = image_frame(&app);
+        assert!(recovered_frame.contains("ready"), "{recovered_frame}");
     }
 }

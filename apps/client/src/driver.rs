@@ -4,7 +4,7 @@ use crate::{
 };
 use prost::{Message as _, Name as _};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
     rc::Rc,
     sync::{
@@ -385,6 +385,7 @@ struct Driver {
     ready: Option<oneshot::Sender<Result<(), Error>>>,
     start: Instant,
     pending: HashMap<String, Pending>,
+    backlog: VecDeque<Command>,
     streams: HashMap<String, Stream>,
     tracks: HashMap<u64, TrackEntry>,
     next_track: u64,
@@ -468,6 +469,7 @@ async fn run(
         ready: Some(ready),
         start: Instant::now(),
         pending: HashMap::new(),
+        backlog: VecDeque::new(),
         streams: HashMap::new(),
         tracks: HashMap::new(),
         next_track: 0,
@@ -509,6 +511,7 @@ impl Driver {
         self.connection.start(0).map_err(Error::Protocol)?;
         loop {
             self.cancel_abandoned()?;
+            self.drain_backlog();
             self.flush(carrier, stop)?;
             if *stop.lock() {
                 return Ok(());
@@ -559,37 +562,52 @@ impl Driver {
         self.start.elapsed().as_millis() as u64
     }
 
-    fn enqueue(&mut self, request: Request) -> Result<(String, Option<StreamPlan>), ProtocolError> {
+    fn enqueue(&mut self, request: &Request) -> Result<String, ProtocolError> {
         let epoch = self
             .connection_epoch
             .as_deref()
             .ok_or(ProtocolError::Epoch)?;
         let reserved = request.reserve(epoch);
         let now = self.now();
-        let id = self.connection.request(
+        self.connection.request(
             request.operation.operation_id,
-            request.scope,
-            request.payload,
+            request.scope.clone(),
+            request.payload.clone(),
             reserved,
             now,
-        )?;
-        Ok((id, request.stream))
+        )
     }
 
     fn admit(&mut self, command: Command) {
-        let Command {
-            request,
-            reply,
-            sent,
-        } = command;
-        if reply.abandoned(&sent) {
+        if command.reply.abandoned(&command.sent) {
             return;
         }
-        match self.enqueue(request) {
-            Ok((id, plan)) => {
-                self.pending.insert(id, Pending { sent, plan, reply });
+        self.backlog.push_back(command);
+        self.drain_backlog();
+    }
+
+    fn drain_backlog(&mut self) {
+        while let Some(mut command) = self.backlog.pop_front() {
+            if command.reply.abandoned(&command.sent) {
+                continue;
             }
-            Err(error) => reply.reject(Error::RequestRejected(error)),
+            match self.enqueue(&command.request) {
+                Ok(id) => {
+                    self.pending.insert(
+                        id,
+                        Pending {
+                            sent: command.sent,
+                            plan: command.request.stream.take(),
+                            reply: command.reply,
+                        },
+                    );
+                }
+                Err(ProtocolError::Limit) if !self.pending.is_empty() => {
+                    self.backlog.push_front(command);
+                    return;
+                }
+                Err(error) => command.reply.reject(Error::RequestRejected(error)),
+            }
         }
     }
 
@@ -670,6 +688,8 @@ impl Driver {
 
     fn cancel_abandoned(&mut self) -> Result<(), Error> {
         self.tracks.retain(|_, entry| !entry.cancel.is_closed());
+        self.backlog
+            .retain(|command| !command.reply.abandoned(&command.sent));
         let abandoned = self
             .pending
             .iter()
@@ -728,8 +748,8 @@ impl Driver {
                     false,
                 )?
             };
-            match self.enqueue(request) {
-                Ok((request_id, _)) => {
+            match self.enqueue(&request) {
+                Ok(request_id) => {
                     self.pending.insert(
                         request_id,
                         Pending {
@@ -1181,6 +1201,9 @@ impl Driver {
             let _ = ready.send(Err(
                 error.unwrap_or(Error::Transport("MoQ session closed before Ready"))
             ));
+        }
+        for command in self.backlog.drain(..) {
+            command.reply.reject(send_disposition(&command.sent));
         }
         for (_, work) in self.pending.drain() {
             work.reply.reject(send_disposition(&work.sent));
