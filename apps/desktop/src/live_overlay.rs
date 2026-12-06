@@ -1,0 +1,748 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+use ycoding_client::live_deltas::{DeltaPart, LiveOverlay};
+
+use crate::ui;
+
+const MAX_ORDINAL_PARTS: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct TranscriptOverlay {
+    inner: LiveOverlay,
+    active_messages: BTreeMap<String, BTreeSet<String>>,
+    tool_names: BTreeMap<(String, String, String), String>,
+}
+
+impl TranscriptOverlay {
+    pub(crate) fn observe_event(&mut self, value: &Value, selected: Option<&str>) -> bool {
+        let event = value
+            .get("event")
+            .filter(|event| event.is_object())
+            .unwrap_or(value);
+        let Some(raw_kind) = event
+            .get("type")
+            .or_else(|| event.get("typeName"))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        let kind = raw_kind.strip_suffix(".1").unwrap_or(raw_kind);
+        let payload = event
+            .get("properties")
+            .or_else(|| event.get("data"))
+            .or_else(|| event.get("payload"))
+            .unwrap_or(event);
+        let Some(session_id) = payload
+            .get("sessionID")
+            .or_else(|| payload.get("session_id"))
+            .or_else(|| {
+                value.get("durable").and_then(|durable| {
+                    durable
+                        .get("aggregateID")
+                        .or_else(|| durable.get("aggregate_id"))
+                })
+            })
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+
+        match kind {
+            "session.text.delta" => {
+                let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
+                else {
+                    return false;
+                };
+                let Some(ordinal) = payload.get("ordinal").and_then(Value::as_u64) else {
+                    return false;
+                };
+                let Some(delta) = payload.get("delta").and_then(Value::as_str) else {
+                    return false;
+                };
+                if self
+                    .inner
+                    .apply_delta(
+                        session_id,
+                        message_id,
+                        DeltaPart::Text(ordinal as usize),
+                        delta,
+                        false,
+                    )
+                    .is_some()
+                {
+                    self.track_message(session_id, message_id);
+                    return selected == Some(session_id);
+                }
+                false
+            }
+            "session.reasoning.delta" => {
+                let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
+                else {
+                    return false;
+                };
+                let Some(ordinal) = payload.get("ordinal").and_then(Value::as_u64) else {
+                    return false;
+                };
+                let Some(delta) = payload.get("delta").and_then(Value::as_str) else {
+                    return false;
+                };
+                if self
+                    .inner
+                    .apply_delta(
+                        session_id,
+                        message_id,
+                        DeltaPart::Reasoning(ordinal as usize),
+                        delta,
+                        false,
+                    )
+                    .is_some()
+                {
+                    self.track_message(session_id, message_id);
+                    return selected == Some(session_id);
+                }
+                false
+            }
+            "session.tool.input.started" => {
+                if let (Some(message_id), Some(call_id), Some(name)) = (
+                    payload.get("assistantMessageID").and_then(Value::as_str),
+                    payload.get("callID").and_then(Value::as_str),
+                    payload.get("name").and_then(Value::as_str),
+                ) {
+                    self.tool_names.insert(
+                        (
+                            session_id.to_owned(),
+                            message_id.to_owned(),
+                            call_id.to_owned(),
+                        ),
+                        name.to_owned(),
+                    );
+                }
+                false
+            }
+            "session.tool.input.delta" => {
+                let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
+                else {
+                    return false;
+                };
+                let Some(call_id) = payload.get("callID").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Some(delta) = payload.get("delta").and_then(Value::as_str) else {
+                    return false;
+                };
+                if self
+                    .inner
+                    .apply_delta(
+                        session_id,
+                        message_id,
+                        DeltaPart::ToolInput(call_id.to_owned()),
+                        delta,
+                        false,
+                    )
+                    .is_some()
+                {
+                    self.track_message(session_id, message_id);
+                    return selected == Some(session_id);
+                }
+                false
+            }
+            "session.tool.progress" => {
+                let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
+                else {
+                    return false;
+                };
+                let Some(call_id) = payload.get("callID").and_then(Value::as_str) else {
+                    return false;
+                };
+                let progress = tool_progress_text(payload);
+                if self
+                    .inner
+                    .apply_delta(
+                        session_id,
+                        message_id,
+                        DeltaPart::ToolProgress(call_id.to_owned()),
+                        &progress,
+                        true,
+                    )
+                    .is_some()
+                {
+                    self.track_message(session_id, message_id);
+                    return selected == Some(session_id);
+                }
+                false
+            }
+            "session.text.ended" => {
+                if let (Some(message_id), Some(ordinal)) = (
+                    payload.get("assistantMessageID").and_then(Value::as_str),
+                    payload.get("ordinal").and_then(Value::as_u64),
+                ) {
+                    self.inner.settle_part(
+                        session_id,
+                        message_id,
+                        DeltaPart::Text(ordinal as usize),
+                    );
+                }
+                false
+            }
+            "session.reasoning.ended" => {
+                if let (Some(message_id), Some(ordinal)) = (
+                    payload.get("assistantMessageID").and_then(Value::as_str),
+                    payload.get("ordinal").and_then(Value::as_u64),
+                ) {
+                    self.inner.settle_part(
+                        session_id,
+                        message_id,
+                        DeltaPart::Reasoning(ordinal as usize),
+                    );
+                }
+                false
+            }
+            "session.tool.input.ended" | "session.tool.called" => {
+                if let (Some(message_id), Some(call_id)) = (
+                    payload.get("assistantMessageID").and_then(Value::as_str),
+                    payload.get("callID").and_then(Value::as_str),
+                ) {
+                    self.inner
+                        .settle_tool_input(session_id, message_id, call_id);
+                }
+                false
+            }
+            "session.tool.success" | "session.tool.failed" => {
+                if let (Some(message_id), Some(call_id)) = (
+                    payload.get("assistantMessageID").and_then(Value::as_str),
+                    payload.get("callID").and_then(Value::as_str),
+                ) {
+                    self.inner.settle_tool(session_id, message_id, call_id);
+                    self.tool_names.remove(&(
+                        session_id.to_owned(),
+                        message_id.to_owned(),
+                        call_id.to_owned(),
+                    ));
+                }
+                false
+            }
+            "session.step.ended" | "session.step.failed" => {
+                if let Some(message_id) = payload.get("assistantMessageID").and_then(Value::as_str)
+                {
+                    self.settle_message(session_id, message_id);
+                }
+                false
+            }
+            "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted" => {
+                if let Some(messages) = self.active_messages.remove(session_id) {
+                    for message_id in messages {
+                        self.inner.settle_message(session_id, &message_id);
+                    }
+                }
+                self.tool_names.retain(|(sid, _, _), _| sid != session_id);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn reconcile_snapshot(&mut self, session_id: &str, raw_messages: &[Value]) {
+        for message in raw_messages {
+            if message.get("type").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(message_id) = message.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let completed = message
+                .get("time")
+                .and_then(|time| time.get("completed"))
+                .is_some_and(|value| !value.is_null());
+            if completed {
+                self.settle_message(session_id, message_id);
+                continue;
+            }
+            let mut settled_parts = Vec::new();
+            if let Some(content) = message.get("content").and_then(Value::as_array) {
+                let mut text_ordinal = 0usize;
+                let mut reasoning_ordinal = 0usize;
+                let last_index = content.len().saturating_sub(1);
+                for (index, item) in content.iter().enumerate() {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if index < last_index {
+                                settled_parts.push(DeltaPart::Text(text_ordinal));
+                            }
+                            text_ordinal += 1;
+                        }
+                        Some("reasoning") => {
+                            let done = item
+                                .get("time")
+                                .and_then(|time| time.get("completed"))
+                                .is_some_and(|value| !value.is_null());
+                            if done || index < last_index {
+                                settled_parts.push(DeltaPart::Reasoning(reasoning_ordinal));
+                            }
+                            reasoning_ordinal += 1;
+                        }
+                        Some("tool") => {
+                            if let Some(call_id) = item.get("id").and_then(Value::as_str) {
+                                let status = item
+                                    .get("state")
+                                    .and_then(|state| state.get("status"))
+                                    .and_then(Value::as_str);
+                                match status {
+                                    Some("running") => {
+                                        settled_parts.push(DeltaPart::ToolInput(call_id.into()));
+                                    }
+                                    Some("completed" | "error") => {
+                                        settled_parts.push(DeltaPart::ToolInput(call_id.into()));
+                                        settled_parts.push(DeltaPart::ToolProgress(call_id.into()));
+                                        self.tool_names.remove(&(
+                                            session_id.to_owned(),
+                                            message_id.to_owned(),
+                                            call_id.to_owned(),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.inner
+                .reconcile_snapshot_message(session_id, message_id, false, settled_parts);
+        }
+    }
+
+    pub(crate) fn apply_to_messages(&self, session_id: &str, messages: &mut Vec<ui::Message>) {
+        let Some(message_ids) = self.active_messages.get(session_id) else {
+            return;
+        };
+        for message_id in message_ids {
+            let buffers: Vec<(&DeltaPart, &str)> =
+                self.inner.message_buffers(session_id, message_id).collect();
+            if buffers.is_empty() {
+                continue;
+            }
+            let position = if let Some(index) = messages.iter().position(|m| m.id == *message_id) {
+                index
+            } else {
+                messages.push(ui::Message {
+                    id: message_id.clone(),
+                    created: 0,
+                    streaming: true,
+                    author: "Assistant".into(),
+                    text: String::new(),
+                    from_user: false,
+                    delivery: ui::DeliveryStatus::Sent,
+                    parts: Vec::new(),
+                });
+                messages.len() - 1
+            };
+            let message = &mut messages[position];
+            message.streaming = true;
+            for (part, content) in buffers {
+                match part {
+                    DeltaPart::Text(ordinal) => {
+                        apply_text_part(&mut message.parts, *ordinal, content);
+                    }
+                    DeltaPart::Reasoning(ordinal) => {
+                        apply_reasoning_part(&mut message.parts, *ordinal, content);
+                    }
+                    DeltaPart::ToolInput(call_id) => {
+                        let name = self
+                            .tool_names
+                            .get(&(session_id.to_owned(), message_id.clone(), call_id.clone()))
+                            .map_or("tool", String::as_str);
+                        apply_tool_input(&mut message.parts, call_id, name, content);
+                    }
+                    DeltaPart::ToolProgress(call_id) => {
+                        let name = self
+                            .tool_names
+                            .get(&(session_id.to_owned(), message_id.clone(), call_id.clone()))
+                            .map_or("tool", String::as_str);
+                        apply_tool_progress(&mut message.parts, call_id, name, content);
+                    }
+                }
+            }
+            message.text = message
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ui::MessagePart::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+
+    pub(crate) fn clear_session(&mut self, session_id: &str) {
+        self.inner.clear_session(session_id);
+        self.active_messages.remove(session_id);
+        self.tool_names.retain(|(sid, _, _), _| sid != session_id);
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.inner.clear_all();
+        self.active_messages.clear();
+        self.tool_names.clear();
+    }
+
+    fn track_message(&mut self, session_id: &str, message_id: &str) {
+        self.active_messages
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(message_id.to_owned());
+    }
+
+    fn settle_message(&mut self, session_id: &str, message_id: &str) {
+        self.inner.settle_message(session_id, message_id);
+        if let Some(messages) = self.active_messages.get_mut(session_id) {
+            messages.remove(message_id);
+            if messages.is_empty() {
+                self.active_messages.remove(session_id);
+            }
+        }
+        self.tool_names
+            .retain(|(sid, mid, _), _| sid != session_id || mid != message_id);
+    }
+}
+
+fn apply_text_part(parts: &mut Vec<ui::MessagePart>, ordinal: usize, content: &str) {
+    if ordinal >= MAX_ORDINAL_PARTS {
+        return;
+    }
+    let mut seen = 0usize;
+    for part in parts.iter_mut() {
+        if let ui::MessagePart::Text(existing) = part {
+            if seen == ordinal {
+                *existing = content.to_owned();
+                return;
+            }
+            seen += 1;
+        }
+    }
+    while seen < ordinal {
+        parts.push(ui::MessagePart::Text(String::new()));
+        seen += 1;
+    }
+    parts.push(ui::MessagePart::Text(content.to_owned()));
+}
+
+fn apply_reasoning_part(parts: &mut Vec<ui::MessagePart>, ordinal: usize, content: &str) {
+    if ordinal >= MAX_ORDINAL_PARTS {
+        return;
+    }
+    let mut seen = 0usize;
+    for part in parts.iter_mut() {
+        if let ui::MessagePart::Reasoning(existing) = part {
+            if seen == ordinal {
+                existing.text = content.to_owned();
+                return;
+            }
+            seen += 1;
+        }
+    }
+    while seen < ordinal {
+        parts.push(ui::MessagePart::Reasoning(ui::ReasoningPart {
+            text: String::new(),
+            created: None,
+            completed: None,
+        }));
+        seen += 1;
+    }
+    parts.push(ui::MessagePart::Reasoning(ui::ReasoningPart {
+        text: content.to_owned(),
+        created: None,
+        completed: None,
+    }));
+}
+
+fn apply_tool_input(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &str, content: &str) {
+    let safe = crate::view::safe_text(content);
+    for part in parts.iter_mut() {
+        if let ui::MessagePart::Tool { id, input, .. } = part
+            && id == call_id
+        {
+            *input = safe;
+            return;
+        }
+    }
+    parts.push(ui::MessagePart::Tool {
+        id: call_id.to_owned(),
+        name: name.to_owned(),
+        status: "streaming".into(),
+        input: safe,
+        content: Vec::new(),
+    });
+}
+
+fn apply_tool_progress(parts: &mut Vec<ui::MessagePart>, call_id: &str, name: &str, content: &str) {
+    let lines = if content.is_empty() {
+        Vec::new()
+    } else {
+        vec![content.to_owned()]
+    };
+    for part in parts.iter_mut() {
+        if let ui::MessagePart::Tool {
+            id,
+            status,
+            content: existing,
+            ..
+        } = part
+            && id == call_id
+        {
+            if status == "streaming" || status == "pending" {
+                *status = "running".into();
+            }
+            *existing = lines;
+            return;
+        }
+    }
+    parts.push(ui::MessagePart::Tool {
+        id: call_id.to_owned(),
+        name: name.to_owned(),
+        status: "running".into(),
+        input: String::new(),
+        content: lines,
+    });
+}
+
+fn tool_progress_text(payload: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(items) = payload.get("content").and_then(Value::as_array) {
+        for item in items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                        lines.push(text.to_owned());
+                    }
+                }
+                Some("file") => {
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Attachment");
+                    let mime = item.get("mime").and_then(Value::as_str).unwrap_or("");
+                    lines.push(format!("Attachment: {name} ({mime})"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if lines.is_empty()
+        && let Some(structured) = payload.get("structured")
+        && let Some(map) = structured.as_object()
+        && !map.is_empty()
+    {
+        lines.push(crate::view::safe_text(&structured.to_string()));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deltas_project_text_reasoning_tool_input_and_progress_into_messages() {
+        let mut overlay = TranscriptOverlay::default();
+        let mut messages = Vec::new();
+
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0, "delta": "Hello "}
+            }),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0, "delta": "world"}
+            }),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.reasoning.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0, "delta": "Checking state"}
+            }),
+            Some("ses_1")
+        ));
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.tool.input.started",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "name": "read_file"}
+            }),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.tool.input.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "delta": "{\"path\":\"a.rs\"}"}
+            }),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.tool.progress",
+                "data": {
+                    "sessionID": "ses_1",
+                    "assistantMessageID": "msg_1",
+                    "callID": "call_1",
+                    "structured": {},
+                    "content": [{"type": "text", "text": "reading 50%"}]
+                }
+            }),
+            Some("ses_1")
+        ));
+
+        overlay.apply_to_messages("ses_1", &mut messages);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "msg_1");
+        assert!(messages[0].streaming);
+        assert_eq!(messages[0].text, "Hello world");
+        assert!(matches!(
+            &messages[0].parts[0],
+            ui::MessagePart::Text(text) if text == "Hello world"
+        ));
+        assert!(matches!(
+            &messages[0].parts[1],
+            ui::MessagePart::Reasoning(part) if part.text == "Checking state"
+        ));
+        assert!(matches!(
+            &messages[0].parts[2],
+            ui::MessagePart::Tool { id, name, status, input, content }
+                if id == "call_1"
+                    && name == "read_file"
+                    && status == "running"
+                    && input == "{\"path\":\"a.rs\"}"
+                    && content == &vec!["reading 50%".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn late_deltas_after_durable_boundaries_including_empty_text_are_ignored() {
+        let mut overlay = TranscriptOverlay::default();
+
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.text.ended",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0, "text": ""}
+            }),
+            Some("ses_1")
+        ));
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "ordinal": 0, "delta": "late fragment"}
+            }),
+            Some("ses_1")
+        ));
+
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.tool.called",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "input": {}, "executed": true}
+            }),
+            Some("ses_1")
+        ));
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.tool.input.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "delta": "late input"}
+            }),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.tool.progress",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "structured": {}, "content": [{"type": "text", "text": "active"}]}
+            }),
+            Some("ses_1")
+        ));
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.tool.success",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "structured": {}, "content": [], "executed": true}
+            }),
+            Some("ses_1")
+        ));
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.tool.progress",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_1", "callID": "call_1", "structured": {}, "content": [{"type": "text", "text": "late progress"}]}
+            }),
+            Some("ses_1")
+        ));
+
+        let mut messages = Vec::new();
+        overlay.apply_to_messages("ses_1", &mut messages);
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn reconcile_snapshot_settles_completed_messages_and_preserves_active_streaming_parts() {
+        let mut overlay = TranscriptOverlay::default();
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_done", "ordinal": 0, "delta": "draft"}
+            }),
+            Some("ses_1")
+        ));
+        assert!(overlay.observe_event(
+            &json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_live", "ordinal": 1, "delta": "still streaming"}
+            }),
+            Some("ses_1")
+        ));
+
+        overlay.reconcile_snapshot(
+            "ses_1",
+            &[
+                json!({
+                    "id": "msg_done",
+                    "type": "assistant",
+                    "time": {"created": 1, "completed": 2},
+                    "content": [{"type": "text", "text": "canonical"}]
+                }),
+                json!({
+                    "id": "msg_live",
+                    "type": "assistant",
+                    "time": {"created": 3},
+                    "content": [{"type": "text", "text": "first"}, {"type": "text", "text": ""}]
+                }),
+            ],
+        );
+
+        assert!(!overlay.observe_event(
+            &json!({
+                "type": "session.text.delta",
+                "data": {"sessionID": "ses_1", "assistantMessageID": "msg_done", "ordinal": 0, "delta": "late"}
+            }),
+            Some("ses_1")
+        ));
+
+        let mut messages = vec![ui::Message {
+            id: "msg_live".into(),
+            created: 3,
+            streaming: true,
+            author: "Agent".into(),
+            text: "first".into(),
+            from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![
+                ui::MessagePart::Text("first".into()),
+                ui::MessagePart::Text(String::new()),
+            ],
+        }];
+        overlay.apply_to_messages("ses_1", &mut messages);
+        assert_eq!(messages[0].text, "first\nstill streaming");
+    }
+}

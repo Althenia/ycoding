@@ -1,0 +1,67 @@
+# Desktop guide
+
+`apps/desktop` is the `ycoding-desktop` crate: the macOS application, a GPUI window over a Rust controller that talks to a runtime through `ycoding-client`. It must never become a second runtime, an HTTP forwarder or a store of record; it shows what the backend reports and sends typed, revision-fenced requests.
+
+## Owns
+
+- The controller (`DesktopApplication`), the view state it publishes, the GPUI window and its pages, native menus, notifications and accessibility announcements, preferences, bundled-runtime verification and the update installer.
+- Not here: Session behavior and persistence (`apps/core`, `apps/runtime`), wire shapes and transport (`apps/schema`, `protocol/ycoding/v5`, `apps/client`, `apps/moq`) and release workflow (`.github/workflows/release.yml`, `script/build-desktop-release.sh`). The behavior contract is [`specs/desktop.md`](../../specs/desktop.md); visual rules are in [`DESIGN.md`](./DESIGN.md).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs` | macOS entry point; requires the `Contents/MacOS/ycoding-desktop` bundle layout and picks the preference directory |
+| `src/application.rs`, `src/ui.rs`, `src/live_overlay.rs` | `DesktopApplication`, the `Application` trait (`submit(Intent)`, `snapshot()` returning `Arc<State>`, `shutdown()`), and in-memory streaming delta overlay over `ycoding_client::live_deltas::LiveOverlay` |
+| `src/backend.rs`, `src/resources.rs`, `src/connection.rs`, `src/client.rs` | Own and shared backend lifecycle, bundle and runtime verification, connection generations, the `ycoding-client` adapter |
+| `src/workspace.rs`, `src/pending.rs`, `src/management.rs`, `src/usage.rs`, `src/folders.rs` | Revision-fenced reads and mutations for Sessions, requests, settings panels, usage and folders |
+| `src/view.rs`, `src/presentation.rs`, `src/preferences.rs`, `src/settings.rs` | Pure view state, theme and display preferences, persisted choices |
+| `src/gpui_host.rs`, `src/gpui_host/` | The GPUI window, intent dispatch and per-page hosts |
+| `src/gpui_view.rs`, `src/gpui_view/`, `src/gpui_input.rs` | Rendering of `State` and the native text input |
+| `src/appkit.rs`, `src/attention.rs` | AppKit calls GPUI lacks (menus, user notifications, VoiceOver announcements) and the scoped, deduplicated attention events behind them |
+| `src/keyboard.rs`, `src/shortcuts.rs`, `src/slash.rs`, `src/palette.rs`, `src/commands.rs` | Shortcuts, slash commands and the command palette |
+| `src/updates.rs`, `src/updates/` | Release discovery and signed-bundle installation |
+| `build.rs` | Generates `ShellPalette` constants from the `DESIGN.md` front matter |
+| `tests/`, `examples/` | Integration suites, `appkit_smoke` and the `visual_scene` capture harness |
+
+## Rules
+
+- Dependencies are `ycoding-client`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. Never add `ycoding-core` or `ycoding-runtime`. GPUI, `gpui_platform`, `gpui_macos`, `objc2` and `block2` are macOS-only; the controller modules compile and test on other targets, the window does not.
+- The window renders `State` and submits `Intent`. It builds no network request, holds no credential and decides nothing from transcript or event content, which is data ([backend ownership](../../specs/desktop.md#backend-ownership)).
+- Every read and non-idempotent mutation carries the connection revision: stale read results never trigger mutations, and uncertain non-idempotent mutations are never retried automatically. Prompt and Cloud Dot thread sends enter a per-session outbox with stable idempotent input IDs, rebind across reconnect, reconcile against reloaded state and retry automatically until admitted ([chat workspace](../../specs/desktop.md#chat-workspace)).
+- During reconnect and background refresh, retain last-confirmed read-only Session, rail, Dot thread, companion and page state while keeping mutating controls disabled until the active revision revalidates.
+- The backend credential exists only in the Rust connection owner and the spawned child's environment. Keep it out of arguments, preferences, logs, view state and errors.
+- Bundled runtime launch goes through the verified manifest in `resources.rs` ([bundle and release](../../specs/desktop.md#bundle-and-release)). Never resolve the runtime through `PATH` or the app executable.
+- Display text is redacted and size-bounded before it enters `State`; an event over 16,384 UTF-8 bytes becomes a resync signal.
+- On MoQ track-mapped runtimes, `NativeClient` subscribes to the persistent `index` track (driving rail, directory, usage, project and attention invalidation from `IndexNotice`s) plus `session/<id>/live` tracks only for the selected Session, distinct active companion owner, and focused child/subagent sessions (falling back transparently to `Scope::Global` on legacy peers). Transient track-local `PublishDone` / `ResyncRequired` faults resubscribe only the affected track and emit `IndexResync` or `SessionResync(id)` without entering `Reconnecting`; terminal/rejected Session tracks (`TrackEnded`, `Unauthorized`, `Rejected`) stop resubscribing until deselected while sibling tracks stay live. Live text, reasoning, tool input and tool progress deltas update the active transcript in memory through `live_overlay.rs` (`LiveOverlay`) instead of triggering full `session.snapshot` reloads, and settle immediately on durable boundary events.
+- `build.rs` reads `DESIGN.md` and panics when a theme lacks a required role. Edit color tokens in `DESIGN.md` first; `presentation::tests::shell_palette_matches_all_desktop_design_roles` checks each role.
+- `tests/keyboard_shortcuts.rs` and `tests/slash_commands.rs` compile `src/keyboard.rs` and `src/slash.rs` with `#[path]`, and `src/application.rs` and `src/connection.rs` include `tests/workspace_support/mod.rs` and `tests/lifecycle_support/mod.rs`. Keep `slash.rs` free of `crate::` imports and `keyboard.rs` dependent only on `crate::slash`.
+- The `local-bundle` feature selects the `app.ycoding.desktop.local` preference directory and disables the update installer. The `visual-fixture` feature exists only for `examples/visual_scene.rs`.
+
+## Changing it
+
+1. Read [`DESIGN.md`](./DESIGN.md) and its `extends` chain before a visual change. Change the rule first, then the view, tests and `DESIGN.md` together.
+2. Put controller behavior in the controller modules and test it without a window: `tests/workspace_controller.rs` and `tests/pending_controller.rs` drive `DesktopApplication` through the fake client in `tests/workspace_support/mod.rs`. Add the failing case there first.
+3. Put presentation behavior in view state (`ui.rs`, `view.rs`) and prove it with the `src/*_tests.rs` modules, then with a `tests/gpui_*.rs` case that renders through `gpui::TestAppContext`.
+4. Fixtures under `tests/fixtures/*.json` are loaded with `include_str!` from `src/`; edit them only with the test that reads them.
+5. Update the owning page in the same change: `specs/desktop.md` for controller behavior and limits, `docs/configuration.md` for settings and environment, and the release note for user-visible changes. A wire change starts in `protocol/ycoding/v5`.
+
+## Checks
+
+Run from the repository root; the GPUI suites need macOS.
+
+```sh
+cargo test --locked -p ycoding-desktop --test workspace_controller
+cargo test --locked -p ycoding-desktop --test pending_controller
+cargo test --locked -p ycoding-desktop --test slash_commands --test keyboard_shortcuts
+cargo test --locked -p ycoding-desktop --test gpui_shell
+cargo test --locked -p ycoding-desktop --lib presentation::tests::shell_palette_matches_all_desktop_design_roles
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-desktop --all-targets -- -D warnings
+```
+
+- Replace `gpui_shell` with the `gpui_*` file that covers the page you changed (`gpui_connection`, `gpui_input`, `gpui_navigation`, `gpui_pending`, `gpui_rail`, `gpui_requests`, `gpui_transcript`, `gpui_usage`, `gpui_workspace`).
+- Lint a changed design file with `python3 ~/.agents/skills/daedalus/scripts/design_md.py lint apps/desktop/DESIGN.md --strict`.
+- Capture synthetic scenes with `cargo run --locked -p ycoding-desktop --features visual-fixture --example visual_scene -- <scene> <output-directory>` (scene names are in `examples/visual_scene.rs`). `cargo run --locked -p ycoding-desktop --example appkit_smoke` checks the native text input.
+- Test files sit directly under `tests/` and register by name because the package has no `[[test]]` entries; helper directories (`workspace_support`, `lifecycle_support`, `session_tools`) are modules, not targets. Run `python3 script/rust-workspace-check.py` after adding one.
+- Window, VoiceOver and packaged-bundle behavior need a real macOS check; a unit or GPUI test does not replace it. Use no real user preferences, credentials or installed daemon.

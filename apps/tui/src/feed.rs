@@ -1,0 +1,1384 @@
+use crate::wire;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    io,
+    pin::Pin,
+    task::Poll,
+    time::Duration,
+};
+use tokio::time::{Sleep, sleep, timeout};
+use ycoding_client::{Client, Domain, Error, Subscription};
+
+const INITIAL_RESUBSCRIBE_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_RESUBSCRIBE_BACKOFF: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub(crate) enum Feed {
+    IndexEvent(Domain),
+    SessionEvent {
+        session: String,
+        event: Domain,
+    },
+    IndexResubscribed,
+    SessionResubscribed(String),
+    SessionEnded {
+        session: String,
+        reason: &'static str,
+    },
+    Lost(&'static str),
+}
+
+enum SubscribeError {
+    TimedOut,
+    Client(Error),
+}
+
+type PendingSubscription =
+    Pin<Box<dyn Future<Output = Result<Subscription, SubscribeError>> + Send>>;
+type PollTask<'a> = Pin<Box<dyn Future<Output = PollOutcome> + 'a>>;
+
+pub(crate) struct EventFeed {
+    client: Client,
+    index: State,
+    live: BTreeMap<String, State>,
+    cursor: usize,
+}
+
+enum State {
+    Live {
+        stream: Subscription,
+        consecutive_resyncs: u32,
+    },
+    Backoff {
+        sleep: Pin<Box<Sleep>>,
+        attempt: u32,
+    },
+    Subscribing {
+        pending: PendingSubscription,
+        resubscribe: bool,
+        attempt: u32,
+    },
+    Stopped,
+}
+
+enum PollTarget {
+    Index,
+    Session(String),
+}
+
+enum PollOutcome {
+    Next(Result<Option<Domain>, Error>),
+    Subscribed(Result<Subscription, SubscribeError>),
+    RetryDue,
+}
+
+fn resubscribe_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let millis = INITIAL_RESUBSCRIBE_BACKOFF
+        .as_millis()
+        .saturating_mul(1u128 << shift);
+    Duration::from_millis(millis.min(MAX_RESUBSCRIBE_BACKOFF.as_millis()) as u64)
+}
+
+impl EventFeed {
+    pub(crate) async fn open(client: &Client) -> io::Result<Self> {
+        let index = subscribe_index(client.clone())
+            .await
+            .map_err(|error| match error {
+                SubscribeError::TimedOut => io::Error::other("event subscription timed out"),
+                SubscribeError::Client(error) => {
+                    io::Error::other(format!("could not subscribe to index events: {error}"))
+                }
+            })?;
+        Ok(Self {
+            client: client.clone(),
+            index: State::Live {
+                stream: index,
+                consecutive_resyncs: 0,
+            },
+            live: BTreeMap::new(),
+            cursor: 0,
+        })
+    }
+
+    pub(crate) fn set_sessions(&mut self, desired: BTreeSet<String>) {
+        self.live.retain(|id, _| desired.contains(id));
+        for id in desired {
+            if self.live.contains_key(&id) {
+                continue;
+            }
+            self.live.insert(
+                id.clone(),
+                State::Subscribing {
+                    pending: Box::pin(subscribe_session(self.client.clone(), id)),
+                    resubscribe: false,
+                    attempt: 0,
+                },
+            );
+        }
+    }
+
+    pub(crate) async fn next(&mut self) -> Feed {
+        loop {
+            let (target, outcome, selected, count) = {
+                let mut tasks: Vec<(PollTarget, PollTask<'_>)> =
+                    Vec::with_capacity(1 + self.live.len());
+                if let Some(task) = poll_state(&mut self.index) {
+                    tasks.push((PollTarget::Index, task));
+                }
+                for (id, state) in &mut self.live {
+                    if let Some(task) = poll_state(state) {
+                        tasks.push((PollTarget::Session(id.clone()), task));
+                    }
+                }
+                if tasks.is_empty() {
+                    return Feed::Lost("event feed stopped");
+                }
+                let count = tasks.len();
+                let start = self.cursor % count;
+                let (selected, outcome) = std::future::poll_fn(|cx| {
+                    for offset in 0..count {
+                        let index = (start + offset) % count;
+                        if let Poll::Ready(outcome) = tasks[index].1.as_mut().poll(cx) {
+                            return Poll::Ready((index, outcome));
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                let target = tasks.swap_remove(selected).0;
+                (target, outcome, selected, count)
+            };
+            self.cursor = (selected + 1) % count;
+            match (target, outcome) {
+                (PollTarget::Index, PollOutcome::Next(result)) => match result {
+                    Ok(Some(event)) => {
+                        if let State::Live {
+                            consecutive_resyncs,
+                            ..
+                        } = &mut self.index
+                        {
+                            *consecutive_resyncs = 0;
+                        }
+                        return Feed::IndexEvent(event);
+                    }
+                    Ok(None) => {
+                        self.index = State::Stopped;
+                        return Feed::Lost("index event stream ended");
+                    }
+                    Err(error) if error.source_changed() => {
+                        self.index = State::Stopped;
+                        return Feed::Lost("runtime source changed");
+                    }
+                    Err(error) if error.track_terminal() => {
+                        self.index = State::Stopped;
+                        return Feed::Lost("index event stream rejected");
+                    }
+                    Err(Error::ResyncRequired(_)) => {
+                        let consecutive = match &self.index {
+                            State::Live {
+                                consecutive_resyncs,
+                                ..
+                            } => *consecutive_resyncs,
+                            _ => 0,
+                        };
+                        let next_attempt = consecutive.saturating_add(1);
+                        self.index = if consecutive == 0 {
+                            State::Subscribing {
+                                pending: Box::pin(subscribe_index(self.client.clone())),
+                                resubscribe: true,
+                                attempt: next_attempt,
+                            }
+                        } else {
+                            State::Backoff {
+                                sleep: Box::pin(sleep(resubscribe_backoff(consecutive))),
+                                attempt: next_attempt,
+                            }
+                        };
+                    }
+                    Err(Error::StreamInterrupted) => {
+                        self.index = State::Stopped;
+                        return Feed::Lost("event stream interrupted");
+                    }
+                    Err(Error::Transport(_)) => {
+                        self.index = State::Stopped;
+                        return Feed::Lost("event stream transport lost");
+                    }
+                    Err(_) => {
+                        self.index = State::Stopped;
+                        return Feed::Lost("event stream failed");
+                    }
+                },
+                (PollTarget::Index, PollOutcome::RetryDue) => {
+                    let attempt = match std::mem::replace(&mut self.index, State::Stopped) {
+                        State::Backoff { attempt, .. } => attempt,
+                        _ => 1,
+                    };
+                    self.index = State::Subscribing {
+                        pending: Box::pin(subscribe_index(self.client.clone())),
+                        resubscribe: true,
+                        attempt,
+                    };
+                }
+                (PollTarget::Index, PollOutcome::Subscribed(result)) => {
+                    let (resubscribe, attempt) =
+                        match std::mem::replace(&mut self.index, State::Stopped) {
+                            State::Subscribing {
+                                resubscribe,
+                                attempt,
+                                ..
+                            } => (resubscribe, attempt),
+                            _ => (false, 0),
+                        };
+                    let Ok(stream) = result else {
+                        return Feed::Lost("event resubscription failed");
+                    };
+                    self.index = State::Live {
+                        stream,
+                        consecutive_resyncs: attempt,
+                    };
+                    if resubscribe {
+                        return Feed::IndexResubscribed;
+                    }
+                }
+                (PollTarget::Session(id), PollOutcome::Next(result)) => match result {
+                    Ok(Some(event)) => {
+                        if let Some(State::Live {
+                            consecutive_resyncs,
+                            ..
+                        }) = self.live.get_mut(&id)
+                        {
+                            *consecutive_resyncs = 0;
+                        }
+                        return Feed::SessionEvent { session: id, event };
+                    }
+                    Ok(None) => {
+                        self.live.insert(id.clone(), State::Stopped);
+                        return Feed::SessionEnded {
+                            session: id,
+                            reason: "track ended",
+                        };
+                    }
+                    Err(error) if error.source_changed() => {
+                        self.live.insert(id, State::Stopped);
+                        return Feed::Lost("runtime source changed");
+                    }
+                    Err(error @ Error::ResyncRequired(reason)) if error.track_terminal() => {
+                        self.live.insert(id.clone(), State::Stopped);
+                        return Feed::SessionEnded {
+                            session: id,
+                            reason,
+                        };
+                    }
+                    Err(Error::ResyncRequired(_)) => {
+                        let consecutive = match self.live.get(&id) {
+                            Some(State::Live {
+                                consecutive_resyncs,
+                                ..
+                            }) => *consecutive_resyncs,
+                            _ => 0,
+                        };
+                        let next_attempt = consecutive.saturating_add(1);
+                        let next_state = if consecutive == 0 {
+                            State::Subscribing {
+                                pending: Box::pin(subscribe_session(
+                                    self.client.clone(),
+                                    id.clone(),
+                                )),
+                                resubscribe: true,
+                                attempt: next_attempt,
+                            }
+                        } else {
+                            State::Backoff {
+                                sleep: Box::pin(sleep(resubscribe_backoff(consecutive))),
+                                attempt: next_attempt,
+                            }
+                        };
+                        self.live.insert(id, next_state);
+                    }
+                    Err(Error::StreamInterrupted) => {
+                        self.live.insert(id, State::Stopped);
+                        return Feed::Lost("event stream interrupted");
+                    }
+                    Err(Error::Transport(_)) => {
+                        self.live.insert(id, State::Stopped);
+                        return Feed::Lost("event stream transport lost");
+                    }
+                    Err(_) => {
+                        self.live.insert(id.clone(), State::Stopped);
+                        return Feed::SessionEnded {
+                            session: id,
+                            reason: "session event stream failed",
+                        };
+                    }
+                },
+                (PollTarget::Session(id), PollOutcome::RetryDue) => {
+                    let attempt = match self.live.remove(&id) {
+                        Some(State::Backoff { attempt, .. }) => attempt,
+                        _ => 1,
+                    };
+                    self.live.insert(
+                        id.clone(),
+                        State::Subscribing {
+                            pending: Box::pin(subscribe_session(self.client.clone(), id)),
+                            resubscribe: true,
+                            attempt,
+                        },
+                    );
+                }
+                (PollTarget::Session(id), PollOutcome::Subscribed(result)) => {
+                    let (resubscribe, attempt) = match self.live.remove(&id) {
+                        Some(State::Subscribing {
+                            resubscribe,
+                            attempt,
+                            ..
+                        }) => (resubscribe, attempt),
+                        _ => (false, 0),
+                    };
+                    match result {
+                        Ok(stream) => {
+                            self.live.insert(
+                                id.clone(),
+                                State::Live {
+                                    stream,
+                                    consecutive_resyncs: attempt,
+                                },
+                            );
+                            if resubscribe {
+                                return Feed::SessionResubscribed(id);
+                            }
+                        }
+                        Err(SubscribeError::Client(error)) if error.source_changed() => {
+                            self.live.insert(id, State::Stopped);
+                            return Feed::Lost("runtime source changed");
+                        }
+                        Err(SubscribeError::Client(Error::StreamInterrupted)) => {
+                            self.live.insert(id, State::Stopped);
+                            return Feed::Lost("event stream interrupted");
+                        }
+                        Err(SubscribeError::Client(Error::Transport(_))) => {
+                            self.live.insert(id, State::Stopped);
+                            return Feed::Lost("event stream transport lost");
+                        }
+                        Err(SubscribeError::Client(error @ Error::ResyncRequired(reason)))
+                            if error.track_terminal() =>
+                        {
+                            self.live.insert(id.clone(), State::Stopped);
+                            return Feed::SessionEnded {
+                                session: id,
+                                reason,
+                            };
+                        }
+                        Err(SubscribeError::Client(Error::Domain(reason))) => {
+                            self.live.insert(id.clone(), State::Stopped);
+                            return Feed::SessionEnded {
+                                session: id,
+                                reason,
+                            };
+                        }
+                        Err(_) => {
+                            let next_attempt = attempt.saturating_add(1);
+                            self.live.insert(
+                                id,
+                                State::Backoff {
+                                    sleep: Box::pin(sleep(resubscribe_backoff(next_attempt))),
+                                    attempt: next_attempt,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn poll_state(state: &mut State) -> Option<PollTask<'_>> {
+    match state {
+        State::Live { stream, .. } => {
+            Some(Box::pin(
+                async move { PollOutcome::Next(stream.next().await) },
+            ))
+        }
+        State::Backoff { sleep, .. } => Some(Box::pin(async move {
+            sleep.as_mut().await;
+            PollOutcome::RetryDue
+        })),
+        State::Subscribing { pending, .. } => Some(Box::pin(async move {
+            PollOutcome::Subscribed(pending.as_mut().await)
+        })),
+        State::Stopped => None,
+    }
+}
+
+async fn subscribe_index(client: Client) -> Result<Subscription, SubscribeError> {
+    timeout(wire::READ_TIMEOUT, client.subscribe_index())
+        .await
+        .map_err(|_| SubscribeError::TimedOut)?
+        .map_err(SubscribeError::Client)
+}
+
+async fn subscribe_session(
+    client: Client,
+    session: String,
+) -> Result<Subscription, SubscribeError> {
+    timeout(wire::READ_TIMEOUT, client.subscribe_session(session))
+        .await
+        .map_err(|_| SubscribeError::TimedOut)?
+        .map_err(SubscribeError::Client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::{Message as _, Name as _};
+    use serde_json::{Value, json};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+    use ycoding_client::Endpoint;
+    use ycoding_moq::{Carrier, Incoming, Listener, Mapping, Options, PublishDoneCode};
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Config, Connection, Decision, Direction, EventMetadata},
+        decode_strict, domain_json, limits, v5,
+    };
+
+    const SOURCE: &str = "source-fixture";
+    const EPOCH: &str = "connection-fixture";
+    const GUARD: Duration = Duration::from_secs(5);
+
+    struct Runtime {
+        socket: Option<Carrier>,
+        connection: Connection,
+        now: u64,
+    }
+
+    struct Fixture {
+        listener: Listener,
+        origin: String,
+        health: Arc<AtomicUsize>,
+        options: Options,
+    }
+
+    impl Runtime {
+        fn socket(&mut self) -> &mut Carrier {
+            self.socket.as_mut().unwrap()
+        }
+
+        async fn receive(&mut self) -> Vec<Decision> {
+            let Incoming::Frame(bytes) = timeout(GUARD, self.socket().recv()).await.unwrap() else {
+                panic!("the client closed the connection");
+            };
+            let token = self.connection.admit_incoming(bytes.len() as u64).unwrap();
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            let request = matches!(frame.body, Some(v5::frame::Body::Request(_)));
+            let ordinal = frame.delivery_ordinal;
+            let decisions = self
+                .connection
+                .accept_incoming(&token, frame, self.now)
+                .unwrap();
+            assert!(
+                !decisions
+                    .iter()
+                    .any(|decision| matches!(decision, Decision::Closed(_))),
+                "the runtime rejected a client frame: {decisions:?}"
+            );
+            if request {
+                self.connection
+                    .consume(v5::LedgerClass::Normal, ordinal.unwrap(), self.now)
+                    .unwrap();
+            }
+            decisions
+        }
+
+        async fn flush(&mut self) {
+            while let Some(prepared) = self.connection.prepare_handoff(self.now) {
+                let bytes = prepared.frame().encode_to_vec();
+                assert!(matches!(
+                    self.connection
+                        .handoff(prepared, bytes.len() as u64, self.now)
+                        .unwrap()
+                        .as_slice(),
+                    [Decision::Send(_)]
+                ));
+                assert!(self.socket().send(bytes));
+            }
+        }
+
+        async fn request(&mut self, expected: &str) -> v5::Request {
+            loop {
+                for decision in self.receive().await {
+                    match decision {
+                        Decision::Request(request) => {
+                            assert_eq!(
+                                request.operation_id,
+                                operation(expected).operation_id,
+                                "expected {expected}"
+                            );
+                            return request;
+                        }
+                        decision => assert_eq!(decision, Decision::Established),
+                    }
+                }
+                self.flush().await;
+            }
+        }
+
+        async fn reply(&mut self, request: v5::Request, name: &str, result: Value) {
+            let body = v5::frame::Body::Result(v5::Result {
+                request_id: request.request_id,
+                operation_id: request.operation_id,
+                settlement: operation(name).settlement,
+                outcome: Some(v5::result::Outcome::Success(payload(
+                    &operation(name).result_type,
+                    result,
+                ))),
+            });
+            self.queue(v5::LedgerClass::Normal, body);
+            self.flush().await;
+        }
+
+        async fn accept_scope(&mut self, id: &str, expected: v5::Scope) {
+            let request = self.request("event.subscribe").await;
+            let subscribe: v5::EventSubscribeRequest = decode_strict(&request.payload).unwrap();
+            assert_eq!(subscribe.scope, expected);
+            let request_id = request.request_id.clone();
+            self.reply(request, "event.subscribe", json!({"subscription_id": id}))
+                .await;
+            self.connection
+                .accept_subscription(
+                    &request_id,
+                    id.into(),
+                    expected,
+                    self.now,
+                    Direction::Send,
+                    None,
+                )
+                .unwrap();
+        }
+
+        async fn accept(&mut self, id: &str) {
+            self.accept_scope(id, global()).await;
+        }
+
+        async fn unsubscribed(&mut self, id: &str) {
+            let request = self.request("event.unsubscribe").await;
+            let unsubscribe: v5::EventUnsubscribeRequest = decode_strict(&request.payload).unwrap();
+            assert_eq!(unsubscribe.subscription_id, id);
+            self.reply(request, "event.unsubscribe", json!({"data": {}}))
+                .await;
+            self.end(id).await;
+        }
+
+        async fn end(&mut self, id: &str) {
+            self.queue(
+                v5::LedgerClass::Event,
+                v5::frame::Body::StreamEnd(v5::StreamEnd {
+                    subscription_id: id.into(),
+                }),
+            );
+            self.flush().await;
+        }
+
+        async fn publish_scope(&mut self, subscription: &str, scope: v5::Scope, id: &str) {
+            let event = json!({"id": id, "created": 0, "sourceEpoch": SOURCE, "type": "models-dev.refreshed", "data": {}});
+            self.connection
+                .enqueue_event(
+                    v5::EventRecord {
+                        event_id: id.into(),
+                        created_ms: 0,
+                        durable: None,
+                        event: payload("ycoding.v5.PublicEvent", event),
+                    },
+                    EventMetadata {
+                        subscription_id: subscription.into(),
+                        scope,
+                        source_epoch: SOURCE.into(),
+                        message_id: None,
+                        priority: v5::PriorityMode::Interactive,
+                    },
+                    self.now,
+                )
+                .unwrap();
+            self.now += Budgets::default().interactive_coalesce_ms;
+            self.flush().await;
+        }
+
+        async fn publish(&mut self, subscription: &str, id: &str) {
+            self.publish_scope(subscription, global(), id).await;
+        }
+
+        fn queue(&mut self, ledger: v5::LedgerClass, body: v5::frame::Body) {
+            let reserved = v5::Frame {
+                revision: limits::REVISION as u32,
+                connection_epoch: Some(EPOCH.into()),
+                ledger: Some(ledger as i32),
+                delivery_ordinal: Some(u64::MAX),
+                tiny_consumed_through: Some(u64::MAX),
+                body: Some(body.clone()),
+            }
+            .encoded_len() as u64;
+            self.connection.enqueue(body, reserved, self.now).unwrap();
+        }
+    }
+
+    impl Fixture {
+        async fn bind_with(options: Options) -> Self {
+            let listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
+            let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://127.0.0.1:{}/", health.local_addr().unwrap().port());
+            let document = json!({
+                "healthy": true,
+                "version": "fixture",
+                "pid": 4242,
+                "sourceEpoch": SOURCE,
+                "moq": {"port": listener.port(), "certificateSha256": listener.certificate_sha256()},
+            })
+            .to_string();
+            let served = Arc::new(AtomicUsize::new(0));
+            let count = served.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = health.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        socket.read_exact(&mut byte).await.unwrap();
+                        request.push(byte[0]);
+                    }
+                    assert!(request.starts_with(b"GET /api/health HTTP/1.1\r\n"));
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
+                        document.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            Self {
+                listener,
+                origin,
+                health: served,
+                options,
+            }
+        }
+
+        async fn bind() -> Self {
+            Self::bind_with(Options::new(limits::CLIENT_FRAME_BYTES)).await
+        }
+
+        async fn bind_legacy() -> Self {
+            Self::bind_with(Options::legacy(limits::CLIENT_FRAME_BYTES)).await
+        }
+
+        async fn connect(&mut self) -> (Client, Runtime) {
+            let options = self.options;
+            let (client, runtime) = tokio::join!(
+                timeout(
+                    GUARD,
+                    Client::connect(Endpoint::explicit(&self.origin, None).unwrap())
+                ),
+                async {
+                    let request = timeout(GUARD, self.listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let socket = request.accept_with_options(options).await.unwrap();
+                    let tracks = socket.mapping() == Mapping::Tracks;
+                    let mut runtime = Runtime {
+                        socket: Some(socket),
+                        connection: Connection::new(
+                            Config {
+                                local_role: v5::PeerRole::Server,
+                                peer_role: v5::PeerRole::LocalClient,
+                                source_epoch: SOURCE.into(),
+                                connection_epoch: EPOCH.into(),
+                                budgets: Budgets::default(),
+                                authorized_sessions: BTreeSet::new(),
+                                authorized_workspaces: BTreeSet::new(),
+                                reservation: None,
+                                event_types: BTreeSet::from([
+                                    "ycoding.v5.SessionLogItem".into(),
+                                    "ycoding.v5.PublicEvent".into(),
+                                    "ycoding.v5.IndexNotice".into(),
+                                ]),
+                                tracks,
+                            },
+                            OPERATIONS.clone(),
+                            0,
+                        )
+                        .unwrap(),
+                        now: 0,
+                    };
+                    assert!(runtime.receive().await.is_empty());
+                    runtime.flush().await;
+                    runtime
+                }
+            );
+            (client.unwrap().unwrap(), runtime)
+        }
+
+        async fn subscribe_legacy(&mut self, id: &str) -> (Client, Runtime, EventFeed) {
+            let (client, mut runtime) = self.connect().await;
+            let (feed, ()) = tokio::join!(EventFeed::open(&client), runtime.accept(id));
+            let mut feed = feed.unwrap();
+            assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
+            (client, runtime, feed)
+        }
+    }
+
+    async fn open_legacy() -> (EventFeed, Runtime) {
+        let (_, runtime, feed) = Fixture::bind_legacy().await.subscribe_legacy("sub-1").await;
+        (feed, runtime)
+    }
+
+    async fn next(feed: &mut EventFeed) -> Feed {
+        timeout(GUARD, feed.next()).await.unwrap()
+    }
+
+    async fn resubscription(feed: &mut EventFeed, runtime: &mut Runtime, id: &str) -> Feed {
+        let serve = runtime.accept(id);
+        tokio::pin!(serve);
+        tokio::select! {
+            outcome = feed.next() => outcome,
+            () = &mut serve => next(feed).await,
+        }
+    }
+
+    fn index_event_type(feed: Feed) -> String {
+        let Feed::IndexEvent(event) = feed else {
+            panic!("expected an index event, got {feed:?}");
+        };
+        wire::decode(event).unwrap()["type"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn index_event_id(feed: Feed) -> String {
+        let Feed::IndexEvent(event) = feed else {
+            panic!("expected an index event, got {feed:?}");
+        };
+        wire::decode(event).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn operation(name: &str) -> &'static v5::OperationDescriptor {
+        OPERATIONS
+            .iter()
+            .find(|operation| operation.diagnostic_name == name)
+            .unwrap()
+    }
+
+    fn payload(name: &str, value: Value) -> v5::TypedPayload {
+        v5::TypedPayload {
+            type_name: name.into(),
+            payload: domain_json::encode(
+                name,
+                &wire::encode(value),
+                limits::INLINE_BODY_BYTES as usize,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn global() -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Global(v5::Empty {})),
+        }
+    }
+
+    fn machine() -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Machine(v5::Empty {})),
+        }
+    }
+
+    fn session_scope(id: &str) -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Session(id.into())),
+        }
+    }
+
+    fn track_event_frame(
+        subscription_id: &str,
+        scope: v5::Scope,
+        source_epoch: &str,
+        delivery_ordinal: Option<u64>,
+        events: Vec<v5::EventRecord>,
+    ) -> Vec<u8> {
+        v5::Frame {
+            revision: limits::REVISION as u32,
+            connection_epoch: Some(EPOCH.into()),
+            ledger: Some(v5::LedgerClass::Event as i32),
+            delivery_ordinal,
+            tiny_consumed_through: None,
+            body: Some(v5::frame::Body::EventBatch(v5::EventBatch {
+                subscription_id: subscription_id.into(),
+                scope,
+                source_epoch: source_epoch.into(),
+                events,
+            })),
+        }
+        .encode_to_vec()
+    }
+
+    fn index_notice_record(id: &str, session: &str) -> v5::EventRecord {
+        v5::EventRecord {
+            event_id: id.into(),
+            created_ms: 100,
+            durable: None,
+            event: v5::TypedPayload {
+                type_name: v5::IndexNotice::full_name(),
+                payload: v5::IndexNotice {
+                    kind: v5::IndexNoticeKind::IndexNoticeSessionState as i32,
+                    session_id: Some(session.into()),
+                    state: Some(v5::IndexSessionState::Running as i32),
+                    event_type: Some("session.execution.started.1".into()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            },
+        }
+    }
+
+    fn session_event_record(id: &str, session: &str, seq: u64) -> v5::EventRecord {
+        let event = json!({
+            "id": id,
+            "created": 100,
+            "sourceEpoch": SOURCE,
+            "type": "session.execution.started",
+            "durable": {"aggregateID": session, "seq": seq, "version": 1},
+            "data": {"sessionID": session}
+        });
+        v5::EventRecord {
+            event_id: id.into(),
+            created_ms: 100,
+            durable: Some(v5::DurablePosition {
+                aggregate_id: session.into(),
+                sequence: seq,
+                version: 1,
+            }),
+            event: payload("ycoding.v5.PublicEvent", event),
+        }
+    }
+
+    #[tokio::test]
+    async fn tracks_session_publish_done_resubscribes_only_that_track_while_index_and_sibling_deliver()
+     {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        assert!(client.supports_tracks());
+        let mut requests = runtime.socket().take_track_requests().unwrap();
+
+        let mut feed = EventFeed::open(&client).await.unwrap();
+        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(index_req.track(), "index");
+        let index_pub = index_req.accept(1);
+
+        feed.set_sessions(BTreeSet::from(["ses_a".into(), "ses_b".into()]));
+
+        let mut session_pubs = BTreeMap::new();
+        let (first_feed, ()) = tokio::join!(next(&mut feed), async {
+            while session_pubs.len() < 2 {
+                let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+                let name = req.track().to_owned();
+                session_pubs.insert(name, req.accept(1));
+            }
+            assert!(index_pub.send(track_event_frame(
+                "track:index",
+                machine(),
+                SOURCE,
+                Some(1),
+                vec![index_notice_record("idx-1", "ses_a")],
+            )));
+        });
+        let Feed::IndexEvent(notice) = first_feed else {
+            panic!("expected IndexEvent, got {first_feed:?}");
+        };
+        let decoded = wire::decode(notice).unwrap();
+        assert_eq!(decoded["kind"], "INDEX_NOTICE_SESSION_STATE");
+        assert_eq!(decoded["session_id"], "ses_a");
+
+        let ses_a_pub = session_pubs.remove("session/ses_a/live").unwrap();
+        let ses_b_pub = session_pubs.remove("session/ses_b/live").unwrap();
+
+        ses_a_pub.end(PublishDoneCode::InternalError, "encode failed");
+
+        let (outcome, retry_pub) = tokio::join!(next(&mut feed), async {
+            let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(req.track(), "session/ses_a/live");
+            req.accept(1)
+        });
+        assert!(
+            matches!(outcome, Feed::SessionResubscribed(ref id) if id == "ses_a"),
+            "expected SessionResubscribed(ses_a), got {outcome:?}"
+        );
+
+        assert!(ses_b_pub.send(track_event_frame(
+            "track:session/ses_b/live",
+            session_scope("ses_b"),
+            SOURCE,
+            Some(1),
+            vec![session_event_record("evt-b-1", "ses_b", 1)],
+        )));
+        let sibling = next(&mut feed).await;
+        let Feed::SessionEvent { session, event } = sibling else {
+            panic!("expected sibling SessionEvent, got {sibling:?}");
+        };
+        assert_eq!(session, "ses_b");
+        assert_eq!(wire::decode(event).unwrap()["id"], "evt-b-1");
+
+        assert!(retry_pub.send(track_event_frame(
+            "track:session/ses_a/live",
+            session_scope("ses_a"),
+            SOURCE,
+            Some(1),
+            vec![session_event_record("evt-a-after", "ses_a", 2)],
+        )));
+        let recovered = next(&mut feed).await;
+        let Feed::SessionEvent { session, event } = recovered else {
+            panic!("expected recovered SessionEvent, got {recovered:?}");
+        };
+        assert_eq!(session, "ses_a");
+        assert_eq!(wire::decode(event).unwrap()["id"], "evt-a-after");
+
+        index_pub.end(PublishDoneCode::TooFarBehind, "slow index");
+        let (index_outcome, index_retry) = tokio::join!(next(&mut feed), async {
+            let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(req.track(), "index");
+            req.accept(1)
+        });
+        assert!(
+            matches!(index_outcome, Feed::IndexResubscribed),
+            "expected IndexResubscribed, got {index_outcome:?}"
+        );
+
+        assert!(index_retry.send(track_event_frame(
+            "track:index",
+            machine(),
+            SOURCE,
+            Some(2),
+            vec![index_notice_record("idx-2", "ses_b")],
+        )));
+        let after_index = next(&mut feed).await;
+        let Feed::IndexEvent(notice) = after_index else {
+            panic!("expected IndexEvent after resubscribe, got {after_index:?}");
+        };
+        assert_eq!(wire::decode(notice).unwrap()["session_id"], "ses_b");
+        assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn set_sessions_subscribes_new_sessions_and_drops_removed_sessions() {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        let mut requests = runtime.socket().take_track_requests().unwrap();
+
+        let mut feed = EventFeed::open(&client).await.unwrap();
+        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(index_req.track(), "index");
+        let _index_pub = index_req.accept(1);
+
+        feed.set_sessions(BTreeSet::from(["ses_a".into()]));
+        let (first, ses_a_pub) = tokio::join!(next(&mut feed), async {
+            let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(req.track(), "session/ses_a/live");
+            let publisher = req.accept(1);
+            assert!(publisher.send(track_event_frame(
+                "track:session/ses_a/live",
+                session_scope("ses_a"),
+                SOURCE,
+                Some(1),
+                vec![session_event_record("evt-a-1", "ses_a", 1)],
+            )));
+            publisher
+        });
+        assert!(matches!(first, Feed::SessionEvent { ref session, .. } if session == "ses_a"));
+
+        feed.set_sessions(BTreeSet::from(["ses_b".into()]));
+        timeout(GUARD, ses_a_pub.closed()).await.unwrap();
+
+        let (second, ses_b_pub) = tokio::join!(next(&mut feed), async {
+            let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(req.track(), "session/ses_b/live");
+            let publisher = req.accept(1);
+            assert!(publisher.send(track_event_frame(
+                "track:session/ses_b/live",
+                session_scope("ses_b"),
+                SOURCE,
+                Some(1),
+                vec![session_event_record("evt-b-1", "ses_b", 1)],
+            )));
+            publisher
+        });
+        let Feed::SessionEvent { session, event } = second else {
+            panic!("expected SessionEvent for ses_b, got {second:?}");
+        };
+        assert_eq!(session, "ses_b");
+        assert_eq!(wire::decode(event).unwrap()["id"], "evt-b-1");
+
+        feed.set_sessions(BTreeSet::new());
+        timeout(GUARD, ses_b_pub.closed()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_epoch_mismatch_on_track_is_reported_as_lost() {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        let mut requests = runtime.socket().take_track_requests().unwrap();
+
+        let mut feed = EventFeed::open(&client).await.unwrap();
+        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let index_pub = index_req.accept(1);
+
+        assert!(index_pub.send(track_event_frame(
+            "track:index",
+            machine(),
+            "source-replaced",
+            Some(1),
+            vec![index_notice_record("idx-wrong", "ses_a")],
+        )));
+        assert!(matches!(
+            next(&mut feed).await,
+            Feed::Lost("runtime source changed")
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_fallback_uses_global_and_session_subscriptions() {
+        let mut fixture = Fixture::bind_legacy().await;
+        let (client, mut runtime, mut feed) = fixture.subscribe_legacy("sub-global").await;
+        assert!(!client.supports_tracks());
+
+        feed.set_sessions(BTreeSet::from(["ses_legacy".into()]));
+        let (connected, ()) = tokio::join!(next(&mut feed), async {
+            runtime
+                .accept_scope("sub-session", session_scope("ses_legacy"))
+                .await;
+        });
+        let Feed::SessionEvent { session, event } = connected else {
+            panic!("expected legacy SessionEvent, got {connected:?}");
+        };
+        assert_eq!(session, "ses_legacy");
+        assert_eq!(wire::decode(event).unwrap()["type"], "server.connected");
+
+        runtime.publish("sub-global", "evt-global").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-global");
+
+        runtime
+            .publish_scope("sub-session", session_scope("ses_legacy"), "evt-session")
+            .await;
+        let Feed::SessionEvent { session, event } = next(&mut feed).await else {
+            panic!("expected SessionEvent");
+        };
+        assert_eq!(session, "ses_legacy");
+        assert_eq!(wire::decode(event).unwrap()["id"], "evt-session");
+    }
+
+    #[tokio::test]
+    async fn runtime_stream_end_resubscribes_once_on_the_same_connection() {
+        let (mut feed, mut runtime) = open_legacy().await;
+        runtime.publish("sub-1", "evt-before").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-before");
+
+        runtime.end("sub-1").await;
+        let outcome = resubscription(&mut feed, &mut runtime, "sub-2").await;
+        assert!(
+            matches!(outcome, Feed::IndexResubscribed),
+            "a runtime stream end must resubscribe on the live connection, got {outcome:?}"
+        );
+        assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
+        runtime.publish("sub-2", "evt-after").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-after");
+        runtime.publish("sub-2", "evt-later").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-later");
+    }
+
+    #[tokio::test]
+    async fn stalled_consumer_overflow_resubscribes_without_reconnecting() {
+        let (mut feed, mut runtime) = open_legacy().await;
+        for sequence in 0..=limits::EVENT_BATCH_COUNT {
+            runtime.publish("sub-1", &format!("evt-{sequence}")).await;
+        }
+        runtime.unsubscribed("sub-1").await;
+        let outcome = resubscription(&mut feed, &mut runtime, "sub-2").await;
+        assert!(
+            matches!(outcome, Feed::IndexResubscribed),
+            "a stalled consumer must resubscribe on the live connection, got {outcome:?}"
+        );
+        assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
+        runtime.publish("sub-2", "evt-after").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-after");
+    }
+
+    #[tokio::test]
+    async fn persistent_runtime_overflow_settles_on_the_first_connection() {
+        const OVERFLOWS: usize = 5;
+        let mut fixture = Fixture::bind_legacy().await;
+        let (mut client, mut runtime, mut feed) = fixture.subscribe_legacy("sub-0").await;
+        let mut connections = 1;
+        let mut resubscriptions = 0;
+        for overflow in 1..=OVERFLOWS {
+            let current = format!("sub-{}", overflow - 1);
+            let replacement = format!("sub-{overflow}");
+            runtime.publish(&current, &format!("evt-{overflow}")).await;
+            assert_eq!(
+                index_event_id(next(&mut feed).await),
+                format!("evt-{overflow}")
+            );
+            runtime.end(&current).await;
+            match resubscription(&mut feed, &mut runtime, &replacement).await {
+                Feed::IndexResubscribed => {
+                    resubscriptions += 1;
+                    assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
+                }
+                Feed::Lost(_) => {
+                    let _ = client.shutdown().await;
+                    (client, runtime, feed) = fixture.subscribe_legacy(&replacement).await;
+                    connections += 1;
+                }
+                outcome => panic!("unexpected outcome {outcome:?}"),
+            }
+        }
+        let last = format!("sub-{OVERFLOWS}");
+        runtime.publish(&last, "evt-settled").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-settled");
+        runtime.publish(&last, "evt-steady").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-steady");
+        assert_eq!(
+            (
+                connections,
+                fixture.health.load(Ordering::SeqCst),
+                resubscriptions
+            ),
+            (1, 1, OVERFLOWS),
+            "a persistent runtime overflow must settle on the first connection (connections, health checks, resubscriptions)"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_transport_is_reported_as_lost() {
+        let (mut feed, mut runtime) = open_legacy().await;
+        runtime
+            .socket
+            .take()
+            .unwrap()
+            .close(0, "fixture closed")
+            .await;
+        assert!(matches!(
+            next(&mut feed).await,
+            Feed::Lost("event stream interrupted")
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_and_rejected_session_tracks_stop_resubscribing_and_keep_siblings_live() {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        let mut requests = runtime.socket().take_track_requests().unwrap();
+
+        let mut feed = EventFeed::open(&client).await.unwrap();
+        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let index_pub = index_req.accept(1);
+
+        let desired = BTreeSet::from([
+            "ses_ended".into(),
+            "ses_rejected".into(),
+            "ses_unauth".into(),
+            "ses_live".into(),
+        ]);
+        feed.set_sessions(desired.clone());
+
+        let mut pubs = BTreeMap::new();
+        let (ended_outcome, ()) = tokio::join!(next(&mut feed), async {
+            while pubs.len() < 3 {
+                let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+                match req.track() {
+                    "session/ses_rejected/live" => {
+                        req.reject(ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST, "missing");
+                    }
+                    name => {
+                        pubs.insert(name.to_owned(), req.accept(1));
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            ended_outcome,
+            Feed::SessionEnded { ref session, reason }
+                if session == "ses_rejected" && reason == "track does not exist"
+        ));
+
+        let ses_ended_pub = pubs.remove("session/ses_ended/live").unwrap();
+        let ses_unauth_pub = pubs.remove("session/ses_unauth/live").unwrap();
+        let ses_live_pub = pubs.remove("session/ses_live/live").unwrap();
+
+        ses_ended_pub.end(PublishDoneCode::TrackEnded, "session deleted");
+        assert!(matches!(
+            next(&mut feed).await,
+            Feed::SessionEnded { ref session, reason }
+                if session == "ses_ended" && reason == "track ended"
+        ));
+
+        ses_unauth_pub.end(PublishDoneCode::Unauthorized, "revoked");
+        assert!(matches!(
+            next(&mut feed).await,
+            Feed::SessionEnded { ref session, reason }
+                if session == "ses_unauth" && reason == "track unauthorized"
+        ));
+
+        // Calling set_sessions with the same set must not re-subscribe stopped sessions.
+        feed.set_sessions(desired);
+        assert!(
+            timeout(Duration::from_millis(120), requests.recv())
+                .await
+                .is_err(),
+            "terminal/rejected sessions must not trigger a resubscribe storm"
+        );
+
+        assert!(ses_live_pub.send(track_event_frame(
+            "track:session/ses_live/live",
+            session_scope("ses_live"),
+            SOURCE,
+            Some(1),
+            vec![session_event_record("evt-live-1", "ses_live", 1)],
+        )));
+        assert!(matches!(
+            next(&mut feed).await,
+            Feed::SessionEvent { ref session, .. } if session == "ses_live"
+        ));
+
+        assert!(index_pub.send(track_event_frame(
+            "track:index",
+            machine(),
+            SOURCE,
+            Some(1),
+            vec![index_notice_record("idx-alive", "ses_live")],
+        )));
+        assert!(matches!(next(&mut feed).await, Feed::IndexEvent(_)));
+        assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_transient_session_resyncs_back_off_while_index_delivers() {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        let mut requests = runtime.socket().take_track_requests().unwrap();
+
+        let mut feed = EventFeed::open(&client).await.unwrap();
+        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let index_pub = index_req.accept(1);
+
+        feed.set_sessions(BTreeSet::from(["ses_flaky".into()]));
+        let (first_resync, second_pub) = tokio::join!(next(&mut feed), async {
+            let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(req.track(), "session/ses_flaky/live");
+            let first_pub = req.accept(1);
+            first_pub.end(PublishDoneCode::InternalError, "transient 1");
+            let retry = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(retry.track(), "session/ses_flaky/live");
+            retry.accept(1)
+        });
+        assert!(matches!(
+            first_resync,
+            Feed::SessionResubscribed(ref id) if id == "ses_flaky"
+        ));
+
+        let started = tokio::time::Instant::now();
+        second_pub.end(PublishDoneCode::InternalError, "transient 2");
+        assert!(index_pub.send(track_event_frame(
+            "track:index",
+            machine(),
+            SOURCE,
+            Some(1),
+            vec![index_notice_record("idx-during-backoff", "ses_flaky")],
+        )));
+        assert!(matches!(next(&mut feed).await, Feed::IndexEvent(_)));
+
+        let (second_resync, elapsed) = tokio::join!(next(&mut feed), async {
+            let retry = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(retry.track(), "session/ses_flaky/live");
+            let elapsed = started.elapsed();
+            let _third_pub = retry.accept(1);
+            elapsed
+        });
+        assert!(matches!(
+            second_resync,
+            Feed::SessionResubscribed(ref id) if id == "ses_flaky"
+        ));
+        assert!(
+            elapsed >= INITIAL_RESUBSCRIBE_BACKOFF - Duration::from_millis(15),
+            "repeated transient resync must back off instead of tight-looping (elapsed {elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_subscribe_failure_is_isolated_and_completed_pending_is_not_repolled() {
+        let mut fixture = Fixture::bind().await;
+        let (client, mut runtime) = fixture.connect().await;
+        let mut requests = runtime.socket().take_track_requests().unwrap();
+
+        let mut feed = EventFeed::open(&client).await.unwrap();
+        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+        let index_pub = index_req.accept(1);
+
+        // Empty session ID fails client.subscribe_session locally with Error::Domain.
+        feed.set_sessions(BTreeSet::from([String::new(), "ses_ok".into()]));
+        let mut saw_ended = false;
+        let mut saw_ok = false;
+        let ((), _ok_pub) = tokio::join!(
+            async {
+                while !saw_ended || !saw_ok {
+                    match next(&mut feed).await {
+                        Feed::SessionEnded { session, .. } if session.is_empty() => {
+                            saw_ended = true;
+                        }
+                        Feed::SessionEvent { session, .. } if session == "ses_ok" => {
+                            saw_ok = true;
+                        }
+                        Feed::Lost(reason) => {
+                            panic!("per-session subscribe failure must not lose feed: {reason}");
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            async {
+                let req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+                assert_eq!(req.track(), "session/ses_ok/live");
+                let ok_pub = req.accept(1);
+                assert!(ok_pub.send(track_event_frame(
+                    "track:session/ses_ok/live",
+                    session_scope("ses_ok"),
+                    SOURCE,
+                    Some(1),
+                    vec![session_event_record("evt-ok", "ses_ok", 1)],
+                )));
+                ok_pub
+            }
+        );
+        assert!(saw_ended && saw_ok);
+
+        assert!(index_pub.send(track_event_frame(
+            "track:index",
+            machine(),
+            SOURCE,
+            Some(2),
+            vec![index_notice_record("idx-still-live", "ses_ok")],
+        )));
+        assert!(matches!(next(&mut feed).await, Feed::IndexEvent(_)));
+    }
+}

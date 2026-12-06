@@ -1,0 +1,20 @@
+{
+  "rootSessionID": "ses_test",
+  "decisions": [
+    {
+      "sessionID": "ses_test",
+      "created": 1000,
+      "requestID": "grq_history",
+      "reply": "once",
+      "ruleIDs": ["synthetic.exec"],
+      "source": {"messageID": "msg_response", "callID": "call_read"}
+    },
+    {
+      "sessionID": "ses_child",
+      "created": 2000,
+      "requestID": "grq_denied",
+      "reply": "reject",
+      "confidence": 0.9
+    }
+  ]
+}

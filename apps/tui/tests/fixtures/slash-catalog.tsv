@@ -1,0 +1,43 @@
+/agents	Switch agent
+/always-ask	Set approval mode to Always Ask
+/approve-for-me	Set approval mode to Approve for me
+/auto	Set approval mode to Auto
+/btw	Open BTW side chat
+/cd	Change working directory
+/compact	Compact session
+/connect	Connect integration
+/copy	Copy session transcript
+/daybreak	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)
+/debug	View debug info
+/defer	Toggle deferred reviews
+/diff	Open diff viewer
+/docs	Open the YCoding documentation in your browser
+/dots	Dots connection
+/editor	Open editor
+/exit	Exit the app
+/export	Export session transcript
+/fork	Fork session
+/goal	Set autonomous goal
+/help	Help
+/keep-awake	Keep machine awake
+/mcps	MCP servers
+/models	Switch model
+/move	Move to another project dir
+/new	New session
+/pair	Pair device
+/projects	Projects
+/prompt	Draft a prompt from a rough intent
+/rename	Rename session
+/sandbox	Toggle execution sandbox
+/sessions	Switch session
+/settings	Open settings
+/share	Share session
+/skills	Skills
+/status	View status
+/suggest	Suggest next message
+/themes	Switch theme
+/thinking	Collapse thinking
+/timeline	Jump to message
+/undo	Undo previous message
+/variants	Switch model variant
+/workspaces	Manage workspaces

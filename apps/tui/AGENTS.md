@@ -1,0 +1,66 @@
+# TUI guide
+
+`apps/tui` is the `ycoding-tui` crate: the terminal client and the `ycoding` command line. It renders runtime state and sends typed operations through `ycoding-client`; it must never become a place where Session state, execution, storage or recall ranking is decided.
+
+## Owns
+
+- Terminal rendering, input and keymap, dialogs, the composer, transcript presentation, the Session rail, notifications and the decision dock.
+- Process startup and runtime discovery (`launch.rs`, `launch/`), and the `service`, `api`, `decision` and `mcp` subcommands ([executables](../../docs/architecture.md#executables)).
+- Not here: durable Session behavior (`apps/core`, `apps/runtime`), wire shapes (`apps/schema`, `protocol/ycoding/v5`) and the transport (`apps/client`, `apps/moq`). The package contract is [`specs/tui-package.md`](../../specs/tui-package.md); visual rules are in [`DESIGN.md`](./DESIGN.md).
+
+## Layout
+
+The crate is one binary (`src/main.rs`) with no library target. Almost every module is `#[cfg(unix)]`; a non-Unix build only prints help and the version.
+
+| Path | Responsibility |
+| --- | --- |
+| `src/main.rs`, `src/launch.rs`, `src/launch/` | Argument parsing, `VERSION`, subcommand dispatch, managed or private runtime startup |
+| `src/session.rs` | The `App` state, the event loop, reconnect and prompt submission |
+| `src/feed.rs`, `src/wire.rs`, `src/transcript.rs` | The `index` and per-Session `session/<id>/live` event tracks (with legacy fallback), JSON field access to client results, the resident transcript, watermark and `LiveOverlay` delta state |
+| `src/view.rs`, `src/message.rs`, `src/rail.rs`, `src/chrome.rs` | Frame composition, transcript rows, sidebar and footer |
+| `src/terminal.rs`, `src/terminal_text.rs`, `src/theme.rs` | The `Frame` cell model, the ratatui draw backend, escaping of untrusted text, theme resolution |
+| `src/dialog.rs`, `src/dock.rs`, `src/decision.rs`, `src/review_dialog.rs` | Dialog panels, the decision dock and typed decision settlement |
+| `src/composer.rs`, `src/composer_editor.rs`, `src/keymap.rs`, `src/palette.rs`, `src/slash.rs` | Prompt editing, key bindings, command palette and slash commands |
+| `src/api.rs`, `src/decision_cli/`, `src/mcp_stdio.rs`, `assets/cli-surface.json` | Non-interactive subcommands; the JSON file lists the operations `ycoding api` accepts |
+| `src/testing.rs`, `tests/fixtures/` | Panel encoding and fixture lookup for render tests |
+| `tests/*.rs`, `tests/decision_cli/` | Binary-level integration tests |
+
+## Rules
+
+- Dependencies are `ycoding-client`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. `ycoding-moq` is a dev-dependency for fake peers. Never add `ycoding-core` or `ycoding-runtime`; a client reaches the runtime only through the v5 protocol ([dependency direction](../../docs/architecture.md#dependency-direction)).
+- The transcript follows the snapshot rules in [transcript history](../../docs/runtime.md#transcript-history): newest 100 messages (`transcript::PAGE`), the opaque `before` cursor for older pages, events at or below the watermark discarded, `LiveOverlay` delta keying and settlement so late deltas after part, tool, step or execution settlement are ignored immediately, and a resync after a gap ([reconnect trace](../../docs/architecture.md#trace-a-reconnect)). Do not materialize a transcript from an event for a Session that is not resident.
+- A row whose message or part is not resident takes zero terminal lines ([rendering guarantees](../../docs/runtime.md#rendering-guarantees)).
+- Pass every runtime-provided string through `terminal_text::safe` or `safe_multiline` before it reaches a `Frame`, so control and bidirectional characters are shown as `\u{..}` escapes.
+- A pending permission, guardrail or question wait lives in the client process only. Prompt, command, skill and Cloud Dot thread sends enter a per-session outbox with stable idempotent input IDs, reconcile against reloaded state and retry automatically until admitted; non-idempotent mutations never replay automatically when their outcome is unknown.
+- Clean screen switches (`Switch`, `Home`, `Landing`, `Resume`) run in place on the live `Client` and `EventFeed` (`set_sessions` updates only the active/focused `session/<id>/live` tracks while `index` stays subscribed); reconnects preserve last-confirmed execution, project, swarm, branch and usage state while revalidating.
+- Show the observed cause of a failed read (`ycoding_client::Error` text: close code, settlement or refusal type), never only `<operation> was not available`. A transient track end or `PUBLISH_DONE` resubscribes only that track (`index` or `session/<id>/live`) on the same connection with bounded backoff on repeated failures while sibling tracks keep delivering; terminal or rejected session tracks (`TrackEnded`, `Unauthorized`, `Rejected`) and per-session stream/subscription errors isolate to that session without resubscribe storms or connection teardown. Only connection loss or a source epoch change shows `Reconnecting…` ([Connections and streams](../../AGENTS.md#connections-and-streams)).
+- Decisions go through `decision.rs` with the request's own Session and ID. A prompt, a transcript line or a dialog default never answers a request.
+- Unit tests live in `#[cfg(test)]` modules inside `src/` and run with `--bin ycoding-tui`. Panel fixtures in `tests/fixtures/*.panel` and `*.tsv` are expected output: change one only when the displayed result is meant to change, and review the diff cell by cell.
+- `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`.
+- Do not add a keybinding without an entry in `keymap.rs`; `docs/configuration.md` names that file as the authority for `keybinds`.
+
+## Changing it
+
+1. Read [`DESIGN.md`](./DESIGN.md) and its `extends` chain before any visual change. Change the rule first, then the code.
+2. Write the failing test beside the module you change. For a displayed result, assert a rendered `Frame` (`testing::encode`, `testing::compare`) at the widths the surrounding tests use, for example 110x50 and 80x24.
+3. For new subcommand behavior add a case to `tests/operator_cli.rs` or `tests/decision_cli.rs`; for process lifecycle use `tests/private_startup.rs`.
+4. Update the page that owns the behavior in the same change: `docs/runtime.md` for Session and transcript behavior, `docs/configuration.md` for flags, settings and keybinds, `docs/architecture.md` for the command table.
+5. Adding a crate dependency or a test file means running the workspace check below and `bun run check:rust-notices` when a third-party crate changes.
+
+## Checks
+
+Run from the repository root:
+
+```sh
+cargo test --locked -p ycoding-tui --bin ycoding-tui session::decision_dock_design_tests
+cargo test --locked -p ycoding-tui --test operator_cli
+cargo test --locked -p ycoding-tui --test decision_cli
+cargo test --locked -p ycoding-tui --test private_startup
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-tui --all-targets -- -D warnings
+```
+
+- `decision_dock_design_tests::decision_panel_tokens_match_tui_design_md` fails when `DESIGN.md` color tokens or `dock`, `dialog` and `review_dialog` constants drift. Lint a changed design file with `python3 ~/.agents/skills/daedalus/scripts/design_md.py lint apps/tui/DESIGN.md --strict`.
+- Select unit tests by module path, for example `cargo test --locked -p ycoding-tui --bin ycoding-tui theme::tests::unset_and_system_theme_modes_follow_light_terminal_reports -- --exact`.
+- Integration tests sit directly under `tests/` and register themselves, because the package has no `[[test]]` entries. Put a new file there, never in a subdirectory, and run `python3 script/rust-workspace-check.py` ([layout rules](../../script/rust_test_layout.py)).
+- `tests/private_startup.rs` and `tests/operator_peer.rs` start the real binary and a fake MoQ peer. They run locally and in CI, never against a deployed runtime.

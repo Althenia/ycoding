@@ -1,0 +1,3298 @@
+//! Requests and presentation for the native Desktop Usage route.
+
+use serde_json::{Value, json};
+
+use crate::{
+    ui::AtRevision,
+    workspace::{Lease, Source, Workspace, WorkspaceError, field, location_request, machine},
+};
+
+const DAY: u64 = 86_400_000;
+const SORTS: [&str; 9] = [
+    "key",
+    "steps",
+    "input",
+    "output",
+    "reasoning",
+    "cacheRead",
+    "cacheWrite",
+    "tokens",
+    "cost",
+];
+const GROUPS: [&str; 11] = [
+    "model",
+    "provider",
+    "provider-profile-model",
+    "provider-model",
+    "model-id",
+    "profile",
+    "session",
+    "project",
+    "agent",
+    "prompt",
+    "task",
+];
+const FILTER_KEYS: [&str; 4] = ["providerID", "profile", "modelID", "selectedEffort"];
+pub const FILTER_LABELS: [&str; 4] = [
+    "Provider",
+    "Recorded profile",
+    "Model ID",
+    "Selected effort",
+];
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn retained_row_target(
+    index: usize,
+    count: usize,
+    page: usize,
+    key: &str,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let at = match key {
+        "up" => index.saturating_sub(1),
+        "down" => index.saturating_add(1),
+        "home" => 0,
+        "end" => last,
+        "pageup" => index.saturating_sub(page.max(1)),
+        "pagedown" => index.saturating_add(page.max(1)),
+        _ => return None,
+    };
+    Some(at.min(last))
+}
+
+fn cycle(values: &[&'static str], current: &str) -> &'static str {
+    values[values
+        .iter()
+        .position(|value| *value == current)
+        .map_or(0, |index| (index + 1) % values.len())]
+}
+
+fn utc_date(label: &str) -> Option<u64> {
+    let (year, rest) = label.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    if year.len() != 4
+        || month.len() != 2
+        || day.len() != 2
+        || ![year, month, day]
+            .iter()
+            .all(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year = year.parse::<i64>().ok()?;
+    let month = month.parse::<i64>().ok()?;
+    let day = day.parse::<i64>().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    u64::try_from(era * 146_097 + day_of_era - 719_468)
+        .ok()
+        .map(|days| days * DAY)
+}
+
+fn date_key(timestamp: u64) -> String {
+    let day = (timestamp / DAY) as i64 + 719_468;
+    let era = day / 146_097;
+    let day_of_era = day - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_of_year = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_of_year + 2) / 5 + 1;
+    let month = month_of_year + if month_of_year < 10 { 3 } else { -9 };
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+pub(crate) fn utc_timestamp(timestamp: u64) -> String {
+    let day = date_key(timestamp);
+    let seconds = timestamp / 1000 % 86400;
+    format!(
+        "{day} {:02}:{:02}:{:02} UTC",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn parse_range(value: &str) -> Option<(u64, u64)> {
+    let (from, to) = value.split_once("..")?;
+    let (from, to) = (utc_date(from.trim())?, utc_date(to.trim())?);
+    (from < to).then_some((from, to))
+}
+
+const INCIDENT_PAGE_SIZE: u64 = 50;
+const INCIDENT_RANGE_ERROR: &str = "Enter valid UTC timestamps with From before Through.";
+
+pub(crate) fn incident_bounds(
+    from: &str,
+    through: &str,
+) -> Result<(Option<u64>, Option<u64>), &'static str> {
+    fn bound(value: &str) -> Result<Option<u64>, &'static str> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let parse = || {
+            let (day, time) = value.split_once('T')?;
+            let time = time.strip_suffix('Z')?;
+            let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+            let parts: Vec<_> = clock.split(':').collect();
+            if !(2..=3).contains(&parts.len())
+                || parts
+                    .iter()
+                    .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_digit()))
+                || fraction.len() > 3
+                || (time.contains('.') && (parts.len() != 3 || fraction.is_empty()))
+                || !fraction.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let hours = parts[0].parse::<u64>().ok()?;
+            let minutes = parts[1].parse::<u64>().ok()?;
+            let seconds = parts
+                .get(2)
+                .map_or(Some(0), |part| part.parse::<u64>().ok())?;
+            if hours > 23 || minutes > 59 || seconds > 59 {
+                return None;
+            }
+            let millis = if fraction.is_empty() {
+                0
+            } else {
+                fraction.parse::<u64>().ok()? * 10_u64.pow((3 - fraction.len()) as u32)
+            };
+            Some(utc_date(day)? + hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + millis)
+        };
+        parse().map(Some).ok_or(INCIDENT_RANGE_ERROR)
+    }
+    let from = bound(from)?;
+    let through = bound(through)?;
+    if matches!((from, through), (Some(from), Some(through)) if from >= through) {
+        return Err(INCIDENT_RANGE_ERROR);
+    }
+    Ok((from, through))
+}
+
+pub(crate) fn utc_iso_timestamp(timestamp: u64) -> String {
+    let day = date_key(timestamp);
+    let seconds = timestamp / 1000 % 86400;
+    format!(
+        "{day}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        timestamp % 1000
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum View {
+    #[default]
+    Overview,
+    Usage,
+    Models,
+    Daily,
+    Hourly,
+    Monthly,
+    Sessions,
+    Projects,
+    Stats,
+    Agents,
+    Prompts,
+    Tasks,
+    Incidents,
+}
+
+impl View {
+    pub const ALL: [Self; 13] = [
+        Self::Overview,
+        Self::Usage,
+        Self::Models,
+        Self::Daily,
+        Self::Hourly,
+        Self::Monthly,
+        Self::Sessions,
+        Self::Projects,
+        Self::Stats,
+        Self::Agents,
+        Self::Prompts,
+        Self::Tasks,
+        Self::Incidents,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Usage => "Usage",
+            Self::Models => "Models",
+            Self::Daily => "Daily",
+            Self::Hourly => "Hourly",
+            Self::Monthly => "Monthly",
+            Self::Sessions => "Sessions",
+            Self::Projects => "Projects",
+            Self::Stats => "Stats",
+            Self::Agents => "Agents",
+            Self::Prompts => "Prompts",
+            Self::Tasks => "Tasks",
+            Self::Incidents => "Incidents",
+        }
+    }
+
+    fn group(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Models => "model",
+            Self::Daily | Self::Stats => "day",
+            Self::Hourly => "hour",
+            Self::Monthly => "month",
+            Self::Sessions => "session",
+            Self::Projects => "project",
+            Self::Agents => "agent",
+            Self::Prompts => "prompt",
+            Self::Tasks => "task",
+            Self::Overview | Self::Usage | Self::Incidents => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Query {
+    pub view: View,
+    pub offset: u64,
+    pub days: Option<u64>,
+    pub ascending: Option<bool>,
+    pub group_incidents_by_agent: bool,
+    pub incident: Option<IncidentTarget>,
+    pub incident_detail: Option<IncidentDetail>,
+    pub accounting: Option<AccountingTarget>,
+    pub incident_bounds: (Option<u64>, Option<u64>),
+    pub custom: Option<(u64, u64)>,
+    pub group: Option<&'static str>,
+    pub sort: Option<&'static str>,
+    pub filters: [Option<String>; 4],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Control {
+    Select(View),
+    Refresh,
+    Previous,
+    Next,
+    CycleRange,
+    ToggleOrder,
+    CycleSort,
+    CycleGroup,
+    CustomRange(String),
+    ReadIncidentReport(String, String),
+    Filter(usize, String),
+    ToggleIncidentGroup,
+    SelectIncident(IncidentTarget),
+    ReadAccounting(AccountingTarget),
+    CloseAccounting,
+    ReadIncidentDetail(IncidentDetail, [String; 3]),
+    AskClear(IncidentTarget),
+    ConfirmClear(IncidentTarget),
+    CancelClear,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub label: String,
+    pub lines: Vec<String>,
+    pub incident: Option<IncidentTarget>,
+    pub quota: Option<QuotaProvider>,
+    pub accounting: Option<AccountingTarget>,
+    pub detail: Option<RowDetail>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowDetail {
+    pub key: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccountingTarget {
+    Prompt { session: String, input: String },
+    Task { session: String },
+}
+
+impl AccountingTarget {
+    fn from_dimensions(dimensions: &Value) -> Option<Self> {
+        match text(dimensions, "group")? {
+            "prompt" => Some(Self::Prompt {
+                session: text(&dimensions["anchor"], "sessionID")?.into(),
+                input: text(&dimensions["anchor"], "inputID")?.into(),
+            }),
+            "task" => Some(Self::Task {
+                session: text(dimensions, "sessionID")?.into(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn matches_group(&self, group: Option<&str>) -> bool {
+        matches!(
+            (self, group),
+            (Self::Prompt { .. }, Some("prompt")) | (Self::Task { .. }, Some("task"))
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaProvider {
+    pub account: Option<String>,
+    pub status: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaWindow {
+    pub label: String,
+    pub group: Option<String>,
+    pub details: Vec<String>,
+    pub percent: Option<f64>,
+}
+
+pub(crate) enum QuotaSeverity {
+    Normal,
+    Warning,
+    Danger,
+}
+
+impl QuotaSeverity {
+    pub(crate) fn for_percent(percent: f64) -> Self {
+        if percent >= 85. {
+            Self::Danger
+        } else if percent >= 60. {
+            Self::Warning
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+impl QuotaWindow {
+    pub fn saturation(&self) -> Option<String> {
+        let percent = self.percent?;
+        let severity = match QuotaSeverity::for_percent(percent) {
+            QuotaSeverity::Normal => "",
+            QuotaSeverity::Warning => " · Warning",
+            QuotaSeverity::Danger => " · Danger",
+        };
+        Some(format!("{percent}% used{severity}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IncidentDetail {
+    Recent,
+    Guidance,
+}
+
+impl IncidentDetail {
+    pub(crate) fn target(self, fields: &[String; 3]) -> Result<IncidentTarget, &'static str> {
+        const INVALID: &str =
+            "Enter Provider and Model IDs and an optional Agent ID without spaces.";
+        let [provider, model, agent] = fields.each_ref().map(|value| value.trim());
+        let valid = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 256
+                && !value
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\u{feff}')
+        };
+        if !valid(provider)
+            || !valid(model)
+            || (self == Self::Recent && !agent.is_empty() && !valid(agent))
+        {
+            return Err(INVALID);
+        }
+        Ok(IncidentTarget {
+            provider: provider.into(),
+            model: model.into(),
+            agent: (self == Self::Recent && !agent.is_empty()).then(|| agent.into()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncidentTarget {
+    pub provider: String,
+    pub model: String,
+    pub agent: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuidanceClear {
+    pub target: IncidentTarget,
+    directory: String,
+    workspace: Option<String>,
+}
+
+impl GuidanceClear {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn location_label(&self) -> String {
+        self.workspace.as_ref().map_or_else(
+            || self.directory.clone(),
+            |workspace| format!("{} · workspace {workspace}", self.directory),
+        )
+    }
+}
+
+impl IncidentTarget {
+    pub fn label(&self) -> String {
+        let base = format!("{}/{}", self.provider, self.model);
+        self.agent
+            .as_ref()
+            .map_or_else(|| base.clone(), |agent| format!("{base} · {agent}"))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub rows: Vec<Row>,
+    pub next: Option<u64>,
+    pub status: Option<String>,
+    pub preparing: bool,
+    pub activity: Vec<ActivityDay>,
+    pub incident_details: Vec<Row>,
+    pub guidance_clear: Option<GuidanceClear>,
+    pub accounting: Option<Row>,
+    pub recorded_consumption: Option<Row>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityDay {
+    pub date: String,
+    pub tokens: u64,
+    pub level: u8,
+}
+
+impl Query {
+    pub fn report_controls(&self) -> bool {
+        self.view.group().is_some() && self.view != View::Stats
+    }
+
+    pub fn sort_controls(&self) -> bool {
+        self.view == View::Overview || self.report_controls()
+    }
+
+    pub fn scope_filters(&self) -> bool {
+        self.view.group().is_some()
+    }
+
+    pub fn controls(&self) -> bool {
+        self.view.group().is_some() && self.view != View::Stats
+    }
+
+    pub fn change(&mut self, control: Control, next: Option<u64>) -> Result<(), &'static str> {
+        let keep_incident = matches!(
+            &control,
+            Control::Refresh | Control::Select(View::Incidents)
+        );
+        let keep_accounting = matches!(&control, Control::Refresh)
+            || matches!(&control, Control::Select(view) if *view == self.view);
+        match control {
+            Control::ReadAccounting(target) if target.matches_group(self.group_key()) => {
+                self.accounting = Some(target);
+                return Ok(());
+            }
+            Control::CloseAccounting => {
+                self.accounting = None;
+                return Ok(());
+            }
+            Control::Select(view) if self.view != view => {
+                let retain = self.scope_filters() && view.group().is_some();
+                *self = Self {
+                    view,
+                    days: retain.then_some(self.days).flatten(),
+                    custom: retain.then_some(self.custom).flatten(),
+                    filters: if retain {
+                        self.filters.clone()
+                    } else {
+                        Default::default()
+                    },
+                    ..Self::default()
+                }
+            }
+            Control::Select(_) | Control::Refresh => {}
+            Control::Previous => {
+                let size = if self.view == View::Incidents {
+                    INCIDENT_PAGE_SIZE
+                } else {
+                    100
+                };
+                self.offset = self.offset.saturating_sub(size);
+            }
+            Control::Next => self.offset = next.unwrap_or(self.offset),
+            Control::CycleRange => {
+                if self.custom.take().is_some() {
+                    self.days = None;
+                    self.offset = 0;
+                    self.incident = None;
+                    return Ok(());
+                }
+                self.days = match self.days {
+                    None => Some(7),
+                    Some(7) => Some(30),
+                    _ => None,
+                };
+                self.offset = 0;
+            }
+            Control::ToggleOrder if self.sort_controls() => {
+                self.ascending = Some(!self.ascending());
+                self.offset = 0;
+            }
+            Control::CycleSort if self.sort_controls() => {
+                let current = self.sort_key();
+                self.sort = Some(cycle(&SORTS, current));
+                self.ascending = None;
+                self.offset = 0;
+            }
+            Control::CycleGroup if self.report_controls() => {
+                let current = self.group_key().unwrap_or("model");
+                self.group = Some(cycle(&GROUPS, current));
+                self.offset = 0;
+            }
+            Control::ReadIncidentReport(from, through) if self.view == View::Incidents => {
+                self.incident_bounds = incident_bounds(&from, &through)?;
+                self.offset = 0;
+            }
+            Control::CustomRange(value) => {
+                if value.trim().is_empty() {
+                    self.custom = None;
+                    self.days = None;
+                } else {
+                    self.custom = Some(
+                        parse_range(&value)
+                            .ok_or("Enter From..To UTC dates (YYYY-MM-DD..YYYY-MM-DD).")?,
+                    );
+                    self.days = None;
+                }
+                self.offset = 0;
+            }
+            Control::Filter(index, value) => {
+                let value = value.trim();
+                let field = self.filters.get_mut(index).ok_or("Unknown Usage filter.")?;
+                if value.len() > 256 || value.chars().any(char::is_control) {
+                    return Err("Enter a single Usage filter value of at most 256 bytes.");
+                }
+                *field = (!value.is_empty()).then(|| value.to_owned());
+                self.offset = 0;
+            }
+            Control::ToggleIncidentGroup if self.view == View::Incidents => {
+                self.group_incidents_by_agent = !self.group_incidents_by_agent;
+                self.offset = 0;
+            }
+            Control::SelectIncident(target) if self.view == View::Incidents => {
+                self.incident = Some(target);
+                self.incident_detail = None;
+                return Ok(());
+            }
+            Control::ReadIncidentDetail(detail, fields) if self.view == View::Incidents => {
+                let target = detail.target(&fields)?;
+                self.incident = Some(target);
+                self.incident_detail = Some(detail);
+                return Ok(());
+            }
+            _ => {}
+        }
+        if !keep_accounting {
+            self.accounting = None;
+        }
+        if !keep_incident {
+            self.incident = None;
+            self.incident_detail = None;
+        }
+        Ok(())
+    }
+
+    fn ascending(&self) -> bool {
+        self.ascending.unwrap_or(self.sort_key() == "key")
+    }
+
+    pub fn sort_key(&self) -> &'static str {
+        self.sort.unwrap_or(match self.view {
+            View::Daily | View::Hourly | View::Monthly | View::Stats => "key",
+            View::Overview => "cost",
+            _ => "tokens",
+        })
+    }
+
+    pub fn group_key(&self) -> Option<&'static str> {
+        self.group.or_else(|| self.view.group())
+    }
+
+    fn range(&self, query: &mut Value, now: u64) {
+        let today = now / DAY;
+        let tomorrow = (today + 1) * DAY;
+        let (from, to) = if self.view == View::Stats {
+            (
+                (today.saturating_sub((today + 4) % 7 + 51 * 7)) * DAY,
+                tomorrow,
+            )
+        } else if let Some(bounds) = self.custom {
+            bounds
+        } else if let Some(days) = self.days {
+            (tomorrow.saturating_sub(days * DAY), tomorrow)
+        } else {
+            return;
+        };
+        query["from"] = json!(from);
+        query["to"] = json!(to);
+    }
+
+    fn operation(&self, refresh: bool, now: u64) -> (&'static str, Value) {
+        if self.view == View::Incidents {
+            let mut query = json!({
+                "group": if self.group_incidents_by_agent { "agent" } else { "model" },
+                "offset": self.offset,
+                "limit": INCIDENT_PAGE_SIZE,
+            });
+            if let Some(from) = self.incident_bounds.0 {
+                query["from"] = json!(from);
+            }
+            if let Some(through) = self.incident_bounds.1 {
+                query["to"] = json!(through);
+            }
+            return ("incident.report", json!({"query": query}));
+        }
+
+        let mut payload = json!({});
+        if refresh {
+            payload["refresh"] = json!(true);
+        }
+        if let Some(group) = self.group_key() {
+            let mut query = json!({
+                "group": group,
+                "offset": self.offset,
+                "limit": if self.view == View::Stats { 200 } else { 100 },
+                "sort": self.sort_key(),
+                "order": if self.ascending() { "asc" } else { "desc" },
+            });
+            self.range(&mut query, now);
+            for (key, value) in FILTER_KEYS.into_iter().zip(&self.filters) {
+                if let Some(value) = value {
+                    query[key] = json!(value);
+                }
+            }
+            if self.view == View::Stats {
+                let mut model = query.clone();
+                model["group"] = json!("model");
+                model["sort"] = json!("tokens");
+                model["order"] = json!("desc");
+                model["limit"] = json!(1);
+                let mut sessions = query.clone();
+                sessions["group"] = json!("session");
+                sessions["limit"] = json!(1);
+                payload["daily"] = query;
+                payload["monthly"] = model;
+                payload["breakdown"] = sessions;
+            } else {
+                payload["breakdown"] = query;
+            }
+        }
+        ("usage.dashboard", json!({"payload": payload}))
+    }
+}
+
+pub(crate) fn invalidated(value: Option<&Value>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let event = value
+        .get("event")
+        .filter(|event| event.is_object())
+        .unwrap_or(value);
+    if matches!(
+        event
+            .get("type")
+            .or_else(|| event.get("typeName"))
+            .and_then(Value::as_str),
+        Some(
+            "server.connected"
+                | "session.usage.updated"
+                | "session.execution.started"
+                | "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+        )
+    ) {
+        return true;
+    }
+    match event.get("kind").and_then(Value::as_str) {
+        Some("INDEX_NOTICE_USAGE_UPDATED" | "INDEX_NOTICE_QUOTA_PACE") => true,
+        Some("INDEX_NOTICE_SESSION_STATE" | "INDEX_NOTICE_SESSION_LIFECYCLE") => {
+            matches!(
+                event.get("state").and_then(Value::as_str),
+                Some(
+                    "INDEX_SESSION_STATE_RUNNING"
+                        | "INDEX_SESSION_STATE_COMPLETED"
+                        | "INDEX_SESSION_STATE_FAILED"
+                )
+            ) || matches!(
+                event.get("event_type").and_then(Value::as_str),
+                Some(
+                    "session.usage.updated"
+                        | "session.execution.started"
+                        | "session.execution.succeeded"
+                        | "session.execution.failed"
+                        | "session.execution.interrupted"
+                )
+            )
+        }
+        _ => false,
+    }
+}
+
+pub(crate) async fn read(
+    workspace: &Workspace,
+    revision: u64,
+    selected: Option<&str>,
+    query: &Query,
+    refresh: bool,
+) -> Result<AtRevision<Report>, WorkspaceError> {
+    let lease = workspace.lease(Some(revision), false)?;
+    if query.view == View::Incidents
+        && let (Some(detail), Some(target)) = (query.incident_detail, &query.incident)
+    {
+        let (detail, guidance_clear) = match detail {
+            IncidentDetail::Recent => (incident_recent(workspace, &lease, target).await, None),
+            IncidentDetail::Guidance => {
+                incident_guidance(workspace, &lease, selected, target).await
+            }
+        };
+        return Ok(AtRevision {
+            revision,
+            value: Report {
+                incident_details: vec![row(target.label(), Vec::new()), detail],
+                guidance_clear,
+                ..Report::default()
+            },
+        });
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let (operation, input) = query.operation(refresh, now);
+    let result = workspace
+        .read(&lease, operation, machine(), input.clone())
+        .await?;
+    let mut value = field(&result, "data")?.clone();
+    // Stats spans a year and may require two bounded daily pages. Keep the
+    // original summary and discard mixed revisions if new usage arrives.
+    if query.view == View::Stats && value["status"] == "ready" {
+        let mut offset = value["daily"]["nextOffset"].as_u64();
+        while let Some(next) = offset.filter(|next| *next <= 366) {
+            let mut daily = input["payload"]["daily"].clone();
+            daily["offset"] = json!(next);
+            let response = workspace
+                .read(
+                    &lease,
+                    operation,
+                    machine(),
+                    json!({"payload":{"daily":daily}}),
+                )
+                .await?;
+            let response = field(&response, "data")?;
+            if response["status"] != "ready" || response["revision"] != value["revision"] {
+                value = json!({"status":"preparing"});
+                break;
+            }
+            let following = &response["daily"];
+            if let (Some(rows), Some(extra)) = (
+                value["daily"]["rows"].as_array_mut(),
+                following["rows"].as_array(),
+            ) {
+                rows.extend(extra.iter().cloned());
+            }
+            offset = following["nextOffset"]
+                .as_u64()
+                .filter(|offset| *offset > next);
+        }
+    }
+    let mut report = present(query, &value, now);
+    if let Some(target) = &query.accounting
+        && report
+            .rows
+            .iter()
+            .any(|row| row.accounting.as_ref() == Some(target))
+    {
+        report.accounting = Some(read_accounting(workspace, &lease, target).await);
+    }
+    if query.view == View::Incidents {
+        let target = query
+            .incident
+            .as_ref()
+            .filter(|target| {
+                report
+                    .rows
+                    .iter()
+                    .any(|row| row.incident.as_ref() == Some(*target))
+            })
+            .or_else(|| report.rows.first().and_then(|row| row.incident.as_ref()));
+        if let Some(target) = target {
+            let (recent, (guidance, guidance_clear)) = tokio::join!(
+                incident_recent(workspace, &lease, target),
+                incident_guidance(workspace, &lease, selected, target),
+            );
+            report.guidance_clear = guidance_clear;
+            report.incident_details = vec![row(target.label(), Vec::new()), guidance, recent];
+        }
+    }
+    Ok(AtRevision {
+        revision,
+        value: report,
+    })
+}
+
+async fn read_accounting(workspace: &Workspace, lease: &Lease, target: &AccountingTarget) -> Row {
+    let (session, operation, query, key, label) = match target {
+        AccountingTarget::Prompt { session, input } => (
+            session,
+            "session.promptCosts",
+            json!({"inputIDs":[input]}),
+            "units",
+            "Prompt cost",
+        ),
+        AccountingTarget::Task { session } => (
+            session,
+            "session.taskCosts",
+            json!({"sessionIDs":[session]}),
+            "tasks",
+            "Task cost (inclusive)",
+        ),
+    };
+    let result = workspace
+        .read(
+            lease,
+            operation,
+            crate::workspace::session_scope(session),
+            json!({"params":{"sessionID":session},"query":query}),
+        )
+        .await;
+    let Ok(result) = result else {
+        return row(
+            label,
+            vec!["Cost details could not be read. Refresh to retry.".into()],
+        );
+    };
+    let Some(units) = result["data"][key].as_array() else {
+        return row(
+            label,
+            vec!["Cost details could not be read. Refresh to retry.".into()],
+        );
+    };
+    let matching = units.iter().find(|unit| match target {
+        AccountingTarget::Prompt { session, input } => {
+            text(&unit["anchor"], "sessionID") == Some(session)
+                && text(&unit["anchor"], "inputID") == Some(input)
+        }
+        AccountingTarget::Task { session } => text(unit, "sessionID") == Some(session),
+    });
+    if units.len() > 1 || (!units.is_empty() && matching.is_none()) {
+        return row(
+            label,
+            vec!["Cost details could not be read. Refresh to retry.".into()],
+        );
+    }
+    row(
+        label,
+        matching.map_or_else(
+            || vec!["No cost details were reported.".into()],
+            unit_cost_lines,
+        ),
+    )
+}
+
+fn unit_cost_lines(unit: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (name, entry) in [
+        ("Total", &unit["total"]),
+        ("Main", &unit["main"]),
+        ("Children", &unit["children"]),
+    ] {
+        if let Some(cost) = unit_cost(&entry["cost"]) {
+            lines.push(format!("{name} {cost}"));
+        }
+    }
+    for helper in entries(&unit["helpers"]) {
+        if let (Some(source), Some(cost)) = (text(helper, "source"), unit_cost(&helper["cost"])) {
+            let name = match source {
+                "prompt" => "Prompt generator".into(),
+                _ => {
+                    let mut chars = source.chars();
+                    let first = chars.next().unwrap_or_default();
+                    format!("{}{}", first.to_uppercase(), chars.as_str())
+                }
+            };
+            lines.push(format!("{name} {cost}"));
+        }
+    }
+    let coverage = &unit["total"]["cost"];
+    if let (Some(priced), Some(unpriced)) = (
+        coverage["pricedRequests"].as_u64(),
+        coverage["unpricedRequests"].as_u64(),
+    ) {
+        let provenance = if coverage["provenance"] == "current_catalog" {
+            " · current-catalog estimate"
+        } else {
+            ""
+        };
+        lines.push(format!("{priced} priced · {unpriced} unpriced{provenance}"));
+    }
+    match text(unit, "attribution") {
+        Some("partial") => lines.push("Partial attribution".into()),
+        Some("unattributed") => lines.push("Unattributed usage".into()),
+        _ => {}
+    }
+    if unit["history"] == "partial" {
+        lines.push("Incomplete retained history".into());
+    }
+    if unit["status"] == "so-far" {
+        lines.push("Costs so far".into());
+    }
+    lines
+}
+
+fn unit_cost(cost: &Value) -> Option<String> {
+    let value = cost["total"].as_f64().or_else(|| cost["known"].as_f64())?;
+    let decimals = if value > 0. && value < 0.01 { 4 } else { 2 };
+    let mut label = usd(value, decimals);
+    while decimals == 4
+        && label
+            .split_once('.')
+            .is_some_and(|(_, fraction)| fraction.len() > 2)
+        && label.ends_with('0')
+    {
+        label.pop();
+    }
+    Some(label)
+}
+
+fn incident_detail_query(target: &IncidentTarget, detail: IncidentDetail) -> Value {
+    let mut query = json!({"provider":target.provider,"model":target.model});
+    if detail == IncidentDetail::Recent {
+        query["limit"] = json!(50);
+        if let Some(agent) = &target.agent {
+            query["agent"] = json!(agent);
+        }
+    }
+    json!({"query":query})
+}
+
+async fn incident_recent(workspace: &Workspace, lease: &Lease, target: &IncidentTarget) -> Row {
+    let result = workspace
+        .read(
+            lease,
+            "incident.recent",
+            machine(),
+            incident_detail_query(target, IncidentDetail::Recent),
+        )
+        .await;
+    let mut lines = match result
+        .as_ref()
+        .ok()
+        .and_then(|result| result["data"]["items"].as_array())
+    {
+        Some(items) => items.iter().map(incident_summary).collect(),
+        None => vec!["Recent incidents could not be loaded. Refresh to retry.".into()],
+    };
+    if lines.is_empty() {
+        lines.push("No recent incidents.".into());
+    }
+    row("Recent incidents", lines)
+}
+
+async fn incident_guidance(
+    workspace: &Workspace,
+    lease: &Lease,
+    selected: Option<&str>,
+    target: &IncidentTarget,
+) -> (Row, Option<GuidanceClear>) {
+    let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
+    let Ok((directory, workspace_id)) = workspace.source_at(lease, &source).await else {
+        return (
+            row(
+                "Guidance",
+                vec!["Model guidance requires an active Location.".into()],
+            ),
+            None,
+        );
+    };
+    let (scope, location) = location_request(&directory, workspace_id.as_deref());
+    let mut input = incident_detail_query(target, IncidentDetail::Guidance);
+    input["query"]["location"] = location["location"].clone();
+    let result = workspace
+        .read(lease, "incident.guidance.get", scope, input)
+        .await;
+    let Ok(result) = result else {
+        return (
+            row(
+                "Guidance",
+                vec!["Guidance could not be loaded. Refresh to retry.".into()],
+            ),
+            None,
+        );
+    };
+    let guidance = &result["data"];
+    let Some(enabled) = guidance["enabled"].as_bool() else {
+        return (
+            row(
+                "Guidance",
+                vec!["Guidance could not be loaded. Refresh to retry.".into()],
+            ),
+            None,
+        );
+    };
+    let value = text(guidance, "text");
+    let mut lines = vec![value.unwrap_or("No guidance for this model").into()];
+    if !enabled {
+        lines.push("Guidance disabled for this Location".into());
+    }
+    if let Some(at) = guidance["clearedAt"].as_u64() {
+        lines.push(format!("Cleared {}", utc_timestamp(at)));
+    }
+    let clear = value.map(|_| GuidanceClear {
+        target: target.clone(),
+        directory,
+        workspace: workspace_id,
+    });
+    (row("Guidance", lines), clear)
+}
+
+pub(crate) async fn clear_guidance(
+    workspace: &Workspace,
+    revision: u64,
+    selected: Option<&str>,
+    clear: &GuidanceClear,
+) -> Result<(), WorkspaceError> {
+    let lease = workspace.lease(Some(revision), true)?;
+    let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
+    let (directory, workspace_id) = workspace.source_at(&lease, &source).await?;
+    if directory != clear.directory || workspace_id != clear.workspace {
+        return Err(WorkspaceError::NotSent(
+            "The incident guidance Location changed. Read guidance again before clearing.",
+        ));
+    }
+    let (scope, location) = location_request(&directory, workspace_id.as_deref());
+    let mut input = incident_detail_query(&clear.target, IncidentDetail::Guidance);
+    input["query"]["location"] = location["location"].clone();
+    let result = workspace
+        .mutate(&lease, "incident.guidance.clear", scope, input)
+        .await?;
+    if result["data"]["clearedAt"].as_u64().is_none() {
+        return Err(WorkspaceError::NotConfirmed(
+            "Incident guidance clear was not confirmed.",
+        ));
+    }
+    Ok(())
+}
+
+fn incident_summary(item: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(at) = item["time"].as_u64() {
+        parts.push(utc_timestamp(at));
+    }
+    parts.extend(record(item, &[("kind", "Kind"), ("category", "Category")]));
+    let rules = entries(&item["ruleIDs"])
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !rules.is_empty() {
+        parts.push(rules.join(", "));
+    }
+    if let Some(model) = identity(&item["target"]) {
+        parts.push(format!("Fallback to {model}"));
+    }
+    parts.join(" · ")
+}
+
+fn entries(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key].as_str().filter(|value| !value.is_empty())
+}
+
+fn value_label(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(value) => Some(value.to_string()),
+        Value::String(value) if !value.is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn record(value: &Value, fields: &[(&str, &str)]) -> Vec<String> {
+    fields
+        .iter()
+        .filter_map(|(key, label)| Some(format!("{label} {}", value_label(&value[*key])?)))
+        .collect()
+}
+
+fn row(label: impl Into<String>, lines: Vec<String>) -> Row {
+    Row {
+        label: label.into(),
+        lines,
+        incident: None,
+        quota: None,
+        accounting: None,
+        detail: None,
+    }
+}
+
+fn identity(value: &Value) -> Option<String> {
+    let mut label = format!("{}/{}", text(value, "providerID")?, text(value, "id")?);
+    if let Some(variant) = text(value, "variant") {
+        label.push_str(&format!(" · {variant}"));
+    }
+    if let Some(profile) = text(value, "profile") {
+        label.push_str(&format!(" · profile {profile}"));
+    }
+    Some(label)
+}
+
+fn token_count(value: &Value) -> u64 {
+    let tokens = &value["tokens"];
+    [
+        &tokens["input"],
+        &tokens["output"],
+        &tokens["reasoning"],
+        &tokens["cache"]["read"],
+        &tokens["cache"]["write"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_u64)
+    .fold(0, u64::saturating_add)
+}
+
+fn activity(daily: &Value, now: u64) -> Vec<ActivityDay> {
+    let today = now / DAY;
+    let first = today.saturating_sub((today + 4) % 7 + 51 * 7);
+    let by_date = entries(&daily["rows"])
+        .filter_map(|row| Some((text(row, "key")?.get(..10)?, token_count(row))))
+        .collect::<std::collections::HashMap<_, _>>();
+    let maximum = by_date.values().copied().max().unwrap_or(0).max(1);
+    (first..=today)
+        .map(|day| {
+            let date = date_key(day * DAY);
+            let tokens = by_date.get(date.as_str()).copied().unwrap_or(0);
+            let level = if tokens == 0 {
+                0
+            } else {
+                (1 + ((tokens as u128 * 4) / maximum as u128).min(3)) as u8
+            };
+            ActivityDay {
+                date,
+                tokens,
+                level,
+            }
+        })
+        .collect()
+}
+
+fn streaks(activity: &[ActivityDay]) -> (usize, usize) {
+    let mut longest = 0;
+    let mut current = 0;
+    for (index, day) in activity.iter().enumerate() {
+        if day.tokens > 0 {
+            current += 1;
+            longest = longest.max(current);
+        } else if index + 1 < activity.len() {
+            current = 0;
+        }
+    }
+    (current, longest)
+}
+
+fn stats_count(value: u64) -> String {
+    let (divisor, suffix) = match value {
+        999_950_000.. => (1_000_000_000., "B"),
+        999_950.. => (1_000_000., "M"),
+        100_000.. => (1_000., "K"),
+        _ => return grouped_decimal(value as f64, 0),
+    };
+    format!("{:.1}{suffix}", value as f64 / divisor)
+}
+
+fn stats_tokens(metrics: &Value) -> Option<String> {
+    let tokens = token_count(metrics);
+    let complete = metrics["cacheReadReported"] == true;
+    (complete || tokens > 0)
+        .then(|| format!("{}{}", if complete { "" } else { "≥" }, stats_count(tokens)))
+}
+
+fn metrics(value: &Value) -> Vec<String> {
+    report_metrics(value, false)
+}
+
+fn report_metrics(value: &Value, detailed: bool) -> Vec<String> {
+    let mut lines = record(
+        value,
+        &[
+            ("logical", "Steps"),
+            ("requests", "Steps"),
+            ("physical", "Physical calls"),
+            ("helpers", "Helpers"),
+            ("continued", "Continued"),
+            ("fallback", "Fallback"),
+        ],
+    );
+    let tokens = &value["tokens"];
+    lines.extend(record(
+        tokens,
+        &[
+            ("input", "Input"),
+            ("output", "Output"),
+            ("reasoning", "Reasoning"),
+        ],
+    ));
+    lines.extend(record(&tokens["cache"], &[("write", "Cache write")]));
+    if let Some(read) = value_label(&tokens["cache"]["read"]) {
+        match value["cacheReadReported"].as_bool() {
+            Some(true) => lines.push(format!("Cache read {read}")),
+            Some(false)
+                if tokens["cache"]["read"]
+                    .as_f64()
+                    .is_some_and(|value| value > 0.0) =>
+            {
+                lines.push(format!("Cache read ≥{read}"));
+            }
+            _ => {}
+        }
+    }
+    let known_tokens = [
+        &tokens["input"],
+        &tokens["output"],
+        &tokens["reasoning"],
+        &tokens["cache"]["read"],
+        &tokens["cache"]["write"],
+    ];
+    if known_tokens.iter().any(|value| value.is_number()) {
+        let total = token_count(value);
+        let lower_bound = if value["cacheReadReported"] == true {
+            ""
+        } else {
+            "≥"
+        };
+        lines.push(format!("Total tokens {lower_bound}{total}"));
+    }
+    lines.extend(record(
+        &value["outcomes"],
+        &[
+            ("completed", "Completed"),
+            ("failed", "Failed"),
+            ("cancelled", "Cancelled"),
+        ],
+    ));
+    let speed = &value["speed"];
+    if detailed {
+        let generation: Vec<_> = [
+            ("generationP50TokensPerSecond", "median"),
+            ("generationP90TokensPerSecond", "p90"),
+            ("generationP95TokensPerSecond", "p95"),
+        ]
+        .into_iter()
+        .filter_map(|(field, label)| Some(format!("{label} {:.1} tok/s", speed[field].as_f64()?)))
+        .collect();
+        if !generation.is_empty() {
+            lines.push(format!("Measured generation {}", generation.join(" · ")));
+        }
+        let population: Vec<_> = [
+            ("generationSamples", "measured requests"),
+            ("providerTimedSamples", "provider-timed"),
+            ("observedSamples", "observed"),
+            ("samples", "first-output latency samples"),
+        ]
+        .into_iter()
+        .filter_map(|(field, label)| Some(format!("{} {label}", speed[field].as_u64()?)))
+        .collect();
+        if !population.is_empty() {
+            lines.push(population.join(" · "));
+        }
+        lines.extend(record(
+            speed,
+            &[
+                ("firstOutputP50Ms", "First output p50 ms"),
+                ("firstOutputP95Ms", "First output p95 ms"),
+                ("totalP50Ms", "Total p50 ms"),
+                ("totalP95Ms", "Total p95 ms"),
+                ("outputTokensPerSecond", "Aggregate throughput tok/s"),
+                ("meanTokensPerSecond", "Mean per request tok/s"),
+            ],
+        ));
+    } else {
+        lines.extend(record(
+            speed,
+            &[
+                ("generationP50TokensPerSecond", "Measured median tok/s"),
+                ("generationP90TokensPerSecond", "Measured p90 tok/s"),
+                ("generationSamples", "Measured requests"),
+                ("providerTimedSamples", "Provider-timed"),
+                ("observedSamples", "Observed"),
+                ("outputTokensPerSecond", "Aggregate throughput tok/s"),
+                ("meanTokensPerSecond", "Mean per request tok/s"),
+                ("firstOutputP50Ms", "First output p50 ms"),
+                ("firstOutputP95Ms", "First output p95 ms"),
+                ("samples", "First-output latency samples"),
+            ],
+        ));
+    }
+    let coverage = &value["costCoverage"];
+    if let Some(cost) = value["cost"].as_f64() {
+        let partial = coverage["unpricedRequests"].as_u64().unwrap_or(0) > 0;
+        lines.push(format!(
+            "Cost ${cost:.4}{}",
+            if partial { " partial" } else { "" }
+        ));
+    }
+    lines.extend(record(
+        coverage,
+        &[
+            ("pricedRequests", "Priced"),
+            ("unpricedRequests", "Unpriced"),
+        ],
+    ));
+    lines
+}
+
+fn grouped_decimal(value: f64, decimals: usize) -> String {
+    let formatted = format!("{value:.decimals$}");
+    let (whole, fraction) = formatted.split_once('.').unwrap_or((&formatted, ""));
+    let (sign, whole) = whole
+        .strip_prefix('-')
+        .map_or(("", whole), |digits| ("-", digits));
+    let mut result = sign.to_owned();
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    if !fraction.is_empty() {
+        result.push('.');
+        result.push_str(fraction);
+    }
+    result
+}
+
+fn usd(value: f64, decimals: usize) -> String {
+    let scale = 10_f64.powi(decimals as i32);
+    let rounded = (value * scale).round() / scale;
+    format!("${}", grouped_decimal(rounded, decimals))
+}
+
+fn compact_count(value: f64) -> String {
+    if value.abs() < 1_000. {
+        return grouped_decimal(value.round(), 0);
+    }
+    let mut tier = ((value.abs().log10() / 3.).floor() as usize).min(4);
+    let scale = |tier| (value / 1_000_f64.powi(tier as i32) * 10.).round() / 10.;
+    if scale(tier).abs() >= 1_000. && tier < 4 {
+        tier += 1;
+    }
+    let scaled = scale(tier);
+    let decimals = usize::from(scaled.fract() != 0.);
+    format!(
+        "{}{}",
+        grouped_decimal(scaled, decimals),
+        ["", "K", "M", "B", "T"][tier]
+    )
+}
+
+fn accounting_metrics(value: &Value) -> Vec<String> {
+    pricing_metrics(value, false)
+}
+
+fn pricing_metrics(value: &Value, detailed: bool) -> Vec<String> {
+    let mut lines = report_metrics(value, detailed);
+    if let Some(cost) = value["cost"].as_f64() {
+        if let Some(line) = lines.iter_mut().find(|line| line.starts_with("Cost $")) {
+            let decimals = if value["costCoverage"].is_object() && cost > 0. && cost < 0.01 {
+                4
+            } else {
+                2
+            };
+            let mut formatted = usd(cost, decimals);
+            while decimals == 4
+                && formatted
+                    .split_once('.')
+                    .is_some_and(|(_, fraction)| fraction.len() > 2)
+                && formatted.ends_with('0')
+            {
+                formatted.pop();
+            }
+            let partial = if line.ends_with(" partial") {
+                " partial"
+            } else {
+                ""
+            };
+            *line = format!("Cost {formatted}{partial}");
+        }
+        match text(value, "costProvenance") {
+            Some("current_catalog") => lines.push("Current-catalog estimate".into()),
+            Some("recorded") => lines.push("Recorded cost".into()),
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn forecast_exhaustion(at: u64, now: u64, as_of: u64) -> String {
+    if at <= now.max(as_of) {
+        "now".into()
+    } else {
+        utc_iso_timestamp(at)
+    }
+}
+
+fn forecast_summary(estimate: &Value, now: u64, as_of: u64) -> Option<String> {
+    let amount = |value: f64| {
+        let unit = match text(estimate, "unit") {
+            Some("percent") => "percentage points",
+            Some("usd") => "USD",
+            unit => unit.unwrap_or_default(),
+        };
+        let value = (value * 10.).round() / 10.;
+        format!(
+            "{} {unit}",
+            grouped_decimal(value, usize::from(value.fract() != 0.))
+        )
+        .trim_end()
+        .to_owned()
+    };
+    let evidence =
+        text(estimate, "evidence").map_or_else(String::new, |level| format!(" · {level} evidence"));
+    let label = match text(estimate, "state")? {
+        "exhausted" => "Exhausted".into(),
+        "unlimited" => "Unlimited".into(),
+        "insufficient" => {
+            let reason = text(estimate, "reason").unwrap_or_default();
+            let normalized = reason.to_ascii_lowercase();
+            if reason.starts_with("No increase observed") {
+                "No increase observed".into()
+            } else if normalized.contains("expired") {
+                "Forecast expired".into()
+            } else if normalized.contains("stale") {
+                "Forecast stale".into()
+            } else {
+                "Forecast unavailable".into()
+            }
+        }
+        "estimated" => {
+            if let Some(at) = estimate["exhaustionAt"].as_u64() {
+                format!(
+                    "Estimated exhaustion {}{evidence}",
+                    forecast_exhaustion(at, now, as_of)
+                )
+            } else if let Some(rate) = estimate["ratePerHour"].as_f64() {
+                if rate == 0. {
+                    "No increase observed".into()
+                } else {
+                    format!("Quota burn {}/hour{evidence}", amount(rate))
+                }
+            } else if let Some(projected) = estimate["projectedUsedAtReset"].as_f64() {
+                format!("Projected at reset {}{evidence}", amount(projected))
+            } else {
+                format!("Estimated forecast{evidence}")
+            }
+        }
+        _ => return None,
+    };
+    Some(label)
+}
+
+fn recorded_rate_row(rate: &Value) -> Option<Row> {
+    let provider = text(rate, "providerID")?;
+    let profile = text(rate, "profile").unwrap_or("provider default");
+    let model = text(rate, "modelID").map_or_else(String::new, |model| format!(" · {model}"));
+    let exact_tokens = rate["tokensPerMinute"].as_f64()?;
+    let tokens = exact_tokens;
+    let tokens = if tokens > 0. && tokens < 0.1 {
+        "<0.1".into()
+    } else {
+        let scale = if tokens < 100. { 10. } else { 1. };
+        let tokens = (tokens * scale).round() / scale;
+        grouped_decimal(tokens, usize::from(tokens.fract() != 0.))
+    };
+    let mut lines = vec![format!("{tokens} tok/min")];
+    if let Some(cost) = rate["estimatedUSDPerHour"].as_f64() {
+        let value = if cost > 0. && cost < 0.01 {
+            "<$0.01/hour".into()
+        } else {
+            format!("~{}/hour", usd(cost, 2))
+        };
+        let partial = if rate["coverage"]["unpricedRequests"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        {
+            " · partial"
+        } else {
+            ""
+        };
+        lines.push(format!("{value}{partial}"));
+    }
+    let mut result = row(format!("{provider} · {profile}{model}"), lines);
+    let exact_profile = text(rate, "profile").map_or_else(
+        || "provider default at request time".into(),
+        |profile| format!("profile {profile}"),
+    );
+    let mut detail = vec![format!("{provider} · {exact_profile}{model}")];
+    let mut consumption = vec![format!("Recorded consumption {exact_tokens} tokens/min")];
+    consumption.extend(record(
+        rate,
+        &[("tokensPerMinute5", "5m"), ("tokensPerMinute60", "60m")],
+    ));
+    detail.push(consumption.join(" · "));
+    let mut cost = Vec::new();
+    if let Some(value) = rate["estimatedUSDPerHour"].as_f64() {
+        cost.push(format!("Estimated cost ${value}/hour"));
+    }
+    let coverage = &rate["coverage"];
+    if let (Some(priced), Some(unpriced)) = (
+        coverage["pricedRequests"].as_u64(),
+        coverage["unpricedRequests"].as_u64(),
+    ) {
+        cost.push(format!("{priced} priced / {unpriced} unpriced"));
+    }
+    if !cost.is_empty() {
+        detail.push(cost.join(" · "));
+    }
+    if let (Some(from), Some(to)) = (rate["observedFrom"].as_u64(), rate["observedTo"].as_u64()) {
+        detail.push(format!(
+            "Observed {} – {}",
+            utc_iso_timestamp(from),
+            utc_iso_timestamp(to)
+        ));
+    }
+    detail.push("Local recorded consumption · not provider quota".into());
+    result.detail = Some(RowDetail {
+        key: json!([provider, text(rate, "profile"), text(rate, "modelID")]).to_string(),
+        lines: detail,
+    });
+    Some(result)
+}
+
+fn quota_window(window: &Value, now: u64) -> Option<QuotaWindow> {
+    let label = text(window, "label")?.into();
+    let group = text(window, "group").map(str::to_owned);
+    let mut details = Vec::new();
+    let mut percent = None;
+    if window["unlimited"] == true {
+        details.push("Unlimited".into());
+    } else {
+        let unit = text(window, "unit");
+        let used = window["used"].as_f64();
+        let limit = window["limit"].as_f64();
+        percent = match (used, limit, unit) {
+            (Some(used), Some(limit), _) if limit > 0. => Some(100. * used / limit),
+            (Some(used), None, Some("percent")) => Some(used),
+            _ => None,
+        }
+        .map(|value| (value.clamp(0., 100.) * 10.).round() / 10.);
+        let detail = match (percent, used, limit, unit) {
+            (Some(percent), _, _, Some("percent")) => format!("{percent}%"),
+            (Some(_), Some(used), Some(limit), Some("usd")) => {
+                format!("{} / {}", usd(used, 2), usd(limit, 2))
+            }
+            (Some(_), Some(used), Some(limit), Some("tokens")) => {
+                format!("{} / {} tokens", compact_count(used), compact_count(limit))
+            }
+            (_, used, limit, unit) => {
+                let label = |value: Option<f64>| {
+                    value.map_or_else(
+                        || "Unreported".into(),
+                        |value| grouped_decimal(value.round(), 0),
+                    )
+                };
+                let unit = unit.unwrap_or_default();
+                format!("{} / {} {unit}", label(used), label(limit))
+                    .trim_end()
+                    .to_owned()
+            }
+        };
+        details.push(detail);
+        details.extend(record(window, &[("remaining", "Remaining")]));
+        if let Some(reset) = window["resetAt"].as_u64() {
+            let seconds = reset.saturating_sub(now).div_ceil(1_000);
+            let label = match seconds {
+                0 => "Reset due".into(),
+                86_400.. => format!("Resets in {}d", seconds.div_ceil(86_400)),
+                3_600.. => format!("Resets in {}h", seconds.div_ceil(3_600)),
+                _ => format!("Resets in {}m", seconds.div_ceil(60)),
+            };
+            details.push(label);
+        }
+    }
+    if let Some(reset) = window["nextRefillAt"].as_u64() {
+        details.push(format!("Next refill {}", utc_timestamp(reset)));
+    }
+    Some(QuotaWindow {
+        label,
+        group,
+        details,
+        percent,
+    })
+}
+
+fn quota_windows(windows: &Value, now: u64) -> Vec<QuotaWindow> {
+    let mut rows: Vec<_> = entries(windows)
+        .filter_map(|raw| quota_window(raw, now).map(|window| (raw, window)))
+        .collect();
+    let mut groups =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for (_, window) in &rows {
+        groups
+            .entry(window.label.clone())
+            .or_default()
+            .insert(window.group.clone().unwrap_or_default());
+    }
+    for (_, window) in &mut rows {
+        if groups
+            .get(&window.label)
+            .is_some_and(|groups| groups.len() > 1)
+            && let Some(group) = &window.group
+        {
+            window.label = format!("{group} · {}", window.label);
+        }
+    }
+
+    let mut counts = std::collections::BTreeMap::new();
+    for (_, window) in &rows {
+        *counts.entry(window.label.clone()).or_insert(0) += 1;
+    }
+    for (raw, window) in &mut rows {
+        if counts.get(&window.label).copied().unwrap_or(0) > 1
+            && let Some(id) = text(raw, "id")
+        {
+            let original = text(raw, "label").unwrap_or_default().to_lowercase();
+            let readable_id = id.replace(['_', '-'], " ");
+            let extra = readable_id
+                .split_whitespace()
+                .filter(|token| !original.contains(&token.to_lowercase()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !extra.is_empty() {
+                window.label = format!("{} · {extra}", window.label);
+            }
+        }
+    }
+
+    counts.clear();
+    for (_, window) in &rows {
+        *counts.entry(window.label.clone()).or_insert(0) += 1;
+    }
+    let mut ordinals = std::collections::BTreeMap::new();
+    rows.into_iter()
+        .map(|(_, mut window)| {
+            if counts.get(&window.label).copied().unwrap_or(0) > 1 {
+                let ordinal = ordinals.entry(window.label.clone()).or_insert(0);
+                *ordinal += 1;
+                window.label = format!("{} #{ordinal}", window.label);
+            }
+            window
+        })
+        .collect()
+}
+
+fn matched_quota_windows(snapshot: &Value, forecast: &Value, now: u64) -> Vec<QuotaWindow> {
+    let mut windows = quota_windows(&snapshot["windows"], now);
+    let as_of = forecast["asOf"].as_u64().unwrap_or(now);
+    let raw = entries(&snapshot["windows"]).filter(|window| text(window, "label").is_some());
+    for (raw, window) in raw.zip(&mut windows) {
+        let matched = entries(&forecast["quotas"]).find(|estimate| {
+            text(snapshot, "providerID") == text(estimate, "providerID")
+                && text(snapshot, "profile") == text(estimate, "profile")
+                && text(raw, "id").is_some_and(|id| text(estimate, "windowID") == Some(id))
+                && text(raw, "unit").is_some_and(|unit| text(estimate, "unit") == Some(unit))
+                && snapshot["updatedAt"]
+                    .as_u64()
+                    .is_some_and(|at| estimate["updatedAt"].as_u64() == Some(at))
+        });
+        if let Some(label) = matched.and_then(|estimate| forecast_summary(estimate, now, as_of)) {
+            window.details.push(label);
+        } else if text(raw, "id").is_some() {
+            let reason = if forecast["quotas"].is_array() {
+                "No matching quota observation"
+            } else {
+                "Not loaded"
+            };
+            window
+                .details
+                .push(format!("Forecast unavailable · {reason}"));
+        }
+        if let Some(pace) = matched.map(|estimate| &estimate["pace"]) {
+            match text(pace, "verdict") {
+                Some("ahead") => window.details.push("Ahead".into()),
+                Some("cutting-it-close") => window.details.push("Cutting it close".into()),
+                Some("will-run-out") => {
+                    window
+                        .details
+                        .push(pace["exhaustionAt"].as_u64().map_or_else(
+                            || "Will run out".into(),
+                            |at| format!("Will run out {}", forecast_exhaustion(at, now, as_of)),
+                        ))
+                }
+                _ => {}
+            }
+        }
+    }
+    windows
+}
+
+fn quota_snapshots(quota: &Value) -> Vec<&Value> {
+    let mut retained = std::collections::BTreeMap::new();
+    for snapshot in entries(&quota["providers"]).filter(|snapshot| {
+        snapshot["status"] != "unsupported"
+            || snapshot["source"] == "response_stream"
+                && snapshot["stability"] == "observed"
+                && text(snapshot, "message").is_some_and(|message| !message.trim().is_empty())
+    }) {
+        let Some(provider) = text(snapshot, "providerID") else {
+            continue;
+        };
+        let identity = (
+            provider,
+            text(snapshot, "profile"),
+            text(snapshot, "source"),
+        );
+        let prior: &mut &Value = retained.entry(identity).or_insert(snapshot);
+        if snapshot["updatedAt"].as_u64() >= prior["updatedAt"].as_u64() {
+            *prior = snapshot;
+        }
+    }
+    let mut snapshots = retained.into_values().collect::<Vec<_>>();
+    snapshots.sort_by_key(|snapshot| {
+        (
+            snapshot["source"] == "local_session",
+            text(snapshot, "label").unwrap_or_default().to_lowercase(),
+            text(snapshot, "providerID").unwrap_or_default(),
+            text(snapshot, "profile").unwrap_or_default(),
+            text(snapshot, "source").unwrap_or_default(),
+        )
+    });
+    snapshots
+}
+
+fn quota_account_labels(snapshots: &[&Value]) -> Vec<(String, Option<String>)> {
+    let mut labels: Vec<(String, Option<String>)> = snapshots
+        .iter()
+        .map(|snapshot| {
+            let label = text(snapshot, "label")
+                .or_else(|| text(snapshot, "providerID"))
+                .unwrap_or_default();
+            if let Some(profile) = text(snapshot, "profile") {
+                (label.into(), Some(profile.into()))
+            } else if let Some((provider, plan)) = label.split_once(" · ") {
+                (provider.into(), Some(plan.into()))
+            } else {
+                (label.into(), None)
+            }
+        })
+        .collect();
+
+    for key in ["source", "providerID"] {
+        let mut counts = std::collections::BTreeMap::new();
+        for label in &labels {
+            *counts.entry(label.clone()).or_insert(0) += 1;
+        }
+        for (snapshot, label) in snapshots.iter().zip(&mut labels) {
+            if counts.get(label).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+            let Some(value) = text(snapshot, key) else {
+                continue;
+            };
+            let extra = match (key, value) {
+                ("source", "provider_api") => "Provider API".into(),
+                ("source", "provider_internal_api") => "Account API".into(),
+                ("source", "response_headers") => "Response headers".into(),
+                ("source", "response_stream") => "Response stream".into(),
+                ("source", "local_client_rpc") => "Local client".into(),
+                ("source", "local_session") => "Local session".into(),
+                ("source", value) => value.replace(['_', '-'], " "),
+                (_, value) if value == label.0 => continue,
+                (_, value) => value.into(),
+            };
+            label.1 = Some(join_account(label.1.as_deref(), &extra));
+        }
+    }
+
+    let mut counts = std::collections::BTreeMap::new();
+    for label in &labels {
+        *counts.entry(label.clone()).or_insert(0) += 1;
+    }
+    let mut ordinals = std::collections::BTreeMap::new();
+    for label in &mut labels {
+        if counts.get(label).copied().unwrap_or(0) > 1 {
+            let ordinal = ordinals.entry(label.clone()).or_insert(0);
+            *ordinal += 1;
+            label.1 = Some(join_account(
+                label.1.as_deref(),
+                &format!("Account {ordinal}"),
+            ));
+        }
+    }
+    labels
+}
+
+fn join_account(account: Option<&str>, extra: &str) -> String {
+    match account {
+        Some(account) => format!("{account} · {extra}"),
+        None => extra.into(),
+    }
+}
+
+fn speed_trend(history: &Value) -> Option<String> {
+    let rates = entries(history)
+        .map(|point| point["outputTokensPerSecond"].as_f64())
+        .collect::<Vec<_>>();
+    let maximum = rates.iter().copied().flatten().fold(0.0, f64::max);
+    if maximum <= 0.0 {
+        return None;
+    }
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    Some(
+        rates
+            .into_iter()
+            .map(|rate| {
+                rate.map_or(' ', |rate| {
+                    LEVELS[((rate / maximum * 7.0).round() as usize).min(7)]
+                })
+            })
+            .collect(),
+    )
+}
+
+#[cfg(all(target_os = "macos", feature = "visual-fixture"))]
+pub(crate) fn appkit_incident_fixture(query: &Query, fixture: &Value, cleared: bool) -> Report {
+    let (Some(detail), Some(target)) = (query.incident_detail, &query.incident) else {
+        return present(query, &fixture["report"], 0);
+    };
+    let mut report = Report {
+        incident_details: vec![row(target.label(), Vec::new())],
+        ..Report::default()
+    };
+    match detail {
+        IncidentDetail::Recent => {
+            let lines: Vec<_> = entries(&fixture["recent"]["items"])
+                .map(incident_summary)
+                .collect();
+            let lines = if lines.is_empty() {
+                vec!["No recent incidents.".into()]
+            } else {
+                lines
+            };
+            report.incident_details.push(row("Recent incidents", lines));
+        }
+        IncidentDetail::Guidance => {
+            let guidance = &fixture[if cleared {
+                "clearedGuidance"
+            } else {
+                "guidance"
+            }];
+            let text = text(guidance, "text").unwrap_or("No guidance for this model");
+            report
+                .incident_details
+                .push(row("Guidance", vec![text.into()]));
+            let location = &fixture["guidanceQuery"]["location"];
+            if !cleared && let Some(directory) = location["directory"].as_str() {
+                report.guidance_clear = Some(GuidanceClear {
+                    target: target.clone(),
+                    directory: directory.into(),
+                    workspace: location["workspace"].as_str().map(str::to_owned),
+                });
+            }
+        }
+    }
+    report
+}
+
+fn present(query: &Query, value: &Value, now: u64) -> Report {
+    let mut report = Report::default();
+    if query.view == View::Incidents {
+        if !value["rows"].is_array() || !value["groups"].is_u64() {
+            report.status = Some("Incidents could not be read. Refresh to retry.".into());
+            return report;
+        }
+        report.rows = entries(&value["rows"])
+            .filter_map(|incident| {
+                let target = IncidentTarget {
+                    provider: text(incident, "providerID")?.into(),
+                    model: text(incident, "modelID")?.into(),
+                    agent: text(incident, "agent").map(str::to_owned),
+                };
+                let mut lines = record(
+                    incident,
+                    &[
+                        ("fallbacks", "Fallbacks"),
+                        ("escalated", "Escalated"),
+                        ("rejected", "Rejected"),
+                    ],
+                );
+                if let Some(last) = incident["last"].as_u64() {
+                    lines.push(format!("Last {}", utc_timestamp(last)));
+                }
+                let mut entry = row(target.label(), lines);
+                entry.incident = Some(target);
+                Some(entry)
+            })
+            .collect();
+        let next = query.offset.saturating_add(INCIDENT_PAGE_SIZE);
+        report.next = value["groups"]
+            .as_u64()
+            .filter(|groups| next < *groups)
+            .map(|_| next);
+        if report.rows.is_empty() {
+            report.status = Some("No incidents reported for this range.".into());
+        }
+        return report;
+    }
+    match text(value, "status") {
+        Some("ready") => {}
+        Some("preparing") => {
+            report.preparing = true;
+            report.status = Some("Preparing usage…".into());
+            return report;
+        }
+        _ => {
+            report.status = Some("Usage could not be loaded. Refresh to retry.".into());
+            return report;
+        }
+    }
+    match query.view {
+        View::Overview => {
+            let summary = &value["summary"];
+            let live = &value["live"];
+            let mut live_metrics = record(
+                live,
+                &[
+                    ("active", "Active"),
+                    ("streaming", "Streaming"),
+                    ("outputTokensPerSecond", "Output tok/s"),
+                ],
+            );
+            if let Some(trend) = speed_trend(&live["history"]) {
+                live_metrics.push(format!("Rate trend {trend}"));
+            }
+            report.rows.push(row("Live generation", live_metrics));
+            report
+                .rows
+                .extend(entries(&live["models"]).filter_map(|entry| {
+                    Some(row(
+                        identity(&entry["model"])?,
+                        record(
+                            entry,
+                            &[
+                                ("active", "Active"),
+                                ("streaming", "Streaming"),
+                                ("outputTokensPerSecond", "Output tok/s"),
+                            ],
+                        ),
+                    ))
+                }));
+            report.rows.push(row("Total", metrics(summary)));
+            let mut models = entries(&summary["models"])
+                .filter_map(|entry| Some((identity(&entry["model"])?, entry)))
+                .collect::<Vec<_>>();
+            let metric = |model: &Value| {
+                let tokens = &model["tokens"];
+                match query.sort_key() {
+                    "steps" => model["requests"].as_f64(),
+                    "cacheRead" => tokens["cache"]["read"].as_f64(),
+                    "cacheWrite" => tokens["cache"]["write"].as_f64(),
+                    "tokens" => Some(token_count(model) as f64),
+                    "cost" => model["cost"].as_f64(),
+                    key => tokens[key].as_f64(),
+                }
+            };
+            models.sort_by(|(left, a), (right, b)| {
+                let order = if query.sort_key() == "key" {
+                    left.cmp(right)
+                } else {
+                    metric(a)
+                        .partial_cmp(&metric(b))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                };
+                let order = if query.ascending() {
+                    order
+                } else {
+                    order.reverse()
+                };
+                order.then_with(|| left.cmp(right))
+            });
+            report.rows.extend(
+                models
+                    .into_iter()
+                    .map(|(label, entry)| row(label, metrics(entry))),
+            );
+        }
+        View::Usage => {
+            let quota = &value["quota"];
+            let forecast = &quota["forecast"];
+            let snapshots = quota_snapshots(quota);
+            let has_provider_quotas = !snapshots.is_empty();
+            let labels = quota_account_labels(&snapshots);
+            for (provider, (label, account)) in snapshots.into_iter().zip(labels) {
+                let mut provider_row = row(
+                    label,
+                    record(
+                        provider,
+                        &[
+                            ("source", "Source"),
+                            ("stability", "Stability"),
+                            ("message", "Status detail"),
+                        ],
+                    ),
+                );
+                provider_row.quota = Some(QuotaProvider {
+                    account,
+                    status: text(provider, "status").map(str::to_owned),
+                    windows: matched_quota_windows(provider, forecast, now),
+                });
+                report.rows.push(provider_row);
+            }
+            let local = forecast["localRates"].as_array();
+            let rates: Vec<_> = local
+                .into_iter()
+                .flatten()
+                .filter_map(recorded_rate_row)
+                .collect();
+            let scope = match text(forecast, "localScope") {
+                Some("backend") => " · Backend",
+                Some("location") => " · Location",
+                _ => "",
+            };
+            let availability = if local.is_none() {
+                Some("Recorded consumption unavailable".into())
+            } else if rates.is_empty() {
+                Some("No recorded consumption".into())
+            } else {
+                None
+            };
+            report.recorded_consumption = Some(row(
+                format!("Recorded consumption{scope}"),
+                availability.into_iter().collect(),
+            ));
+            report.rows.extend(rates);
+            report.status = match text(quota, "status") {
+                Some("preparing") => {
+                    report.preparing = true;
+                    Some("Provider quotas are preparing…".into())
+                }
+                Some("ready") if has_provider_quotas => None,
+                Some("ready") => Some("No provider quotas reported.".into()),
+                _ => Some("Provider quotas could not be loaded. Refresh to retry.".into()),
+            };
+        }
+        View::Stats => {
+            let daily = &value["daily"];
+            if !daily.is_object() {
+                report.status = Some("Activity graph could not be loaded.".into());
+                return report;
+            }
+            report.activity = activity(daily, now);
+            let (current, longest) = streaks(&report.activity);
+            let active = report.activity.iter().filter(|day| day.tokens > 0).count();
+            let busiest = entries(&daily["rows"]).fold(None, |best: Option<&Value>, candidate| {
+                if best.is_none_or(|best| token_count(candidate) > token_count(best)) {
+                    Some(candidate)
+                } else {
+                    best
+                }
+            });
+            let total = &daily["total"];
+            let mut totals = Vec::new();
+            if let Some(tokens) = stats_tokens(total) {
+                totals.push(format!("Total tokens {tokens}"));
+            }
+            if let Some(cost) = total["cost"].as_f64() {
+                let cost = if cost >= 100_000. {
+                    format!("${}", stats_count(cost as u64))
+                } else {
+                    usd(cost, 2)
+                };
+                totals.push(format!("Total cost {cost}"));
+            }
+            report.rows.push(row("Total", totals));
+            let day_label = |count| if count == 1 { "day" } else { "days" };
+            report.rows.push(row(
+                "Activity",
+                vec![
+                    format!("Active days {active}/{}", report.activity.len()),
+                    format!("Current streak {current} {}", day_label(current)),
+                    format!("Longest streak {longest} {}", day_label(longest)),
+                    busiest
+                        .and_then(|day| {
+                            let date = text(day, "key")?.get(..10)?;
+                            Some(stats_tokens(day).map_or_else(
+                                || format!("Busiest day {date}"),
+                                |tokens| format!("Busiest day {date} · {tokens} tokens"),
+                            ))
+                        })
+                        .unwrap_or_else(|| "Busiest day No usage yet".into()),
+                ],
+            ));
+            report.rows.push(row(
+                "History",
+                vec![if busiest.is_some() {
+                    "Retained history only; missing days do not prove inactivity.".into()
+                } else {
+                    "No usage recorded in the last 52 weeks.".into()
+                }],
+            ));
+            let favorite = entries(&value["monthly"]["rows"])
+                .next()
+                .and_then(|model| {
+                    identity(&model["model"]).or_else(|| text(model, "label").map(str::to_owned))
+                })
+                .unwrap_or_else(|| "No usage yet".into());
+            report.rows.push(row("Favorite model", vec![favorite]));
+            if let Some(sessions) = value_label(&value["breakdown"]["rowCount"]) {
+                report.rows.push(row("Sessions", vec![sessions]));
+            }
+        }
+        _ => {
+            let breakdown = &value["breakdown"];
+            report.next = breakdown["nextOffset"]
+                .as_u64()
+                .filter(|next| *next > query.offset);
+            if breakdown.is_object() {
+                if entries(&breakdown["rows"]).next().is_none() {
+                    report.status = Some("No usage recorded in this range.".into());
+                }
+                let group = query.group_key();
+                let request_accounting = matches!(group, Some("prompt" | "task"));
+                let inclusive = if group == Some("task") {
+                    " (inclusive)"
+                } else {
+                    ""
+                };
+                let report_metrics = if request_accounting {
+                    accounting_metrics
+                } else {
+                    metrics
+                };
+                report.rows.push(row(
+                    format!("Total{inclusive}"),
+                    report_metrics(&breakdown["total"]),
+                ));
+                report
+                    .rows
+                    .extend(entries(&breakdown["rows"]).filter_map(|entry| {
+                        let retained_key = text(entry, "key").filter(|_| !request_accounting);
+                        let rendered = entry["label"].as_str();
+                        let name = match (group, retained_key, rendered) {
+                            (Some("session"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty() || label == key) =>
+                                format!("Session {key}"),
+                            (Some("project"), Some(key), label) if label.is_none_or(|label| label.trim().is_empty()) => key.into(),
+                            _ => identity(&entry["model"])
+                                .or_else(|| text(entry, "label").map(str::to_owned))?,
+                        };
+                        let mut lines = report_metrics(entry);
+                        let dimensions = &entry["dimensions"];
+                        if request_accounting && text(dimensions, "group") == group {
+                            match text(dimensions, "attribution") {
+                                Some("complete") => lines.push("Complete attribution".into()),
+                                Some("partial") => lines.push("Partial attribution".into()),
+                                Some("unattributed") => lines.push("Unattributed usage".into()),
+                                _ => {}
+                            }
+                        }
+                        for (key, label) in [
+                            ("main", "Main"),
+                            ("children", "Children"),
+                            ("helpers", "Helpers"),
+                        ] {
+                            let contribution = report_metrics(&entry[key]);
+                            if !contribution.is_empty() {
+                                lines.push(format!(
+                                    "{label}{} · {}",
+                                    if query.view == View::Tasks {
+                                        " (inclusive)"
+                                    } else {
+                                        ""
+                                    },
+                                    contribution.join(" · ")
+                                ));
+                            }
+                        }
+                        let mut row = row(format!("{name}{inclusive}"), lines);
+                        if request_accounting && text(dimensions, "group") == group {
+                            row.accounting = AccountingTarget::from_dimensions(dimensions);
+                        }
+                        if let Some(key) = retained_key {
+                            let mut lines = pricing_metrics(entry, true);
+                            if let Some(variant) = text(&entry["model"], "variant") {
+                                lines.push(format!("Selected effort {variant}"));
+                            }
+                            match text(dimensions, "profileState") {
+                                Some("provider-default") => lines.push("Provider default at request time".into()),
+                                Some("recorded") => lines.push("Recorded profile".into()),
+                                _ => {}
+                            }
+                            if entry["cacheReadReported"] != true && token_count(entry) > 0 {
+                                lines.push("≥ marks a lower bound: the provider did not report every cache read.".into());
+                            }
+                            row.detail = Some(RowDetail { key: key.into(), lines });
+                        }
+                        Some(row)
+                    }));
+            }
+        }
+    }
+    if report.rows.is_empty() && report.status.is_none() {
+        report.status = Some("Nothing was reported for this view.".into());
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_forecast_and_recorded_rates_match_pinned_bun_common_fixture() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/usage-forecast-presentation.json"
+        ))
+        .unwrap();
+        let now = fixture["now"].as_u64().unwrap();
+        let quotas: Vec<_> = entries(&fixture["quota"])
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut item = entry["input"].clone();
+                item["providerID"] = json!("openai");
+                item["windowID"] = json!(format!("window-{index}"));
+                item["unit"] = json!("percent");
+                item["updatedAt"] = fixture["asOf"].clone();
+                item
+            })
+            .collect();
+        let local_rates: Vec<_> = entries(&fixture["rates"])
+            .map(|entry| entry["input"].clone())
+            .collect();
+        let windows: Vec<_> = quotas
+            .iter()
+            .map(|quota| {
+                json!({
+                    "id":quota["windowID"],"label":quota["windowID"],"unit":"percent","used":10
+                })
+            })
+            .collect();
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Default::default()
+            },
+            &json!({
+                "status":"ready","quota":{"status":"ready","providers":[{
+                    "providerID":"openai","label":"OpenAI","status":"available",
+                    "updatedAt":fixture["asOf"],"windows":windows
+                }],"forecast":{
+                    "asOf":fixture["asOf"],"quotas":quotas,"localRates":local_rates
+                }}
+            }),
+            now,
+        );
+        for (row, expected) in report
+            .rows
+            .iter()
+            .skip(1)
+            .take(local_rates.len())
+            .zip(entries(&fixture["rates"]))
+        {
+            assert_eq!(row.label, expected["identity"].as_str().unwrap());
+            assert_eq!(row.lines[0], expected["tokens"].as_str().unwrap());
+            let suffix = if expected["partial"] == true {
+                " · partial"
+            } else {
+                ""
+            };
+            assert_eq!(
+                row.lines[1],
+                format!("{}{suffix}", expected["cost"].as_str().unwrap())
+            );
+            let detail = row.detail.as_ref().unwrap();
+            let expected: Vec<_> = entries(&expected["details"])
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(&detail.lines[..expected.len()], expected);
+            assert_eq!(
+                detail.lines.last().unwrap(),
+                "Local recorded consumption · not provider quota"
+            );
+        }
+        let windows = &report.rows[0].quota.as_ref().unwrap().windows;
+        assert_eq!(windows.len(), quotas.len());
+        for (window, expected) in windows.iter().zip(entries(&fixture["quota"])) {
+            assert_eq!(
+                window.details.last().map(String::as_str),
+                expected["summary"].as_str()
+            );
+        }
+        assert_eq!(report.rows.len(), 1 + local_rates.len());
+    }
+
+    #[test]
+    fn usage_recorded_consumption_preserves_absent_empty_and_scoped_data() {
+        let query = Query {
+            view: View::Usage,
+            ..Default::default()
+        };
+        for (forecast, label, message) in [
+            (
+                json!({"localScope":"backend"}),
+                "Recorded consumption · Backend",
+                "Recorded consumption unavailable",
+            ),
+            (
+                json!({"localScope":"location","localRates":[]}),
+                "Recorded consumption · Location",
+                "No recorded consumption",
+            ),
+        ] {
+            let report = present(
+                &query,
+                &json!({"status":"ready","quota":{"status":"ready","forecast":forecast}}),
+                0,
+            );
+            let section = report.recorded_consumption.unwrap();
+            assert_eq!(section.label, label);
+            assert_eq!(section.lines, [message]);
+            assert!(report.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn usage_quota_forecasts_match_only_the_current_profile_window_and_observation() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/usage-quota-observation.json"
+        ))
+        .unwrap();
+        let now = fixture["asOf"].as_u64().unwrap();
+        let limited = &fixture["snapshots"][0];
+        let healthy = &fixture["snapshots"][1];
+        let mut forecast = json!({"asOf":now,"quotas":fixture["estimates"]});
+        let reported_limited = matched_quota_windows(limited, &forecast, now);
+        assert_eq!(reported_limited[0].details, ["100%", "Exhausted"]);
+        let reported_healthy = matched_quota_windows(healthy, &forecast, now);
+        assert_eq!(
+            reported_healthy[0].details,
+            ["5%", "Forecast unavailable · No matching quota observation"]
+        );
+        let unrequested = matched_quota_windows(healthy, &Value::Null, now);
+        assert_eq!(
+            unrequested[0].details,
+            ["5%", "Forecast unavailable · Not loaded"]
+        );
+        forecast["quotas"].as_array_mut().unwrap().push(json!({
+            "providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"percent",
+            "updatedAt":now,"state":"insufficient","evidence":"insufficient"
+        }));
+        let reported_healthy = matched_quota_windows(healthy, &forecast, now);
+        assert_eq!(reported_healthy[0].details, ["5%", "Forecast unavailable"]);
+    }
+
+    #[test]
+    fn usage_matches_bun_quota_and_accounting_labels_from_common_fixture() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/usage-presentation.json"))
+                .unwrap();
+        let now = fixture["now"].as_u64().unwrap();
+        let windows: Vec<_> = entries(&fixture["quota"])
+            .map(|entry| entry["window"].clone())
+            .collect();
+        let input = json!({"status":"ready", "quota":{"status":"ready","providers":[{
+            "providerID":"synthetic", "label":"Synthetic", "status":"available", "windows":windows
+        }]}});
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Default::default()
+            },
+            &input,
+            now,
+        );
+        for (window, expected) in report.rows[0]
+            .quota
+            .as_ref()
+            .unwrap()
+            .windows
+            .iter()
+            .zip(entries(&fixture["quota"]))
+        {
+            assert_eq!(window.details[0], expected["detail"].as_str().unwrap());
+            assert_eq!(
+                window.details.get(1).map(String::as_str),
+                expected["reset"].as_str()
+            );
+            assert_eq!(window.percent, expected["used"].as_f64());
+            let severity =
+                window
+                    .percent
+                    .map(|percent| match QuotaSeverity::for_percent(percent) {
+                        QuotaSeverity::Normal => "ok",
+                        QuotaSeverity::Warning => "warn",
+                        QuotaSeverity::Danger => "danger",
+                    });
+            assert_eq!(severity, expected["level"].as_str());
+        }
+
+        for view in [View::Prompts, View::Tasks] {
+            let rows: Vec<_> = entries(&fixture["accounting"])
+                .map(|entry| {
+                    let mut row = entry["input"].clone();
+                    row["label"] = json!("Fixture");
+                    row
+                })
+                .collect();
+            let report = present(
+                &Query {
+                    view,
+                    ..Default::default()
+                },
+                &json!({"status":"ready","breakdown":{"rows":rows}}),
+                now,
+            );
+            for (row, expected) in report
+                .rows
+                .iter()
+                .skip(1)
+                .zip(entries(&fixture["accounting"]))
+            {
+                let currency = expected["currency"].as_str().unwrap();
+                let suffix = if expected["partial"] == true {
+                    " partial"
+                } else {
+                    ""
+                };
+                let label = format!("Cost {currency}{suffix}");
+                assert_eq!(
+                    row.lines
+                        .iter()
+                        .find(|line| line.starts_with("Cost "))
+                        .map(String::as_str),
+                    (!currency.is_empty()).then_some(label.as_str()),
+                );
+                if let Some(source) = expected["source"].as_str() {
+                    assert!(row.lines.iter().any(|line| line == source));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_accounting_keeps_reported_attribution_and_cost_source() {
+        for (view, group, other) in [
+            (View::Prompts, "prompt", "task"),
+            (View::Tasks, "task", "prompt"),
+        ] {
+            let query = Query {
+                view,
+                ..Query::default()
+            };
+            let report = present(
+                &query,
+                &serde_json::json!({
+                    "status":"ready",
+                    "breakdown": {
+                        "total":{"cost":0.03,"costProvenance":"current_catalog"},
+                        "rows":[
+                            {"label":"Complete","dimensions":{"group":group,"attribution":"complete"},"cost":0.01,"costProvenance":"recorded"},
+                            {"label":"Partial","dimensions":{"group":group,"attribution":"partial"},"cost":0.02,"costProvenance":"current_catalog","costCoverage":{"unpricedRequests":1}},
+                            {"label":"Unattributed","dimensions":{"group":group,"attribution":"unattributed"}},
+                            {"label":"Wrong group","dimensions":{"group":other,"attribution":"complete"}},
+                            {"label":"Unknown","costProvenance":"recorded"}
+                        ]
+                    }
+                }),
+                0,
+            );
+            let mut rows = report.rows.iter();
+            let mut expect = |needle: &str| {
+                assert!(rows.next().unwrap().lines.iter().any(|line| line == needle))
+            };
+            expect("Current-catalog estimate");
+            expect("Complete attribution");
+            expect("Partial attribution");
+            expect("Unattributed usage");
+            assert!(rows.next().unwrap().lines.is_empty());
+            assert!(rows.next().unwrap().lines.is_empty());
+            assert!(
+                report.rows[1]
+                    .lines
+                    .iter()
+                    .any(|line| line == "Recorded cost")
+            );
+            assert!(
+                report.rows[2]
+                    .lines
+                    .iter()
+                    .any(|line| line == "Cost $0.02 partial")
+            );
+            assert_eq!(
+                report.rows[0].label,
+                if view == View::Tasks {
+                    "Total (inclusive)"
+                } else {
+                    "Total"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn usage_quota_windows_disambiguate_by_group_id_and_position() {
+        let windows = quota_windows(
+            &serde_json::json!([
+                {"label":"5h","group":"Chat","id":"window-5h"},
+                {"label":"5h","group":"Tools","id":"window-5h"},
+                {"label":"Week","id":"limit-week-fast"},
+                {"label":"Week","id":"limit-week-slow"},
+                {"label":"Month","id":"month"},
+                {"label":"Month","id":"month"}
+            ]),
+            0,
+        );
+        assert_eq!(
+            windows
+                .iter()
+                .map(|window| window.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Chat · 5h",
+                "Tools · 5h",
+                "Week · limit fast",
+                "Week · limit slow",
+                "Month #1",
+                "Month #2"
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_quota_accounts_disambiguate_and_forecasts_do_not_hide_empty_status() {
+        let request = Query {
+            view: View::Usage,
+            ..Query::default()
+        };
+        let providers = serde_json::json!([
+            {"providerID":"alpha","label":"OpenAI","profile":"Team","status":"available","source":"provider_api"},
+            {"providerID":"beta","label":"OpenAI","profile":"Team","status":"stale","source":"provider_api"},
+            {"providerID":"alpha","label":"OpenAI","profile":"Team","status":"unauthorized","source":"response_headers"},
+            {"providerID":"delta","label":"Unique · Pro","status":"error"}
+        ]);
+        let report = present(
+            &request,
+            &serde_json::json!({"status": "ready", "quota": {"status":"ready", "providers":providers}}),
+            0,
+        );
+        let accounts: Vec<_> = report
+            .rows
+            .iter()
+            .map(|row| {
+                let quota = row.quota.as_ref().expect("provider card");
+                (
+                    row.label.as_str(),
+                    quota.account.as_deref(),
+                    quota.status.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            accounts,
+            [
+                (
+                    "OpenAI",
+                    Some("Team · Provider API · alpha"),
+                    Some("available")
+                ),
+                (
+                    "OpenAI",
+                    Some("Team · Response headers"),
+                    Some("unauthorized")
+                ),
+                ("OpenAI", Some("Team · Provider API · beta"), Some("stale")),
+                ("Unique", Some("Pro"), Some("error")),
+            ]
+        );
+        assert!(report.status.is_none());
+
+        for (status, expected) in [
+            ("ready", "No provider quotas reported."),
+            ("preparing", "Provider quotas are preparing…"),
+            (
+                "error",
+                "Provider quotas could not be loaded. Refresh to retry.",
+            ),
+        ] {
+            let report = present(
+                &request,
+                &serde_json::json!({
+                    "status": "ready",
+                    "quota": {
+                        "status": status,
+                        "providers": [],
+                        "forecast": {"localRates":[{"providerID":"alpha","modelID":"m","tokensPerMinute":80}]}
+                    }
+                }),
+                0,
+            );
+            assert_eq!(report.status.as_deref(), Some(expected));
+            assert_eq!(report.preparing, status == "preparing");
+            assert_eq!(report.rows.len(), 1);
+            assert!(report.rows[0].quota.is_none());
+        }
+    }
+
+    #[test]
+    fn usage_keeps_provider_windows_and_bun_saturation_thresholds() {
+        let query = Query {
+            view: View::Usage,
+            ..Query::default()
+        };
+        let report = present(
+            &query,
+            &serde_json::json!({
+                "status": "ready",
+                "quota": {
+                    "status": "ready",
+                    "providers": [{
+                        "providerID": "synthetic",
+                        "label": "Synthetic provider",
+                        "profile": "primary",
+                        "status": "ready",
+                        "windows": [
+                            {"label":"5h","group":"Chat","used":59.9,"unit":"percent"},
+                            {"label":"Week","group":"Chat","used":84.9,"unit":"percent"},
+                            {"label":"Month","used":85,"limit":100,"unit":"requests"},
+                            {"label":"Over","used":250,"limit":100,"unit":"requests"},
+                            {"label":"Below","used":-5,"unit":"percent"},
+                            {"label":"Unknown","used":3,"unit":"tokens"},
+                            {"label":"Unlimited","unlimited":true,"used":85,"unit":"percent"}
+                        ]
+                    }]
+                }
+            }),
+            0,
+        );
+        let provider = &report.rows[0];
+        assert_eq!(provider.label, "Synthetic provider");
+        let quota = provider.quota.as_ref().unwrap();
+        assert_eq!(quota.account.as_deref(), Some("primary"));
+        assert_eq!(quota.status.as_deref(), Some("ready"));
+        let windows = &quota.windows;
+        assert_eq!(windows[0].group.as_deref(), Some("Chat"));
+        assert_eq!(windows[1].group.as_deref(), Some("Chat"));
+        assert_eq!(
+            windows
+                .iter()
+                .map(QuotaWindow::saturation)
+                .collect::<Vec<_>>(),
+            [
+                Some("59.9% used".into()),
+                Some("84.9% used · Warning".into()),
+                Some("85% used · Danger".into()),
+                Some("100% used · Danger".into()),
+                Some("0% used".into()),
+                None,
+                None,
+            ]
+        );
+        assert!(
+            windows[5]
+                .details
+                .iter()
+                .any(|line| line.contains("Unreported"))
+        );
+        assert_eq!(windows[6].details, ["Unlimited"]);
+    }
+
+    #[test]
+    fn usage_routes_request_exactly_the_report_slots_each_view_consumes() {
+        let expected = [
+            ("Overview", None),
+            ("Usage", None),
+            ("Models", Some("model")),
+            ("Daily", Some("day")),
+            ("Hourly", Some("hour")),
+            ("Monthly", Some("month")),
+            ("Sessions", Some("session")),
+            ("Projects", Some("project")),
+            ("Stats", Some("session")),
+            ("Agents", Some("agent")),
+            ("Prompts", Some("prompt")),
+            ("Tasks", Some("task")),
+            ("Incidents", None),
+        ];
+        for (view, (label, group)) in View::ALL.into_iter().zip(expected) {
+            assert_eq!(view.label(), label);
+            let query = Query {
+                view,
+                ..Query::default()
+            };
+            let (operation, input) = query.operation(false, 1_800_000_000_000);
+            if view == View::Incidents {
+                assert_eq!(operation, "incident.report");
+                assert_eq!(
+                    input,
+                    json!({"query":{"group":"model","offset":0,"limit":50}})
+                );
+                continue;
+            }
+            let payload = &input["payload"];
+            assert_eq!(operation, "usage.dashboard");
+            assert!(payload.get("refresh").is_none());
+            assert_eq!(payload["breakdown"]["group"].as_str(), group);
+            assert_eq!(
+                payload.as_object().unwrap().len(),
+                match view {
+                    View::Overview | View::Usage => 0,
+                    View::Stats => 3,
+                    _ => 1,
+                }
+            );
+            if view == View::Stats {
+                assert_eq!(payload["daily"]["limit"], 200);
+                assert_eq!(payload["monthly"]["group"], "model");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_filters_keep_provider_profile_identity_and_validate_utc_dates() {
+        let mut query = Query {
+            view: View::Models,
+            offset: 100,
+            ..Query::default()
+        };
+        for (index, value) in ["openai", "work", "gpt-5.6", "high"]
+            .into_iter()
+            .enumerate()
+        {
+            query
+                .change(Control::Filter(index, value.into()), None)
+                .unwrap();
+        }
+        query.change(Control::CycleGroup, None).unwrap();
+        query.change(Control::CycleGroup, None).unwrap();
+        query
+            .change(Control::CustomRange("2024-02-29..2024-03-01".into()), None)
+            .unwrap();
+        assert!(
+            query
+                .change(Control::CustomRange("2023-02-29..2023-03-01".into()), None)
+                .is_err()
+        );
+        let (_, input) = query.operation(true, 1_800_000_000_000);
+        assert_eq!(input["payload"]["refresh"], true);
+        assert_eq!(
+            input["payload"]["breakdown"],
+            json!({
+                "providerID":"openai","profile":"work","modelID":"gpt-5.6","selectedEffort":"high",
+                "group":"provider-profile-model","offset":0,"limit":100,"sort":"tokens","order":"desc",
+                "from":1_709_164_800_000_u64,"to":1_709_251_200_000_u64
+            })
+        );
+        query.change(Control::Select(View::Daily), None).unwrap();
+        assert_eq!(query.filters[1].as_deref(), Some("work"));
+        query.change(Control::Select(View::Overview), None).unwrap();
+        assert!(query.filters.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn usage_preserves_absence_lower_bounds_and_measured_speed() {
+        let value = json!({
+            "status":"ready","breakdown":{
+                "total":{"logical":2},
+                "nextOffset":100,
+                "rows":[{
+                    "label":"display name","model":{"providerID":"openai","id":"model","profile":"work"},
+                    "tokens":{"input":2,"output":3,"reasoning":4,"cache":{"read":5,"write":6}},
+                    "cacheReadReported":false,
+                    "cost":0.5,"costCoverage":{"pricedRequests":1,"unpricedRequests":1},
+                    "speed":{"generationP50TokensPerSecond":12,"generationP90TokensPerSecond":20,
+                             "generationSamples":2,"providerTimedSamples":1,"observedSamples":1}
+                },{
+                    "label":"Unpriced"
+                }]
+            }
+        });
+        let query = Query {
+            view: View::Models,
+            ..Query::default()
+        };
+        let report = present(&query, &value, 1_800_000_000_000);
+        assert_eq!(report.next, Some(100));
+        assert_eq!(report.rows[1].label, "openai/model · profile work");
+        let lines = &report.rows[1].lines;
+        for line in [
+            "Cache read ≥5",
+            "Total tokens ≥20",
+            "Cost $0.5000 partial",
+            "Measured median tok/s 12",
+            "Measured p90 tok/s 20",
+        ] {
+            assert!(
+                lines.contains(&line.to_owned()),
+                "missing {line} in {lines:?}"
+            );
+        }
+        assert!(report.rows[2].lines.is_empty());
+        assert!(present(&query, &json!({"status":"preparing"}), 1_800_000_000_000).preparing);
+    }
+
+    #[test]
+    fn usage_retained_rows_follow_bun_keyboard_selection_order() {
+        let keys = ["Gamma", "Alpha", "Beta", "Delta"];
+        let mut index = 0;
+        for (key, selected) in [
+            ("down", "Alpha"),
+            ("end", "Delta"),
+            ("home", "Gamma"),
+            ("pagedown", "Delta"),
+            ("pageup", "Gamma"),
+            ("up", "Gamma"),
+        ] {
+            index = retained_row_target(index, keys.len(), 4, key).unwrap();
+            assert_eq!(keys[index], selected);
+        }
+        assert_eq!(retained_row_target(0, keys.len(), 2, "pagedown"), Some(2));
+        assert_eq!(retained_row_target(0, 0, 4, "down"), None);
+        assert_eq!(retained_row_target(0, keys.len(), 4, "escape"), None);
+    }
+
+    #[test]
+    fn usage_report_details_preserve_pinned_bun_measured_and_historical_profile_fields() {
+        for view in [
+            View::Models,
+            View::Daily,
+            View::Hourly,
+            View::Monthly,
+            View::Agents,
+        ] {
+            let mut query = Query {
+                view,
+                ..Default::default()
+            };
+            if view == View::Models {
+                query.group = Some("provider-profile-model");
+            }
+            let mut data = json!({
+                "status":"ready","breakdown":{"rows":[{
+                    "key":"typed-group","label":"Measured model","logical":2,"physical":3,
+                    "tokens":{"input":100,"output":10,"reasoning":2,"cache":{"read":20,"write":5}},
+                    "cost":10,"costProvenance":"recorded","costCoverage":{"pricedRequests":2,"unpricedRequests":1},
+                    "speed":{"generationSamples":4,"generationP50TokensPerSecond":30,
+                        "generationP90TokensPerSecond":60,"providerTimedSamples":1,"observedSamples":3,"samples":2}
+                }]}
+            });
+            if view == View::Models {
+                data["breakdown"]["rows"][0]["dimensions"] = json!({
+                    "group":"provider-profile-model","providerID":"openai","modelID":"shared","profileState":"provider-default"
+                });
+            }
+            let report = present(&query, &data, 0);
+            let detail = report.rows[1].detail.as_ref().unwrap();
+            assert_eq!(detail.key, "typed-group");
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("median 30.0 tok/s"))
+            );
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("4 measured requests"))
+            );
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line == "Cost $10.00 partial")
+            );
+            assert_eq!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line == "Provider default at request time"),
+                view == View::Models,
+            );
+        }
+    }
+
+    #[test]
+    fn usage_session_and_project_details_keep_exact_retained_keys() {
+        for (view, key, label, expected) in [
+            (View::Sessions, "ses_deleted", "", "Session ses_deleted"),
+            (
+                View::Sessions,
+                "ses_titleless",
+                "ses_titleless",
+                "Session ses_titleless",
+            ),
+            (
+                View::Projects,
+                "prj_example",
+                "Measured project",
+                "Measured project",
+            ),
+        ] {
+            let query = Query {
+                view,
+                ..Default::default()
+            };
+            let data = json!({"status":"ready","breakdown":{"rows":[{
+                "key":key,"label":label,"logical":2,"physical":3,
+                "tokens":{"input":100,"output":10,"reasoning":2,"cache":{"read":20,"write":5}},
+                "cost":10,"costCoverage":{"pricedRequests":2,"unpricedRequests":1},
+                "costProvenance":"recorded","speed":{"generationSamples":4,"generationP50TokensPerSecond":30}
+            }]}});
+            let report = present(&query, &data, 0);
+            let row = &report.rows[1];
+            assert_eq!(row.label, expected);
+            let detail = row.detail.as_ref().unwrap();
+            assert_eq!(detail.key, key);
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line == "Cost $10.00 partial")
+            );
+            assert!(detail.lines.iter().any(|line| line == "Total tokens ≥137"));
+            assert!(
+                detail
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("≥ marks a lower bound"))
+            );
+            assert!(report.rows[0].detail.is_none());
+        }
+    }
+
+    #[test]
+    fn usage_stats_matches_pinned_bun_prepared_graph_summary() {
+        let metric = |input: u64, complete: bool| {
+            json!({
+                "tokens":{"input":input,"output":input / 10,"reasoning":input / 40,"cache":{"read":input / 5,"write":input / 20}},
+                "cacheReadReported":complete
+            })
+        };
+        let mut rows = [
+            ("2026-09-16", 1_000, true),
+            ("2026-09-21", 2_000, true),
+            ("2026-09-22", 4_000, false),
+        ]
+        .map(|(day, tokens, complete)| {
+            let mut row = metric(tokens, complete);
+            row["key"] = json!(day);
+            row
+        })
+        .to_vec();
+        let mut total = metric(3_000, true);
+        total["cost"] = json!(1.5);
+        let query = Query {
+            view: View::Stats,
+            ..Default::default()
+        };
+        let now = utc_date("2026-09-22").unwrap() + 12 * 3_600_000;
+        let build = |rows: &[Value]| {
+            present(
+                &query,
+                &json!({
+                    "status":"ready", "daily":{"total":total,"rows":rows},
+                    "monthly":{"rows":[{"model":{"providerID":"openai","id":"gpt-6-luna"}}]},
+                    "breakdown":{"rowCount":7}
+                }),
+                now,
+            )
+        };
+        let report = build(&rows);
+        assert_eq!(
+            report.rows[0].lines,
+            ["Total tokens 4,125", "Total cost $1.50"]
+        );
+        assert_eq!(
+            report.rows[1].lines,
+            [
+                "Active days 3/360",
+                "Current streak 2 days",
+                "Longest streak 2 days",
+                "Busiest day 2026-09-22 · ≥5,500 tokens",
+            ]
+        );
+        assert_eq!(
+            report.rows[2].lines,
+            ["Retained history only; missing days do not prove inactivity."]
+        );
+        assert_eq!(report.rows[3].lines, ["openai/gpt-6-luna"]);
+        assert_eq!(report.rows[4].lines, ["7"]);
+
+        let mut tied = metric(4_000, true);
+        tied["key"] = json!("2026-09-20");
+        rows.insert(1, tied);
+        let tied = build(&rows);
+        assert!(
+            tied.rows[1]
+                .lines
+                .iter()
+                .any(|line| line == "Busiest day 2026-09-20 · 5,500 tokens")
+        );
+        let empty = build(&[]);
+        assert_eq!(
+            empty.rows[2].lines,
+            ["No usage recorded in the last 52 weeks."]
+        );
+    }
+
+    #[test]
+    fn usage_stats_keep_utc_daily_activity_and_allow_an_idle_current_day() {
+        let now = utc_date("2026-12-01").unwrap() + 1;
+        let query = Query {
+            view: View::Stats,
+            ..Default::default()
+        };
+        let data = json!({
+            "status":"ready",
+            "daily": {
+                "total":{"logical":2},
+                "rows":[
+                    {"key":"2026-11-29","tokens":{"input":40}},
+                    {"key":"2026-11-30","tokens":{"input":10}}
+                ]
+            },
+            "monthly":{"rows": []},
+            "breakdown":{"rowCount":1}
+        });
+        let report = present(&query, &data, now);
+        assert_eq!(report.activity[0].date, "2025-12-07");
+        assert_eq!(report.activity.last().unwrap().date, "2026-12-01");
+        assert_eq!(streaks(&report.activity), (2, 2));
+        let active = report
+            .activity
+            .iter()
+            .filter(|day| day.tokens > 0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            active.iter().map(|day| day.level).collect::<Vec<_>>(),
+            [4, 2]
+        );
+        assert!(
+            report
+                .rows
+                .iter()
+                .any(|row| row.label == "Sessions" && row.lines == ["1"])
+        );
+    }
+
+    #[test]
+    fn usage_direct_incident_lookups_keep_exact_targets_and_report_scope() {
+        let mut query = Query {
+            view: View::Incidents,
+            incident_bounds: (Some(20), None),
+            ..Query::default()
+        };
+        let fields = || [" openai ".to_owned(), "gpt-5.6".into(), " build ".into()];
+        query
+            .change(
+                Control::ReadIncidentDetail(IncidentDetail::Recent, fields()),
+                None,
+            )
+            .unwrap();
+        assert_eq!(query.incident_detail, Some(IncidentDetail::Recent));
+        let recent = query.incident.as_ref().unwrap();
+        assert_eq!(
+            incident_detail_query(recent, IncidentDetail::Recent),
+            json!({"query":{"provider":"openai","model":"gpt-5.6","agent":"build","limit":50}})
+        );
+        assert_eq!(query.incident_bounds, (Some(20), None));
+        let prior = query.clone();
+        assert!(
+            query
+                .change(
+                    Control::ReadIncidentDetail(
+                        IncidentDetail::Recent,
+                        ["openai".into(), "gpt-5.6".into(), "two words".into()]
+                    ),
+                    None
+                )
+                .is_err()
+        );
+        assert!(
+            query
+                .change(
+                    Control::ReadIncidentDetail(
+                        IncidentDetail::Recent,
+                        ["é".repeat(129), "gpt-5.6".into(), "".into()]
+                    ),
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(query, prior);
+
+        query
+            .change(
+                Control::ReadIncidentDetail(IncidentDetail::Guidance, fields()),
+                None,
+            )
+            .unwrap();
+        let guidance = query.incident.as_ref().unwrap();
+        assert!(guidance.agent.is_none());
+        assert_eq!(
+            incident_detail_query(guidance, IncidentDetail::Guidance),
+            json!({"query":{"provider":"openai","model":"gpt-5.6"}})
+        );
+        query.change(Control::Refresh, None).unwrap();
+        assert_eq!(query.incident_detail, Some(IncidentDetail::Guidance));
+        query
+            .change(Control::ReadIncidentReport("".into(), "".into()), None)
+            .unwrap();
+        assert!(query.incident.is_none() && query.incident_detail.is_none());
+    }
+
+    #[test]
+    fn usage_incident_report_keeps_exact_optional_utc_bounds_and_fifty_row_pages() {
+        let mut query = Query {
+            view: View::Incidents,
+            offset: 100,
+            group_incidents_by_agent: true,
+            ..Query::default()
+        };
+        let read =
+            |from: &str, through: &str| Control::ReadIncidentReport(from.into(), through.into());
+        query
+            .change(read("1970-01-02T00:00:00.125Z", ""), None)
+            .unwrap();
+        assert_eq!(
+            query.operation(false, 0),
+            (
+                "incident.report",
+                json!({"query":{"group":"agent","offset":0,"limit":50,"from":86_400_125}})
+            )
+        );
+        query.change(Control::Next, Some(50)).unwrap();
+        assert_eq!(query.operation(false, 0).1["query"]["offset"], 50);
+        query.change(Control::Previous, None).unwrap();
+        assert_eq!(query.offset, 0);
+        query.change(read("", "1970-01-02T00:01Z"), None).unwrap();
+        assert_eq!(
+            query.operation(true, 0).1,
+            json!({"query":{"group":"agent","offset":0,"limit":50,"to":86_460_000}})
+        );
+
+        let previous = query.clone();
+        for (from, through) in [
+            ("1970-01-02T00:01Z", "1970-01-02T00:01Z"),
+            ("1970-01-02T00:02Z", "1970-01-02T00:01Z"),
+            ("2023-02-29T00:00Z", ""),
+            ("2026-12-01T10:00:00", ""),
+        ] {
+            assert_eq!(
+                query.change(read(from, through), None),
+                Err(INCIDENT_RANGE_ERROR)
+            );
+            assert_eq!(query, previous);
+        }
+        query.change(read("", ""), None).unwrap();
+        assert_eq!(
+            query.operation(false, 0).1,
+            json!({"query":{"group":"agent","offset":0,"limit":50}})
+        );
+        let blank = present(&query, &json!({"groups":0,"rows":[]}), 0);
+        assert_eq!(
+            blank.status.as_deref(),
+            Some("No incidents reported for this range.")
+        );
+        assert!(blank.next.is_none());
+        let malformed = present(&query, &json!({"groups":0}), 0);
+        assert_eq!(
+            malformed.status.as_deref(),
+            Some("Incidents could not be read. Refresh to retry.")
+        );
+
+        assert_eq!(utc_iso_timestamp(86_400_125), "1970-01-02T00:00:00.125Z");
+        assert_eq!(
+            incident_bounds("1970-01-02T00:00:00.1Z", "1970-01-02T00:00:00.2Z"),
+            Ok((Some(86_400_100), Some(86_400_200)))
+        );
+    }
+
+    #[test]
+    fn usage_incident_rows_keep_exact_model_and_agent_for_detail_and_utc_last() {
+        let query = Query {
+            view: View::Incidents,
+            group_incidents_by_agent: true,
+            ..Default::default()
+        };
+        let data = json!({
+            "groups":101,
+            "rows":[{"providerID":"openai","modelID":"gpt-5.6","agent":"build","fallbacks":3,
+                "escalated":2,"rejected":7,"last": 86_401_000}]
+        });
+        let report = present(&query, &data, 86_401_000);
+        assert_eq!(report.next, Some(50));
+        assert_eq!(
+            report.rows[0].incident,
+            Some(IncidentTarget {
+                provider: "openai".into(),
+                model: "gpt-5.6".into(),
+                agent: Some("build".into())
+            })
+        );
+        assert_eq!(
+            report.rows[0].lines,
+            [
+                "Fallbacks 3",
+                "Escalated 2",
+                "Rejected 7",
+                "Last 1970-01-02 00:00:01 UTC"
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_invalidation_accepts_index_notices_and_legacy_events() {
+        assert!(invalidated(None));
+        assert!(invalidated(Some(&json!({"type": "session.usage.updated"}))));
+        assert!(invalidated(Some(
+            &json!({"kind": "INDEX_NOTICE_USAGE_UPDATED"})
+        )));
+        assert!(invalidated(Some(
+            &json!({"kind": "INDEX_NOTICE_QUOTA_PACE"})
+        )));
+        assert!(invalidated(Some(&json!({
+            "kind": "INDEX_NOTICE_SESSION_STATE",
+            "state": "INDEX_SESSION_STATE_COMPLETED"
+        }))));
+        assert!(!invalidated(Some(&json!({
+            "kind": "INDEX_NOTICE_SESSION_STATE",
+            "state": "INDEX_SESSION_STATE_IDLE"
+        }))));
+        assert!(!invalidated(Some(
+            &json!({"kind": "INDEX_NOTICE_MCP_INVALIDATED"})
+        )));
+    }
+}

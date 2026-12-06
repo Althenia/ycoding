@@ -1,0 +1,7 @@
+[
+  {"input":null,"goal":"Goal · Unknown","approval":"Unknown","detail":"Approval mode unknown"},
+  {"input":{"effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":false}},"goal":"Goal · Off","approval":"Auto","detail":"Approval: Auto · Permissions auto, guardrails auto, answers auto · Defer off · Execution Sandboxed"},
+  {"input":{"effective":{"permissions":"approve_for_me","guardrails":"approve_for_me","answers":"approve_for_me","deferred":false,"execution":"sandboxed"}},"goal":"Goal · Off","approval":"Approve for me","detail":"Approval: Approve for me · Permissions approve_for_me, guardrails approve_for_me, answers approve_for_me · Defer off · Execution Sandboxed"},
+  {"input":{"goal":{"text":"Example","status":"active","accepted":1700000000000},"effective":{"permissions":"auto","guardrails":"auto","answers":"auto","deferred":true,"execution":"full_access"}},"goal":"Goal · Active","approval":"Auto","detail":"Approval: Auto · Permissions auto, guardrails auto, answers auto · Defer on · Execution Full Access"},
+  {"input":{"effective":{"permissions":"auto","guardrails":"approve_for_me","answers":"manual","deferred":false,"execution":"sandboxed"}},"goal":"Goal · Off","approval":"Mixed","detail":"Approval: Mixed · Permissions auto, guardrails approve_for_me, answers manual · Defer off · Execution Sandboxed"}
+]

@@ -1,0 +1,5 @@
+{
+  "source": "# Plan\n\n**Bold 🧪** and *emphasis* with `--dry-run`; ~~gone~~.\n\n1. First\n2. Second\n\n```rust\nfn check() {\n    verify();\n}\n```\n\n<span>literal</span>",
+  "code": "fn check() {\n    verify();\n}",
+  "language": "rust"
+}

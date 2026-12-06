@@ -1,0 +1,1595 @@
+use super::*;
+use crate::ui::{Allow, AnswerValue, Decision, FieldKind, RequestKind, ReviewDecision, ReviewKind};
+
+pub(super) struct RequestEditor {
+    pub key: RequestKey,
+    pub item: ui::PendingRequest,
+    values: HashMap<usize, AnswerValue>,
+    opener: Option<FocusHandle>,
+    prior_pane: Pane,
+    child_failure: Option<String>,
+    inline_question: bool,
+    pub(super) docked: bool,
+    field_index: usize,
+    pub(super) review_status: Option<String>,
+    review_sent: bool,
+    review_scope: Option<ReviewScope>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ReviewScope {
+    generation: u64,
+    revision: u64,
+    session: String,
+    location: Option<String>,
+}
+
+pub(super) struct ReviewSubmission {
+    scope: ReviewScope,
+    key: RequestKey,
+    in_flight: bool,
+    status: String,
+}
+
+pub(super) fn review_scope(state: &State) -> Option<ReviewScope> {
+    let session = state.chat.selected_session.as_ref()?;
+    let row = state
+        .chat
+        .session
+        .as_ref()
+        .filter(|row| &row.id == session)?;
+    Some(ReviewScope {
+        generation: state.connection.generation,
+        revision: state.connection.revision()?,
+        session: session.clone(),
+        location: row.directory.clone(),
+    })
+}
+
+pub(super) struct ReviewDraft {
+    editor: RequestEditor,
+    fields: HashMap<String, Input>,
+}
+
+fn direct_chat_question(state: &State, item: &ui::PendingRequest) -> bool {
+    state.page == Page::Chat
+        && matches!(item.kind, RequestKind::Question(_))
+        && state.chat.selected_session.as_ref() == Some(&item.owner_session_id)
+        && state.chat.session.as_ref().map(|session| &session.id) == Some(&item.owner_session_id)
+}
+
+impl Desktop {
+    pub(super) fn decision_dock_open(&self) -> bool {
+        self.pane == Pane::Transcript && self.request.as_ref().is_some_and(|editor| editor.docked)
+    }
+
+    fn decision_position(&self, key: &RequestKey) -> Option<(usize, usize)> {
+        let revision = self.state.connection.revision()?;
+        let items = view::dockable_requests(&self.state);
+        let total = items.len();
+        let index = items
+            .iter()
+            .position(|item| RequestKey::new(revision, item) == *key)?;
+        Some((index, total))
+    }
+
+    pub(super) fn open_request(&mut self, key: RequestKey, window: &mut Window, cx: &mut App) {
+        if self.sent_requests.contains(&key) || self.sent_child_answers.contains(&key) {
+            self.notice =
+                Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
+            return;
+        }
+        let Some(item) = key.current(&self.state).cloned() else {
+            return;
+        };
+        let scope = review_scope(&self.state);
+        if matches!(item.kind, RequestKind::Review(_)) && scope.is_none() {
+            return;
+        }
+        let child = matches!(item.kind, RequestKind::ChildQuestion { .. });
+        let docked = self.pane == Pane::Transcript
+            && self.state.page == Page::Chat
+            && self.state.chat.session.is_some();
+        let inline = docked && direct_chat_question(&self.state, &item);
+        self.collapsed_decision = None;
+        if (docked || inline || matches!(item.kind, RequestKind::Review(_)))
+            && self.request.as_ref().is_some_and(|editor| {
+                editor.key == key
+                    && editor.item == item
+                    && (!matches!(item.kind, RequestKind::Review(_))
+                        || editor.review_scope == scope)
+            })
+        {
+            return;
+        }
+        if child && view::child_answer_blocked(&self.state) {
+            return;
+        }
+        if child
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|editor| editor.key == key)
+        {
+            if let Some(input) = self.inputs.get("request-field-child") {
+                window.focus(&input.focus_handle(cx), cx);
+            }
+            return;
+        }
+        if !child && self.inline_child_answer_open() {
+            self.suspended_answer = self.request.take();
+            self.suspended_answer_field = self.inputs.remove("request-field-child");
+        }
+        self.park_review();
+        self.close_request();
+        if matches!(item.kind, RequestKind::Review(_))
+            && let Some(index) = self.review_drafts.iter().position(|draft| {
+                draft.editor.key == key
+                    && (draft.editor.item == item || draft.editor.review_sent)
+                    && draft.editor.review_scope == scope
+            })
+        {
+            let mut draft = self.review_drafts.remove(index);
+            draft.editor.opener = window.focused(cx);
+            draft.editor.docked = docked;
+            self.inputs.extend(draft.fields);
+            self.request = Some(draft.editor);
+            window.focus(&self.focus, cx);
+            return;
+        }
+        let prior_pane = self.pane;
+        if !child && !docked && !matches!(item.kind, RequestKind::Review(_)) {
+            self.pane = Pane::Requests;
+        }
+        self.find = false;
+        let opener = window.focused(cx);
+        let submission = self.review_submissions.iter().find(|submission| {
+            matches!(item.kind, RequestKind::Review(_))
+                && scope.as_ref() == Some(&submission.scope)
+                && submission.key == key
+        });
+        self.request = Some(RequestEditor {
+            key: key.clone(),
+            item,
+            values: HashMap::new(),
+            opener,
+            prior_pane,
+            child_failure: None,
+            inline_question: inline,
+            docked,
+            field_index: 0,
+            review_status: submission.map(|submission| submission.status.clone()),
+            review_sent: submission.is_some(),
+            review_scope: scope,
+        });
+        if child {
+            self.field(
+                "request-field-child",
+                "Type answer…",
+                "",
+                Some(Action::Form(key)),
+                window,
+                cx,
+            );
+            if let Some(input) = self.inputs.get("request-field-child") {
+                window.focus(&input.focus_handle(cx), cx);
+            }
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub(super) fn reconcile_reviews(&mut self) {
+        let Some(scope) = review_scope(&self.state) else {
+            return;
+        };
+        let Some(items) = view::visible(&self.state.chat.requests, Some(scope.revision)) else {
+            return;
+        };
+        self.review_drafts.retain(|draft| {
+            draft.editor.review_scope.as_ref() == Some(&scope)
+                && items.iter().any(|item| {
+                    item == &draft.editor.item
+                        && RequestKey::new(scope.revision, item) == draft.editor.key
+                })
+        });
+        self.review_submissions.retain(|submission| {
+            submission.in_flight
+                || submission.scope != scope
+                || items
+                    .iter()
+                    .any(|item| RequestKey::new(scope.revision, item) == submission.key)
+        });
+    }
+
+    pub(super) fn park_review(&mut self) {
+        if !self
+            .request
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.item.kind, RequestKind::Review(_)))
+        {
+            return;
+        }
+        let editor = self.request.take().unwrap();
+        if editor.review_scope != review_scope(&self.state)
+            || view::visible(&self.state.chat.requests, self.state.connection.revision())
+                .is_some_and(|items| {
+                    !items.iter().any(|item| {
+                        item == &editor.item
+                            && RequestKey::new(editor.key.revision, item) == editor.key
+                    })
+                })
+        {
+            return;
+        }
+        let ids: Vec<_> = self
+            .inputs
+            .keys()
+            .filter(|id| id.starts_with("request-field-"))
+            .cloned()
+            .collect();
+        let fields = ids
+            .into_iter()
+            .filter_map(|id| self.inputs.remove(&id).map(|input| (id, input)))
+            .collect();
+        self.review_drafts.retain(|draft| {
+            draft.editor.key != editor.key || draft.editor.review_scope != editor.review_scope
+        });
+        self.review_drafts.push(ReviewDraft { editor, fields });
+    }
+
+    pub(super) fn close_request(&mut self) {
+        self.request = None;
+        self.inputs
+            .retain(|id, _| !id.starts_with("request-field-"));
+    }
+
+    pub(super) fn collapse_or_dismiss_request(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+        collapse: bool,
+    ) {
+        if collapse
+            && let Some(editor) = &self.request
+            && editor.docked
+            && editor.key.current(&self.state).is_some()
+            && !self.sent_requests.contains(&editor.key)
+            && !self.sent_child_answers.contains(&editor.key)
+        {
+            self.collapsed_decision = Some(editor.key.clone());
+        }
+        self.dismiss_request(window, cx);
+        if !collapse {
+            self.sync_decision_dock(window, cx);
+        }
+    }
+
+    pub(super) fn reopen_collapsed_decision(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(key) = self.collapsed_decision.clone() else {
+            return false;
+        };
+        if key.current(&self.state).is_none() {
+            self.collapsed_decision = None;
+            return false;
+        }
+        self.collapsed_decision = None;
+        self.open_request(key, window, cx);
+        true
+    }
+
+    pub(super) fn dismiss_request(&mut self, window: &mut Window, cx: &mut App) {
+        let opener = self
+            .request
+            .as_mut()
+            .and_then(|request| request.opener.take());
+        self.park_review();
+        self.close_request();
+        if let Some(answer) = self.suspended_answer.take() {
+            self.pane = answer.prior_pane;
+            self.request = Some(answer);
+            if let Some(input) = self.suspended_answer_field.take() {
+                self.inputs.insert("request-field-child".into(), input);
+            }
+        }
+        window.focus(opener.as_ref().unwrap_or(&self.focus), cx);
+    }
+
+    pub(super) fn answer(
+        &mut self,
+        key: RequestKey,
+        decision: Decision,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.sent_requests.contains(&key)
+            || self.sent_child_answers.contains(&key)
+            || self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.key == key && request.review_sent)
+        {
+            return;
+        }
+        if !self.request.as_ref().is_some_and(|request| {
+            request.key == key
+                && key.current(&self.state) == Some(&request.item)
+                && (!request.inline_question || direct_chat_question(&self.state, &request.item))
+                && (!matches!(request.item.kind, RequestKind::Review(_))
+                    || request.review_scope == review_scope(&self.state))
+        }) {
+            self.notice = Some("The request changed. Open it again before answering.".into());
+            return;
+        }
+        let child = matches!(decision, Decision::ChildQuestion { .. });
+        let review = matches!(decision, Decision::Review(_));
+        if review
+            && self
+                .review_submissions
+                .iter()
+                .any(|submission| submission.in_flight)
+        {
+            self.notice = Some("Another review decision is still submitting.".into());
+            return;
+        }
+        let Some(intent) = view::decide(&self.state, &key, decision) else {
+            self.notice =
+                Some("Check the answer fields or refresh this request before submitting.".into());
+            return;
+        };
+        if self.write(intent) {
+            if review {
+                if let Some(editor) = &mut self.request {
+                    editor.review_sent = true;
+                    editor.review_status = Some("Submitting review decision…".into());
+                    if let Some(scope) = &editor.review_scope {
+                        self.review_submissions.push(ReviewSubmission {
+                            scope: scope.clone(),
+                            key,
+                            in_flight: true,
+                            status: "Submitting review decision…".into(),
+                        });
+                    }
+                }
+                return;
+            }
+            if child {
+                self.sent_child_answers.push(key);
+                if let Some(editor) = &mut self.request {
+                    editor.child_failure = None;
+                }
+                return;
+            }
+            self.sent_requests.push(key);
+            self.notice =
+                Some("Decision submitted. Refresh requests if the result is not confirmed.".into());
+            self.collapse_or_dismiss_request(window, cx, false);
+        }
+    }
+
+    pub(super) fn settle_review_answer(&mut self, result: ui::ChildAnswerResult) {
+        let Some(index) = self.review_submissions.iter().position(|submission| {
+            submission.in_flight
+                && submission.scope.revision == result.revision
+                && submission.scope.session == result.selected_session_id
+                && submission.key.owner_session_id == result.owner_session_id
+                && submission.key.id == result.request_id
+        }) else {
+            return;
+        };
+        let scope = self.review_submissions[index].scope.clone();
+        let not_sent = matches!(
+            result.outcome,
+            Err(crate::workspace::WorkspaceError::NotSent(_))
+        );
+        let status = match &result.outcome {
+            Ok(()) => "Review decision accepted.".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        if not_sent {
+            self.review_submissions.remove(index);
+        } else {
+            self.review_submissions[index].in_flight = false;
+            self.review_submissions[index].status = status.clone();
+        }
+        let matches = |editor: &RequestEditor| {
+            editor.review_sent
+                && editor.key.revision == result.revision
+                && editor.key.owner_session_id == result.owner_session_id
+                && editor.key.id == result.request_id
+                && editor.review_scope.as_ref() == Some(&scope)
+        };
+        let editor = self
+            .request
+            .as_mut()
+            .filter(|editor| matches(editor))
+            .or_else(|| {
+                self.review_drafts
+                    .iter_mut()
+                    .map(|draft| &mut draft.editor)
+                    .find(|editor| matches(editor))
+            });
+        if let Some(editor) = editor {
+            if not_sent {
+                editor.review_sent = false;
+            }
+            editor.review_status = Some(status);
+        }
+    }
+
+    pub(super) fn sync_decision_dock(&mut self, window: &mut Window, cx: &mut App) {
+        if self.state.page != ui::Page::Chat
+            || self.pane != Pane::Transcript
+            || self.state.chat.session.is_none()
+        {
+            return;
+        }
+        let Some(revision) = self.state.connection.revision() else {
+            return;
+        };
+        let dockable: Vec<RequestKey> = view::dockable_requests(&self.state)
+            .into_iter()
+            .map(|item| RequestKey::new(revision, item))
+            .collect();
+        if self.collapsed_decision.as_ref().is_some_and(|key| {
+            !dockable.contains(key)
+                || self.sent_requests.contains(key)
+                || self.sent_child_answers.contains(key)
+        }) {
+            self.collapsed_decision = None;
+        }
+        if self.request.as_ref().is_some_and(|editor| {
+            editor.docked
+                && (!dockable.contains(&editor.key) || self.sent_requests.contains(&editor.key))
+        }) {
+            self.close_request();
+        }
+        if self.request.is_some()
+            || self.collapsed_decision.is_some()
+            || self.palette.is_open()
+            || self.find
+            || self.dialog
+            || self.tools.is_some()
+            || self.system.is_some()
+            || self.appearance_dialog.is_some()
+        {
+            return;
+        }
+        let next = next_dockable_key(&self.state, &self.sent_requests, &self.sent_child_answers);
+        if let Some(key) = next {
+            self.open_request(key, window, cx);
+        }
+    }
+
+    pub(super) fn decision_dock(
+        &mut self,
+        palette: presentation::ShellPalette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::Stateful<Div>> {
+        if self.decision_dock_open() {
+            return Some(
+                div()
+                    .id("decision-dock")
+                    .scene_probe("decision-dock")
+                    .role(Role::Group)
+                    .aria_label("Pending decision")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .p_3()
+                    .bg(rgb(palette.raised))
+                    .border_1()
+                    .border_color(rgb(palette.subtle))
+                    .rounded(px(8.))
+                    .child(self.request_panel(window, cx)),
+            );
+        }
+        let key = self.collapsed_decision.clone()?;
+        let item = key.current(&self.state)?.clone();
+        Some(collapsed_dock_card(
+            key,
+            &item,
+            palette,
+            self.sender.clone(),
+        ))
+    }
+
+    pub(super) fn inline_child_answer_open(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|editor| matches!(editor.item.kind, RequestKind::ChildQuestion { .. }))
+    }
+
+    pub(super) fn settle_child_answer(
+        &mut self,
+        result: ui::ChildAnswerResult,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let key = RequestKey {
+            revision: result.revision,
+            owner_session_id: result.owner_session_id,
+            id: result.request_id,
+        };
+        if !self.sent_child_answers.contains(&key) {
+            return;
+        }
+        if matches!(
+            result.outcome,
+            Err(crate::workspace::WorkspaceError::NotSent(_))
+        ) {
+            self.sent_child_answers
+                .retain(|candidate| candidate != &key);
+        }
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|editor| editor.key == key)
+        {
+            match result.outcome {
+                Ok(()) => {
+                    self.notice = Some("Answer accepted".into());
+                    self.collapse_or_dismiss_request(window, cx, false);
+                }
+                Err(error) => {
+                    if let Some(editor) = &mut self.request {
+                        editor.child_failure = Some(error.to_string());
+                    }
+                }
+            }
+        } else if let Some(editor) = self
+            .suspended_answer
+            .as_mut()
+            .filter(|editor| editor.key == key)
+        {
+            match result.outcome {
+                Ok(()) => {
+                    self.suspended_answer = None;
+                    self.suspended_answer_field = None;
+                }
+                Err(error) => editor.child_failure = Some(error.to_string()),
+            }
+        }
+    }
+
+    pub(super) fn inline_child_answer(&mut self, window: &mut Window, cx: &mut App) -> Option<Div> {
+        let editor = self
+            .request
+            .as_ref()
+            .filter(|editor| matches!(editor.item.kind, RequestKind::ChildQuestion { .. }))?;
+        let key = editor.key.clone();
+        let stale = key.current(&self.state) != Some(&editor.item);
+        let blocked = view::child_answer_blocked(&self.state);
+        let refreshing = matches!(self.state.chat.requests, Read::Loading);
+        let sent = self.sent_child_answers.contains(&key);
+        let failure = editor.child_failure.clone();
+        let question = editor.item.clone();
+        let field = self.field(
+            "request-field-child",
+            "Enter answer",
+            "",
+            Some(Action::Form(key.clone())),
+            window,
+            cx,
+        );
+        if let Some(input) = self.inputs.get("request-field-child") {
+            input.set_editable(!sent && (!blocked || refreshing));
+        }
+        let mut panel = column()
+            .flex_none()
+            .child(gpui_view::ChildQuestion {
+                row: question,
+                editing: true,
+            })
+            .child(field)
+            .child(self.button("cancel-child-answer", "Cancel", None, Action::CloseRequest));
+        if let Some(failure) = failure {
+            panel = panel.child(failure);
+        } else if sent {
+            panel = panel.child("Sending answer…");
+        } else if refreshing {
+            panel = panel.child("Refreshing question…");
+        } else if blocked && !stale {
+            panel = panel.child("Resolve the pending review before answering.");
+        } else if stale {
+            panel = panel.child("The question changed. Your draft is still here.");
+        }
+        if !sent && !blocked && !stale {
+            panel = panel.child(self.button(
+                "send-child-answer",
+                "Send answer",
+                None,
+                Action::Form(key),
+            ));
+        }
+        Some(panel)
+    }
+
+    pub(super) fn request_choice(&mut self, index: usize, choice: String, multiple: bool) {
+        if let Some(editor) = &mut self.request {
+            if multiple {
+                let value = editor
+                    .values
+                    .entry(index)
+                    .or_insert_with(|| AnswerValue::Choices(Vec::new()));
+                if let AnswerValue::Choices(values) = value {
+                    if let Some(index) = values.iter().position(|value| value == &choice) {
+                        values.remove(index);
+                    } else {
+                        values.push(choice);
+                    }
+                }
+            } else if editor.values.get(&index) == Some(&AnswerValue::Text(choice.clone())) {
+                editor.values.remove(&index);
+            } else {
+                editor.values.insert(index, AnswerValue::Text(choice));
+            }
+        }
+    }
+
+    pub(super) fn request_value(&mut self, index: usize, value: AnswerValue) {
+        if let Some(editor) = &mut self.request {
+            if editor.values.get(&index) == Some(&value) {
+                editor.values.remove(&index);
+            } else {
+                editor.values.insert(index, value);
+            }
+        }
+    }
+
+    fn read_choices(
+        &self,
+        index: usize,
+        options: &[ui::Choice],
+        multiple: bool,
+        custom: bool,
+    ) -> Result<Option<AnswerValue>, ()> {
+        let selected = self
+            .request
+            .as_ref()
+            .and_then(|request| request.values.get(&index));
+        let extra = custom
+            .then(|| self.field_text(&format!("request-field-{index}")))
+            .filter(|text| !text.is_empty());
+        if multiple {
+            let mut values = match selected {
+                Some(AnswerValue::Choices(choices)) => options
+                    .iter()
+                    .filter(|option| choices.contains(&option.value))
+                    .map(|option| option.value.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            };
+            values.extend(extra);
+            Ok((!values.is_empty()).then_some(AnswerValue::Choices(values)))
+        } else {
+            match (selected, extra) {
+                (Some(_), Some(_)) => Err(()),
+                (Some(value), _) => Ok(Some(value.clone())),
+                (None, text) => Ok(text.map(AnswerValue::Text)),
+            }
+        }
+    }
+
+    fn form_answers(&self, fields: &[ui::FormField]) -> ui::FormAnswer {
+        let mut answers = ui::FormAnswer::new();
+        for (index, field) in fields.iter().enumerate() {
+            let value = match &field.kind {
+                FieldKind::Text | FieldKind::Number { .. } => {
+                    let text = self.field_text(&format!("request-field-{index}"));
+                    if text.is_empty() {
+                        None
+                    } else if matches!(field.kind, FieldKind::Number { .. }) {
+                        Some(AnswerValue::Number(text.trim().parse().unwrap_or(f64::NAN)))
+                    } else {
+                        Some(AnswerValue::Text(text))
+                    }
+                }
+                FieldKind::Boolean | FieldKind::External => self
+                    .request
+                    .as_ref()
+                    .and_then(|request| request.values.get(&index).cloned()),
+                FieldKind::Choice {
+                    options,
+                    multiple,
+                    custom,
+                } => self
+                    .read_choices(index, options, *multiple, *custom)
+                    .unwrap_or(Some(AnswerValue::Number(f64::NAN))),
+            };
+            if let Some(value) = value {
+                answers.insert(field.key.clone(), value);
+            }
+        }
+        answers
+    }
+
+    fn request_decision(&self, kind: &RequestKind) -> Result<Decision, ()> {
+        use RequestKind as K;
+        use ReviewKind as R;
+        match kind {
+            K::Form(fields) => Ok(Decision::Form(self.form_answers(fields))),
+            K::Review(R::Form(fields)) => Ok(Decision::Review(ReviewDecision::Form(
+                self.form_answers(fields),
+            ))),
+            K::Question(questions) | K::Review(R::Question(questions)) => {
+                let answers = questions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, q)| {
+                        match self.read_choices(index, &q.choices, q.multiple, q.custom)? {
+                            Some(AnswerValue::Text(text)) => Ok(vec![text]),
+                            Some(AnswerValue::Choices(values)) => Ok(values),
+                            _ => Err(()),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, ()>>()?;
+                Ok(if matches!(kind, K::Review(_)) {
+                    Decision::Review(ReviewDecision::Question(answers))
+                } else {
+                    Decision::Question(answers)
+                })
+            }
+            K::ChildQuestion { parent_id } => {
+                let text = self.field_text("request-field-child");
+                if text.trim().is_empty() {
+                    Err(())
+                } else {
+                    Ok(Decision::ChildQuestion {
+                        parent_id: parent_id.clone(),
+                        text,
+                    })
+                }
+            }
+            K::Review(R::SubagentQuestion) => {
+                let answer = self.field_text("request-field-0");
+                if answer.trim().is_empty() {
+                    Err(())
+                } else {
+                    Ok(Decision::Review(ReviewDecision::SubagentQuestion(answer)))
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    pub(super) fn submit_form(&mut self, key: RequestKey, window: &mut Window, cx: &mut App) {
+        if self
+            .inputs
+            .iter()
+            .any(|(id, input)| id.starts_with("request-field-") && input.is_composing())
+        {
+            return;
+        }
+        match self
+            .request
+            .as_ref()
+            .filter(|editor| editor.key == key)
+            .ok_or(())
+            .and_then(|editor| self.request_decision(&editor.item.kind))
+        {
+            Ok(decision) => self.answer(key, decision, window, cx),
+            Err(()) => {
+                self.notice = Some("Select or enter valid answers before submitting.".into())
+            }
+        }
+    }
+
+    fn choice_fields(
+        &mut self,
+        index: usize,
+        label: &str,
+        options: &[ui::Choice],
+        modes: (bool, bool),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let palette = presentation::shell_palette(self.appearance.theme, dark);
+        let mut panel = column().gap_1();
+        let (multiple, custom) = modes;
+        let selected = self
+            .request
+            .as_ref()
+            .and_then(|request| request.values.get(&index));
+        for (option, choice) in options.iter().enumerate() {
+            let pressed = match selected {
+                Some(AnswerValue::Choices(values)) => values.contains(&choice.value),
+                Some(AnswerValue::Text(value)) => value == &choice.value,
+                _ => false,
+            };
+            let id = format!("request-choice-{index}-{option}");
+            let choice_label = view::safe_text(&choice.label);
+            let accessible = format!("{label}: {choice_label}");
+            let action = Action::RequestChoice(index, choice.value.clone(), multiple);
+            let sender = self.sender.clone();
+            let button = gpui_view::action_button_with_body(
+                id,
+                choice_label,
+                accessible,
+                Some(pressed),
+                Rc::new(move || {
+                    let _ = sender.send(action.clone());
+                }),
+            )
+            .when(pressed, |button| {
+                button
+                    .bg(rgb(palette.current))
+                    .text_color(rgb(palette.current_ink))
+            })
+            .when(!pressed, |button| {
+                button.hover(move |style| style.bg(rgb(palette.hover)))
+            });
+            panel = panel.child(button);
+        }
+        if custom {
+            panel = panel.child(self.field(
+                &format!("request-field-{index}"),
+                "Type answer…",
+                "",
+                None,
+                window,
+                cx,
+            ));
+        }
+        panel
+    }
+
+    pub(super) fn request_panel(&mut self, window: &mut Window, cx: &mut App) -> Div {
+        use RequestKind as K;
+        use ReviewKind as R;
+        let Some(editor) = &self.request else {
+            return div();
+        };
+        let (key, item, docked, field_index) = (
+            editor.key.clone(),
+            editor.item.clone(),
+            editor.docked,
+            editor.field_index,
+        );
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let palette = presentation::shell_palette(self.appearance.theme, dark);
+        let position = self.decision_position(&key);
+        let header_text = view::request_header(&item, Some(field_index), position);
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(title(&header_text))
+            .child(self.button(
+                "close-request",
+                if docked {
+                    "Esc"
+                } else {
+                    "Back to pending requests"
+                },
+                None,
+                Action::CloseRequest,
+            ));
+        let mut panel = column().gap_3().child(header);
+        if let Some(facts) = decision_fact_rows(&item, palette.secondary_ink) {
+            panel = panel.child(facts);
+        }
+        if let Some(status) = &editor.review_status {
+            panel = panel.child(view::safe_text(status));
+            if editor.review_sent {
+                return panel;
+            }
+        }
+        if key.current(&self.state) != Some(&item) {
+            return panel.child("Refreshing request…");
+        }
+        let review = matches!(&item.kind, K::Review(_));
+        let mut decisions = Vec::new();
+        let mut extra_actions = div().flex().flex_wrap().gap_2();
+        let mut has_extra_actions = false;
+        match &item.kind {
+            K::Permission { .. }
+            | K::Guardrail
+            | K::Review(R::Permission { .. } | R::Guardrail) => {
+                decisions.extend(allow_decisions(&item.kind));
+                if matches!(&item.kind, K::Guardrail)
+                    && self.state.chat.selected_session.as_deref()
+                        == Some(item.owner_session_id.as_str())
+                {
+                    for (label, action) in [
+                        ("Cancel guardrail request", ui::GuardrailRecovery::Cancel),
+                        (
+                            "Retry presenting guardrail request",
+                            ui::GuardrailRecovery::Retry,
+                        ),
+                    ] {
+                        has_extra_actions = true;
+                        extra_actions = extra_actions.child(self.button(
+                            label,
+                            label,
+                            None,
+                            Action::Recover(key.clone(), action),
+                        ));
+                    }
+                }
+            }
+            K::Form(fields) | K::Review(R::Form(fields)) => {
+                let mut body = column().gap_2();
+                if !item.title.is_empty() {
+                    body = body.child(title(&view::safe_text(&item.title)));
+                }
+                for (index, field) in fields.iter().enumerate() {
+                    let label = view::safe_text(&field.title);
+                    body = body.child(title(&label));
+                    if let Some(description) = &field.description {
+                        body = body.child(view::safe_text(description));
+                    }
+                    if !field.when.is_empty() {
+                        body = body.child("This field applies only when the preceding answers match its conditions.");
+                    }
+                    match &field.kind {
+                        FieldKind::Text | FieldKind::Number { .. } => {
+                            body = body.child(self.field(
+                                &format!("request-field-{index}"),
+                                &label,
+                                "",
+                                None,
+                                window,
+                                cx,
+                            ))
+                        }
+                        FieldKind::Choice {
+                            options,
+                            multiple,
+                            custom,
+                        } => {
+                            body = body.child(self.choice_fields(
+                                index,
+                                &label,
+                                options,
+                                (*multiple, *custom),
+                                window,
+                                cx,
+                            ));
+                        }
+                        FieldKind::Boolean | FieldKind::External => {
+                            let options: &[(&str, bool)] = if field.kind == FieldKind::Boolean {
+                                &[("Yes", true), ("No", false)]
+                            } else {
+                                &[("I completed the external step", true)]
+                            };
+                            for (name, value) in options {
+                                let value = AnswerValue::Boolean(*value);
+                                let pressed = self
+                                    .request
+                                    .as_ref()
+                                    .and_then(|editor| editor.values.get(&index))
+                                    == Some(&value);
+                                let sender = self.sender.clone();
+                                let action = Action::RequestValue(index, value);
+                                body = body.child(
+                                    gpui_view::action_button_with_body(
+                                        format!("request-value-{index}-{name}"),
+                                        (*name).to_owned(),
+                                        format!("{label}: {name}"),
+                                        Some(pressed),
+                                        Rc::new(move || {
+                                            let _ = sender.send(action.clone());
+                                        }),
+                                    )
+                                    .when(pressed, |button| {
+                                        button
+                                            .bg(rgb(palette.current))
+                                            .text_color(rgb(palette.current_ink))
+                                    })
+                                    .when(!pressed, |button| {
+                                        button.hover(move |style| style.bg(rgb(palette.hover)))
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+                panel = panel.child(body);
+                has_extra_actions = true;
+                extra_actions = extra_actions.child(self.button(
+                    "submit-form",
+                    "Submit form",
+                    None,
+                    Action::Form(key.clone()),
+                ));
+                decisions.push(if review {
+                    (
+                        "Dismiss review",
+                        Decision::Review(ReviewDecision::DismissQuestion),
+                    )
+                } else {
+                    ("Cancel form", Decision::CancelForm)
+                });
+            }
+            K::Question(questions) | K::Review(R::Question(questions)) => {
+                let mut body = column().gap_2();
+                for (index, q) in questions.iter().enumerate() {
+                    let label = view::safe_text(&q.title);
+                    body = body.child(title(&label)).child(self.choice_fields(
+                        index,
+                        &label,
+                        &q.choices,
+                        (q.multiple, q.custom),
+                        window,
+                        cx,
+                    ));
+                }
+                panel = panel.child(body);
+                has_extra_actions = true;
+                if self.request_decision(&item.kind).is_ok() {
+                    extra_actions = extra_actions.child(self.button(
+                        "submit-answers",
+                        "Send answer",
+                        None,
+                        Action::Form(key.clone()),
+                    ));
+                } else {
+                    extra_actions = extra_actions.child(disabled("Send answer"));
+                }
+                decisions.push(if review {
+                    (
+                        "Dismiss review",
+                        Decision::Review(ReviewDecision::DismissQuestion),
+                    )
+                } else {
+                    ("Reject question", Decision::RejectQuestion)
+                });
+            }
+            K::ChildQuestion { .. } => {
+                let failure = self
+                    .request
+                    .as_ref()
+                    .and_then(|editor| editor.child_failure.clone());
+                let sent = self.sent_child_answers.contains(&key);
+                let blocked = view::child_answer_blocked(&self.state);
+                let field = self.field(
+                    "request-field-child",
+                    "Type answer…",
+                    "",
+                    Some(Action::Form(key.clone())),
+                    window,
+                    cx,
+                );
+                if let Some(input) = self.inputs.get("request-field-child") {
+                    input.set_editable(!sent && !blocked);
+                }
+                panel = panel.child(field);
+                if let Some(failure) = failure {
+                    panel = panel.child(failure);
+                } else if sent {
+                    panel = panel.child("Sending answer…");
+                } else if blocked {
+                    panel = panel.child("Resolve the pending review before answering.");
+                }
+                if !sent && !blocked {
+                    has_extra_actions = true;
+                    extra_actions = extra_actions.child(self.button(
+                        "send-child-answer",
+                        "Send answer",
+                        None,
+                        Action::Form(key.clone()),
+                    ));
+                }
+            }
+            K::Review(R::SubagentQuestion) => {
+                panel = panel.child(self.field(
+                    "request-field-0",
+                    "Type answer…",
+                    "",
+                    None,
+                    window,
+                    cx,
+                ));
+                has_extra_actions = true;
+                extra_actions = extra_actions.child(self.button(
+                    "submit-child-answer",
+                    "Send answer",
+                    None,
+                    Action::Form(key.clone()),
+                ));
+                decisions.push((
+                    "Dismiss review",
+                    Decision::Review(ReviewDecision::DismissSubagentQuestion),
+                ));
+            }
+            K::Review(R::Recovery) => decisions.extend([
+                (
+                    "Continue",
+                    Decision::Review(ReviewDecision::ContinueRecovery),
+                ),
+                ("Stop", Decision::Review(ReviewDecision::StopRecovery)),
+            ]),
+        }
+        let mut actions = decision_action_buttons(&key, decisions, palette, self.sender.clone());
+        if has_extra_actions {
+            actions = actions.child(extra_actions);
+        }
+        panel.child(actions)
+    }
+}
+
+fn next_dockable_key(
+    state: &State,
+    sent_requests: &[RequestKey],
+    sent_child_answers: &[RequestKey],
+) -> Option<RequestKey> {
+    let revision = state.connection.revision()?;
+    view::dockable_requests(state)
+        .into_iter()
+        .map(|item| RequestKey::new(revision, item))
+        .find(|key| {
+            if sent_requests.contains(key) || sent_child_answers.contains(key) {
+                return false;
+            }
+            let Some(item) = key.current(state) else {
+                return false;
+            };
+            !matches!(item.kind, RequestKind::ChildQuestion { .. })
+                || !view::child_answer_blocked(state)
+        })
+}
+
+fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32) -> Option<Div> {
+    let fact_rows = view::request_fact_rows(item);
+    if fact_rows.is_empty() {
+        return None;
+    }
+    let mut facts = column().gap_1();
+    for (label, value) in fact_rows {
+        if label.is_empty() {
+            facts = facts.child(div().min_w_0().child(value));
+        } else {
+            facts = facts.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w_32()
+                            .flex_none()
+                            .text_color(rgb(secondary))
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w_0().child(value)),
+            );
+        }
+    }
+    Some(facts)
+}
+
+fn decision_action_buttons(
+    key: &RequestKey,
+    decisions: Vec<(&'static str, Decision)>,
+    palette: presentation::ShellPalette,
+    sender: mpsc::UnboundedSender<Action>,
+) -> Div {
+    let mut actions = div().flex().flex_wrap().gap_2();
+    for (label, decision) in decisions {
+        let sender = sender.clone();
+        let action = Action::Answer(key.clone(), decision);
+        actions = actions.child(
+            gpui_view::action_button(
+                label.into(),
+                label.into(),
+                label.into(),
+                None,
+                Rc::new(move || {
+                    let _ = sender.send(action.clone());
+                }),
+            )
+            .hover(move |style| style.bg(rgb(palette.hover))),
+        );
+    }
+    actions
+}
+
+fn collapsed_dock_card(
+    key: RequestKey,
+    item: &ui::PendingRequest,
+    palette: presentation::ShellPalette,
+    sender: mpsc::UnboundedSender<Action>,
+) -> gpui::Stateful<Div> {
+    let label = view::collapsed_decision_label(item);
+    div()
+        .id("decision-dock-collapsed")
+        .scene_probe("decision-dock-collapsed")
+        .role(Role::Group)
+        .aria_label(label.clone())
+        .px_3()
+        .py_2()
+        .bg(rgb(palette.raised))
+        .border_1()
+        .border_color(rgb(palette.subtle))
+        .rounded(px(8.))
+        .child(gpui_view::action_button(
+            "reopen-decision-dock".into(),
+            label.clone(),
+            label,
+            None,
+            Rc::new(move || {
+                let _ = sender.send(Action::OpenRequest(key.clone()));
+            }),
+        ))
+}
+
+fn allow_decisions(kind: &RequestKind) -> Vec<(&'static str, Decision)> {
+    use RequestKind as K;
+    use ReviewKind as R;
+    let session = match kind {
+        K::Permission { allow_always } | K::Review(R::Permission { allow_always }) => *allow_always,
+        _ => true,
+    };
+    [
+        ("Deny", Allow::Reject),
+        ("Allow once", Allow::Once),
+        ("Allow for this Session", Allow::Always),
+    ]
+    .into_iter()
+    .filter(|(_, reply)| *reply != Allow::Always || session)
+    .map(|(label, reply)| {
+        let decision = match kind {
+            K::Permission { .. } => Decision::Permission {
+                reply,
+                message: None,
+            },
+            K::Review(R::Permission { .. }) => Decision::Review(ReviewDecision::Permission(reply)),
+            K::Review(_) => Decision::Review(ReviewDecision::Guardrail(reply)),
+            _ => Decision::Guardrail(reply),
+        };
+        (label, decision)
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_and_guardrail_requests_share_one_decision_row() {
+        let labels = |kind: RequestKind| {
+            allow_decisions(&kind)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+        let row = vec!["Deny", "Allow once", "Allow for this Session"];
+        assert_eq!(labels(RequestKind::Guardrail), row);
+        assert_eq!(labels(RequestKind::Review(ReviewKind::Guardrail)), row);
+        assert_eq!(labels(RequestKind::Permission { allow_always: true }), row);
+        assert_eq!(
+            labels(RequestKind::Review(ReviewKind::Permission {
+                allow_always: true
+            })),
+            row
+        );
+        assert_eq!(
+            labels(RequestKind::Permission {
+                allow_always: false
+            }),
+            row[..2]
+        );
+        assert_eq!(
+            allow_decisions(&RequestKind::Guardrail),
+            vec![
+                ("Deny", Decision::Guardrail(Allow::Reject)),
+                ("Allow once", Decision::Guardrail(Allow::Once)),
+                ("Allow for this Session", Decision::Guardrail(Allow::Always)),
+            ]
+        );
+        assert_eq!(
+            allow_decisions(&RequestKind::Review(ReviewKind::Guardrail))[2].1,
+            Decision::Review(ReviewDecision::Guardrail(Allow::Always))
+        );
+        assert_eq!(
+            allow_decisions(&RequestKind::Permission {
+                allow_always: false
+            })[1]
+                .1,
+            Decision::Permission {
+                reply: Allow::Once,
+                message: None
+            }
+        );
+    }
+
+    #[test]
+    fn inline_structured_question_uses_the_open_chat_owner_and_current_request() {
+        let mut state = State {
+            page: Page::Chat,
+            ..State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_current".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_current".into(),
+            title: "Current Session".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: true,
+        });
+        let item = ui::PendingRequest {
+            id: "request-1".into(),
+            owner_session_id: "ses_current".into(),
+            title: "Question".into(),
+            details: ui::DisplayValue::Text("Which option?".into()),
+            kind: RequestKind::Question(vec![ui::Question {
+                title: "Which option?".into(),
+                choices: vec![],
+                multiple: false,
+                custom: true,
+            }]),
+            created: None,
+        };
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: vec![item.clone()],
+        });
+        let key = RequestKey::new(7, &item);
+
+        assert!(direct_chat_question(&state, &item));
+        assert!(view::decide(&state, &key, Decision::RejectQuestion).is_some());
+        assert!(
+            view::decide(
+                &state,
+                &key,
+                Decision::Question(vec![vec!["Custom".into()]])
+            )
+            .is_some()
+        );
+
+        state.chat.selected_session = Some("ses_other".into());
+        assert!(!direct_chat_question(&state, &item));
+        state.chat.selected_session = Some("ses_current".into());
+        state.chat.requests = Read::Loading;
+        assert!(view::decide(&state, &key, Decision::RejectQuestion).is_none());
+    }
+
+    #[gpui::test]
+    fn immediate_dock_surfaces_oldest_request_advances_on_settlement_and_collapses_on_escape_preserving_draft(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct DockFixture {
+            state: State,
+            draft: DraftEditor,
+            collapsed: Option<RequestKey>,
+            sent: Vec<RequestKey>,
+            sender: mpsc::UnboundedSender<Action>,
+        }
+
+        impl Render for DockFixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let palette = presentation::shell_palette("dark", true);
+                let mut container = column().size_full().gap_2();
+                if let Some(key) = self.collapsed.clone()
+                    && let Some(item) = key.current(&self.state)
+                {
+                    container = container.child(collapsed_dock_card(
+                        key,
+                        item,
+                        palette,
+                        self.sender.clone(),
+                    ));
+                } else if let Some(key) = next_dockable_key(&self.state, &self.sent, &[])
+                    && let Some(item) = key.current(&self.state)
+                {
+                    let all = view::dockable_requests(&self.state);
+                    let pos = self.state.connection.revision().and_then(|rev| {
+                        all.iter()
+                            .position(|row| RequestKey::new(rev, row) == key)
+                            .map(|idx| (idx, all.len()))
+                    });
+                    let header = view::request_header(item, None, pos);
+                    let mut card = column().gap_3().child(title(&header));
+                    if let Some(facts) = decision_fact_rows(item, palette.secondary_ink) {
+                        card = card.child(facts);
+                    }
+                    let decisions = match &item.kind {
+                        RequestKind::Permission { .. }
+                        | RequestKind::Guardrail
+                        | RequestKind::Review(
+                            ReviewKind::Permission { .. } | ReviewKind::Guardrail,
+                        ) => allow_decisions(&item.kind),
+                        RequestKind::Review(ReviewKind::Recovery) => vec![
+                            (
+                                "Continue",
+                                Decision::Review(ReviewDecision::ContinueRecovery),
+                            ),
+                            ("Stop", Decision::Review(ReviewDecision::StopRecovery)),
+                        ],
+                        _ => vec![],
+                    };
+                    card = card.child(decision_action_buttons(
+                        &key,
+                        decisions,
+                        palette,
+                        self.sender.clone(),
+                    ));
+                    container = container.child(card);
+                }
+                container
+            }
+        }
+
+        let mut state = State {
+            page: Page::Chat,
+            ..State::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 9,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_root".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_root".into(),
+            title: "Root".into(),
+            directory: Some("/work".into()),
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: true,
+            waiting: true,
+        });
+        let guardrail = ui::PendingRequest {
+            id: "grq_1".into(),
+            owner_session_id: "ses_child".into(),
+            title: "shell".into(),
+            details: ui::DisplayValue::Fields(
+                [
+                    ("reason".into(), ui::DisplayValue::Text("Force push".into())),
+                    (
+                        "ruleIDs".into(),
+                        ui::DisplayValue::List(vec![ui::DisplayValue::Text("force-push".into())]),
+                    ),
+                    ("action".into(), ui::DisplayValue::Text("shell".into())),
+                    (
+                        "resources".into(),
+                        ui::DisplayValue::List(vec![ui::DisplayValue::Text(
+                            "git push --force".into(),
+                        )]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            kind: RequestKind::Guardrail,
+            created: Some(100),
+        };
+        let permission = ui::PendingRequest {
+            id: "per_2".into(),
+            owner_session_id: "ses_root".into(),
+            title: "shell".into(),
+            details: ui::DisplayValue::Fields(
+                [
+                    ("action".into(), ui::DisplayValue::Text("shell".into())),
+                    (
+                        "resources".into(),
+                        ui::DisplayValue::List(vec![ui::DisplayValue::Text(
+                            "python app.py".into(),
+                        )]),
+                    ),
+                    (
+                        "save".into(),
+                        ui::DisplayValue::List(vec![ui::DisplayValue::Text("python *".into())]),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            kind: RequestKind::Permission { allow_always: true },
+            created: Some(200),
+        };
+        state.chat.requests = Read::Ready(ui::AtRevision {
+            revision: 9,
+            value: vec![permission.clone(), guardrail.clone()],
+        });
+
+        let mut draft = DraftEditor::default();
+        draft.edit("Keep my unsent draft".into());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (view, cx) = cx.add_window_view(move |_, _| DockFixture {
+            state,
+            draft,
+            collapsed: None,
+            sent: Vec::new(),
+            sender,
+        });
+
+        let allow_once = cx
+            .debug_bounds("Allow once")
+            .expect("guardrail Allow once docked immediately");
+        assert!(cx.debug_bounds("Deny").is_some());
+        assert!(cx.debug_bounds("Allow for this Session").is_some());
+        cx.simulate_click(allow_once.center(), Default::default());
+        let Some(Action::Answer(answered_key, Decision::Guardrail(Allow::Once))) =
+            receiver.try_recv().ok()
+        else {
+            panic!("expected Allow once answer for grq_1");
+        };
+        assert_eq!(answered_key.id, "grq_1");
+
+        cx.update(|_, cx| {
+            view.update(cx, |fixture, cx| {
+                fixture.sent.push(answered_key);
+                fixture.state.chat.requests = Read::Ready(ui::AtRevision {
+                    revision: 9,
+                    value: vec![permission.clone()],
+                });
+                assert_eq!(fixture.draft.text(), "Keep my unsent draft");
+                let next = next_dockable_key(&fixture.state, &fixture.sent, &[]).unwrap();
+                assert_eq!(next.id, "per_2");
+                fixture.collapsed = Some(next);
+                cx.notify();
+            });
+        });
+
+        assert!(cx.debug_bounds("Allow once").is_none());
+        let reopen = cx
+            .debug_bounds("reopen-decision-dock")
+            .expect("collapsed pending bar visible in same slot");
+        cx.simulate_click(reopen.center(), Default::default());
+        let Some(Action::OpenRequest(reopened_key)) = receiver.try_recv().ok() else {
+            panic!("expected reopen action for per_2");
+        };
+        assert_eq!(reopened_key.id, "per_2");
+
+        cx.update(|_, cx| {
+            view.update(cx, |fixture, cx| {
+                fixture.collapsed = None;
+                assert_eq!(fixture.draft.text(), "Keep my unsent draft");
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("Allow for this Session").is_some());
+
+        let recovery = ui::PendingRequest {
+            id: "rvw_rec".into(),
+            owner_session_id: "ses_child".into(),
+            title: "Interrupted work".into(),
+            details: ui::DisplayValue::Fields(
+                [("reason".into(), ui::DisplayValue::Text("restart".into()))]
+                    .into_iter()
+                    .collect(),
+            ),
+            kind: RequestKind::Review(ReviewKind::Recovery),
+            created: Some(300),
+        };
+        cx.update(|_, cx| {
+            view.update(cx, |fixture, cx| {
+                fixture.state.chat.requests = Read::Ready(ui::AtRevision {
+                    revision: 9,
+                    value: vec![recovery],
+                });
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("Continue").is_some());
+        assert!(cx.debug_bounds("Stop").is_some());
+    }
+}

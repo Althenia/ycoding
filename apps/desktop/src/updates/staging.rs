@@ -1,0 +1,371 @@
+use std::{
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use ring::{
+    digest::{Context, SHA256},
+    rand::{SecureRandom, SystemRandom},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+use super::ReleaseAssets;
+
+const MAX_CHECKSUMS: u64 = 1024 * 1024;
+const MAX_ARCHIVE: u64 = 512 * 1024 * 1024;
+const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(60);
+const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StageError {
+    #[error("The installed application must be a bundle directory.")]
+    Bundle,
+    #[error("The update could not be downloaded.")]
+    Download,
+    #[error("The update exceeds its download size limit.")]
+    TooLarge,
+    #[error("The checksum file does not contain exactly one entry for the Desktop archive.")]
+    ChecksumEntry,
+    #[error("Checksum verification failed for the Desktop archive.")]
+    ChecksumMismatch,
+    #[error("The update staging area could not be written.")]
+    Staging,
+}
+
+#[derive(Debug)]
+pub(super) struct StageDirectory(PathBuf);
+
+impl StageDirectory {
+    fn adjacent_to(installed: &Path) -> Result<Self, StageError> {
+        let parent = installed.parent().ok_or(StageError::Bundle)?;
+        if !installed.is_absolute()
+            || installed
+                .extension()
+                .is_none_or(|extension| extension != "app")
+            || !std::fs::symlink_metadata(installed).is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            return Err(StageError::Bundle);
+        }
+        let mut random = [0_u8; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| StageError::Staging)?;
+        let suffix = digest_hex(&random);
+        let path = parent.join(format!(".ycoding-desktop-update-{suffix}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|_| StageError::Staging)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for StageDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct StagedArchive {
+    directory: StageDirectory,
+    path: PathBuf,
+}
+
+impl StagedArchive {
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory.0
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        // The private stage is retained for the lifetime of this receipt.
+        debug_assert_eq!(self.path.parent(), Some(self.directory.0.as_path()));
+        &self.path
+    }
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut digest = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(digest, "{byte:02x}").expect("writing to a String");
+    }
+    digest
+}
+
+fn checksum_entry(manifest: &str, asset: &str) -> Option<String> {
+    let mut matching = manifest.lines().filter_map(|line| {
+        let (digest, rest) = line.trim().split_once(char::is_whitespace)?;
+        let name = rest.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        (name == asset && digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| digest.to_ascii_lowercase())
+    });
+    let digest = matching.next()?;
+    matching.next().is_none().then_some(digest)
+}
+
+async fn receive(
+    reader: impl AsyncRead + Unpin,
+    destination: &Path,
+    maximum: u64,
+) -> Result<String, StageError> {
+    let mut reader = reader.take(maximum + 1);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+        .await
+        .map_err(|_| StageError::Staging)?;
+    let mut digest = Context::new(&SHA256);
+    let mut buffer = [0; 32 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .await
+            .map_err(|_| StageError::Download)?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        if size > maximum {
+            return Err(StageError::TooLarge);
+        }
+        file.write_all(&buffer[..count])
+            .await
+            .map_err(|_| StageError::Staging)?;
+        digest.update(&buffer[..count]);
+    }
+    file.flush().await.map_err(|_| StageError::Staging)?;
+    Ok(digest_hex(digest.finish().as_ref()))
+}
+
+async fn download(
+    url: &str,
+    destination: &Path,
+    maximum: u64,
+    timeout: Duration,
+) -> Result<String, StageError> {
+    let mut child = download_command(url, maximum, timeout.as_secs())
+        .spawn()
+        .map_err(|_| StageError::Download)?;
+    let stdout = child.stdout.take().ok_or(StageError::Download)?;
+    let stderr = child.stderr.take().ok_or(StageError::Download)?;
+    tokio::time::timeout(timeout, async {
+        let digest = receive(stdout, destination, maximum).await?;
+        let mut status = Vec::new();
+        stderr
+            .take(4)
+            .read_to_end(&mut status)
+            .await
+            .map_err(|_| StageError::Download)?;
+        if !child
+            .wait()
+            .await
+            .map_err(|_| StageError::Download)?
+            .success()
+            || !matches!(status.as_slice(), [b'2', b'0'..=b'9', b'0'..=b'9'])
+        {
+            return Err(StageError::Download);
+        }
+        Ok(digest)
+    })
+    .await
+    .map_err(|_| StageError::Download)?
+}
+
+fn download_command(url: &str, maximum: u64, seconds: u64) -> Command {
+    let mut command = Command::new("/usr/bin/curl");
+    command
+        .args([
+            "--disable",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--silent",
+            "--fail",
+            "--header",
+            "Accept: application/octet-stream",
+            "--user-agent",
+            "ycoding-desktop",
+            "--write-out",
+            "%{stderr}%{http_code}",
+        ])
+        .arg("--max-time")
+        .arg(seconds.to_string())
+        .arg("--max-filesize")
+        .arg(maximum.to_string())
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+async fn prepare(
+    installed: &Path,
+    release: &ReleaseAssets,
+    fetch: impl for<'a> AsyncFn(&'a str, &'a Path, u64, Duration) -> Result<String, StageError>,
+) -> Result<StagedArchive, StageError> {
+    let directory = StageDirectory::adjacent_to(installed)?;
+    let checksums = directory.0.join("checksums");
+    fetch(
+        &release.checksums_url,
+        &checksums,
+        MAX_CHECKSUMS,
+        CHECKSUM_TIMEOUT,
+    )
+    .await?;
+    let manifest = tokio::fs::read(&checksums)
+        .await
+        .map_err(|_| StageError::Staging)?;
+    let expected = checksum_entry(&String::from_utf8_lossy(&manifest), &release.archive_name)
+        .ok_or(StageError::ChecksumEntry)?;
+    let path = directory.0.join(&release.archive_name);
+    let actual = fetch(&release.archive_url, &path, MAX_ARCHIVE, ARCHIVE_TIMEOUT).await?;
+    if actual != expected {
+        return Err(StageError::ChecksumMismatch);
+    }
+    Ok(StagedArchive { directory, path })
+}
+
+pub(super) async fn stage(
+    installed: &Path,
+    release: &ReleaseAssets,
+) -> Result<StagedArchive, StageError> {
+    prepare(installed, release, download).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ARCHIVE: &[u8] = b"synthetic archive only";
+
+    fn fixture_directory() -> StageDirectory {
+        let mut random = [0_u8; 16];
+        SystemRandom::new().fill(&mut random).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("ycoding-update-test-{}", digest_hex(&random)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        StageDirectory(path)
+    }
+
+    fn assets() -> ReleaseAssets {
+        super::super::release_assets(
+            &serde_json::from_value(serde_json::json!({
+                "tag_name": "desktop-v1.2.3", "draft": false, "prerelease": false,
+                "assets": [
+                    {"name":"YCoding-Desktop-v1.2.3-darwin-arm64.zip","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/desktop-v1.2.3/YCoding-Desktop-v1.2.3-darwin-arm64.zip"},
+                    {"name":"ycoding-desktop-1.2.3-checksums.txt","browser_download_url":"https://github.com/Althenia/ycoding/releases/download/desktop-v1.2.3/ycoding-desktop-1.2.3-checksums.txt"}
+                ]
+            })).unwrap(),
+        ).unwrap()
+    }
+
+    #[tokio::test]
+    async fn staging_only_retains_a_verified_archive_and_cleans_up_failures() {
+        let root = fixture_directory();
+        let installed = root.0.join("Desktop.app");
+        std::fs::create_dir(&installed).unwrap();
+        let release = assets();
+        let good_digest = digest_hex(ring::digest::digest(&SHA256, ARCHIVE).as_ref());
+        let correct = format!(
+            "{}  *{}\r\n",
+            good_digest.to_uppercase(),
+            release.archive_name
+        );
+        let wrong = format!("{}  {}\n", "0".repeat(64), release.archive_name);
+        let duplicate = format!("{correct}{correct}");
+        for manifest in [&correct, &wrong, &duplicate] {
+            let receipt = prepare(&installed, &release, async |url, path, maximum, timeout| {
+                if url == release.checksums_url {
+                    assert_eq!((maximum, timeout), (MAX_CHECKSUMS, CHECKSUM_TIMEOUT));
+                    receive(manifest.as_bytes(), path, maximum).await
+                } else {
+                    assert_eq!(url, release.archive_url);
+                    assert_eq!((maximum, timeout), (MAX_ARCHIVE, ARCHIVE_TIMEOUT));
+                    assert_ne!(manifest, &duplicate);
+                    receive(ARCHIVE, path, maximum).await
+                }
+            })
+            .await;
+            if manifest == &correct {
+                let receipt = receipt.unwrap();
+                assert_eq!(std::fs::read(receipt.path()).unwrap(), ARCHIVE);
+                let permissions =
+                    |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(permissions(receipt.path()), 0o600);
+                assert_eq!(permissions(receipt.path().parent().unwrap()), 0o700);
+            } else if manifest == &wrong {
+                assert!(matches!(receipt, Err(StageError::ChecksumMismatch)));
+            } else {
+                assert!(matches!(receipt, Err(StageError::ChecksumEntry)));
+            }
+            assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn production_entry_rejects_invalid_bundle_before_download() {
+        assert!(matches!(
+            stage(Path::new("not-a-bundle"), &assets()).await,
+            Err(StageError::Bundle)
+        ));
+    }
+
+    #[tokio::test]
+    async fn archive_receive_is_bounded_and_will_not_reopen_existing_file() {
+        let root = fixture_directory();
+        let file = root.0.join("archive");
+        assert!(matches!(
+            receive(ARCHIVE, &file, 1).await,
+            Err(StageError::TooLarge)
+        ));
+        assert!(matches!(
+            receive(ARCHIVE, &file, 100).await,
+            Err(StageError::Staging)
+        ));
+    }
+
+    #[test]
+    fn downloader_uses_only_https_with_bounded_redirects_and_asset_size() {
+        let release = assets();
+        let command =
+            download_command(&release.archive_url, MAX_ARCHIVE, ARCHIVE_TIMEOUT.as_secs());
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "/usr/bin/curl");
+        let arguments = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            arguments.first().copied(),
+            Some(std::ffi::OsStr::new("--disable"))
+        );
+        for expected in [
+            ["--proto", "=https"],
+            ["--proto-redir", "=https"],
+            ["--max-redirs", "5"],
+            ["--max-time", "600"],
+            ["--max-filesize", "536870912"],
+        ] {
+            assert!(arguments.windows(2).any(|pair| pair == expected));
+        }
+        assert_eq!(arguments.last().unwrap(), &release.archive_url.as_str());
+    }
+}

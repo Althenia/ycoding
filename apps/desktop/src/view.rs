@@ -1,0 +1,1967 @@
+use crate::slash::{MentionPick, SlashAction, composer_slash};
+use crate::ui::{
+    Allow, Answer, AnswerValue, AtRevision, Connection, ConnectionPhase, Decision, DisplayValue,
+    Draft, DraftIds, DraftTarget, FieldKind, FormAnswer, FormField, GuardrailRecovery, Intent,
+    Mode, ModelChoice, ModelItem, ModelSource, Page, PendingRequest, Read, RequestKind,
+    ReviewDecision, ReviewKind, Selection, SessionManage, Settings, State,
+};
+
+impl PageLabel for Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Sessions => "Sessions",
+            Self::DotThreads => "Dot threads",
+            Self::Team => "Team",
+            Self::Projects => "Projects",
+            Self::Workspaces => "Workspaces",
+            Self::Usage => "Usage",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+pub trait PageLabel {
+    fn label(self) -> &'static str;
+}
+
+pub const ACTIVITY_DESTINATIONS: [Page; 6] = [
+    Page::Chat,
+    Page::Team,
+    Page::Projects,
+    Page::Workspaces,
+    Page::Usage,
+    Page::Settings,
+];
+
+#[derive(Default)]
+pub struct ConnectionEditor {
+    pub mode: Mode,
+    pub endpoint: String,
+    pub changed: bool,
+}
+
+impl ConnectionEditor {
+    pub fn select_mode(&mut self, index: Option<usize>) -> bool {
+        let mode = match index {
+            Some(0) => Mode::Shared,
+            Some(1) => Mode::Own,
+            _ => return false,
+        };
+        self.mode = mode;
+        self.changed = true;
+        true
+    }
+
+    pub fn sync(&mut self, settings: &Settings) {
+        if !self.changed {
+            self.mode = settings.mode;
+            self.endpoint = settings
+                .shared_endpoint
+                .as_deref()
+                .filter(|s| {
+                    crate::preferences::SharedOrigin::parse(s).is_ok_and(|value| value.is_some())
+                })
+                .unwrap_or_default()
+                .into();
+        }
+    }
+
+    pub fn connect(&self, retry: bool) -> Result<Intent, &'static str> {
+        if retry && !self.changed {
+            return Ok(Intent::RetryConnection);
+        }
+        let selection = match self.mode {
+            Mode::Own => Selection::Own,
+            Mode::Shared => {
+                let text = self.endpoint.trim();
+                let endpoint = if text.is_empty() {
+                    None
+                } else {
+                    crate::preferences::SharedOrigin::parse(&self.endpoint)
+                        .map_err(|_| "Enter an HTTP(S) origin without credentials, a path, query or fragment.")?
+                        .map(|origin| origin.url().to_string())
+                };
+                Selection::Shared { endpoint }
+            }
+        };
+        Ok(Intent::Connect(selection))
+    }
+}
+
+pub fn connection_status(connection: &Connection) -> String {
+    let backend = match connection.mode {
+        Some(Mode::Own) => "Own backend",
+        Some(Mode::Shared) => "Shared backend",
+        None => "Backend",
+    };
+    match &connection.phase {
+        ConnectionPhase::Idle => "Not connected. Open Settings to choose a backend.".to_owned(),
+        ConnectionPhase::Connecting => format!("Connecting to {}…", backend.to_lowercase()),
+        ConnectionPhase::Reconnecting => format!("Reconnecting to {}…", backend.to_lowercase()),
+        ConnectionPhase::Disconnecting => "Disconnecting…".to_owned(),
+        ConnectionPhase::Failed(error) => format!("{backend}: {}", safe_text(error)),
+        ConnectionPhase::Ready { version, pid, .. } => {
+            format!("{backend} · {} · PID {pid}", safe_text(version))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerAction {
+    Send,
+    Stop,
+}
+
+#[derive(Default)]
+pub struct DraftEditor {
+    text: String,
+    picks: Vec<MentionPick>,
+    pastes: Vec<crate::paste::PastedText>,
+    images: Vec<crate::ui::DraftImage>,
+    pub directory: Option<String>,
+    pub model: Option<(u64, Option<String>, ModelChoice)>,
+    pub autonomy: Option<crate::ui::Autonomy>,
+    awaiting: Option<(String, u64)>,
+    restored: Option<(String, std::sync::Arc<crate::session_tools::UndoDraft>)>,
+}
+
+impl DraftEditor {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn edit(&mut self, text: String) {
+        if !self.locked() {
+            if text != self.text {
+                self.awaiting = None;
+            }
+            self.picks.retain(|pick| text.contains(pick.display()));
+            self.images.retain(|image| text.contains(&image.marker));
+            self.pastes.retain(|paste| text.contains(&paste.label));
+            self.text = text;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn paste_text(
+        &mut self,
+        text: &str,
+        start: usize,
+        length: usize,
+        compact: bool,
+    ) -> Option<usize> {
+        if self.locked() {
+            return None;
+        }
+        let mut draft = self.text.clone();
+        let caret = crate::paste::place(&mut draft, &mut self.pastes, start, length, text, compact);
+        self.edit(draft);
+        Some(caret)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn restore_stash(&mut self, stash: crate::stash::Stash) {
+        if !self.locked() {
+            self.restore(stash.text, stash.picks);
+            self.pastes = stash.pastes;
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn pastes(&self) -> &[crate::paste::PastedText] {
+        &self.pastes
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn paste_image(
+        &mut self,
+        png: std::sync::Arc<[u8]>,
+        caret: usize,
+        selection: usize,
+    ) -> Result<usize, &'static str> {
+        use crate::ui::DraftImage;
+        if self.locked() {
+            return Err("Wait for the current send to settle before pasting an image.");
+        }
+        if png.is_empty() || png.len() > DraftImage::MAX_BYTES {
+            return Err("Clipboard images must be between 1 byte and 20 MiB.");
+        }
+        let start = crate::slash::byte_offset(&self.text, caret);
+        let end = crate::slash::byte_offset(&self.text, caret.saturating_add(selection));
+        let mut text = self.text.clone();
+        text.replace_range(start..end, "");
+        let retained = self
+            .images
+            .iter()
+            .filter(|image| text.contains(&image.marker));
+        if retained.clone().count() >= 20
+            || retained.map(|image| image.png.len()).sum::<usize>() + png.len()
+                > DraftImage::MAX_TOTAL_BYTES
+        {
+            return Err("A draft can hold at most 20 images and 20 MiB of image data.");
+        }
+        let marker = (1..)
+            .map(|index| format!("[Image {index}]"))
+            .find(|marker| !text.contains(marker))
+            .expect("finite draft text");
+        text.insert_str(start, &format!("{marker} "));
+        let caret = crate::slash::utf16_offset(&text, start) + marker.len() + 1;
+        // Drop files whose marker was in the selection before the new marker is added.
+        self.images
+            .retain(|image| text.contains(&image.marker) && image.marker != marker);
+        self.edit(text);
+        self.images.push(DraftImage { marker, png });
+        Ok(caret)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn image_prompt_error(&self) -> Option<&'static str> {
+        if self.has_images() && self.text.starts_with('/') {
+            return Some("Send clipboard images in a message so their text markers are preserved.");
+        }
+        self.images
+            .iter()
+            .any(|image| self.text.matches(&image.marker).count() != 1)
+            .then_some("Keep one occurrence of each pasted image marker before sending.")
+    }
+
+    pub fn picks(&self) -> &[MentionPick] {
+        &self.picks
+    }
+
+    pub fn restore(&mut self, text: String, picks: Vec<MentionPick>) {
+        self.clear();
+        self.edit(text);
+        picks.into_iter().for_each(|pick| self.pick(pick));
+    }
+
+    pub(crate) fn restore_undo(&mut self, owner: String, draft: crate::session_tools::UndoDraft) {
+        self.restore(draft.text.clone(), Vec::new());
+        self.restored = Some((owner, std::sync::Arc::new(draft)));
+    }
+
+    pub fn pick(&mut self, pick: MentionPick) {
+        if !self.locked() && self.text.contains(pick.display()) {
+            self.picks.push(pick);
+        }
+    }
+
+    pub fn command(&self) -> Option<SessionManage> {
+        match composer_slash(&self.text, &[]) {
+            SlashAction::Local { name, args } => SessionManage::command(&name, &args),
+            _ => None,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if !self.locked() {
+            self.text.clear();
+            self.picks.clear();
+            self.images.clear();
+            self.pastes.clear();
+            self.awaiting = None;
+            self.restored = None;
+        }
+    }
+
+    pub fn await_command(&mut self, state: &State) {
+        self.awaiting = Some((
+            self.text.clone(),
+            state.session_action.started.wrapping_add(1),
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn blocks_update_relaunch(&self) -> bool {
+        !self.text.is_empty() || !self.images.is_empty() || self.awaiting.is_some()
+    }
+
+    pub fn locked(&self) -> bool {
+        false
+    }
+
+    pub fn sync(&mut self, state: &State) {
+        if let Some((text, ticket)) = &self.awaiting
+            && state.session_action.completed == *ticket
+        {
+            if *text == self.text {
+                self.text.clear();
+                self.picks.clear();
+                self.images.clear();
+                self.pastes.clear();
+                self.restored = None;
+            }
+            self.awaiting = None;
+        }
+    }
+
+    pub fn action(&self, state: &State) -> ComposerAction {
+        if !self.text.trim().is_empty() {
+            return ComposerAction::Send;
+        }
+        if state.chat.session.as_ref().is_some_and(|s| s.running)
+            && state.connection.revision().is_some()
+        {
+            return ComposerAction::Stop;
+        }
+        ComposerAction::Send
+    }
+
+    pub(crate) fn send(
+        &mut self,
+        state: &State,
+        revert: Option<String>,
+        ids: impl FnOnce() -> DraftIds,
+    ) -> Option<Intent> {
+        if self.text.trim().is_empty()
+            || matches!(composer_slash(&self.text, &[]), SlashAction::Local { .. })
+        {
+            return None;
+        }
+        let revision = state.connection.revision();
+        let mut ids = ids();
+        let existing_session = state.chat.selected_session.as_deref().or_else(|| {
+            state
+                .chat
+                .session
+                .as_ref()
+                .map(|session| session.id.as_str())
+        });
+        let target = if let Some(session_id) = existing_session {
+            ids.session_id = session_id.to_owned();
+            DraftTarget::Existing
+        } else {
+            let directory = match revision {
+                Some(rev) => match visible(&state.chat.directories, Some(rev)) {
+                    Some(list) => {
+                        let matched = self
+                            .directory
+                            .as_ref()
+                            .filter(|path| list.iter().any(|item| &item.path == *path));
+                        if self.directory.is_some() && matched.is_none() {
+                            return None;
+                        }
+                        matched.cloned()
+                    }
+                    None => self.directory.clone(),
+                },
+                None => self.directory.clone(),
+            };
+            let model = match &self.model {
+                Some((owner, source, choice))
+                    if revision.is_none_or(|rev| *owner == rev) && *source == directory =>
+                {
+                    Some(choice.clone())
+                }
+                Some(_) if revision.is_some() => return None,
+                Some((_, _, choice)) => Some(choice.clone()),
+                None => None,
+            };
+            DraftTarget::New {
+                directory,
+                model,
+                autonomy: self.autonomy,
+            }
+        };
+        let restored = self
+            .restored
+            .as_ref()
+            .filter(|(owner, _)| owner == &ids.session_id)
+            .map(|(_, draft)| draft.clone());
+        let mut draft = Draft {
+            revision: revision.unwrap_or(0),
+            attempt: 1,
+            ids,
+            target,
+            text: self.text.clone(),
+            picks: self.picks.clone(),
+            pastes: self.pastes.clone().into(),
+            images: self.images.clone().into(),
+            restored,
+            revert,
+            editor: None,
+        };
+        draft.editor = state
+            .editor_context
+            .as_ref()
+            .filter(|report| report.owner.matches(state))
+            .and_then(|report| report.key(&draft));
+        self.text.clear();
+        self.picks.clear();
+        self.images.clear();
+        self.pastes.clear();
+        self.awaiting = None;
+        self.restored = None;
+        self.model = None;
+        self.autonomy = None;
+        Some(Intent::Send(draft))
+    }
+
+    pub fn notice(&self, _state: &State) -> Option<&str> {
+        None
+    }
+}
+
+pub fn manage_session(
+    state: &State,
+    mut change: SessionManage,
+) -> Result<Intent, Option<&'static str>> {
+    let Some(session) = &state.chat.session else {
+        return Err(Some(crate::ui::NEEDS_SESSION));
+    };
+    if change == SessionManage::Background && !session.running {
+        return Err(Some(crate::ui::NOT_RUNNING));
+    }
+    if change == SessionManage::Redo {
+        if !session.status_known || session.running {
+            return Err(Some(
+                "Stop the Session and refresh its status before restoring a revert.",
+            ));
+        }
+        match visible(&state.chat.revert, state.connection.revision()) {
+            Some(Some(id)) => change = SessionManage::RedoAt(id.clone()),
+            Some(None) => return Err(Some("No revert is staged.")),
+            None => return Err(Some("Refresh the Session before restoring a revert.")),
+        }
+    }
+    let action = &state.session_action;
+    let Some(revision) = state.connection.revision() else {
+        return Err(None);
+    };
+    if action.busy || action.uncertain.as_deref() == Some(session.id.as_str()) {
+        return Err(None);
+    }
+    Ok(Intent::ManageSession {
+        revision,
+        session_id: session.id.clone(),
+        change,
+    })
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileSearchRequest(Option<(u64, ModelSource, String)>);
+
+impl FileSearchRequest {
+    pub fn next(
+        &mut self,
+        state: &State,
+        source: &ModelSource,
+        directory: &str,
+        query: &str,
+    ) -> Option<Intent> {
+        let revision = state.connection.revision()?;
+        if directory.is_empty() || crate::slash::file_query_problem(query).is_some() {
+            return None;
+        }
+        let key = (revision, source.clone(), query.to_owned());
+        if self.0.as_ref() == Some(&key) {
+            return None;
+        }
+        self.0 = Some(key);
+        Some(Intent::FindFiles {
+            revision,
+            source: source.clone(),
+            query: query.to_owned(),
+        })
+    }
+}
+
+pub fn mention_items(
+    state: &State,
+    source: &ModelSource,
+    directory: &str,
+    query: &str,
+) -> (Vec<crate::slash::Suggestion>, bool) {
+    let revision = state.connection.revision();
+    let search = state.composer_files.as_ref().filter(|search| {
+        Some(search.revision) == revision
+            && search.source == *source
+            && search.query == query
+            && !directory.is_empty()
+    });
+    let (entries, failed) = match search.map(|search| &search.read) {
+        Some(Read::Ready(entries)) => (entries.as_slice(), false),
+        Some(Read::Failed(_)) => (&[][..], true),
+        _ => (&[][..], false),
+    };
+    let agents = visible(&state.composer, revision).map_or(&[][..], |catalog| &catalog.agents);
+    (
+        crate::slash::mention_suggestions(query, directory, entries, agents),
+        failed,
+    )
+}
+
+pub fn visible<T>(read: &Read<AtRevision<T>>, revision: Option<u64>) -> Option<&T> {
+    match read {
+        Read::Ready(data) if Some(data.revision) == revision => Some(&data.value),
+        _ => None,
+    }
+}
+
+pub fn displayable<'a, T>(read: &'a Read<AtRevision<T>>, connection: &Connection) -> Option<&'a T> {
+    match (read, &connection.phase) {
+        (Read::Ready(data), ConnectionPhase::Reconnecting | ConnectionPhase::Ready { .. }) => {
+            Some(&data.value)
+        }
+        _ => None,
+    }
+}
+
+pub fn displayable_at<'a, T>(
+    read: &'a Read<AtRevision<T>>,
+    connection: &Connection,
+) -> Option<(&'a T, Option<u64>)> {
+    match (read, &connection.phase) {
+        (Read::Ready(data), ConnectionPhase::Reconnecting | ConnectionPhase::Ready { .. }) => {
+            Some((
+                &data.value,
+                connection
+                    .revision()
+                    .filter(|revision| *revision == data.revision),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub fn visible_dot_threads(state: &State, revision: u64) -> Vec<&crate::ui::DotThreadSummary> {
+    let Some(threads) = visible(&state.dot_threads, Some(revision)) else {
+        return Vec::new();
+    };
+    threads
+        .iter()
+        .filter(|thread| thread.matches_search(&state.dot_threads_search))
+        .collect()
+}
+
+pub fn displayable_dot_threads(state: &State) -> Vec<&crate::ui::DotThreadSummary> {
+    let Some(threads) = displayable(&state.dot_threads, &state.connection) else {
+        return Vec::new();
+    };
+    threads
+        .iter()
+        .filter(|thread| thread.matches_search(&state.dot_threads_search))
+        .collect()
+}
+
+pub fn displayable_grouped_dot_threads(state: &State) -> crate::dot_thread::DotThreadGroups<'_> {
+    crate::dot_thread::group_threads(
+        displayable_dot_threads(state),
+        &state.pinned_dot_threads,
+        &state.archived_dot_threads,
+    )
+}
+
+pub fn dot_thread_pin_label(title: &str, pinned: bool) -> String {
+    if pinned {
+        format!("Unpin {}", safe_text(title))
+    } else {
+        format!("Pin {}", safe_text(title))
+    }
+}
+
+pub fn dot_thread_archive_label(title: &str, archived: bool) -> String {
+    if archived {
+        format!("Unarchive {}", safe_text(title))
+    } else {
+        format!("Archive {}", safe_text(title))
+    }
+}
+
+pub fn unavailable<T>(read: &Read<AtRevision<T>>, item: &str) -> String {
+    match read {
+        Read::Loading => format!("Loading {item}…"),
+        Read::Failed(error) => format!("Could not load {item}: {}", safe_text(error)),
+        _ => format!("{item} is unavailable. Refresh when connected."),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestKey {
+    pub revision: u64,
+    pub owner_session_id: String,
+    pub id: String,
+}
+
+impl RequestKey {
+    pub fn new(revision: u64, item: &PendingRequest) -> Self {
+        Self {
+            revision,
+            owner_session_id: item.owner_session_id.clone(),
+            id: item.id.clone(),
+        }
+    }
+
+    pub fn current<'a>(&self, state: &'a State) -> Option<&'a PendingRequest> {
+        let revision = state.connection.revision();
+        if revision != Some(self.revision) {
+            return None;
+        }
+        visible(&state.chat.requests, revision)?
+            .iter()
+            .find(|item| item.id == self.id && item.owner_session_id == self.owner_session_id)
+    }
+}
+
+pub fn child_answer_blocked(state: &State) -> bool {
+    visible(&state.chat.requests, state.connection.revision()).is_none_or(|items| {
+        items.iter().any(|item| {
+            matches!(
+                item.kind,
+                RequestKind::Guardrail | RequestKind::Permission { .. } | RequestKind::Form(_)
+            )
+        })
+    })
+}
+
+pub fn dockable_requests(state: &State) -> Vec<&PendingRequest> {
+    let Some(items) = visible(&state.chat.requests, state.connection.revision()) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<&PendingRequest> = items.iter().collect();
+    rows.sort_by_key(|item| item.created.unwrap_or(u64::MAX));
+    if child_answer_blocked(state) {
+        let mut actionable = Vec::with_capacity(rows.len());
+        let mut blocked = Vec::new();
+        for item in rows {
+            if matches!(item.kind, RequestKind::ChildQuestion { .. }) {
+                blocked.push(item);
+            } else {
+                actionable.push(item);
+            }
+        }
+        actionable.extend(blocked);
+        actionable
+    } else {
+        rows
+    }
+}
+
+pub fn request_kind_label(kind: &RequestKind) -> &'static str {
+    match kind {
+        RequestKind::Permission { .. } | RequestKind::Review(ReviewKind::Permission { .. }) => {
+            "Permission"
+        }
+        RequestKind::Guardrail | RequestKind::Review(ReviewKind::Guardrail) => "Guardrail",
+        RequestKind::Form(_) | RequestKind::Review(ReviewKind::Form(_)) => "Form",
+        RequestKind::Question(_) | RequestKind::Review(ReviewKind::Question(_)) => "Question",
+        RequestKind::ChildQuestion { .. } | RequestKind::Review(ReviewKind::SubagentQuestion) => {
+            "Subagent question"
+        }
+        RequestKind::Review(ReviewKind::Recovery) => "Restart recovery",
+    }
+}
+
+pub fn collapsed_decision_label(request: &PendingRequest) -> String {
+    format!(
+        "{} pending · Enter to review",
+        request_kind_label(&request.kind)
+    )
+}
+
+fn detail_field<'a>(value: &'a DisplayValue, key: &str) -> Option<&'a DisplayValue> {
+    match value {
+        DisplayValue::Fields(fields) => fields.get(key),
+        _ => None,
+    }
+}
+
+fn detail_strings(value: &DisplayValue) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut push = |item: String| {
+        if !item.is_empty() && !result.contains(&item) {
+            result.push(item);
+        }
+    };
+    match value {
+        DisplayValue::List(items) => {
+            for item in items {
+                push(display(item));
+            }
+        }
+        DisplayValue::Empty => {}
+        other => push(display(other)),
+    }
+    result
+}
+
+fn detail_joined(value: Option<&DisplayValue>, sep: &str) -> Option<String> {
+    let items = detail_strings(value?);
+    (!items.is_empty()).then(|| items.join(sep))
+}
+
+fn question_mode_label(questions: &[crate::ui::Question]) -> &'static str {
+    let Some(question) = questions.first() else {
+        return "free text";
+    };
+    if question.choices.is_empty() {
+        "free text"
+    } else if question.multiple {
+        "choose any"
+    } else {
+        "choose one"
+    }
+}
+
+pub fn request_header(
+    request: &PendingRequest,
+    field_index: Option<usize>,
+    position: Option<(usize, usize)>,
+) -> String {
+    let mut header = match &request.kind {
+        RequestKind::Guardrail | RequestKind::Review(ReviewKind::Guardrail) => {
+            let subject =
+                detail_joined(detail_field(&request.details, "ruleIDs"), ", ").or_else(|| {
+                    let title = safe_text(&request.title);
+                    (!title.is_empty()).then_some(title)
+                });
+            match subject {
+                Some(rule) => format!("Guardrail · {rule}"),
+                None => "Guardrail".into(),
+            }
+        }
+        RequestKind::Permission { .. } | RequestKind::Review(ReviewKind::Permission { .. }) => {
+            let tool = detail_joined(detail_field(&request.details, "action"), ", ")
+                .unwrap_or_else(|| safe_text(&request.title));
+            if tool.is_empty() {
+                "Permission".into()
+            } else {
+                format!("Permission · {tool}")
+            }
+        }
+        RequestKind::Question(questions) | RequestKind::Review(ReviewKind::Question(questions)) => {
+            format!("Question · {}", question_mode_label(questions))
+        }
+        RequestKind::Form(fields) | RequestKind::Review(ReviewKind::Form(fields)) => {
+            let total = fields.len().max(1);
+            let current = field_index.unwrap_or(0).min(total - 1) + 1;
+            format!("Form · field {current} of {total}")
+        }
+        RequestKind::ChildQuestion { .. } | RequestKind::Review(ReviewKind::SubagentQuestion) => {
+            "Subagent question · free text".into()
+        }
+        RequestKind::Review(ReviewKind::Recovery) => "Restart recovery".into(),
+    };
+    if let Some((index, total)) = position
+        && total > 1
+    {
+        header.push_str(&format!(" · {} of {total}", index + 1));
+    }
+    header
+}
+
+pub fn request_fact_rows(request: &PendingRequest) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let push = |rows: &mut Vec<(String, String)>, label: &str, value: Option<String>| {
+        if let Some(value) = value.filter(|text| !text.is_empty()) {
+            rows.push((label.into(), value));
+        }
+    };
+    match &request.kind {
+        RequestKind::Guardrail | RequestKind::Review(ReviewKind::Guardrail) => {
+            let operation =
+                detail_joined(detail_field(&request.details, "action"), "\n").or_else(|| {
+                    let title = safe_text(&request.title);
+                    (!title.is_empty()).then_some(title)
+                });
+            let is_shell = matches!(operation.as_deref(), Some("shell" | "bash"));
+            push(
+                &mut rows,
+                "Reason",
+                detail_joined(detail_field(&request.details, "reason"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Rule",
+                detail_joined(detail_field(&request.details, "ruleIDs"), "\n"),
+            );
+            push(&mut rows, "Operation", operation);
+            push(
+                &mut rows,
+                if is_shell { "Command" } else { "Resources" },
+                detail_joined(detail_field(&request.details, "resources"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Scope",
+                detail_joined(detail_field(&request.details, "directories"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Risk",
+                detail_field(&request.details, "risk").map(|risk| match risk {
+                    DisplayValue::Fields(fields) => {
+                        let label = fields.get("label").map(display).unwrap_or_default();
+                        let level = fields.get("level").map(display).unwrap_or_default();
+                        match (label.is_empty(), level.is_empty()) {
+                            (false, false) => format!("{label} (level {level})"),
+                            (false, true) => label,
+                            _ => display(risk),
+                        }
+                    }
+                    other => display(other),
+                }),
+            );
+            if matches!(request.kind, RequestKind::Review(_)) {
+                push(
+                    &mut rows,
+                    "Session",
+                    Some(safe_text(&request.owner_session_id)),
+                );
+            }
+        }
+        RequestKind::Permission { .. } | RequestKind::Review(ReviewKind::Permission { .. }) => {
+            let action =
+                detail_joined(detail_field(&request.details, "action"), "\n").or_else(|| {
+                    let title = safe_text(&request.title);
+                    (!title.is_empty()).then_some(title)
+                });
+            push(&mut rows, "Action", action);
+            push(
+                &mut rows,
+                "Resources",
+                detail_joined(detail_field(&request.details, "resources"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Always",
+                detail_joined(detail_field(&request.details, "save"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Scope",
+                detail_joined(detail_field(&request.details, "directories"), "\n"),
+            );
+            if matches!(request.kind, RequestKind::Review(_)) {
+                push(
+                    &mut rows,
+                    "Session",
+                    Some(safe_text(&request.owner_session_id)),
+                );
+            }
+        }
+        RequestKind::Review(ReviewKind::Recovery) => {
+            push(
+                &mut rows,
+                "Reason",
+                detail_joined(detail_field(&request.details, "reason"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Tools",
+                detail_joined(detail_field(&request.details, "tools"), "\n"),
+            );
+            push(
+                &mut rows,
+                "Session",
+                Some(safe_text(&request.owner_session_id)),
+            );
+        }
+        RequestKind::ChildQuestion { .. } | RequestKind::Review(ReviewKind::SubagentQuestion) => {
+            let text = detail_joined(detail_field(&request.details, "text"), "\n").or_else(|| {
+                let text = display(&request.details);
+                (!text.is_empty()).then_some(text)
+            });
+            if let Some(text) = text {
+                rows.push((String::new(), text));
+            }
+        }
+        RequestKind::Question(_)
+        | RequestKind::Form(_)
+        | RequestKind::Review(ReviewKind::Question(_) | ReviewKind::Form(_)) => {}
+    }
+    rows
+}
+
+pub fn decide(state: &State, key: &RequestKey, decision: Decision) -> Option<Intent> {
+    let kind = &key.current(state)?.kind;
+    let selected_session_id = state.chat.selected_session.clone()?;
+    let mut decision = decision;
+    use Decision as D;
+    use ReviewDecision as R;
+    use ReviewKind as K;
+    let allowed = match (kind, &mut decision) {
+        (RequestKind::Permission { allow_always }, D::Permission { reply, .. })
+        | (RequestKind::Review(K::Permission { allow_always }), D::Review(R::Permission(reply))) => {
+            *reply != Allow::Always || *allow_always
+        }
+        (RequestKind::Guardrail, D::Guardrail(_))
+        | (RequestKind::Review(K::Guardrail), D::Review(R::Guardrail(_))) => true,
+        (RequestKind::Form(fields), D::Form(answer))
+        | (RequestKind::Review(K::Form(fields)), D::Review(R::Form(answer))) => {
+            form(fields, answer)
+        }
+        (RequestKind::Question(questions), D::Question(answers))
+        | (RequestKind::Review(K::Question(questions)), D::Review(R::Question(answers))) => {
+            questions.len() == answers.len()
+                && questions.iter().zip(answers).all(|(question, choices)| {
+                    !choices.is_empty()
+                        && (question.multiple || choices.len() == 1)
+                        && choices.iter().all(|choice| {
+                            question.custom
+                                || question.choices.iter().any(|item| item.value == *choice)
+                        })
+                })
+        }
+        (
+            RequestKind::ChildQuestion { parent_id },
+            D::ChildQuestion {
+                parent_id: expected,
+                text,
+            },
+        ) => {
+            parent_id == expected
+                && !child_answer_blocked(state)
+                && !text.trim().is_empty()
+                && text.encode_utf16().count() <= 65_536
+        }
+        (RequestKind::Review(K::SubagentQuestion), D::Review(R::SubagentQuestion(text))) => {
+            !text.trim().is_empty()
+        }
+        (RequestKind::Form(_), D::CancelForm)
+        | (RequestKind::Question(_), D::RejectQuestion)
+        | (RequestKind::Review(K::Form(_) | K::Question(_)), D::Review(R::DismissQuestion))
+        | (RequestKind::Review(K::SubagentQuestion), D::Review(R::DismissSubagentQuestion))
+        | (RequestKind::Review(K::Recovery), D::Review(R::ContinueRecovery | R::StopRecovery)) => {
+            true
+        }
+        _ => false,
+    };
+    allowed.then(|| {
+        Intent::Answer(Answer {
+            revision: key.revision,
+            selected_session_id,
+            owner_session_id: key.owner_session_id.clone(),
+            request_id: key.id.clone(),
+            decision,
+        })
+    })
+}
+
+pub fn recover_guardrail(
+    state: &State,
+    key: &RequestKey,
+    action: GuardrailRecovery,
+) -> Option<Intent> {
+    matches!(key.current(state)?.kind, RequestKind::Guardrail).then(|| Intent::RecoverGuardrail {
+        revision: key.revision,
+        owner_session_id: key.owner_session_id.clone(),
+        request_id: key.id.clone(),
+        action,
+    })
+}
+
+pub fn variants(item: &ModelItem, profile: Option<&str>) -> Option<Vec<String>> {
+    match profile {
+        Some(name) => item
+            .profiles
+            .iter()
+            .find(|profile| profile.name == name)
+            .map(|profile| profile.variants.clone()),
+        None if item.enabled => Some(item.variants.clone()),
+        None => None,
+    }
+}
+
+pub fn switch_model(
+    state: &State,
+    revision: u64,
+    session_id: &str,
+    choice: ModelChoice,
+) -> Option<Intent> {
+    let current = state.connection.revision();
+    let catalog = visible(&state.models, current)?;
+    let session = state.chat.session.as_ref()?;
+    if current != Some(revision)
+        || catalog.running
+        || session.running
+        || session.id != session_id
+        || catalog.source != ModelSource::Session(session_id.into())
+    {
+        return None;
+    }
+    if !listed_choice(catalog, &choice) {
+        return None;
+    }
+    Some(Intent::SwitchModel {
+        revision,
+        session_id: session_id.into(),
+        choice,
+    })
+}
+
+pub fn listed_choice(catalog: &crate::ui::ModelCatalog, choice: &ModelChoice) -> bool {
+    catalog
+        .items
+        .iter()
+        .find(|item| item.identity == choice.identity)
+        .and_then(|item| variants(item, choice.profile.as_deref()))
+        .is_some_and(|variants| {
+            choice
+                .variant
+                .as_ref()
+                .is_none_or(|value| variants.contains(value))
+        })
+}
+
+fn form(fields: &[FormField], answer: &mut FormAnswer) -> bool {
+    let mut active = FormAnswer::new();
+    for field in fields {
+        if !field.when.iter().all(|rule| {
+            active.get(&rule.key).is_some_and(|actual| {
+                let matched = match (actual, &rule.value) {
+                    (AnswerValue::Choices(values), AnswerValue::Text(value)) => {
+                        values.contains(value)
+                    }
+                    _ => actual == &rule.value,
+                };
+                matched == rule.equals
+            })
+        }) {
+            answer.remove(&field.key);
+            continue;
+        }
+        let Some(value) = answer.get(&field.key) else {
+            if field.required || matches!(field.kind, FieldKind::External) {
+                return false;
+            }
+            continue;
+        };
+        let valid = match (&field.kind, value) {
+            (FieldKind::Text, AnswerValue::Text(text)) => !field.required || !text.is_empty(),
+            (FieldKind::Boolean, AnswerValue::Boolean(_))
+            | (FieldKind::External, AnswerValue::Boolean(true)) => true,
+            (FieldKind::Number { integer }, AnswerValue::Number(number)) => {
+                number.is_finite() && (!integer || number.fract() == 0.0)
+            }
+            (
+                FieldKind::Choice {
+                    options,
+                    multiple: false,
+                    custom,
+                },
+                AnswerValue::Text(text),
+            ) => *custom || options.iter().any(|choice| choice.value == *text),
+            (
+                FieldKind::Choice {
+                    options,
+                    multiple: true,
+                    custom,
+                },
+                AnswerValue::Choices(items),
+            ) => {
+                (!field.required || !items.is_empty())
+                    && items
+                        .iter()
+                        .all(|item| *custom || options.iter().any(|option| option.value == *item))
+            }
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+        active.insert(field.key.clone(), value.clone());
+    }
+    active.len() == answer.len()
+}
+
+fn sensitive(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "auth"
+            | "password"
+            | "authorization"
+            | "headers"
+            | "environment"
+            | "token"
+            | "accesstoken"
+            | "access_token"
+            | "refreshtoken"
+            | "refresh_token"
+            | "apikey"
+            | "api_key"
+            | "credential"
+            | "credentials"
+            | "client_secret"
+            | "secret"
+            | "key"
+            | "config"
+            | "configuration"
+            | "settings"
+            | "metadata"
+    )
+}
+
+pub fn display(value: &DisplayValue) -> String {
+    fn write(value: &DisplayValue, indent: usize, result: &mut String) {
+        match value {
+            DisplayValue::Empty => (),
+            DisplayValue::Text(text) => result.push_str(&safe_text(text)),
+            DisplayValue::Flag(value) => result.push_str(if *value { "Yes" } else { "No" }),
+            DisplayValue::Number(value) => result.push_str(&value.to_string()),
+            DisplayValue::List(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i != 0 {
+                        result.push('\n');
+                        result.push_str(&"  ".repeat(indent));
+                    }
+                    write(item, indent + 1, result);
+                }
+            }
+            DisplayValue::Fields(fields) => {
+                for (i, (key, value)) in
+                    fields.iter().filter(|(key, _)| !sensitive(key)).enumerate()
+                {
+                    if i != 0 {
+                        result.push('\n');
+                        result.push_str(&"  ".repeat(indent));
+                    }
+                    result.push_str(&safe_text(key));
+                    if matches!(value, DisplayValue::Fields(_) | DisplayValue::List(_)) {
+                        result.push('\n');
+                        result.push_str(&"  ".repeat(indent + 1));
+                    } else {
+                        result.push_str(": ");
+                    }
+                    write(value, indent + 1, result);
+                }
+            }
+        }
+    }
+    let mut result = String::new();
+    write(value, 0, &mut result);
+    result
+}
+
+#[cfg(test)]
+pub fn display_rows(value: &DisplayValue) -> Vec<(String, String)> {
+    match value {
+        DisplayValue::Empty => vec![],
+        DisplayValue::Fields(fields) => fields
+            .iter()
+            .filter(|(key, _)| !sensitive(key))
+            .map(|(key, value)| (safe_text(key), display(value)))
+            .filter(|(_, value)| !value.is_empty())
+            .collect(),
+        value => vec![(String::new(), display(value))],
+    }
+}
+
+fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<String> {
+    use crate::ui::MessagePart;
+    Some(match part {
+        MessagePart::Text(text) => text.clone(),
+        MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
+        MessagePart::Reasoning(_) => return None,
+        MessagePart::Tool {
+            name,
+            status,
+            input,
+            content,
+            ..
+        } => {
+            let mut text = format!("{name} ({status})");
+            if !input.is_empty() && input != "{}" {
+                text.push('\n');
+                text.push_str(input);
+            }
+            for item in content {
+                text.push('\n');
+                text.push_str(item);
+            }
+            text
+        }
+        MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
+    })
+}
+
+fn bounded_transcript_text(text: &str) -> String {
+    safe_text(&text.chars().take(16_384).collect::<String>())
+        .chars()
+        .take(16_384)
+        .collect()
+}
+
+#[cfg(test)]
+pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
+    let text = if message.parts.is_empty() {
+        message.text.clone()
+    } else {
+        message
+            .parts
+            .iter()
+            .filter_map(|part| transcript_part(part, thinking))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    bounded_transcript_text(&text)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum TranscriptBlock {
+    Text {
+        index: usize,
+        text: String,
+    },
+    Reasoning {
+        index: usize,
+        text: String,
+        seconds: Option<u64>,
+    },
+    Tools {
+        index: usize,
+        summary: String,
+        evidence: Vec<String>,
+    },
+}
+
+pub(crate) fn transcript_blocks(
+    message: &crate::ui::Message,
+    presentation: crate::presentation::Presentation,
+) -> Vec<TranscriptBlock> {
+    use crate::ui::MessagePart;
+    if message.parts.is_empty() {
+        return vec![TranscriptBlock::Text {
+            index: 0,
+            text: bounded_transcript_text(&message.text),
+        }];
+    }
+
+    let part_kind = |part: &MessagePart| match part {
+        MessagePart::Tool { .. } => 0,
+        MessagePart::Reasoning(_) => 1,
+        _ => 2,
+    };
+    let parts = message
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| match part {
+            MessagePart::Text(text) => !text.trim().is_empty(),
+            MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
+            _ => true,
+        })
+        .collect::<Vec<_>>();
+    let mut blocks = Vec::new();
+    for run in parts.chunk_by(|left, right| part_kind(left.1) == part_kind(right.1)) {
+        let (start, first) = run[0];
+        if matches!(first, MessagePart::Tool { .. }) {
+            let parts = run.iter().map(|(_, part)| *part).collect::<Vec<_>>();
+            let mut ordinal = 0;
+            for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
+                let tools = group
+                    .iter()
+                    .filter_map(|part| match part {
+                        MessagePart::Tool { name, status, .. } => Some((name, status)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut summary = if let [(name, status)] = tools.as_slice() {
+                    format!("{name} ({status})")
+                } else {
+                    format!("{} tools", tools.len())
+                };
+                let failed = tools
+                    .iter()
+                    .filter(|(_, status)| matches!(status.as_str(), "error" | "failed"))
+                    .count();
+                if tools.len() > 1 && failed > 0 {
+                    summary.push_str(&format!(" · {failed} failed"));
+                }
+                blocks.push(TranscriptBlock::Tools {
+                    index: run[ordinal].0,
+                    summary: safe_text(&summary),
+                    evidence: group
+                        .iter()
+                        .filter_map(|part| transcript_part(part, false))
+                        .map(|text| bounded_transcript_text(&text))
+                        .collect(),
+                });
+                ordinal += group.len();
+            }
+        } else if let MessagePart::Reasoning(first) = first {
+            let reasoning = run
+                .iter()
+                .filter_map(|(_, part)| match part {
+                    MessagePart::Reasoning(part) => Some(part),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let seconds = first
+                .created
+                .zip(reasoning.last().and_then(|part| part.completed))
+                .map(|(start, end)| {
+                    let elapsed = end.saturating_sub(start);
+                    elapsed / 1000 + u64::from(elapsed % 1000 >= 500)
+                });
+            let text = reasoning
+                .iter()
+                .map(|part| part.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            blocks.push(TranscriptBlock::Reasoning {
+                index: start,
+                text: bounded_transcript_text(&text),
+                seconds,
+            });
+        } else {
+            let text = run
+                .iter()
+                .filter_map(|(_, part)| transcript_part(part, false))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !text.is_empty() {
+                blocks.push(TranscriptBlock::Text {
+                    index: start,
+                    text: bounded_transcript_text(&text),
+                });
+            }
+        }
+    }
+    blocks
+}
+
+pub fn safe_text(text: &str) -> String {
+    let mut remainder = text;
+    let mut result = String::with_capacity(text.len());
+    while let Some(start) = remainder.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        result.push_str(&remainder[..start]);
+        remainder = &remainder[start..];
+        let end = remainder
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(remainder.len());
+        let (word, tail) = remainder.split_at(end);
+        result.push_str(word);
+        remainder = tail;
+        let spaces = |c: char| c == ' ' || c == '\t';
+        let mut field = tail
+            .trim_start_matches(['\'', '"'])
+            .trim_start_matches(spaces);
+        let has_separator = field.starts_with([':', '=']);
+        if has_separator {
+            field = field[1..].trim_start_matches(spaces);
+        }
+        let scheme = (word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
+            && tail.starts_with(spaces);
+        if !(scheme || (has_separator && sensitive(word))) {
+            continue;
+        }
+        if scheme {
+            field = tail.trim_start_matches(spaces);
+        }
+        if field.is_empty() || field.starts_with(['\r', '\n']) {
+            continue;
+        }
+        result.push_str(&tail[..tail.len() - field.len()]);
+        if let Some(quote) = field.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+            let mut escaped = false;
+            let end = field[1..].char_indices().find_map(|(index, c)| {
+                if c == quote && !escaped {
+                    return Some(index + 1);
+                }
+                escaped = c == '\\' && !escaped;
+                None
+            });
+            result.push(quote);
+            result.push_str("[REDACTED]");
+            remainder = end.map_or("", |end| &field[end..]);
+        } else {
+            if has_separator
+                && let Some((prefix, credential)) = field.split_once(spaces)
+                && (prefix.eq_ignore_ascii_case("bearer") || prefix.eq_ignore_ascii_case("basic"))
+            {
+                field = credential.trim_start_matches(spaces);
+            }
+            let end = field
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | '\'' | '"')
+                })
+                .unwrap_or(field.len());
+            result.push_str("[REDACTED]");
+            remainder = &field[end..];
+        }
+    }
+    result.push_str(remainder);
+    result
+        .chars()
+        .filter(|c| {
+            (!c.is_control() || matches!(c, '\n' | '\t'))
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
+pub fn filter_transcript(messages: &mut Vec<crate::ui::Message>, query: &str) {
+    let needle = query.trim().to_lowercase();
+    if !needle.is_empty() {
+        messages.retain(|message| message.text.to_lowercase().contains(&needle));
+    }
+}
+
+pub fn session_listed(row: &crate::ui::SessionRow) -> bool {
+    row.ordinary && row.origin.as_deref() != Some("dots-unattributed")
+}
+
+pub fn session_status(row: &crate::ui::SessionRow) -> &'static str {
+    if row.waiting {
+        "Waiting"
+    } else if row.running {
+        "Running"
+    } else if row.status_known {
+        "Idle"
+    } else {
+        "Unknown"
+    }
+}
+
+pub fn search_term(raw: &str) -> Result<String, &'static str> {
+    let value = raw.trim();
+    if value.len() > 256 {
+        Err("Search is limited to 256 bytes. Shorten it.")
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RailKey {
+    Needs,
+    Running,
+    Pinned,
+    Recent,
+}
+
+impl RailKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Needs => "Needs action",
+            Self::Running => "Running",
+            Self::Pinned => "Pinned",
+            Self::Recent => "Recent",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RailGroup<'a> {
+    pub key: RailKey,
+    pub rows: Vec<&'a crate::ui::SessionRow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RailGroups<'a> {
+    pub groups: Vec<RailGroup<'a>>,
+    pub archived: usize,
+}
+
+pub fn rail_groups<'a>(rows: &'a [crate::ui::SessionRow]) -> RailGroups<'a> {
+    let by_id: std::collections::BTreeMap<&str, &crate::ui::SessionRow> =
+        rows.iter().map(|row| (row.id.as_str(), row)).collect();
+    let root = |row: &'a crate::ui::SessionRow| -> &'a str {
+        let mut current = row;
+        for _ in 0..16 {
+            let Some(parent) = current.parent_id.as_deref().and_then(|id| by_id.get(id)) else {
+                break;
+            };
+            current = parent;
+        }
+        current.id.as_str()
+    };
+    let needs: Vec<&str> = rows.iter().filter(|row| row.waiting).map(root).collect();
+    let running: Vec<&str> = rows.iter().filter(|row| row.running).map(root).collect();
+    let mut groups = [
+        RailKey::Needs,
+        RailKey::Running,
+        RailKey::Pinned,
+        RailKey::Recent,
+    ]
+    .map(|key| RailGroup {
+        key,
+        rows: Vec::new(),
+    });
+    let mut archived = 0;
+    for row in rows.iter().filter(|row| session_listed(row)) {
+        let key = if needs.contains(&row.id.as_str()) {
+            RailKey::Needs
+        } else if running.contains(&row.id.as_str()) {
+            RailKey::Running
+        } else if row.pinned {
+            RailKey::Pinned
+        } else {
+            RailKey::Recent
+        };
+        if row.archived && matches!(key, RailKey::Pinned | RailKey::Recent) {
+            archived += 1;
+            continue;
+        }
+        groups[key as usize].rows.push(row);
+    }
+    for group in &mut groups {
+        group
+            .rows
+            .sort_by(|a, b| b.activity.cmp(&a.activity).then_with(|| a.id.cmp(&b.id)));
+    }
+    RailGroups {
+        groups: groups
+            .into_iter()
+            .filter(|group| !group.rows.is_empty())
+            .collect(),
+        archived,
+    }
+}
+
+pub fn workspace_base(directory: &str) -> String {
+    directory
+        .split('/')
+        .rfind(|part| !part.is_empty())
+        .map_or_else(|| "Root (/)".to_owned(), str::to_owned)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RailState {
+    Waiting,
+    Running,
+    Idle,
+    Unknown,
+}
+
+impl RailState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting",
+            Self::Running => "Running",
+            Self::Idle => "Idle",
+            Self::Unknown => "Status unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RailFilter {
+    #[default]
+    All,
+    Waiting,
+    Running,
+    Idle,
+}
+
+impl RailFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Waiting, Self::Running, Self::Idle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Waiting => "Waiting",
+            Self::Running => "Running",
+            Self::Idle => "Idle",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Waiting => "Wait",
+            Self::Running => "Run",
+            Self::Idle => "Idle",
+        }
+    }
+
+    fn matches(self, state: RailState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Waiting => state == RailState::Waiting,
+            Self::Running => state == RailState::Running,
+            Self::Idle => state == RailState::Idle,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RailEntry<'a> {
+    pub row: &'a crate::ui::SessionRow,
+    pub state: RailState,
+    pub place: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RailSection<'a> {
+    pub key: RailKey,
+    pub entries: Vec<RailEntry<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rail<'a> {
+    pub sections: Vec<RailSection<'a>>,
+    pub counts: [(RailFilter, usize); 4],
+    pub empty: Option<&'static str>,
+    pub archived: Option<String>,
+}
+
+pub fn rail(rows: &[crate::ui::SessionRow], searched: bool, filter: RailFilter) -> Rail<'_> {
+    let grouped = rail_groups(rows);
+    let sections: Vec<RailSection<'_>> = grouped
+        .groups
+        .iter()
+        .map(|group| RailSection {
+            key: group.key,
+            entries: group
+                .rows
+                .iter()
+                .map(|row| {
+                    let state = match group.key {
+                        RailKey::Needs => RailState::Waiting,
+                        RailKey::Running => RailState::Running,
+                        _ if row.status_known => RailState::Idle,
+                        _ => RailState::Unknown,
+                    };
+                    let place = workspace_base(row.directory.as_deref().unwrap_or_default());
+                    let label = format!("{}, {place}, {}", row.title, state.label());
+                    RailEntry {
+                        row,
+                        state,
+                        place,
+                        label,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    let counts = RailFilter::ALL.map(|item| {
+        let count = sections
+            .iter()
+            .flat_map(|section| &section.entries)
+            .filter(|entry| item.matches(entry.state))
+            .count();
+        (item, count)
+    });
+    let loaded = counts[0].1;
+    let sections: Vec<_> = sections
+        .into_iter()
+        .map(|mut section| {
+            section.entries.retain(|entry| filter.matches(entry.state));
+            section
+        })
+        .filter(|section| !section.entries.is_empty())
+        .collect();
+    let empty = if loaded == 0 && grouped.archived == 0 {
+        Some(if searched {
+            "No Sessions match your search."
+        } else {
+            "No Sessions in this backend."
+        })
+    } else if sections.is_empty() {
+        Some(if filter == RailFilter::All {
+            "No Sessions to show."
+        } else {
+            "No Sessions match this filter."
+        })
+    } else {
+        None
+    };
+    let archived = match grouped.archived {
+        0 => None,
+        1 => Some("1 archived Session is hidden.".to_owned()),
+        count => Some(format!("{count} archived Sessions are hidden.")),
+    };
+    Rail {
+        sections,
+        counts,
+        empty,
+        archived,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FilterButton {
+    pub filter: RailFilter,
+    pub text: String,
+    pub label: String,
+    pub pressed: bool,
+}
+
+pub fn filter_buttons(rail: &Rail<'_>, current: RailFilter) -> Vec<FilterButton> {
+    rail.counts
+        .iter()
+        .map(|(filter, count)| FilterButton {
+            filter: *filter,
+            text: format!("{} {count}", filter.short_label()),
+            label: format!("{} {count}", filter.label()),
+            pressed: *filter == current,
+        })
+        .collect()
+}
+
+pub const PIN_FAILED: &str = "The pin change was not confirmed. Check the list.";
+
+pub fn pin_label(row: &crate::ui::SessionRow) -> String {
+    format!("{} {}", if row.pinned { "Unpin" } else { "Pin" }, row.title)
+}
+
+pub fn pin_intent(revision: u64, row: &crate::ui::SessionRow) -> Intent {
+    Intent::Pin {
+        revision,
+        session_id: row.id.clone(),
+        pinned: !row.pinned,
+    }
+}
+
+pub fn pin_outcome(title: &str, pinned: bool, outcome: Result<(), String>) -> crate::ui::Note {
+    match outcome {
+        Ok(()) => crate::ui::Note {
+            text: format!("{} {title}.", if pinned { "Pinned" } else { "Unpinned" }),
+            failed: false,
+        },
+        Err(error) => crate::ui::Note {
+            text: if error.is_empty() {
+                PIN_FAILED.to_owned()
+            } else {
+                error
+            },
+            failed: true,
+        },
+    }
+}
+
+pub fn rail_footer(loaded: usize, more: bool, loading: bool) -> Option<(String, &'static str)> {
+    more.then(|| {
+        (
+            format!("{loaded} loaded · more"),
+            if loading { "Loading…" } else { "Load more" },
+        )
+    })
+}
+
+#[cfg(test)]
+pub fn rail_status(
+    read: &Read<AtRevision<crate::ui::SessionPage>>,
+    revision: Option<u64>,
+) -> Result<&crate::ui::SessionPage, &'static str> {
+    match read {
+        Read::Failed(_) => Err("Sessions could not be read. Check the connection and refresh."),
+        _ => visible(read, revision).ok_or("Loading Sessions…"),
+    }
+}
+
+pub fn rail_toggle_label(collapsed: bool) -> &'static str {
+    if collapsed {
+        "Show session list"
+    } else {
+        "Hide session list"
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BannerAction {
+    Retry,
+    OpenSettings,
+}
+
+impl BannerAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Retry => "Retry",
+            Self::OpenSettings => "Open Settings",
+        }
+    }
+
+    pub fn intent(self) -> Intent {
+        match self {
+            Self::Retry => Intent::RetryConnection,
+            Self::OpenSettings => Intent::Show(Page::Settings),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Banner {
+    pub message: String,
+    pub own_backend: Option<&'static str>,
+    pub actions: [BannerAction; 2],
+}
+
+pub fn connection_banner(
+    connection: &Connection,
+    preferences_error: Option<&str>,
+) -> Option<Banner> {
+    let (message, own_backend) = match &connection.phase {
+        ConnectionPhase::Failed(error) => (
+            if error.is_empty() {
+                "The backend could not connect.".to_owned()
+            } else {
+                safe_text(error)
+            },
+            (connection.mode == Some(Mode::Own)).then_some(
+                "The private backend is not running. Start it again to continue; unsent drafts are kept.",
+            ),
+        ),
+        _ => (safe_text(preferences_error?), None),
+    };
+    Some(Banner {
+        message,
+        own_backend,
+        actions: [BannerAction::Retry, BannerAction::OpenSettings],
+    })
+}
+
+pub fn connection_announcement(
+    connection: &Connection,
+    preferences_error: Option<&str>,
+    notice: &str,
+) -> (String, bool) {
+    let status = connection_status(connection);
+    if matches!(connection.phase, ConnectionPhase::Failed(_)) {
+        return (
+            if notice.is_empty() {
+                status
+            } else {
+                format!("{status} {notice}")
+            },
+            true,
+        );
+    }
+    if let Some(error) = preferences_error {
+        let error = safe_text(error);
+        return (
+            if notice.is_empty() {
+                error
+            } else {
+                format!("{error} {notice}")
+            },
+            true,
+        );
+    }
+    (
+        if notice.is_empty() {
+            status
+        } else {
+            notice.to_owned()
+        },
+        false,
+    )
+}
+
+pub fn focus_connection_mode(previous: Option<Page>, current: Page) -> bool {
+    previous != Some(Page::Settings) && current == Page::Settings
+}
+
+pub fn shared_endpoint_visible(page: Page, mode: Mode) -> bool {
+    page == Page::Settings && mode == Mode::Shared
+}
+pub fn pairing<'a>(
+    state: &'a State,
+    revision: u64,
+    source: &ModelSource,
+) -> Option<&'a crate::ui::Pairing> {
+    if state.connection.revision() != Some(revision)
+        || !matches!(source, ModelSource::Session(id) if state.chat.selected_session.as_ref() == Some(id))
+    {
+        return None;
+    }
+    visible(&state.system, Some(revision))
+        .filter(|system| &system.source == source)
+        .and_then(|system| system.pairing.as_ref())
+}
+
+pub fn current_pairing<'a>(
+    state: &'a State,
+    revision: u64,
+    source: &ModelSource,
+    expected: &crate::ui::Pairing,
+    now: u64,
+) -> Option<&'a crate::ui::Pairing> {
+    pairing(state, revision, source).filter(|issued| *issued == expected && issued.active_at(now))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_paste_stages_unique_editable_markers_at_utf16_caret() {
+        let mut editor = DraftEditor::default();
+        editor.edit("🌱 next [Image 1]".into());
+        let image = std::sync::Arc::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        assert_eq!(editor.paste_image(image, 3, 5), Ok(13));
+        assert_eq!(editor.text(), "🌱 [Image 2] [Image 1]");
+        assert_eq!(editor.images[0].marker, "[Image 2]");
+        editor.edit("🌱 next [Image 1]".into());
+        assert!(editor.images.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod transcript_projection_tests {
+    use super::*;
+    use crate::{
+        presentation::{Grouping, Presentation},
+        ui::{Message, MessagePart},
+    };
+
+    fn tool(name: &str, status: &str, evidence: &str) -> MessagePart {
+        MessagePart::Tool {
+            id: format!("call_{name}"),
+            name: name.into(),
+            status: status.into(),
+            input: "{}".into(),
+            content: vec![evidence.into()],
+        }
+    }
+
+    #[test]
+    fn transcript_projection_groups_adjacent_tools_and_preserves_evidence_and_boundaries() {
+        let message = Message {
+            id: "msg_test".into(),
+            created: 1,
+            streaming: false,
+            author: "Build".into(),
+            text: String::new(),
+            from_user: false,
+            delivery: crate::ui::DeliveryStatus::Sent,
+            parts: vec![
+                tool("first", "completed", "first output"),
+                tool("second", "error", "password=forbidden second output"),
+                MessagePart::Text("Prose separates runs.".into()),
+                tool("third", "running", "third output"),
+                MessagePart::Reasoning("Hidden thought".into()),
+                tool("fourth", "completed", "fourth output"),
+            ],
+        };
+        let auto = transcript_blocks(&message, Presentation::default());
+        assert!(matches!(&auto[..], [
+            TranscriptBlock::Tools { index: 0, summary, evidence },
+            TranscriptBlock::Text { index: 2, text },
+            TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Reasoning { index: 4, text: reasoning, .. },
+            TranscriptBlock::Tools { index: 5, .. },
+        ] if summary == "2 tools · 1 failed"
+            && evidence[0].contains("first output")
+            && evidence[1].contains("second output")
+            && !evidence[1].contains("forbidden")
+            && text == "Prose separates runs."
+            && reasoning == "Hidden thought"));
+        let separate = transcript_blocks(
+            &message,
+            Presentation {
+                grouping: Grouping::Separate,
+                thinking: true,
+                ..Presentation::default()
+            },
+        );
+        assert!(matches!(&separate[..], [
+            TranscriptBlock::Tools { index: 0, summary: first, .. },
+            TranscriptBlock::Tools { index: 1, summary: second, .. },
+            TranscriptBlock::Text { index: 2, .. },
+            TranscriptBlock::Tools { index: 3, .. },
+            TranscriptBlock::Reasoning { index: 4, text, .. },
+            TranscriptBlock::Tools { index: 5, .. },
+        ] if first == "first (completed)" && second == "second (error)" && text.contains("Hidden thought")));
+    }
+}

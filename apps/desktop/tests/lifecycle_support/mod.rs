@@ -1,0 +1,1162 @@
+use super::*;
+use crate::backend::Spawned;
+use crate::client::{ClientFuture, ManagedRegistration};
+use crate::resources::{ResourceError, VerifiedRuntime};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use url::Url;
+use ycoding_protocol::v5;
+
+const VERSION: &str = "0.14.0";
+const CHANNEL: &str = "desktop-tests";
+const PID: u32 = 42;
+
+fn health(pid: u32, source: &str) -> Health {
+    Health {
+        version: VERSION.into(),
+        pid,
+        source_epoch: source.into(),
+    }
+}
+
+fn first(source: &str) -> ClientEvent {
+    ClientEvent::Connected {
+        source_epoch: source.into(),
+        connection_epoch: "connection-epoch".into(),
+    }
+}
+
+fn origin(port: u32) -> Url {
+    Url::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+}
+
+struct ProcessPlan {
+    lost: Cancellation,
+    retired: Arc<AtomicUsize>,
+    retirement: Result<(), BackendError>,
+    retirement_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    ready: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+impl Default for ProcessPlan {
+    fn default() -> Self {
+        Self {
+            lost: Cancellation::default(),
+            retired: Arc::default(),
+            retirement: Ok(()),
+            retirement_gate: None,
+            ready: None,
+        }
+    }
+}
+
+impl OwnedProcess for ProcessPlan {
+    fn id(&self) -> u32 {
+        PID
+    }
+    fn is_lost(&mut self) -> bool {
+        self.lost.is_cancelled()
+    }
+    fn lost(&mut self) -> ClientFuture<'_, ()> {
+        Box::pin(self.lost.cancelled())
+    }
+    fn retire(&mut self) -> ClientFuture<'_, Result<(), BackendError>> {
+        Box::pin(async {
+            self.retired.fetch_add(1, Ordering::SeqCst);
+            if let Some((started, release)) = self.retirement_gate.take() {
+                let _ = started.send(());
+                release.await.map_err(|_| BackendError::Unconfirmed)?;
+            }
+            self.retirement
+        })
+    }
+}
+
+#[derive(Default)]
+struct FakeBackend {
+    plans: Mutex<VecDeque<ProcessPlan>>,
+    launch_count: AtomicUsize,
+    prepare_count: AtomicUsize,
+    prepare_error: Mutex<Option<ResourceError>>,
+}
+
+impl Backend for FakeBackend {
+    fn version(&self) -> &str {
+        VERSION
+    }
+    fn prepare(&self) -> ClientFuture<'_, Result<VerifiedRuntime, BackendError>> {
+        Box::pin(async {
+            self.prepare_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.prepare_error.lock().unwrap().take() {
+                return Err(error.into());
+            }
+            Ok(VerifiedRuntime::fixture(VERSION, CHANNEL))
+        })
+    }
+    fn spawn(&self, runtime: &VerifiedRuntime) -> Result<Spawned, BackendError> {
+        assert_eq!(runtime.version(), VERSION);
+        assert_eq!(runtime.channel(), CHANNEL);
+        self.launch_count.fetch_add(1, Ordering::SeqCst);
+        let mut plan = self.plans.lock().unwrap().pop_front().unwrap();
+        let ready = plan.ready.take();
+        Ok(Spawned {
+            process: Box::new(plan),
+            readiness: Box::pin(async {
+                if let Some((waiting, ready)) = ready {
+                    let _ = waiting.send(());
+                    ready.await.map_err(|_| BackendError::Readiness)?;
+                }
+                Ok(Endpoint::Private {
+                    origin: origin(49123),
+                    password: "synthetic-own".into(),
+                    pid: PID,
+                    version: VERSION.into(),
+                })
+            }),
+        })
+    }
+}
+
+struct Script {
+    event: Option<ClientEvent>,
+    same_turn_loss: Option<Cancellation>,
+    error: Option<ClientError>,
+}
+
+struct FakeClient {
+    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Script>>,
+    closes: AtomicUsize,
+    close_error: Option<ClientError>,
+}
+
+impl FakeClient {
+    fn new(close_error: Option<ClientError>) -> (Arc<Self>, mpsc::UnboundedSender<Script>) {
+        let (send, recv) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                events: tokio::sync::Mutex::new(recv),
+                closes: AtomicUsize::new(0),
+                close_error,
+            }),
+            send,
+        )
+    }
+}
+
+impl Client for FakeClient {
+    fn read_attachment<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Cancellation,
+    ) -> ClientFuture<'a, Result<crate::client::AttachmentAsset, ClientError>> {
+        panic!("lifecycle must not read attachments")
+    }
+    fn request(
+        &self,
+        _request: v5::Request,
+        _cancellation: Cancellation,
+    ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+        panic!("lifecycle must not send workspace writes or reads")
+    }
+
+    fn next_event(
+        &self,
+        _cancellation: Cancellation,
+    ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+        Box::pin(async {
+            let Some(script) = self.events.lock().await.recv().await else {
+                return Ok(None);
+            };
+            if let Some(loss) = script.same_turn_loss {
+                loss.cancel();
+            }
+            if let Some(error) = script.error {
+                return Err(error);
+            }
+            Ok(script.event)
+        })
+    }
+
+    fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+        Box::pin(async {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            self.close_error.map_or(Ok(()), Err)
+        })
+    }
+}
+
+fn send_event(send: &mpsc::UnboundedSender<Script>, event: Option<ClientEvent>) {
+    send.send(Script {
+        event,
+        same_turn_loss: None,
+        error: None,
+    })
+    .unwrap_or_else(|_| panic!("event receiver closed"));
+}
+
+type AcquireGate = (oneshot::Sender<Cancellation>, oneshot::Receiver<()>);
+
+#[derive(Default)]
+struct FakeFactory {
+    discovery: Mutex<VecDeque<Option<u32>>>,
+    health: Mutex<VecDeque<(Health, &'static str)>>,
+    acquisitions: Mutex<VecDeque<(Arc<FakeClient>, Option<AcquireGate>)>>,
+    acquire_error: Mutex<Option<ClientError>>,
+    ensured: AtomicUsize,
+}
+
+impl ClientFactory for FakeFactory {
+    fn acquire<'a>(
+        &'a self,
+        endpoint: &'a Endpoint,
+        cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<Acquisition, ClientError>> {
+        Box::pin(async {
+            let (health, expected_auth) = self.health.lock().unwrap().pop_front().unwrap();
+            match endpoint {
+                Endpoint::Private {
+                    password,
+                    pid,
+                    version,
+                    ..
+                } => {
+                    assert_eq!(
+                        (password.as_str(), *pid, version.as_str()),
+                        (expected_auth, PID, VERSION)
+                    );
+                }
+                Endpoint::Explicit { password, .. } => {
+                    assert_eq!(password.as_deref(), Some(expected_auth));
+                }
+                Endpoint::Managed {
+                    registration,
+                    version,
+                } => {
+                    assert_eq!(
+                        (expected_auth, version.as_str()),
+                        ("synthetic-registered", VERSION)
+                    );
+                    assert_eq!(registration.parent(), Some(Path::new("/synthetic")));
+                }
+            }
+            if let Some(error) = self.acquire_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            let (client, gate) = self.acquisitions.lock().unwrap().pop_front().unwrap();
+            if let Some((started, release)) = gate {
+                let _ = started.send(cancellation);
+                release.await.unwrap();
+            }
+            Ok(Acquisition { health, client })
+        })
+    }
+
+    fn discover_managed<'a>(
+        &'a self,
+        runtime: &'a VerifiedRuntime,
+        _cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<ManagedRegistration, ClientError>> {
+        Box::pin(async {
+            assert_eq!((runtime.version(), runtime.channel()), (VERSION, CHANNEL));
+            let port = self.discovery.lock().unwrap().pop_front().unwrap();
+            Ok(ManagedRegistration {
+                path: PathBuf::from(format!("/synthetic/service-{}.json", port.unwrap_or(0))),
+                present: port.is_some(),
+            })
+        })
+    }
+
+    fn ensure_managed<'a>(
+        &'a self,
+        runtime: &'a VerifiedRuntime,
+        registration: &'a Path,
+        _cancellation: Cancellation,
+    ) -> ClientFuture<'a, Result<(), ClientError>> {
+        Box::pin(async move {
+            assert_eq!(runtime.version(), VERSION);
+            assert_eq!(runtime.channel(), CHANNEL);
+            self.ensured.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(registration.parent(), Some(Path::new("/synthetic")));
+            Ok(())
+        })
+    }
+}
+
+fn fixture(
+    backend: Arc<FakeBackend>,
+    factory: Arc<FakeFactory>,
+) -> (Lifecycle, mpsc::UnboundedReceiver<Notice>) {
+    let (publish, observe) = mpsc::unbounded_channel();
+    let lifecycle = Lifecycle::start(
+        backend,
+        factory,
+        || Some("synthetic-explicit".into()),
+        move |notice, _permit| {
+            let _ = publish.send(notice);
+        },
+    );
+    (lifecycle, observe)
+}
+
+async fn notice(observe: &mut mpsc::UnboundedReceiver<Notice>) -> Notice {
+    tokio::time::timeout(Duration::from_secs(2), observe.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn state(observe: &mut mpsc::UnboundedReceiver<Notice>, wanted: State) {
+    loop {
+        match notice(observe).await {
+            Notice::State(got) if wanted == got => return,
+            Notice::State(_) => {}
+            _ => panic!("readiness or stale event while waiting for state: {wanted:?}"),
+        }
+    }
+}
+
+async fn ready(observe: &mut mpsc::UnboundedReceiver<Notice>) -> (Ready, Arc<dyn Client>) {
+    loop {
+        match notice(observe).await {
+            Notice::Ready { ready, client } => return (ready, client),
+            Notice::State(State::Failed { error, .. }) => panic!("{error}"),
+            Notice::State(_) => {}
+            _ => panic!("event arrived before Ready"),
+        }
+    }
+}
+
+#[test]
+fn lifecycle_explicit_shared_auth_prefers_primary_and_has_no_other_credential_source() {
+    for (primary, alias, expected) in [
+        (Some("primary"), Some("alias"), Some("primary")),
+        (Some(""), Some("alias"), Some("alias")),
+        (None, Some(""), None),
+    ] {
+        let password = shared_password(|key| match key {
+            "YCODING_PASSWORD" => primary.map(str::to_owned),
+            "YCODING_SERVER_PASSWORD" => alias.map(str::to_owned),
+            _ => panic!("unexpected credential source"),
+        });
+        assert_eq!(password.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_unreachable_managed_registration_is_ensured_then_reacquired() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49790));
+    factory.health.lock().unwrap().extend([
+        (health(91, "managed-stale"), "synthetic-registered"),
+        (health(92, "managed-new"), "synthetic-registered"),
+    ]);
+    *factory.acquire_error.lock().unwrap() = Some(ClientError::Unavailable);
+    let (client, events) = FakeClient::new(None);
+    send_event(&events, Some(first("managed-new")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client, None));
+    let (lifecycle, mut observe) = fixture(backend.clone(), factory.clone());
+    assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
+    let (ready, _) = ready(&mut observe).await;
+    assert_eq!(ready.pid, 92);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_reconnect_stops_when_the_replacement_managed_service_cannot_start() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .discovery
+        .lock()
+        .unwrap()
+        .extend([Some(49790), None]);
+    factory.health.lock().unwrap().extend([
+        (health(91, "managed-old"), "synthetic-registered"),
+        (health(92, "managed-replacement"), "synthetic-registered"),
+    ]);
+    let (client, events) = FakeClient::new(None);
+    send_event(&events, Some(first("managed-old")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client, None));
+    let (lifecycle, mut observe) = fixture(backend, factory.clone());
+    lifecycle.connect(Selection::default()).await.unwrap();
+    ready(&mut observe).await;
+
+    *factory.acquire_error.lock().unwrap() = Some(ClientError::Unavailable);
+    send_event(&events, None);
+    state(&mut observe, State::Reconnecting { mode: Mode::Shared }).await;
+    state(
+        &mut observe,
+        State::Failed {
+            mode: Mode::Shared,
+            error: ClientError::ManagedStartup.into(),
+        },
+    )
+    .await;
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 1);
+    lifecycle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_managed_ensure_then_rediscover_on_reconnect_without_owning_the_service() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .discovery
+        .lock()
+        .unwrap()
+        .extend([None, Some(49790)]);
+    factory.health.lock().unwrap().extend([
+        (health(91, "managed-a"), "synthetic-registered"),
+        (health(92, "managed-b"), "synthetic-registered"),
+    ]);
+    let (first_client, first_send) = FakeClient::new(None);
+    let (new_client, new_send) = FakeClient::new(None);
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .extend([(first_client.clone(), None), (new_client.clone(), None)]);
+    send_event(&first_send, Some(first("managed-a")));
+    send_event(&new_send, Some(first("managed-b")));
+    let (lifecycle, mut observe) = fixture(backend.clone(), factory.clone());
+    assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
+    let (initial, initial_client) = ready(&mut observe).await;
+    assert_eq!(
+        (initial.revision, initial.pid, initial.version.as_str()),
+        (1, 91, VERSION)
+    );
+    let oversized = "🤍".repeat(RENDER_EVENT_BYTES / 4 + 1);
+    send_event(&first_send, Some(ClientEvent::Event(oversized)));
+    assert!(matches!(
+        notice(&mut observe).await,
+        Notice::Event {
+            revision: 1,
+            event: Event::Resync
+        }
+    ));
+    send_event(&first_send, None);
+    state(&mut observe, State::Reconnecting { mode: Mode::Shared }).await;
+    let (replacement, replacement_client) = ready(&mut observe).await;
+    assert_eq!(
+        (
+            replacement.revision,
+            replacement.pid,
+            replacement.version.as_str()
+        ),
+        (2, 92, VERSION)
+    );
+    assert!(!Arc::ptr_eq(&initial_client, &replacement_client));
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 2);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 1);
+    assert_eq!(first_client.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.disconnect().await, Ok(()));
+    assert_eq!(new_client.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_disconnect_cancels_reconnect_without_discovery_or_stale_events() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49000));
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(90, "shared"), "synthetic-registered"));
+    let (client, send) = FakeClient::new(None);
+    send_event(&send, Some(first("shared")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client.clone(), None));
+    let (lifecycle, mut observe) = fixture(backend.clone(), factory.clone());
+    assert_eq!(lifecycle.connect(Selection::default()).await, Ok(()));
+    assert_eq!(ready(&mut observe).await.0.revision, 1);
+    send_event(&send, None);
+    state(&mut observe, State::Reconnecting { mode: Mode::Shared }).await;
+    send_event(&send, Some(ClientEvent::Event("stale".into())));
+    assert_eq!(lifecycle.disconnect().await, Ok(()));
+    state(&mut observe, State::Idle).await;
+    assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_private_startup_exit_reports_a_terminal_local_error() {
+    let backend = Arc::new(FakeBackend::default());
+    let (waiting, entered_readiness) = oneshot::channel();
+    let (_release, blocked_readiness) = oneshot::channel();
+    let plan = ProcessPlan {
+        ready: Some((waiting, blocked_readiness)),
+        ..ProcessPlan::default()
+    };
+    let lost = plan.lost.clone();
+    backend.plans.lock().unwrap().push_back(plan);
+    let (lifecycle, mut observe) = fixture(backend, Arc::new(FakeFactory::default()));
+    let lifecycle = Arc::new(lifecycle);
+    let attempt = {
+        let lifecycle = lifecycle.clone();
+        tokio::spawn(async move { lifecycle.connect(Selection::Own).await })
+    };
+    entered_readiness.await.unwrap();
+    lost.cancel();
+    let error = BackendError::Startup.into();
+    assert_eq!(attempt.await.unwrap(), Err(error));
+    state(
+        &mut observe,
+        State::Failed {
+            mode: Mode::Own,
+            error,
+        },
+    )
+    .await;
+    Arc::try_unwrap(lifecycle)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_live_child_reconnects_in_place_and_explicit_restart_after_exit_gets_a_new_revision()
+ {
+    let backend = Arc::new(FakeBackend::default());
+    let plan = ProcessPlan::default();
+    let stopped = plan.lost.clone();
+    let retired = plan.retired.clone();
+    backend
+        .plans
+        .lock()
+        .unwrap()
+        .extend([plan, ProcessPlan::default()]);
+    let factory = Arc::new(FakeFactory::default());
+    factory.health.lock().unwrap().extend([
+        (health(PID, "private"), "synthetic-own"),
+        (health(PID, "private"), "synthetic-own"),
+        (health(PID, "restarted"), "synthetic-own"),
+    ]);
+    let (first_client, first_send) = FakeClient::new(None);
+    let (reconnected_client, reconnected_send) = FakeClient::new(None);
+    let (restarted_client, restarted_send) = FakeClient::new(None);
+    for (send, epoch) in [
+        (&first_send, "private"),
+        (&reconnected_send, "private"),
+        (&restarted_send, "restarted"),
+    ] {
+        send_event(send, Some(first(epoch)));
+    }
+    factory.acquisitions.lock().unwrap().extend([
+        (first_client, None),
+        (reconnected_client, None),
+        (restarted_client, None),
+    ]);
+    let (lifecycle, mut observe) = fixture(backend.clone(), factory.clone());
+    assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
+    assert_eq!(ready(&mut observe).await.0.revision, 1);
+    send_event(&first_send, None);
+    state(&mut observe, State::Reconnecting { mode: Mode::Own }).await;
+    assert_eq!(ready(&mut observe).await.0.revision, 2);
+    assert_eq!(retired.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);
+    stopped.cancel();
+    state(
+        &mut observe,
+        State::Failed {
+            mode: Mode::Own,
+            error: BackendError::Stopped.into(),
+        },
+    )
+    .await;
+    assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
+    assert_eq!(ready(&mut observe).await.0.revision, 3);
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 2);
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_incompatible_managed_service_is_left_running() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49000));
+    factory.health.lock().unwrap().push_back((
+        Health {
+            version: "0.13.2".into(),
+            ..health(90, "older")
+        },
+        "synthetic-registered",
+    ));
+    let (client, _events) = FakeClient::new(None);
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client.clone(), None));
+    let (lifecycle, mut observe) = fixture(backend.clone(), factory.clone());
+    assert_eq!(
+        lifecycle.connect(Selection::default()).await,
+        Err(ClientError::Incompatible.into())
+    );
+    state(
+        &mut observe,
+        State::Failed {
+            mode: Mode::Shared,
+            error: ClientError::Incompatible.into(),
+        },
+    )
+    .await;
+    assert_eq!(factory.ensured.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 1);
+    assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_private_pid_and_authoritative_runtime_version_must_match() {
+    for (reply, expected) in [
+        (health(PID + 1, "private"), LifecycleError::Ownership),
+        (
+            Health {
+                version: "0.1.0".into(),
+                ..health(PID, "private")
+            },
+            LifecycleError::Version,
+        ),
+    ] {
+        let backend = Arc::new(FakeBackend::default());
+        let plan = ProcessPlan::default();
+        let retired = plan.retired.clone();
+        backend.plans.lock().unwrap().push_back(plan);
+        let factory = Arc::new(FakeFactory::default());
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((reply, "synthetic-own"));
+        let (client, _events) = FakeClient::new(None);
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client.clone(), None));
+        let (lifecycle, mut observe) = fixture(backend, factory);
+        assert_eq!(lifecycle.connect(Selection::Own).await, Err(expected));
+        state(
+            &mut observe,
+            State::Failed {
+                mode: Mode::Own,
+                error: expected,
+            },
+        )
+        .await;
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(lifecycle.shutdown().await, Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_shared_ready_demands_the_first_acknowledgment_match_health() {
+    for signal in [
+        Some(first("stale")),
+        Some(ClientEvent::Event("not connected".into())),
+        None,
+    ] {
+        let backend = Arc::new(FakeBackend::default());
+        let factory = Arc::new(FakeFactory::default());
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(90, "explicit"), "synthetic-explicit"));
+        let (client, send) = FakeClient::new(None);
+        send_event(&send, signal);
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client.clone(), None));
+        let (lifecycle, mut observe) = fixture(backend.clone(), factory);
+        let explicit = Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+        assert_eq!(
+            lifecycle.connect(explicit).await,
+            Err(LifecycleError::FirstEvent)
+        );
+        state(
+            &mut observe,
+            State::Failed {
+                mode: Mode::Shared,
+                error: LifecycleError::FirstEvent,
+            },
+        )
+        .await;
+        assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+        assert_eq!(lifecycle.shutdown().await, Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_subscription_error_and_missing_ack_close_without_readiness() {
+    for subscription_fails in [true, false] {
+        let backend = Arc::new(FakeBackend::default());
+        let factory = Arc::new(FakeFactory::default());
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(90, "explicit"), "synthetic-explicit"));
+        let (client, send) = FakeClient::new(None);
+        if subscription_fails {
+            send.send(Script {
+                event: None,
+                same_turn_loss: None,
+                error: Some(ClientError::Protocol),
+            })
+            .unwrap_or_else(|_| panic!("event receiver closed"));
+        }
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client.clone(), None));
+        let (lifecycle, mut observe) = fixture(backend.clone(), factory);
+        let selection = Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+        let error = if subscription_fails {
+            LifecycleError::Client(ClientError::Protocol)
+        } else {
+            LifecycleError::FirstEvent
+        };
+        assert_eq!(lifecycle.connect(selection).await, Err(error));
+        state(
+            &mut observe,
+            State::Failed {
+                mode: Mode::Shared,
+                error,
+            },
+        )
+        .await;
+        assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+        assert_eq!(lifecycle.shutdown().await, Ok(()));
+        drop(send);
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_switch_during_first_ack_closes_old_subscription_before_ready() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.health.lock().unwrap().extend([
+        (health(90, "old"), "synthetic-explicit"),
+        (health(91, "new"), "synthetic-explicit"),
+    ]);
+    let (old, old_send) = FakeClient::new(None);
+    let (new, new_send) = FakeClient::new(None);
+    send_event(&new_send, Some(first("new")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .extend([(old.clone(), None), (new.clone(), None)]);
+    let (lifecycle, mut observe) = fixture(backend, factory);
+    let selection = || Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+    let (cancelled, replacement) = tokio::join!(lifecycle.connect(selection()), async {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if old.events.try_lock().is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        lifecycle.connect(selection()).await
+    });
+    assert_eq!(cancelled, Err(LifecycleError::Cancelled));
+    assert_eq!(replacement, Ok(()));
+    assert_eq!(old.closes.load(Ordering::SeqCst), 1);
+    let connected = ready(&mut observe).await.0;
+    assert_eq!((connected.revision, connected.pid), (1, 91));
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+    assert_eq!(new.closes.load(Ordering::SeqCst), 1);
+    drop(old_send);
+}
+
+#[tokio::test]
+async fn lifecycle_same_turn_owned_exit_fences_readiness_and_event_publication() {
+    for was_ready in [false, true] {
+        let backend = Arc::new(FakeBackend::default());
+        let plan = ProcessPlan::default();
+        let lost = plan.lost.clone();
+        let retired = plan.retired.clone();
+        backend.plans.lock().unwrap().push_back(plan);
+        let factory = Arc::new(FakeFactory::default());
+        let (client, send) = FakeClient::new(None);
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(PID, "private"), "synthetic-own"));
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client.clone(), None));
+        let (lifecycle, mut observe) = fixture(backend.clone(), factory);
+        if was_ready {
+            send_event(&send, Some(first("private")));
+            assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
+            assert_eq!(ready(&mut observe).await.0.revision, 1);
+        }
+        let event = if was_ready {
+            ClientEvent::Event("stale after exit".into())
+        } else {
+            first("private")
+        };
+        assert!(
+            send.send(Script {
+                event: Some(event),
+                same_turn_loss: Some(lost),
+                error: None,
+            })
+            .is_ok()
+        );
+        let stopped = LifecycleError::Backend(BackendError::Stopped);
+        if !was_ready {
+            assert_eq!(lifecycle.connect(Selection::Own).await, Err(stopped));
+        }
+        state(
+            &mut observe,
+            State::Failed {
+                mode: Mode::Own,
+                error: stopped,
+            },
+        )
+        .await;
+        assert_eq!(lifecycle.disconnect().await, Err(stopped));
+        assert_eq!(lifecycle.disconnect().await, Err(stopped));
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(lifecycle.shutdown().await, Err(stopped));
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_switch_joins_late_acquisition_before_retirement_and_replacement() {
+    let backend = Arc::new(FakeBackend::default());
+    let plan = ProcessPlan::default();
+    let retired = plan.retired.clone();
+    backend.plans.lock().unwrap().push_back(plan);
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49123));
+    factory.health.lock().unwrap().extend([
+        (health(PID, "private"), "synthetic-own"),
+        (health(99, "shared"), "synthetic-registered"),
+    ]);
+    let (late, _events) = FakeClient::new(None);
+    let (replacement, send) = FakeClient::new(None);
+    send_event(&send, Some(first("shared")));
+    let (entered, entry) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .extend([(late.clone(), Some((entered, gate))), (replacement, None)]);
+    let (lifecycle, mut observe) = fixture(backend, factory);
+    let (cancelled, switched) = tokio::join!(lifecycle.connect(Selection::Own), async {
+        let cancellation = entry.await.unwrap();
+        let switching = lifecycle.connect(Selection::default());
+        tokio::pin!(switching);
+        tokio::select! {
+            _ = &mut switching => panic!("replacement settled before acquisition joined"),
+            _ = state(&mut observe, State::Disconnecting { mode: Mode::Own }) => {},
+        }
+        assert!(cancellation.is_cancelled());
+        assert_eq!(late.closes.load(Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        switching.await
+    });
+    assert_eq!(cancelled, Err(LifecycleError::Cancelled));
+    assert_eq!(switched, Ok(()));
+    let connected = ready(&mut observe).await.0;
+    assert_eq!(
+        (connected.revision, connected.mode, connected.pid),
+        (1, Mode::Shared, 99)
+    );
+    assert_eq!(late.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_switch_before_stdio_readiness_retires_the_spawn_without_publishing() {
+    let backend = Arc::new(FakeBackend::default());
+    let (waiting, started) = oneshot::channel();
+    let (complete_readiness, blocked_readiness) = oneshot::channel();
+    let plan = ProcessPlan {
+        ready: Some((waiting, blocked_readiness)),
+        ..ProcessPlan::default()
+    };
+    let retired = plan.retired.clone();
+    backend.plans.lock().unwrap().push_back(plan);
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49123));
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(99, "shared"), "synthetic-registered"));
+    let (replacement, send) = FakeClient::new(None);
+    send_event(&send, Some(first("shared")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((replacement, None));
+    let (lifecycle, mut observe) = fixture(backend, factory);
+    let (cancelled, switched) = tokio::join!(lifecycle.connect(Selection::Own), async {
+        started.await.unwrap();
+        lifecycle.connect(Selection::default()).await
+    });
+    assert_eq!(cancelled, Err(LifecycleError::Cancelled));
+    assert_eq!(switched, Ok(()));
+    assert!(complete_readiness.send(()).is_err());
+    let connected = ready(&mut observe).await.0;
+    assert_eq!(
+        (connected.revision, connected.mode, connected.pid),
+        (1, Mode::Shared, 99)
+    );
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_concurrent_disconnect_waits_for_the_same_retirement() {
+    let backend = Arc::new(FakeBackend::default());
+    let (started, entry) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let plan = ProcessPlan {
+        retirement_gate: Some((started, gate)),
+        ..ProcessPlan::default()
+    };
+    let retired = plan.retired.clone();
+    backend.plans.lock().unwrap().push_back(plan);
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(PID, "private"), "synthetic-own"));
+    let (client, send) = FakeClient::new(None);
+    send_event(&send, Some(first("private")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client.clone(), None));
+    let (lifecycle, mut observe) = fixture(backend, factory);
+    assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
+    ready(&mut observe).await;
+    let (first, second) = tokio::join!(lifecycle.disconnect(), async {
+        entry.await.unwrap();
+        let disconnect = lifecycle.disconnect();
+        tokio::pin!(disconnect);
+        tokio::select! {
+            _ = &mut disconnect => panic!("disconnect settled before child retirement"),
+            _ = tokio::task::yield_now() => {},
+        }
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        disconnect.await
+    });
+    assert_eq!(first, Ok(()));
+    assert_eq!(second, Ok(()));
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+    assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn lifecycle_unconfirmed_child_or_native_close_refuses_every_replacement() {
+    for child_fails in [false, true] {
+        let backend = Arc::new(FakeBackend::default());
+        let plan = ProcessPlan {
+            retirement: if child_fails {
+                Err(BackendError::Unconfirmed)
+            } else {
+                Ok(())
+            },
+            ..ProcessPlan::default()
+        };
+        let retired = plan.retired.clone();
+        backend.plans.lock().unwrap().push_back(plan);
+        let factory = Arc::new(FakeFactory::default());
+        factory
+            .health
+            .lock()
+            .unwrap()
+            .push_back((health(PID, "private"), "synthetic-own"));
+        let (client, send) = FakeClient::new((!child_fails).then_some(ClientError::Close));
+        send_event(&send, Some(first("private")));
+        factory
+            .acquisitions
+            .lock()
+            .unwrap()
+            .push_back((client.clone(), None));
+        let (lifecycle, _observe) = fixture(backend.clone(), factory);
+        assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
+        let failure = if child_fails {
+            BackendError::Unconfirmed.into()
+        } else {
+            LifecycleError::NativeRetirement
+        };
+        assert_eq!(lifecycle.disconnect().await, Err(failure));
+        assert_eq!(lifecycle.disconnect().await, Err(failure));
+        assert_eq!(lifecycle.connect(Selection::Own).await, Err(failure));
+        assert_eq!(lifecycle.connect(Selection::default()).await, Err(failure));
+        assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(retired.load(Ordering::SeqCst), 1);
+        assert_eq!(client.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(lifecycle.shutdown().await, Err(failure));
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_connect_failure_without_retirement_receipt_blocks_replacement() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(90, "explicit"), "synthetic-explicit"));
+    *factory.acquire_error.lock().unwrap() = Some(ClientError::Close);
+    let (lifecycle, _observe) = fixture(backend.clone(), factory);
+    let explicit = || Selection::Shared(SharedOrigin::parse("https://example.test").unwrap());
+    let failure = Err(LifecycleError::NativeRetirement);
+    assert_eq!(lifecycle.connect(explicit()).await, failure);
+    assert_eq!(lifecycle.disconnect().await, failure);
+    assert_eq!(lifecycle.connect(Selection::Own).await, failure);
+    assert_eq!(backend.prepare_count.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.shutdown().await, failure);
+}
+
+#[tokio::test]
+async fn lifecycle_pre_spawn_validation_failure_allows_explicit_retry() {
+    let backend = Arc::new(FakeBackend::default());
+    *backend.prepare_error.lock().unwrap() = Some(ResourceError::Inventory);
+    backend
+        .plans
+        .lock()
+        .unwrap()
+        .push_back(ProcessPlan::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(PID, "private"), "synthetic-own"));
+    let (client, send) = FakeClient::new(None);
+    send_event(&send, Some(first("private")));
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client, None));
+    let (lifecycle, _observe) = fixture(backend.clone(), factory);
+    assert_eq!(
+        lifecycle.connect(Selection::Own).await,
+        Err(BackendError::Resource(ResourceError::Inventory).into())
+    );
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.connect(Selection::Own).await, Ok(()));
+    assert_eq!(backend.launch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.shutdown().await, Ok(()));
+}
+
+#[tokio::test]
+async fn stalled_renderer_bounds_events_and_allows_disconnect() {
+    let backend = Arc::new(FakeBackend::default());
+    let factory = Arc::new(FakeFactory::default());
+    factory.discovery.lock().unwrap().push_back(Some(49790));
+    factory
+        .health
+        .lock()
+        .unwrap()
+        .push_back((health(91, "managed"), "synthetic-registered"));
+    let (client, send) = FakeClient::new(None);
+    factory
+        .acquisitions
+        .lock()
+        .unwrap()
+        .push_back((client, None));
+    send_event(&send, Some(first("managed")));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let lifecycle = Lifecycle::start(
+        backend,
+        factory,
+        || Some("synthetic-explicit".into()),
+        move |notice, permit| {
+            let _ = tx.send((notice, permit));
+        },
+    );
+    lifecycle.connect(Selection::default()).await.unwrap();
+    for n in 0..RENDER_EVENT_SLOTS + 2 {
+        send_event(&send, Some(ClientEvent::Event(n.to_string())));
+    }
+    let mut held = Vec::new();
+    while held.len() < RENDER_EVENT_SLOTS {
+        let (notice, permit) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Notice::Event {
+            event: Event::Native(text),
+            ..
+        } = notice
+        {
+            assert_eq!(text, held.len().to_string());
+            held.push(permit.unwrap());
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    held.pop();
+    let (notice, permit) = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(notice, Notice::Event { event: Event::Native(text), .. } if text == RENDER_EVENT_SLOTS.to_string())
+    );
+    held.push(permit.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), lifecycle.disconnect())
+        .await
+        .unwrap()
+        .unwrap();
+    lifecycle.shutdown().await.unwrap();
+}
