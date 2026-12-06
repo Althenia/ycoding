@@ -143,6 +143,7 @@ impl route::Protocol for Protocol {
             tools: BTreeMap::new(),
             google: google_route(&request),
             unreported,
+            raw_input_counts: false,
             started: false,
             ended: false,
             failure: None,
@@ -152,6 +153,18 @@ impl route::Protocol for Protocol {
     fn terminal(&self, event: &JsonValue) -> bool {
         get(event, "type").and_then(json::text) == Some("finish")
     }
+}
+
+pub fn downstream_parser() -> Box<dyn StreamParser> {
+    Box::new(Parser {
+        tools: BTreeMap::new(),
+        google: false,
+        unreported: false,
+        raw_input_counts: true,
+        started: false,
+        ended: false,
+        failure: None,
+    })
 }
 
 fn provider_options(value: Option<&JsonValue>) -> Result<Option<JsonValue>, Error> {
@@ -546,6 +559,7 @@ struct Parser {
     tools: BTreeMap<LosslessString, LosslessString>,
     google: bool,
     unreported: bool,
+    raw_input_counts: bool,
     started: bool,
     ended: bool,
     failure: Option<Error>,
@@ -750,7 +764,12 @@ impl Parser {
                 };
                 let finish = Finish {
                     reason,
-                    usage: token_usage(usage, metadata.as_ref(), self.unreported),
+                    usage: token_usage(
+                        usage,
+                        metadata.as_ref(),
+                        self.unreported,
+                        self.raw_input_counts,
+                    ),
                     provider_metadata: metadata,
                 };
                 self.ended = true;
@@ -815,19 +834,32 @@ fn tool_result(result: &JsonValue, error: bool) -> Result<ToolResultValue, Error
     })
 }
 
-fn token_usage(input: &JsonValue, metadata: Option<&JsonValue>, unreported: bool) -> Option<Usage> {
+fn token_usage(
+    input: &JsonValue,
+    metadata: Option<&JsonValue>,
+    unreported: bool,
+    raw_input_counts: bool,
+) -> Option<Usage> {
     let count = |section, key| {
         get(input, section)
             .and_then(|value| get(value, key))
             .and_then(json::number)
     };
-    let mut usage = normalize_input_usage(
-        count("inputTokens", "total"),
-        count("inputTokens", "noCache"),
-        count("inputTokens", "cacheRead"),
-        count("inputTokens", "cacheWrite"),
-        InputUsageSemantics::AiSdk,
-    );
+    let total = count("inputTokens", "total");
+    let uncached = count("inputTokens", "noCache");
+    let read = count("inputTokens", "cacheRead");
+    let write = count("inputTokens", "cacheWrite");
+    let mut usage = if raw_input_counts {
+        Usage {
+            input_tokens: total,
+            non_cached_input_tokens: uncached,
+            cache_read_input_tokens: read,
+            cache_write_input_tokens: write,
+            ..Default::default()
+        }
+    } else {
+        normalize_input_usage(total, uncached, read, write, InputUsageSemantics::AiSdk)
+    };
     usage.output_tokens = count("outputTokens", "total");
     usage.reasoning_tokens = count("outputTokens", "reasoning");
     usage.output_may_include_unreported_reasoning =

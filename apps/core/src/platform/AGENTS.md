@@ -25,7 +25,7 @@ It does not own tool definitions or permission checks (`../tools`), guardrail cl
 ## Rules
 
 - Platform code takes an already-authorized request. A resolved `Target` grants no permission; `Location::resolve_mutation_authorized` is the entry that asserts `Permissions` for an external target.
-- Confinement rejects lexical and existing-symlink escapes and assumes trusted filesystem ownership; it is not an operating-system sandbox. Shell confinement comes from `sandbox::prepare`, which never falls back to unconfined execution; the shell tool asks `sandbox_escalation` before it passes `Full Access` for a single command.
+- Confinement rejects lexical and existing-symlink escapes and assumes trusted filesystem ownership; it is not an operating-system sandbox. Shell confinement comes from `sandbox::prepare`, which never falls back to unconfined execution and reports an unavailable or unconfinable backend as a typed `sandbox::Unavailable` inside an `Unsupported` `io::Error`; the shell tool asks `sandbox_escalation` (for `escalate: true` or that typed error) before it passes `Full Access` for a single command.
 - Cooperating writes serialize by canonical target within a Location service; `write_if_unchanged` compares and writes under one lock.
 - Keep `cfg(unix)`, `cfg(windows)` and macOS branches compiling in step: a new syscall path needs its other-platform counterpart or an explicit unsupported error.
 - Browser and computer control needs explicit native consent and fencing ([browser extension](../../../../docs/browser-extension.md), [computer use](../../../../docs/computer-use.md), [specs/browser.md](../../../../specs/browser.md), [specs/interaction.md](../../../../specs/interaction.md)).

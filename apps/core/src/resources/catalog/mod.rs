@@ -242,6 +242,29 @@ impl Catalog {
         self.antigravity_route == crate::tools::builtin::antigravity::Route::Headless
             && crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
     }
+    pub fn antigravity_cost(&self, id: &model::Id) -> Vec<model::Cost> {
+        let priced = |provider: &str| {
+            self.providers
+                .iter()
+                .find(|record| record.provider.id.0.as_str() == Some(provider))
+                .and_then(|record| record.models.iter().find(|model| &model.id == id))
+                .map(|model| model.cost.clone())
+                .filter(|cost| !cost.is_empty())
+        };
+        priced(crate::tools::builtin::antigravity::PROVIDER_ID)
+            .or_else(|| {
+                let name = id.as_str()?;
+                let first_party = [
+                    ("gemini-", "google"),
+                    ("claude-", "anthropic"),
+                    ("gpt-", "openai"),
+                ]
+                .into_iter()
+                .find_map(|(prefix, provider)| name.starts_with(prefix).then_some(provider))?;
+                priced(first_party)
+            })
+            .unwrap_or_default()
+    }
     pub fn anthropic_route(&self) -> auth::claude::Route {
         self.anthropic_route
     }
@@ -1380,6 +1403,43 @@ mod tests {
             variant: None,
             profile: None,
         }
+    }
+
+    #[test]
+    fn antigravity_cli_models_price_from_configured_cost_then_first_party_catalog() {
+        let mut catalog = Catalog::new(Vec::new());
+        catalog
+            .configure(&[parse_json(
+                r#"{"providers":{
+                    "google":{"models":{
+                        "gemini-4-neon":{"cost":{"input":3,"output":15,"cache":{"read":0.15}}},
+                        "gemini-4-carbon":{"cost":{"input":4,"output":20,"cache":{"read":0.2}}}
+                    }},
+                    "anthropic":{"models":{"claude-sonnet-4-6":{"cost":{"input":3,"output":15,"cache":{"read":0.3,"write":3.75}}}}},
+                    "antigravity":{"models":{"gemini-4-carbon":{"cost":{"input":1,"output":2}}}}
+                }}"#,
+            )
+            .unwrap()])
+            .unwrap();
+        let price = |id: &str| {
+            catalog
+                .antigravity_cost(&id.into())
+                .iter()
+                .map(|cost| {
+                    (
+                        cost.input.get(),
+                        cost.output.get(),
+                        cost.cache.read.get(),
+                        cost.cache.write.get(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(price("gemini-4-neon"), [(3.0, 15.0, 0.15, 0.0)]);
+        assert_eq!(price("gemini-4-carbon"), [(1.0, 2.0, 0.0, 0.0)]);
+        assert_eq!(price("claude-sonnet-4-6"), [(3.0, 15.0, 0.3, 3.75)]);
+        assert!(price("gemini-4-hydrogen").is_empty());
+        assert!(price("mystery-model").is_empty());
     }
 
     #[test]

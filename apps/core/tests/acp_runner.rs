@@ -42,7 +42,7 @@ mod filesystem_fixture;
 mod support;
 
 #[test]
-fn sandboxed_session_rejects_antigravity_until_full_access() {
+fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
     static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -54,7 +54,8 @@ fn sandboxed_session_rejects_antigravity_until_full_access() {
         let executable = fixture.write(
             "agent",
             format!(
-                "#!/bin/sh\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nexec '{}' --ignored --exact acp_wire_agent --nocapture 1>&2\n",
+                "#!/bin/sh\nprintf '%s\\n' launched >> '{}/all-launches'\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nexec '{}' --ignored --exact acp_wire_agent --nocapture 1>&2\n",
+                fixture.0.display(),
                 std::env::current_exe().unwrap().display()
             ),
         );
@@ -73,14 +74,23 @@ fn sandboxed_session_rejects_antigravity_until_full_access() {
             .await
             .unwrap();
         let rules = permission::Ruleset::decode(
-            &parse_json(r#"[{"action":"*","resource":"*","effect":"allow"}]"#).unwrap(),
+            &parse_json(
+                r#"[{"action":"*","resource":"*","effect":"allow"},{"action":"sandbox_escalation","resource":"*","effect":"ask"}]"#,
+            )
+            .unwrap(),
         )
         .unwrap();
         let authority = Authority {
             store: store.client(),
             agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
         };
-        let publish: ycoding_core::tools::policy::Publisher = Arc::new(|_| Ok(()));
+        let (requests, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if event.type_ == "permission.asked" {
+                requests.send(()).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
         let permissions =
             Permissions::new(authority.clone(), ProjectId::new("prj_one").unwrap(), publish.clone());
         let guardrails = Guardrails::new(
@@ -139,9 +149,9 @@ fn sandboxed_session_rejects_antigravity_until_full_access() {
         let autonomy = AutonomyService::new(store.client());
         let host = AntigravityHost::new(
             CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
-            Some(executable),
+            Some(executable.clone()),
             LeafPolicy {
-                permissions,
+                permissions: permissions.clone(),
                 guardrails,
             },
             autonomy,
@@ -158,14 +168,57 @@ fn sandboxed_session_rejects_antigravity_until_full_access() {
             .switch_model(&coordinator, &id, &model, None)
             .await
             .unwrap();
+        let mut review = async |reply: &str| {
+            tokio::time::timeout(Duration::from_secs(10), asked.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let pending = permissions.list();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].action.as_str(), Some("sandbox_escalation"));
+            assert_eq!(
+                pending[0].resources,
+                vec![executable.display().to_string().into()]
+            );
+            permissions
+                .reply(&pending[0].id, permission::Reply(reply.into()), None)
+                .unwrap();
+        };
+
         checkpoint::admit(&service, "ses_sandboxed_ag", "msg_ag_1", "hello", 4).await;
-        let error = coordinator.run(&id).await.unwrap_err().to_string();
+        let run = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        review("reject").await;
+        let error = run.await.unwrap().unwrap_err().to_string();
         assert!(
             error.contains(
-                "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+                "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
             ),
-            "expected the Full Access requirement while Sandboxed, got: {error}"
+            "expected the rejected escalation while Sandboxed, got: {error}"
         );
+        assert!(!fixture.0.join("followup").exists());
+        assert!(!fixture.0.join("all-launches").exists());
+
+        checkpoint::admit(
+            &service,
+            "ses_sandboxed_ag",
+            "msg_ag_2",
+            &format!("Follow-up at {directory}"),
+            5,
+        )
+        .await;
+        let run = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        review("once").await;
+        review("once").await;
+        run.await.unwrap().unwrap();
+        assert!(fixture.0.join("followup").exists());
         coordinator.shutdown().await.unwrap();
     });
 }
@@ -334,7 +387,7 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
         let initial = initial.record.tokens.domain().unwrap();
         assert_eq!((initial.input.get(), initial.cache.read.get(), initial.output.get()), (0.0, 0.0, 0.0));
         let usage = final_request.record.tokens.domain().unwrap();
-        assert_eq!((usage.input.get(), usage.cache.read.get(), usage.output.get(), usage.reasoning.get()), (160.0, 40.0, 10.0, 6.0));
+        assert_eq!((usage.input.get(), usage.cache.read.get(), usage.output.get(), usage.reasoning.get()), (160.0, 40.0, 16.0, 6.0));
         assert_eq!(final_request.record.cache_read_reported, Some(1));
         if let ParkedInput::Observation(source) = input {
             let followup = format!("Follow-up at {directory}");
@@ -519,7 +572,7 @@ fn acp_wire_agent() {
                         );
                         write_json(
                             &mut output,
-                            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"inputTokens":160,"cachedReadTokens":40,"cachedWriteTokens":0,"outputTokens":16,"thoughtTokens":6,"totalTokens":216}}}),
+                            json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"inputTokens":160,"cachedReadTokens":40,"cachedWriteTokens":0,"outputTokens":16,"thoughtTokens":6,"totalTokens":222}}}),
                         );
                     });
                 }

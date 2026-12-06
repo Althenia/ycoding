@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use ycoding_ai::Error;
 
+pub(super) const CACHE_CREATION_BUCKETS: [&str; 2] =
+    ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
+pub(super) const MAX_TOKEN_COUNT: u64 = (1 << 53) - 1;
+
 pub(super) fn invalid() -> Error {
     Error::output("Claude Code did not return a consistent response stream")
 }
@@ -43,6 +47,7 @@ pub(super) struct Stream {
     call_order: Vec<String>,
     text: String,
     usage: BTreeMap<String, u64>,
+    cache_creation: BTreeMap<&'static str, u64>,
     thinking_tokens: Option<u64>,
     thinking_unreported: bool,
     context_used: Option<u64>,
@@ -327,7 +332,14 @@ impl Stream {
                     .checked_add(output)
             });
         for (key, value) in message.usage {
-            if let Some(value) = value.as_u64() {
+            if key == "cache_creation" {
+                for bucket in CACHE_CREATION_BUCKETS {
+                    if let Some(count) = value[bucket].as_u64().filter(|&n| n <= MAX_TOKEN_COUNT) {
+                        let total = self.cache_creation.entry(bucket).or_default();
+                        *total = total.checked_add(count).ok_or_else(invalid)?;
+                    }
+                }
+            } else if let Some(value) = value.as_u64() {
                 let total = self.usage.entry(key).or_default();
                 *total = total.checked_add(value).ok_or_else(invalid)?;
             }
@@ -428,6 +440,10 @@ impl Stream {
 
     fn take_usage(&mut self) -> Value {
         let mut usage = json!(std::mem::take(&mut self.usage));
+        let creation = std::mem::take(&mut self.cache_creation);
+        if !creation.is_empty() {
+            usage["cache_creation"] = json!(creation);
+        }
         let incomplete = std::mem::take(&mut self.thinking_unreported);
         if let Some(tokens) = self.thinking_tokens.take() {
             usage["output_tokens_details"] = json!({"thinking_tokens":tokens});
@@ -686,12 +702,7 @@ impl Message {
         if kind == "message_delta" {
             let stop = event["delta"]["stop_reason"].as_str();
             if let Some(usage) = event["usage"].as_object() {
-                self.usage.extend(
-                    usage
-                        .iter()
-                        .filter(|(key, _)| *key != "output_tokens" || stop.is_some())
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                );
+                self.merge_usage(usage, stop.is_some(), true);
             }
             if let Some(reason) = stop {
                 self.stop = Some(reason.to_owned());
@@ -749,11 +760,7 @@ impl Message {
         output: &mut Vec<Value>,
     ) -> Result<(), Error> {
         if let Some(usage) = receipt["usage"].as_object() {
-            for (key, value) in usage.iter().filter(|(key, _)| *key != "output_tokens") {
-                self.usage
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
-            }
+            self.merge_usage(usage, false, false);
         }
         if self.stop.is_none() {
             self.stop = receipt["stop_reason"].as_str().map(str::to_owned);
@@ -798,6 +805,30 @@ impl Message {
             block.initial = part.clone();
         }
         Ok(())
+    }
+
+    fn merge_usage(&mut self, usage: &serde_json::Map<String, Value>, output: bool, latest: bool) {
+        for (key, value) in usage {
+            if key == "cache_creation" {
+                for bucket in CACHE_CREATION_BUCKETS {
+                    if let Some(count) = value[bucket].as_u64().filter(|&n| n <= MAX_TOKEN_COUNT)
+                        && (latest
+                            || self
+                                .usage
+                                .get(key)
+                                .is_none_or(|value| value[bucket].is_null()))
+                    {
+                        self.usage.entry(key.clone()).or_insert_with(|| json!({}))[bucket] =
+                            json!(count);
+                    }
+                }
+            } else if (key != "output_tokens" || output)
+                && value.as_u64().is_some_and(|n| n <= MAX_TOKEN_COUNT)
+                && (latest || !self.usage.contains_key(key))
+            {
+                self.usage.insert(key.clone(), value.clone());
+            }
+        }
     }
 }
 

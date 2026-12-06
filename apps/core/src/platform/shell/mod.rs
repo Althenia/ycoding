@@ -224,6 +224,15 @@ impl Shell {
         config: &Configuration,
         execution: ExecutionMode,
     ) -> io::Result<Prepared> {
+        self.prepare_with_restrictions(input, config, execution, &[])
+    }
+    pub fn prepare_with_restrictions(
+        &self,
+        input: CreateInput,
+        config: &Configuration,
+        execution: ExecutionMode,
+        restrictions: &[ycoding_schema::permission::Rule],
+    ) -> io::Result<Prepared> {
         let mut env: std::collections::BTreeMap<_, _> = std::env::vars().collect();
         let configured = config.latest("shell").and_then(|value| match value {
             JsonValue::String(value) => value.as_str(),
@@ -276,7 +285,13 @@ impl Shell {
                 .transpose()?
                 .unwrap_or_else(|| self.directory.clone()),
         );
-        let mut command = sandbox::prepare(command, execution, &self.directory, config)?;
+        let mut command = sandbox::prepare_with_restrictions(
+            command,
+            execution,
+            &self.directory,
+            config,
+            restrictions,
+        )?;
         command.system = self.system.clone();
         command.group_cleanup = true;
         Ok(Prepared {

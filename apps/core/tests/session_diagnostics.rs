@@ -207,13 +207,23 @@ fn subscription_context_does_not_treat_prompt_totals_as_window_occupancy() {
                 model,
             ),
         );
-        assert!(
-            service
-                .diagnostics(&id("ses_one"), None, &activity)
-                .unwrap()
-                .is_none(),
+        let unsampled = service
+            .diagnostics(&id("ses_one"), None, &activity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unsampled.context.limit.map(|limit| limit.get()),
+            None,
             "{provider}"
         );
+        assert_eq!(unsampled.context.total.get(), 1010, "{provider}");
+        assert_eq!(
+            (unsampled.context.percent, unsampled.context.remaining),
+            (None, None),
+            "{provider}"
+        );
+        assert_eq!(unsampled.tokens.uncached_input.get(), 1000, "{provider}");
+        assert_eq!(unsampled.cache.hit_ratio, None, "{provider}");
     }
 }
 

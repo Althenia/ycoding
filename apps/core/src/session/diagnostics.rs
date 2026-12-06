@@ -14,6 +14,11 @@ use ycoding_store::{
 
 const TYPE_INDEX: &str = "session_message_session_type_seq_idx";
 
+pub struct StepDiagnostics {
+    pub info: cache_diagnostics::Info,
+    pub occupancy: Option<NonNegativeInt>,
+}
+
 impl Service {
     pub(crate) fn generation_speed(
         &self,
@@ -57,7 +62,7 @@ impl Service {
         activity: &crate::generation_activity::Service,
     ) -> Result<Option<cache_diagnostics::Info>, Error> {
         let snapshot = self.client.snapshot()?;
-        let mut diagnostics = read(&snapshot, id, boundary)?;
+        let mut diagnostics = read(&snapshot, id, boundary)?.map(|step| step.info);
         if boundary.is_none()
             && let Some(diagnostics) = &mut diagnostics
             && let Some(live) = active_speed(&snapshot, id, activity)?
@@ -65,6 +70,10 @@ impl Service {
             diagnostics.generation_speed = Some(live);
         }
         Ok(diagnostics)
+    }
+
+    pub fn step_diagnostics(&self, id: &session::Id) -> Result<Option<StepDiagnostics>, Error> {
+        read(&self.client.snapshot()?, id, None)
     }
 }
 
@@ -91,11 +100,11 @@ pub(crate) fn active_speed(
     Ok(Some(history))
 }
 
-pub(crate) fn read(
+fn read(
     snapshot: &Snapshot,
     id: &session::Id,
     boundary: Option<&session_message::Id>,
-) -> Result<Option<cache_diagnostics::Info>, Error> {
+) -> Result<Option<StepDiagnostics>, Error> {
     let Some(assistant) = measured_before(snapshot, id, boundary)? else {
         return Ok(None);
     };
@@ -118,14 +127,10 @@ pub(crate) fn read(
     let provider_cache = diagnostics
         .as_ref()
         .and_then(|value| value.provider_cache.as_ref());
-    if context_used.is_none()
-        && super::cache_diagnostics::requires_context_sample(
-            model.provider_id.0.as_str().unwrap_or_default(),
-            provider_cache.and_then(|cache| cache.mechanism.0.as_str()),
-        )
-    {
-        return Ok(None);
-    }
+    let estimate_occupancy = !super::cache_diagnostics::requires_context_sample(
+        model.provider_id.0.as_str().unwrap_or_default(),
+        provider_cache.and_then(|cache| cache.mechanism.0.as_str()),
+    );
     let mut estimated_cost: Option<money::Usd> = object
         .optional("cost")
         .map_err(super::projector::record_error)?;
@@ -142,6 +147,7 @@ pub(crate) fn read(
         tokens,
         estimated_cost,
         context_used,
+        estimate_occupancy,
         context_limit: diagnostics.as_ref().and_then(|value| value.context_limit),
         context_breakdown: diagnostics
             .as_ref()
@@ -151,7 +157,11 @@ pub(crate) fn read(
     diagnostics.requests = Some(super::provider_request::summary_in(snapshot, id)?);
     diagnostics.generation_speed =
         recent_speed(snapshot, id, boundary, &assistant.id, &diagnostics.model)?;
-    Ok(Some(diagnostics))
+    Ok(Some(StepDiagnostics {
+        occupancy: (context_used.is_some() || estimate_occupancy)
+            .then_some(diagnostics.context.total),
+        info: diagnostics,
+    }))
 }
 
 pub(crate) fn generation_speed_in(
@@ -253,6 +263,7 @@ pub(crate) struct Calculation {
     pub tokens: token_usage::Info,
     pub estimated_cost: Option<money::Usd>,
     pub context_used: Option<NonNegativeInt>,
+    pub estimate_occupancy: bool,
     pub context_limit: Option<NonNegativeInt>,
     pub context_breakdown: Option<cache_diagnostics::ContextBreakdown>,
     pub provider_cache: Option<cache_diagnostics::ProviderCache>,
@@ -346,6 +357,7 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
         .map_or(eligible + output + reasoning, |used| used.get() as f64);
     let limit = input
         .context_limit
+        .filter(|_| input.context_used.is_some() || input.estimate_occupancy)
         .map(NonNegativeInt::get)
         .filter(|limit| *limit > 0);
     let read_reported = input

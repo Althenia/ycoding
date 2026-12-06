@@ -478,6 +478,77 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
 }
 
 #[tokio::test]
+async fn v1_prompt_usage_counts_thoughts_beside_output_and_keeps_each_valid_field() {
+    async fn settle(usage: Value) -> Option<llm::Usage> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let response: PromptResponse =
+            serde_json::from_value(json!({"stopReason":"end_turn","usage":usage})).unwrap();
+        finish_prompt(&tx, false, false, response, None)
+            .await
+            .unwrap();
+        let mut parser =
+            AcpProtocol.parser(&llm::Request::new(Route::openai_chat().model("fixture")));
+        let events = parser.push(&rx.recv().await.unwrap().unwrap()).unwrap();
+        let Some(llm::Event::Finish(finish)) = events.last() else {
+            panic!("expected ACP finish event");
+        };
+        finish.usage.clone()
+    }
+    let reported = settle(json!({"inputTokens":212504,"cachedReadTokens":2238922,"outputTokens":4548,"thoughtTokens":7917,"totalTokens":2463891}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            reported.input_tokens,
+            reported.non_cached_input_tokens,
+            reported.cache_read_input_tokens,
+            reported.cache_write_input_tokens,
+            reported.output_tokens,
+            reported.reasoning_tokens,
+            reported.visible_output_tokens(),
+        ),
+        (
+            Some(2451426.0),
+            Some(212504.0),
+            Some(2238922.0),
+            None,
+            Some(12465.0),
+            Some(7917.0),
+            4548.0
+        )
+    );
+    let partial = settle(json!({"inputTokens":-1,"cachedReadTokens":20,"cachedWriteTokens":"5","outputTokens":8,"thoughtTokens":3}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            partial.cache_read_input_tokens,
+            partial.cache_write_input_tokens,
+            partial.non_cached_input_tokens,
+            partial.reasoning_tokens,
+            partial.visible_output_tokens(),
+        ),
+        (Some(20.0), None, None, Some(3.0), 8.0)
+    );
+    let without_thoughts = settle(json!({"inputTokens":10,"outputTokens":4,"thoughtTokens":null}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            without_thoughts.input_tokens,
+            without_thoughts.output_tokens,
+            without_thoughts.reasoning_tokens
+        ),
+        (Some(10.0), Some(4.0), None)
+    );
+    assert_eq!(
+        settle(json!({"inputTokens":"x","outputTokens":-2})).await,
+        None
+    );
+    assert_eq!(settle(Value::Null).await, None);
+}
+
+#[tokio::test]
 async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();

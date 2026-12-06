@@ -280,7 +280,7 @@ pub fn world() -> &'static World {
     })
 }
 
-fn message(session: &str, id: &str, kind: &str, seq: i64, data: &str) -> session::Message {
+pub fn message(session: &str, id: &str, kind: &str, seq: i64, data: &str) -> session::Message {
     session::Message {
         id: id.into(),
         session_id: session.into(),

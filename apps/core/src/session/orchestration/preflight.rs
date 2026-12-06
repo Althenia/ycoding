@@ -147,15 +147,23 @@ impl Preflight {
             if !catalog.provider_policy_allows(&selection.provider_id) {
                 return Err(invalid(antigravity::Error::ModelUnavailable.to_string()));
             }
-            let empty = antigravity::CatalogSource::default();
             let source = self
                 .antigravity
                 .as_ref()
-                .map_or(&empty, |host| host.catalog());
-            let catalog = source
-                .selection(&selection)
-                .await
+                .ok_or_else(|| invalid(antigravity::Error::MissingExecutable.to_string()))?
+                .catalog();
+            source
+                .executable_path()
                 .map_err(|cause| invalid(cause.to_string()))?;
+            let catalog = match source.selection(&selection).await {
+                Ok(catalog) => catalog,
+                Err(antigravity::Error::CatalogUnavailable)
+                    if antigravity::selected(&selection) && selection.profile.is_none() =>
+                {
+                    return Ok((selection, None));
+                }
+                Err(cause) => return Err(invalid(cause.to_string())),
+            };
             catalog
                 .resolve(&selection)
                 .map_err(|cause| invalid(cause.to_string()))?;
@@ -365,9 +373,17 @@ impl ModelSwitch {
             .antigravity
             .as_ref()
             .ok_or_else(|| unavailable(antigravity::Error::MissingExecutable))?;
+        let agent = child
+            .agent
+            .as_ref()
+            .ok_or_else(|| Error::Authorization("The child has no selected agent".into()))?;
+        let message = session_message::Id::from_event(
+            &crate::session::projector::random_event_id()
+                .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
+        );
+        let context = antigravity_launch_context(&child.id, agent, message);
         let linked = host
-            .catalog()
-            .selection(target)
+            .selection(target, &context)
             .await
             .map_err(unavailable)?;
         let choice = linked.resolve(target).map_err(unavailable)?;
@@ -381,15 +397,6 @@ impl ModelSwitch {
         let budget = if let Some(prior) = prior {
             prior.budget
         } else {
-            let agent = child
-                .agent
-                .as_ref()
-                .ok_or_else(|| Error::Authorization("The child has no selected agent".into()))?;
-            let message = session_message::Id::from_event(
-                &crate::session::projector::random_event_id()
-                    .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
-            );
-            let context = antigravity_launch_context(&child.id, agent, message);
             let capacity = host
                 .capacity_for(route, &linked, target, choice.id, choice.slug, &context)
                 .await

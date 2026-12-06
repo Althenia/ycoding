@@ -1435,8 +1435,10 @@ async fn antigravity_uses_the_reviewed_acp_route_and_normal_session_projection()
     );
     services.guardrails = guardrails.clone();
     let autonomy = ycoding_core::session::autonomy::Service::new(store.client());
+    let catalog_source = CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone()));
+    catalog_source.connect().await.unwrap();
     let host = AntigravityHost::new(
-        CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+        catalog_source,
         Some(executable),
         LeafPolicy {
             permissions: permissions.clone(),

@@ -422,6 +422,46 @@ fn a_claude_segment_can_have_inclusive_output_without_a_complete_thinking_breakd
 }
 
 #[test]
+fn claude_cache_creation_buckets_merge_and_sum_across_messages() {
+    let mut stream = Stream::new(true);
+    for (id, five_minute, one_hour) in [("msg_first", 600, 400), ("msg_second", 50, 150)] {
+        for event in [
+            json!({"type":"message_start","message":{"id":id,"model":"claude-test","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":five_minute + one_hour,"cache_creation":{"ephemeral_5m_input_tokens":five_minute},"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"fixture"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"cache_creation":{"ephemeral_1h_input_tokens":one_hour}}}),
+            json!({"type":"message_stop"}),
+        ] {
+            stream_frame(&mut stream, json!({"type":"stream_event","event":event}));
+        }
+    }
+    stream_frame(
+        &mut stream,
+        json!({"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":4}}),
+    );
+    let frame = stream.finish("end_turn").unwrap();
+    let events = AgentResult::default()
+        .push(&ycoding_schema::parse_json(&frame.to_string()).unwrap())
+        .unwrap();
+    let Some(Event::Finish(Finish {
+        usage: Some(usage), ..
+    })) = events.last()
+    else {
+        panic!("expected settled Claude usage");
+    };
+    assert_eq!(usage.cache_write_input_tokens, Some(1200.0));
+    assert_eq!(
+        usage.provider_metadata.as_ref(),
+        Some(
+            &ycoding_schema::parse_json(
+                r#"{"anthropic":{"cache_creation":{"ephemeral_5m_input_tokens":650,"ephemeral_1h_input_tokens":550}}}"#
+            )
+            .unwrap()
+        )
+    );
+}
+
+#[test]
 fn a_late_tool_receipt_cannot_confirm_a_call_from_another_message() {
     let mut stream = Stream::new(true);
     let tools = BTreeMap::from([("mcp__ycoding__read".into(), "read".into())]);

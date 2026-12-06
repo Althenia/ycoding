@@ -1535,9 +1535,10 @@ impl StreamParser for AgentResult {
         }
         let usage = field(event, "usage").and_then(|usage| {
             let tokens = |usage, name| match field(usage, name) {
-                Some(JsonValue::Number(value)) => {
-                    (*value >= 0.0 && value.is_finite() && value.fract() == 0.0).then_some(*value)
-                }
+                Some(JsonValue::Number(value)) => ((0.0..=super::stream::MAX_TOKEN_COUNT as f64)
+                    .contains(value)
+                    && value.fract() == 0.0)
+                    .then_some(*value),
                 _ => None,
             };
             let input = tokens(usage, "input_tokens");
@@ -1565,6 +1566,17 @@ impl StreamParser for AgentResult {
                     || field(usage, "output_may_include_unreported_reasoning")
                         == Some(&JsonValue::Bool(true)))
                 .then_some(true),
+                provider_metadata: field(usage, "cache_creation").and_then(|creation| {
+                    let buckets = super::stream::CACHE_CREATION_BUCKETS
+                        .into_iter()
+                        .filter_map(|key| {
+                            tokens(creation, key).map(|count| (key, JsonValue::Number(count)))
+                        })
+                        .collect::<Vec<_>>();
+                    (!buckets.is_empty()).then(|| {
+                        object(&[("anthropic", object(&[("cache_creation", object(&buckets))]))])
+                    })
+                }),
                 ..Default::default()
             })
         });

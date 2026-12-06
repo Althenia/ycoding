@@ -57,7 +57,7 @@ mod runner {
     *'Third question'*) usage=',"usage":{"inputTokens":-1,"cachedReadTokens":20,"outputTokens":8,"totalTokens":108}' ;;
     *'Follow-up question'*) usage='' ;;
     *'New sample'*|*'Zero sample'*) usage='' ;;
-    *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":108}' ;;
+    *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":111}' ;;
     *) exit 9 ;;
     esac
     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"%s}}\n' "$id" "$usage" ;;"#,
@@ -85,6 +85,11 @@ mod runner {
             false,
             tools.clone(),
         );
+        let mut catalog = (*services.models.catalog()).clone();
+        catalog
+            .configure(&[parse_json(r#"{"providers":{"google":{"models":{"gemini-4-neon":{"cost":{"input":2,"output":6,"cache":{"read":0.5}}}}}}}"#).unwrap()])
+            .unwrap();
+        services.models.replace(catalog).unwrap();
         services
             .instructions
             .push(ycoding_core::instructions::constant(
@@ -171,7 +176,7 @@ mod runner {
         let mut coordinator = coordinator;
         for (message, text, now, restart, expected_context) in [
             ("msg_foo", "First question", 4, false, Some(42_000)),
-            ("msg_bar", "Follow-up question", 5, false, Some(42_000)),
+            ("msg_bar", "Follow-up question", 5, false, None),
             ("msg_next", "New sample", 6, false, Some(57_000)),
             ("msg_baz", "Third question", 7, true, None),
             ("msg_zero", "Zero sample", 8, false, Some(0)),
@@ -248,14 +253,25 @@ mod runner {
                     &ycoding_core::generation_activity::Service::new(0, 0),
                 )
                 .unwrap();
-            let used = diagnostics.as_ref().map(|info| info.context.total.get());
+            let diagnostics = diagnostics.unwrap();
+            let used = diagnostics
+                .context
+                .percent
+                .map(|_| diagnostics.context.total.get());
             assert_eq!(used, expected_context, "{message}");
-            if let Some(diagnostics) = diagnostics {
+            if expected_context.is_some() {
                 assert_eq!(
                     diagnostics.context.limit.map(|limit| limit.get()),
                     Some(500_000),
                     "YCoding's effective context window must cap ACP's reported capacity"
                 );
+            }
+            if message == "msg_foo" {
+                assert_eq!(
+                    diagnostics.estimated_cost.unwrap().get(),
+                    236.0 / 1_000_000.0
+                );
+                assert_eq!(diagnostics.cache.hit_ratio, Some(0.2));
             }
             assert!(
                 events.try_recv().is_err(),
@@ -291,13 +307,15 @@ mod runner {
                 })
                 .collect::<Vec<_>>(),
             [
-                (80.0, 5.0, 3.0, 20.0, Some(1)),
+                (80.0, 8.0, 3.0, 20.0, Some(1)),
                 (0.0, 0.0, 0.0, 0.0, Some(0)),
                 (0.0, 0.0, 0.0, 0.0, Some(0)),
-                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 8.0, 0.0, 20.0, Some(1)),
                 (0.0, 0.0, 0.0, 0.0, Some(0))
             ]
         );
+        assert_eq!(requests[0].record.cost, Some(236.0 / 1_000_000.0));
+        assert_eq!(requests[3].record.cost, None);
         let prompts = std::fs::read_to_string(fixture.0.join("prompts")).unwrap();
         let prompts: Vec<serde_json::Value> = prompts
             .lines()
@@ -1187,15 +1205,36 @@ done
 
         let service = ycoding_core::session::store::Service::new(store.client());
 
-        // Sandboxed execution must fail closed.
+        // Sandboxed execution asks sandbox_escalation; a rejection launches nothing.
         checkpoint::admit(&service, "ses_agy_headless", "msg_h0", "blocked", 3).await;
-        let sandbox_err = coordinator.run(&id).await.unwrap_err().to_string();
+        let done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        let pending = permissions.list();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action.as_str(), Some("sandbox_escalation"));
+        assert_eq!(
+            pending[0].resources,
+            vec![executable.display().to_string().into()]
+        );
+        permissions
+            .reply(&pending[0].id, permission::Reply("reject".into()), None)
+            .unwrap();
+        let sandbox_err = done.await.unwrap().unwrap_err().to_string();
         assert!(
             sandbox_err.contains(
-                "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+                "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
             ),
-            "expected the Full Access requirement while Sandboxed, got: {sandbox_err}"
+            "expected the rejected escalation while Sandboxed, got: {sandbox_err}"
         );
+        assert!(!fixture.0.join("headless-launches").exists());
 
         autonomy
             .set_execution(&id, ExecutionMode::FullAccess)

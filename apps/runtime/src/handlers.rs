@@ -408,36 +408,44 @@ async fn session_snapshot(
                 .map_err(|_| Failure::InvalidCursor("invalid Session history cursor".into()))
         })
         .transpose()?;
-    let snapshot = core
-        .sessions
-        .snapshot(
-            &id,
-            request.query.limit.unwrap_or(SNAPSHOT_WINDOW) as usize,
-            before.as_deref(),
-            &core.generation,
-        )
-        .map_err(|error| store_failure(error, &id))?;
-    Ok(v5::SessionSnapshotResult {
-        data: v5::SessionProjection {
-            source_epoch: convert::text(&invocation.environment.services.identity.source_epoch),
-            session: convert::session_info(&snapshot.session).map_err(unrepresentable_info)?,
-            messages: v5::SessionProjectionMessages {
-                items: messages(&snapshot.messages)?,
+    let mut limit = request.query.limit.unwrap_or(SNAPSHOT_WINDOW) as usize;
+    loop {
+        let snapshot = core
+            .sessions
+            .snapshot(&id, limit, before.as_deref(), &core.generation)
+            .map_err(|error| store_failure(error, &id))?;
+        let result = v5::SessionSnapshotResult {
+            data: v5::SessionProjection {
+                source_epoch: convert::text(&invocation.environment.services.identity.source_epoch),
+                session: convert::session_info(&snapshot.session).map_err(unrepresentable_info)?,
+                messages: v5::SessionProjectionMessages {
+                    items: messages(&snapshot.messages)?,
+                },
+                watermark: v5::EventLogSynced {
+                    r#type: 1,
+                    aggregate_id: convert::wire(id.as_lossless()),
+                    seq: snapshot.watermark.map(|watermark| watermark as u64),
+                },
+                generation_speed: snapshot
+                    .generation_speed
+                    .as_ref()
+                    .map(convert::generation_speed)
+                    .transpose()
+                    .map_err(unrepresentable_info)?,
+                before: snapshot.before.as_deref().map(convert::text),
             },
-            watermark: v5::EventLogSynced {
-                r#type: 1,
-                aggregate_id: convert::wire(id.as_lossless()),
-                seq: snapshot.watermark.map(|watermark| watermark as u64),
-            },
-            generation_speed: snapshot
-                .generation_speed
-                .as_ref()
-                .map(convert::generation_speed)
-                .transpose()
-                .map_err(unrepresentable_info)?,
-            before: snapshot.before.as_deref().map(convert::text),
-        },
-    })
+        };
+        if limit == 1
+            || ycoding_protocol::validate_binary(
+                &<v5::SessionSnapshotResult as prost::Name>::full_name(),
+                &prost::Message::encode_to_vec(&result),
+            )
+            .is_ok()
+        {
+            return Ok(result);
+        }
+        limit /= 2;
+    }
 }
 
 async fn session_messages(

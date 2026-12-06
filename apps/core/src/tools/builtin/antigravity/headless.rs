@@ -114,12 +114,24 @@ impl HeadlessProcess {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 struct CumulativeUsage {
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    thinking_tokens: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    thinking_tokens: Option<u64>,
+}
+
+impl CumulativeUsage {
+    const EMPTY: Self = Self {
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        cache_read_tokens: Some(0),
+        cache_write_tokens: Some(0),
+        thinking_tokens: Some(0),
+    };
 }
 
 struct Live {
@@ -132,7 +144,6 @@ struct Live {
     system_updates: Vec<String>,
     history: Vec<Value>,
     cumulative_usage: CumulativeUsage,
-    last_context: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -146,6 +157,8 @@ struct PersistedConversation {
     represented_system_updates: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_digest: Option<String>,
+    #[serde(default)]
+    cumulative_usage: CumulativeUsage,
 }
 
 struct HeadlessProtocol;
@@ -187,8 +200,8 @@ impl Protocol for HeadlessProtocol {
         Ok(body)
     }
 
-    fn parser(&self, request: &llm::Request) -> Box<dyn StreamParser> {
-        ycoding_ai::ai_sdk::Protocol.parser(request)
+    fn parser(&self, _: &llm::Request) -> Box<dyn StreamParser> {
+        ycoding_ai::ai_sdk::downstream_parser()
     }
 
     fn terminal(&self, event: &JsonValue) -> bool {
@@ -340,7 +353,7 @@ struct TurnSuccess {
     conversation_id: Option<String>,
     usage_frame: Option<Value>,
     cumulative_usage: CumulativeUsage,
-    last_context: Option<(u64, u64)>,
+    context: Option<(u64, u64)>,
     answered: bool,
 }
 
@@ -444,7 +457,7 @@ async fn run(
                 &followup,
                 previous.conversation_id.clone(),
                 previous.cumulative_usage,
-                previous.last_context,
+                false,
                 capacity,
                 sender,
                 &mut cancelled,
@@ -454,7 +467,6 @@ async fn run(
                 Ok(outcome) => {
                     previous.conversation_id = outcome.conversation_id;
                     previous.cumulative_usage = outcome.cumulative_usage;
-                    previous.last_context = outcome.last_context;
                     previous.history = history;
                     previous.system_updates = system_updates;
                     return settle_success(
@@ -462,7 +474,7 @@ async fn run(
                         &context,
                         &mut slot,
                         previous,
-                        outcome.usage_frame,
+                        (outcome.usage_frame, outcome.context),
                         outcome.answered,
                         sender,
                     )
@@ -484,7 +496,7 @@ async fn run(
     }
 
     // Level 2: Resume persisted conversation_id across restarts or model switches.
-    if let Some((conversation_id, followup)) = persisted_resume(
+    if let Some((conversation_id, followup, baseline)) = persisted_resume(
         &store,
         &context.session_id,
         &cwd,
@@ -512,8 +524,8 @@ async fn run(
             &mut process,
             &followup,
             Some(conversation_id),
-            CumulativeUsage::default(),
-            None,
+            baseline,
+            true,
             capacity,
             sender,
             &mut cancelled,
@@ -531,14 +543,13 @@ async fn run(
                     system_updates,
                     history,
                     cumulative_usage: outcome.cumulative_usage,
-                    last_context: outcome.last_context,
                 };
                 return settle_success(
                     &store,
                     &context,
                     &mut slot,
                     live,
-                    outcome.usage_frame,
+                    (outcome.usage_frame, outcome.context),
                     outcome.answered,
                     sender,
                 )
@@ -585,8 +596,8 @@ async fn run(
         &mut process,
         &prompt_text,
         None,
-        CumulativeUsage::default(),
-        None,
+        CumulativeUsage::EMPTY,
+        false,
         capacity,
         sender,
         &mut cancelled,
@@ -604,14 +615,13 @@ async fn run(
                 system_updates,
                 history,
                 cumulative_usage: outcome.cumulative_usage,
-                last_context: outcome.last_context,
             };
             settle_success(
                 &store,
                 &context,
                 &mut slot,
                 live,
-                outcome.usage_frame,
+                (outcome.usage_frame, outcome.context),
                 outcome.answered,
                 sender,
             )
@@ -648,14 +658,13 @@ async fn settle_success(
     context: &Context,
     slot: &mut Option<Live>,
     live: Live,
-    usage_frame: Option<Value>,
+    (usage_frame, context_sample): (Option<Value>, Option<(u64, u64)>),
     answered: bool,
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     if !answered {
         tracing::debug!("Antigravity headless turn completed without meaningful text");
     }
-    let last_context = live.last_context;
     if let Some(conversation_id) = live
         .conversation_id
         .as_deref()
@@ -668,11 +677,12 @@ async fn settle_success(
             represented_messages: live.history.len(),
             represented_system_updates: live.system_updates.len(),
             history_digest: Some(history_digest(&live.history)),
+            cumulative_usage: live.cumulative_usage,
         };
         save_record(store, &context.session_id, &record).await;
     }
     *slot = Some(live);
-    let finished = emit_finish(sender, usage_frame, last_context).await;
+    let finished = emit_finish(sender, usage_frame, context_sample).await;
     if finished.is_err()
         && let Some(live) = slot.take()
     {
@@ -815,7 +825,7 @@ fn persisted_resume(
     system_updates: &[String],
     history: &[Value],
     current_user_inputs: &[usize],
-) -> Option<(String, String)> {
+) -> Option<(String, String, CumulativeUsage)> {
     let record = load_record(store, session_id)?;
     if !valid_conversation_id(&record.conversation_id)
         || record.cwd != cwd.to_string_lossy()
@@ -839,7 +849,7 @@ fn persisted_resume(
         .count();
     let new_updates = system_updates.get(record.represented_system_updates..)?;
     let prompt = followup_prompt(tail, before, current_user_inputs, new_updates)?;
-    Some((record.conversation_id, prompt))
+    Some((record.conversation_id, prompt, record.cumulative_usage))
 }
 
 fn followup_prompt(
@@ -983,7 +993,7 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
     prompt_text: &str,
     mut conversation_id: Option<String>,
     previous_usage: CumulativeUsage,
-    mut last_context: Option<(u64, u64)>,
+    resumed: bool,
     capacity: i64,
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
     cancelled: &mut F,
@@ -1030,6 +1040,8 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
         }
     }
 
+    let mut last_context = None;
+    let mut context_step = None;
     let mut text_open = false;
     let mut reasoning_open = false;
     let mut streamed_text = false;
@@ -1115,12 +1127,16 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                             streamed_text = true;
                             answered |= meaningful_text(delta);
                         }
-                        if let Some(used) = update
-                            .get("usage")
-                            .and_then(step_context_used)
-                            .filter(|_| capacity > 0)
-                        {
-                            last_context = Some((used, capacity as u64));
+                        if step_index >= context_step {
+                            if step_index != context_step {
+                                last_context = None;
+                                context_step = step_index;
+                            }
+                            if let Some(used) = update.get("usage").and_then(step_context_used)
+                                && capacity > 0
+                            {
+                                last_context = Some((used, capacity as u64));
+                            }
                         }
                     }
                     "thought" | "thinking" | "agent_thought" => {
@@ -1325,15 +1341,13 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                         close_blocks(sender, &mut text_open, &mut reasoning_open)
                             .await
                             .map_err(|error| fail(error, emitted_output))?;
-                        let (usage_frame, next_usage) = result_obj
-                            .get("usage")
-                            .and_then(|usage| usage_delta(previous_usage, usage))
-                            .map_or((None, previous_usage), |(frame, next)| (Some(frame), next));
+                        let (usage_frame, next_usage) =
+                            usage_delta(previous_usage, &result_obj["usage"], resumed);
                         return Ok(TurnSuccess {
                             conversation_id,
                             usage_frame,
                             cumulative_usage: next_usage,
-                            last_context,
+                            context: last_context,
                             answered,
                         });
                     }
@@ -1383,75 +1397,82 @@ fn token_count(value: &Value) -> Option<u64> {
     value.as_u64().filter(|&count| count <= MAX_TOKEN_COUNT)
 }
 
-fn step_context_used(usage: &Value) -> Option<u64> {
-    let input = token_count(usage.get("input_tokens")?)?;
-    let cache_read = match usage.get("cache_read_tokens") {
-        None | Some(Value::Null) => 0,
-        Some(value) => token_count(value)?,
-    };
-    let used = input.saturating_add(cache_read);
-    (used <= MAX_TOKEN_COUNT).then_some(used)
-}
-
-fn parse_cumulative_usage(usage: &Value) -> Option<(CumulativeUsage, bool, bool)> {
-    let input = token_count(usage.get("input_tokens")?)?;
-    let output = token_count(usage.get("output_tokens")?)?;
-    let cache_read = match usage.get("cache_read_tokens") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(token_count(value)?),
-    };
-    let thinking = match usage
-        .get("thinking_tokens")
-        .or_else(|| usage.get("thought_tokens"))
-    {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(token_count(value)?),
-    };
-    Some((
-        CumulativeUsage {
-            input_tokens: input,
-            output_tokens: output,
-            cache_read_tokens: cache_read.unwrap_or(0),
-            thinking_tokens: thinking.unwrap_or(0),
-        },
-        cache_read.is_some(),
-        thinking.is_some(),
-    ))
-}
-
-fn usage_delta(previous: CumulativeUsage, usage: &Value) -> Option<(Value, CumulativeUsage)> {
-    let (current, has_cache_read, has_thinking) = parse_cumulative_usage(usage)?;
-    let uncached = current.input_tokens.saturating_sub(previous.input_tokens);
-    let output = current.output_tokens.saturating_sub(previous.output_tokens);
-    let cache_read = has_cache_read.then(|| {
-        current
-            .cache_read_tokens
-            .saturating_sub(previous.cache_read_tokens)
-    });
-    let thinking = has_thinking
-        .then(|| {
-            current
-                .thinking_tokens
-                .saturating_sub(previous.thinking_tokens)
-        })
-        .filter(|&count| count <= output);
-    let total_input = uncached.saturating_add(cache_read.unwrap_or(0));
-    if total_input.saturating_add(output) > MAX_TOKEN_COUNT {
-        return None;
+fn optional_count(usage: &Value, keys: &[&str]) -> Option<Option<u64>> {
+    match keys.iter().find_map(|key| usage.get(*key)) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => token_count(value).map(Some),
     }
-    let frame = json!({
-        "inputTokens": {
-            "total": total_input,
-            "noCache": uncached,
-            "cacheRead": cache_read,
-            "cacheWrite": Value::Null,
-        },
-        "outputTokens": {
-            "total": output,
-            "reasoning": thinking,
-        },
-    });
-    Some((frame, current))
+}
+
+fn step_context_used(usage: &Value) -> Option<u64> {
+    [
+        Some(token_count(usage.get("input_tokens")?)?),
+        optional_count(usage, &["cache_read_tokens"])?,
+        optional_count(usage, &["cache_write_tokens"])?,
+    ]
+    .into_iter()
+    .flatten()
+    .try_fold(0u64, |total, count| total.checked_add(count))
+    .filter(|&used| used <= MAX_TOKEN_COUNT)
+}
+
+fn usage_delta(
+    previous: CumulativeUsage,
+    usage: &Value,
+    resumed: bool,
+) -> (Option<Value>, CumulativeUsage) {
+    let count = |keys: &[&str]| optional_count(usage, keys).flatten();
+    let next = CumulativeUsage {
+        input_tokens: count(&["input_tokens"]),
+        output_tokens: count(&["output_tokens"]),
+        cache_read_tokens: count(&["cache_read_tokens"]),
+        cache_write_tokens: count(&["cache_write_tokens"]),
+        thinking_tokens: count(&["thinking_tokens", "thought_tokens"]),
+    };
+    let fell =
+        |new: Option<u64>, old: Option<u64>| new.zip(old).is_some_and(|(new, old)| new < old);
+    let baseline = if resumed
+        && (fell(next.input_tokens, previous.input_tokens)
+            || fell(next.output_tokens, previous.output_tokens))
+    {
+        CumulativeUsage::EMPTY
+    } else {
+        previous
+    };
+    let delta = |current: Option<u64>, base: Option<u64>| {
+        current
+            .zip(base)
+            .and_then(|(current, base)| current.checked_sub(base))
+    };
+    let uncached = delta(next.input_tokens, baseline.input_tokens);
+    let output = delta(next.output_tokens, baseline.output_tokens);
+    let read = delta(next.cache_read_tokens, baseline.cache_read_tokens);
+    let write = delta(next.cache_write_tokens, baseline.cache_write_tokens);
+    let thinking = delta(next.thinking_tokens, baseline.thinking_tokens)
+        .filter(|&thinking| output.is_none_or(|output| thinking <= output));
+    let sum = |primary: Option<u64>, extra: u64| {
+        primary
+            .and_then(|n| n.checked_add(extra))
+            .filter(|&n| n <= MAX_TOKEN_COUNT)
+    };
+    let frame = [uncached, output, read, write, thinking]
+        .iter()
+        .any(Option::is_some)
+        .then(|| {
+            json!({
+                "inputTokens": {
+                    "total": sum(uncached, read.unwrap_or(0) + write.unwrap_or(0)),
+                    "noCache": uncached,
+                    "cacheRead": read,
+                    "cacheWrite": write,
+                },
+                "outputTokens": {
+                    "total": output,
+                    "reasoning": thinking,
+                },
+            })
+        });
+    (frame, next)
 }
 
 fn is_auth_error(error: Option<&Value>) -> bool {
@@ -1639,6 +1660,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_headless_counter_missing_from_a_turn_is_not_charged_to_the_next_turn() {
+        let (_, first) = usage_delta(
+            CumulativeUsage::EMPTY,
+            &json!({"input_tokens":10,"output_tokens":8,"cache_read_tokens":12,"thinking_tokens":2}),
+            false,
+        );
+        let (partial, partial_baseline) = usage_delta(
+            first,
+            &json!({"input_tokens":20,"output_tokens":15,"cache_read_tokens":"invalid"}),
+            false,
+        );
+        assert_eq!(partial.unwrap()["inputTokens"]["cacheRead"], Value::Null);
+        let (after_gap, baseline) = usage_delta(
+            partial_baseline,
+            &json!({"input_tokens":30,"output_tokens":20,"cache_read_tokens":30,"thinking_tokens":5}),
+            false,
+        );
+        let frame = after_gap.unwrap();
+        assert_eq!(
+            frame["inputTokens"],
+            json!({"total":10,"noCache":10,"cacheRead":null,"cacheWrite":null})
+        );
+        assert_eq!(frame["outputTokens"], json!({"total":5,"reasoning":null}));
+        let (next, _) = usage_delta(
+            baseline,
+            &json!({"input_tokens":40,"output_tokens":25,"cache_read_tokens":40,"thinking_tokens":6}),
+            false,
+        );
+        assert_eq!(
+            next.unwrap(),
+            json!({"inputTokens":{"total":20,"noCache":10,"cacheRead":10,"cacheWrite":null},"outputTokens":{"total":5,"reasoning":1}})
+        );
+    }
+
     async fn run_request(
         model: &llm::Model,
         request: &llm::Request,
@@ -1790,6 +1846,7 @@ done
                 "outputTokens": {"total": 50, "reasoning": 15}
             })
         );
+        assert!(finish2.get("providerMetadata").is_none());
         run.cancel().await;
 
         for (status, err_json, expected_reason) in [
@@ -1931,11 +1988,15 @@ printf 'SPAWN:%s\n' "$*" >> "{log}"
 printf '%s\n' '{{"event":"init","conversation_id":"conv-persist-42"}}'
 while IFS= read -r line; do
   printf 'STDIN:%s\n' "$line" >> "{log}"
+  turns=$(cat "{turns}" 2>/dev/null || echo 0)
+  turns=$((turns + 1))
+  printf '%s\n' "$turns" > "{turns}"
   printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ok"}}}}'
-  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","usage":{{"input_tokens":20,"output_tokens":5}}}}}}'
+  printf '{{"event":"result","result":{{"status":"SUCCESS","usage":{{"input_tokens":%s,"output_tokens":%s,"cache_write_tokens":%s}}}}}}\n' $((turns * 20)) $((turns * 5)) $((turns * 3))
 done
 "#,
-                log = fixture.log_path.display()
+                log = fixture.log_path.display(),
+                turns = fixture.dir.join("turns").display()
             ),
         );
         let host = Host::new(script, fixture.policy.clone(), fixture.store.clone());
@@ -1985,7 +2046,7 @@ done
             llm::Message::assistant(vec![llm::Part::Text("ok".into())]),
             llm::Message::user("turn two after restart"),
         ];
-        run_request(&model2, &req2, "ses_persist", vec![1])
+        let (frames2, _) = run_request(&model2, &req2, "ses_persist", vec![1])
             .await
             .unwrap();
 
@@ -2011,10 +2072,20 @@ done
             llm::Message::assistant(vec![llm::Part::Text("ok".into())]),
             llm::Message::user("turn three after model switch"),
         ];
-        run_request(&model3, &req3, "ses_persist", vec![2])
+        let (frames3, _) = run_request(&model3, &req3, "ses_persist", vec![2])
             .await
             .unwrap();
         run2.cancel().await;
+        for frames in [&frames2, &frames3] {
+            let finish = frames.iter().find(|f| f["type"] == "finish").unwrap();
+            assert_eq!(
+                finish["usage"],
+                json!({
+                    "inputTokens": {"total": 23, "noCache": 20, "cacheRead": null, "cacheWrite": 3},
+                    "outputTokens": {"total": 5, "reasoning": null}
+                })
+            );
+        }
 
         let lines = fixture.read_log_lines();
         let spawns: Vec<&String> = lines.iter().filter(|l| l.starts_with("SPAWN:")).collect();
@@ -2223,6 +2294,7 @@ done
                 represented_messages: 1,
                 represented_system_updates: 0,
                 history_digest: Some(history_digest(&turn1_history)),
+                cumulative_usage: CumulativeUsage::default(),
             },
         )
         .await;

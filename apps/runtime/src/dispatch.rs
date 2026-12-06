@@ -995,17 +995,32 @@ async fn run(
         Body::Inline(body) | Body::Bulk(body) => body,
         Body::Asset(metadata, bytes) => return Ok(Body::Asset(metadata, bytes)),
     };
-    if body.len() as u64 <= limits::INLINE_BODY_BYTES {
-        return Ok(Body::Inline(body));
+    let inline = body.len() as u64 <= limits::INLINE_BODY_BYTES;
+    let bulk = entry.descriptor.streaming == v5::Streaming::TypedBulk as i32
+        && body.len() as u64 <= limits::BULK_MESSAGE_BYTES;
+    let bounded = if inline || bulk {
+        ycoding_protocol::validate_binary(&entry.descriptor.result_type, &body)
+            .map_err(|error| error.0)
+    } else {
+        Err("byte limit")
+    };
+    if let Err(reason) = bounded {
+        tracing::warn!(
+            operation = %entry.descriptor.diagnostic_name,
+            reason,
+            "result refused because it is not representable on the wire"
+        );
+        let message = match reason {
+            "byte limit" | "field count limit" => "result exceeds the typed message bound",
+            _ => "result is not representable on the wire",
+        };
+        return Err(Failure::Unavailable(message.into()));
     }
-    if entry.descriptor.streaming == v5::Streaming::TypedBulk as i32
-        && body.len() as u64 <= limits::BULK_MESSAGE_BYTES
-    {
-        return Ok(Body::Bulk(body));
-    }
-    Err(Failure::Unavailable(
-        "result exceeds the typed message bound".into(),
-    ))
+    Ok(if inline {
+        Body::Inline(body)
+    } else {
+        Body::Bulk(body)
+    })
 }
 
 fn settle(

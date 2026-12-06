@@ -184,8 +184,8 @@ impl Protocol for AcpProtocol {
         Ok(body)
     }
 
-    fn parser(&self, request: &llm::Request) -> Box<dyn StreamParser> {
-        ycoding_ai::ai_sdk::Protocol.parser(request)
+    fn parser(&self, _: &llm::Request) -> Box<dyn StreamParser> {
+        ycoding_ai::ai_sdk::downstream_parser()
     }
 
     fn terminal(&self, event: &JsonValue) -> bool {
@@ -513,6 +513,7 @@ async fn run(
                 Some(previous)
             }
             Ok(Resume::Turn(text)) => {
+                previous.context = None;
                 previous.prompt = Some(prompt_text(
                     &previous.provider.connection.client,
                     &previous.session,
@@ -1257,20 +1258,27 @@ fn token_count(value: &Value) -> Option<u64> {
 
 #[cfg(unix)]
 fn prompt_usage(usage: &Value) -> Option<Value> {
-    let optional = |key| match usage.get(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(value) => token_count(value).map(Some),
-    };
-    let uncached = token_count(&usage["inputTokens"])?;
-    let output = token_count(&usage["outputTokens"])?;
-    let read = optional("cachedReadTokens")?;
-    let write = optional("cachedWriteTokens")?;
-    let reasoning = optional("thoughtTokens")?;
-    let _ = optional("totalTokens")?;
-    let input = uncached + read.unwrap_or(0) + write.unwrap_or(0);
-    if input + output > MAX_TOKEN_COUNT || reasoning.is_some_and(|count| count > output) {
+    let count = |key| usage.get(key).and_then(token_count);
+    let uncached = count("inputTokens");
+    let output = count("outputTokens");
+    let read = count("cachedReadTokens");
+    let write = count("cachedWriteTokens");
+    let reasoning = count("thoughtTokens");
+    if [uncached, output, read, write, reasoning]
+        .iter()
+        .all(Option::is_none)
+    {
         return None;
     }
+    let sum = |values: [Option<u64>; 3]| {
+        values
+            .into_iter()
+            .flatten()
+            .try_fold(0u64, |total, value| total.checked_add(value))
+            .filter(|&total| total <= MAX_TOKEN_COUNT)
+    };
+    let input = uncached.and_then(|uncached| sum([Some(uncached), read, write]));
+    let output = output.and_then(|output| sum([Some(output), reasoning, None]));
     Some(json!({
         "inputTokens":{"total":input,"noCache":uncached,"cacheRead":read,"cacheWrite":write},
         "outputTokens":{"total":output,"reasoning":reasoning}

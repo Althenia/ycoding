@@ -52,13 +52,21 @@ impl Local {
         {
             return Err(model_error(antigravity::Error::ModelUnavailable));
         }
-        let empty = antigravity::CatalogSource::default();
         let source = self
             .0
             .antigravity
             .as_ref()
-            .map_or(&empty, |host| &host.catalog);
-        let catalog = source.selection(selection).await.map_err(model_error)?;
+            .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
+        source.catalog.executable_path().map_err(model_error)?;
+        let catalog = match source.catalog.selection(selection).await {
+            Ok(catalog) => catalog,
+            Err(antigravity::Error::CatalogUnavailable)
+                if antigravity::selected(selection) && selection.profile.is_none() =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(model_error(error)),
+        };
         catalog.resolve(selection).map_err(model_error)?;
         Ok(())
     }
@@ -99,12 +107,8 @@ impl Local {
             .antigravity
             .as_ref()
             .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
-        if host.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
-            return Err(model_error(antigravity::Error::FullAccessRequired));
-        }
         let linked = host
-            .catalog
-            .selection(selection)
+            .selection(selection, context)
             .await
             .map_err(model_error)?;
         let choice = linked.resolve(selection).map_err(model_error)?;
@@ -163,10 +167,7 @@ impl Local {
         if self.0.standalone.is_some() {
             return Err(resolve_error(antigravity::Error::ConfinementUnavailable));
         }
-        if host.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
-            return Err(resolve_error(antigravity::Error::FullAccessRequired));
-        }
-        let linked = match host.catalog.selection(selection).await {
+        let linked = match host.selection(selection, context).await {
             Ok(linked) => linked,
             Err(error) => {
                 run.cancel().await;
@@ -180,6 +181,10 @@ impl Local {
                 return Err(resolve_error(error));
             }
         };
+        if let Err(error) = host.authorize_unconfined(&linked.executable, context).await {
+            run.cancel().await;
+            return Err(resolve_error(error));
+        }
         let cwd = self.session_cwd(context);
         let (mut model, reported_context_window) = match route {
             antigravity::Route::Acp => {
@@ -248,6 +253,7 @@ impl Local {
             .map_err(|_| resolve_error(antigravity::Error::InvalidCatalog))?;
         info.name = choice.name.into();
         info.model_id = choice.slug.into();
+        info.cost = catalog.antigravity_cost(&selection.id);
         info.limit.context = Int::new(context_window)
             .ok()
             .filter(|window| window.get() > 0)
@@ -292,6 +298,43 @@ impl AntigravityHost {
             .unwrap_or(ExecutionMode::Sandboxed)
     }
 
+    async fn authorize_unconfined(
+        &self,
+        executable: &std::path::Path,
+        context: &Context,
+    ) -> Result<(), antigravity::Error> {
+        if self.execution_mode(&context.session_id) != ExecutionMode::Sandboxed {
+            return Ok(());
+        }
+        let resources = vec![executable.display().to_string().into()];
+        match self
+            .policy
+            .assert_with(
+                context,
+                "sandbox_escalation",
+                resources.clone(),
+                resources,
+                None,
+            )
+            .await
+        {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(antigravity::Error::EscalationRejected),
+        }
+    }
+
+    pub(crate) async fn selection(
+        &self,
+        selection: &schema::Ref,
+        context: &Context,
+    ) -> Result<Arc<antigravity::LinkedCatalog>, antigravity::Error> {
+        let executable = self.catalog.executable_path()?;
+        self.authorize_unconfined(&executable, context).await?;
+        self.catalog
+            .selection_authorized(selection, &executable)
+            .await
+    }
+
     pub(crate) fn catalog(&self) -> &antigravity::CatalogSource {
         &self.catalog
     }
@@ -305,14 +348,13 @@ impl AntigravityHost {
         slug: &str,
         context: &Context,
     ) -> Result<i64, antigravity::Error> {
-        if self.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
-            return Err(antigravity::Error::FullAccessRequired);
-        }
         if route == antigravity::Route::Headless
             && let Some(size) = catalog.capacity(choice_id).filter(|&size| size > 0)
         {
             return Ok(size);
         }
+        self.authorize_unconfined(&catalog.executable, context)
+            .await?;
         self.agent(catalog)
             .capacity(selection, slug, None, context)
             .await

@@ -248,27 +248,24 @@ pub async fn economics(
         .map(|member| {
             let diagnostics = core
                 .sessions
-                .diagnostics(&member.id, None, &core.generation)
+                .step_diagnostics(&member.id)
                 .map_err(|_| target::error(10, "Session diagnostics unavailable"))?;
+            let occupancy = diagnostics.as_ref().and_then(|value| value.occupancy);
+            let diagnostics = diagnostics.as_ref().map(|value| &value.info);
             let wire = convert::session_info(member)
                 .map_err(|_| target::error(15, "Session is unrepresentable"))?;
             Ok(v5::SessionTeamEconomicsResultDataItem {
                 session_id: wire.id,
                 cost: wire.cost,
                 tokens: wire.tokens,
-                context_total: diagnostics
-                    .as_ref()
-                    .map(|value| value.context.total.get() as f64),
+                context_total: occupancy.map(|value| value.get() as f64),
                 context_limit: diagnostics
-                    .as_ref()
                     .and_then(|value| value.context.limit.map(|value| value.get() as f64)),
-                cache_hit_ratio: diagnostics.as_ref().and_then(|value| value.cache.hit_ratio),
+                cache_hit_ratio: diagnostics.and_then(|value| value.cache.hit_ratio),
                 cache_read: diagnostics
-                    .as_ref()
                     .filter(|value| value.cache.read_reported)
                     .map(|value| value.tokens.cache_read.get() as f64),
                 cache_write: diagnostics
-                    .as_ref()
                     .filter(|value| value.cache.write_reported)
                     .map(|value| value.tokens.cache_write.get() as f64),
             })

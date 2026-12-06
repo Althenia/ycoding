@@ -198,9 +198,9 @@ pub enum Error {
     #[error("The official Antigravity CLI execution boundary could not be verified.")]
     ConfinementUnavailable,
     #[error(
-        "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+        "Running the Antigravity CLI outside the sandbox was not approved. Approve the sandbox escalation or switch this Session to Full Access in /autonomous."
     )]
-    FullAccessRequired,
+    EscalationRejected,
     #[error("Enter a nonempty Antigravity prompt of at most 16 KiB.")]
     InvalidPrompt,
     #[error("The official Antigravity CLI could not complete this run.")]
@@ -498,7 +498,7 @@ impl CatalogSource {
     }
 
     pub async fn connect(&self) -> Result<Arc<LinkedCatalog>, Error> {
-        let current = self.check(true).await;
+        let current = self.check(true, true).await;
         if let Some(failure) = current.failure {
             return Err(failure);
         }
@@ -506,7 +506,7 @@ impl CatalogSource {
     }
 
     pub async fn discover(&self) -> Option<Arc<LinkedCatalog>> {
-        self.check(false).await.inventory
+        self.check(false, true).await.inventory
     }
 
     pub(crate) fn invalidate(&self, catalog: &LinkedCatalog, failure: &Error) {
@@ -528,7 +528,7 @@ impl CatalogSource {
         }
     }
 
-    async fn check(&self, force: bool) -> Observation {
+    async fn check(&self, force: bool, background: bool) -> Observation {
         let requested = self.observation().clone();
         let refresh = match self.state.refresh.clone().try_lock_owned() {
             Ok(refresh) => refresh,
@@ -558,6 +558,10 @@ impl CatalogSource {
         }
         let cached = (!force && previous.executable == executable && previous.inventory.is_some())
             .then(|| previous.clone());
+        if !background {
+            let _refresh = refresh;
+            return self.refresh(executable, previous).await;
+        }
         let source = self.clone();
         let producer = tokio::spawn(async move {
             let _refresh = refresh;
@@ -652,10 +656,40 @@ impl CatalogSource {
         if !selected(selection) || selection.profile.is_some() {
             return Err(Error::InvalidSelection);
         }
-        let current = self.check(false).await;
+        let current = self.observation().clone();
+        if current.executable != self.executable() {
+            return Err(Error::CatalogUnavailable);
+        }
         current
             .inventory
             .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))
+    }
+
+    pub(crate) fn executable_path(&self) -> Result<PathBuf, Error> {
+        self.executable()
+            .map(|executable| executable.path)
+            .ok_or(Error::MissingExecutable)
+    }
+
+    pub(crate) async fn selection_authorized(
+        &self,
+        selection: &model::Ref,
+        executable: &Path,
+    ) -> Result<Arc<LinkedCatalog>, Error> {
+        if !selected(selection) || selection.profile.is_some() {
+            return Err(Error::InvalidSelection);
+        }
+        if self.executable_path()? != executable {
+            return Err(Error::MissingExecutable);
+        }
+        let current = self.check(false, false).await;
+        let catalog = current
+            .inventory
+            .ok_or_else(|| current.failure.unwrap_or(Error::CatalogUnavailable))?;
+        if catalog.executable != executable {
+            return Err(Error::MissingExecutable);
+        }
+        Ok(catalog)
     }
 }
 
@@ -1271,6 +1305,12 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         let backend = CatalogSource::new(Some(executable), Some(fixture.0.clone()));
         let other_location = backend.clone();
         let selection = model_ref("gemini-4-neon", Some("low"));
+        assert!(matches!(
+            backend.selection(&selection).await,
+            Err(Error::CatalogUnavailable)
+        ));
+        assert!(!fixture.0.join("calls").exists());
+        backend.discover().await.unwrap();
         let (first, second) = tokio::join!(
             backend.selection(&selection),
             other_location.selection(&selection),

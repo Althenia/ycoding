@@ -800,6 +800,22 @@ impl Permissions {
         Ok(())
     }
 
+    pub fn sandbox_restrictions(
+        &self,
+        session: &SessionId,
+        agent: Option<&LosslessString>,
+    ) -> Result<permission::Ruleset, Error> {
+        if self
+            .0
+            .scope_check
+            .get()
+            .is_some_and(|check| !check(session))
+        {
+            return Err(Error::Declined);
+        }
+        Ok(self.0.authority.session(session, agent)?.configured)
+    }
+
     pub fn evaluate_effective(
         &self,
         session: &SessionId,
