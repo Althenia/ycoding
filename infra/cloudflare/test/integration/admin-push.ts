@@ -1,28 +1,25 @@
-import { spawn } from "bun"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import type { Subprocess } from "bun"
+import { rm } from "node:fs/promises"
 import { join } from "node:path"
 import { generateVapidKeys } from "../../script/vapid-keys"
 import { base64UrlEncode, sha256Hex } from "../../src/auth/crypto"
 import { deriveWebPushKeys } from "../../src/push/crypto"
+import { createLocalWorker, migrateLocal, queryLocal, reservePort, startLocalWorker, type LocalWorker } from "../support/local-worker"
 
 const root = new URL("../../../../", import.meta.url).pathname
-const wrangler = `${root}node_modules/.bin/wrangler`
-const config = "infra/cloudflare/wrangler.jsonc"
-const port = 48000 + Math.floor(Math.random() * 1000)
+const port = await reservePort()
 const origin = `http://127.0.0.1:${port}`
 const adminKey = "A".repeat(48)
 const accountID = "usr_admin_local_owner"
 const otherAccountID = "usr_admin_local_other"
 const cookieToken = "admin-push-local-cookie"
+const sessionFor = (outcome: string) => outcome === "accepted" ? cookieToken : `${cookieToken}-${outcome}`
 const endpoint = (outcome: string) => `https://fcm.googleapis.com/fcm/send/admin-local-${outcome}`
-let worker: { kill: () => unknown; exited: Promise<number> } | undefined
-let home: string | undefined
+let worker: Subprocess | undefined
+let local: LocalWorker | undefined
 let pushStub: { port: number | undefined; stop: (closeActive?: boolean) => unknown } | undefined
 
 try {
-  await mkdir(join(root, ".cache/tmp"), { recursive: true })
-  home = await mkdtemp(join(root, ".cache/tmp/admin-push-"))
-  const persist = join(home, "wrangler")
   const vapid = await generateVapidKeys()
   const receiver = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])
   const receiverBytes = new Uint8Array(await crypto.subtle.exportKey("raw", receiver.publicKey))
@@ -33,29 +30,25 @@ try {
     requests.push({ path, method: request.method, encoding: request.headers.get("content-encoding"), body: new Uint8Array(await request.arrayBuffer()) })
     return new Response(null, { status: path === "/push/rejected" ? 403 : path === "/push/expired" ? 410 : 201 })
   } })
-  await run(["d1", "migrations", "apply", "ycoding-prod-db", "--local", "--config", config, "--persist-to", persist])
+  local = await createLocalWorker({
+    name: "ycoding-admin-push-local",
+    entrypoint: join(root, "infra/cloudflare/test/integration/push-stub-worker.ts"),
+    define: { PUSH_STUB_PORT: pushStub.port ?? 0 },
+    vars: { ADMIN_API_KEY: adminKey, VAPID_PUBLIC_KEY: vapid.VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY: vapid.VAPID_PRIVATE_KEY, VAPID_SUBJECT: "mailto:local-test@example.invalid" },
+  })
+  await migrateLocal(local, join(root, "infra/cloudflare/migrations"))
   const now = Date.now()
-  await run(["d1", "execute", "ycoding-prod-db", "--local", "--config", config, "--persist-to", persist, "--command", [
+  await queryLocal(local, [
     `INSERT INTO "user" (id, created_at) VALUES ('${accountID}', ${now}), ('${otherAccountID}', ${now});`,
     `INSERT INTO browser_session (id, user_id, created_at, expires_at) VALUES ('${await sha256Hex(cookieToken)}', '${accountID}', ${now}, ${now + 600_000});`,
-    ...["accepted", "rejected", "expired", "unreachable"].map((outcome) =>
-      `INSERT INTO push_subscription (endpoint, account_id, p256dh, auth, created_at) VALUES ('${endpoint(outcome)}', '${accountID}', '${base64UrlEncode(receiverBytes)}', '${base64UrlEncode(auth)}', ${now});`),
-  ].join("\n")])
+    ...await Promise.all(["rejected", "expired", "unreachable"].map(async (outcome) =>
+      `INSERT INTO browser_session (id, user_id, created_at, expires_at) VALUES ('${await sha256Hex(sessionFor(outcome))}', '${accountID}', ${now}, ${now + 600_000});`)),
+    ...await Promise.all(["accepted", "rejected", "expired", "unreachable"].map(async (outcome) =>
+      `INSERT INTO push_subscription (endpoint, account_id, browser_session_id, p256dh, auth, created_at) VALUES ('${endpoint(outcome)}', '${accountID}', '${await sha256Hex(sessionFor(outcome))}', '${base64UrlEncode(receiverBytes)}', '${base64UrlEncode(auth)}', ${now});`)),
+  ].join("\n"))
   const occupied = await fetch(`${origin}/health`).then(() => true, () => false)
   expect(!occupied, "Chosen port already serves another process")
-  worker = spawn([wrangler, "dev", "infra/cloudflare/test/integration/push-stub-worker.ts", "--local", "--config", config,
-    "--persist-to", persist, "--port", String(port), "--define", `PUSH_STUB_PORT:${pushStub.port}`,
-    "--var", `ADMIN_API_KEY:${adminKey}`, "--var", `VAPID_PUBLIC_KEY:${vapid.VAPID_PUBLIC_KEY}`,
-    "--var", `VAPID_PRIVATE_KEY:${vapid.VAPID_PRIVATE_KEY}`, "--var", "VAPID_SUBJECT:mailto:local-test@example.invalid"],
-    { cwd: root, stdout: "ignore", stderr: "ignore" })
-  let ready = false
-  for (let attempt = 0; attempt < 150; attempt += 1) {
-    try {
-      if ((await fetch(`${origin}/health`)).status === 200) { ready = true; break }
-    } catch {}
-    await Bun.sleep(100)
-  }
-  expect(ready, "Local workerd did not start")
+  worker = await startLocalWorker(local, port)
   const call = (body: unknown, options: { bearer?: string; cookie?: boolean; path?: string; method?: string } = { bearer: adminKey }) =>
     fetch(`${origin}${options.path ?? "/api/admin/push/test"}`, { method: options.method ?? "POST",
       headers: { "content-type": "application/json", ...(options.bearer === undefined ? {} : { authorization: `Bearer ${options.bearer}` }),
@@ -99,15 +92,9 @@ try {
   worker?.kill()
   if (worker) await worker.exited
   pushStub?.stop(true)
-  if (home) await rm(home, { recursive: true, force: true })
+  if (local) await rm(local.root, { recursive: true, force: true })
 }
 
 function expect(condition: boolean, message: string) {
   if (!condition) throw new Error(message)
-}
-
-async function run(args: string[]) {
-  const process = spawn([wrangler, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" })
-  const [stdout, stderr, exit] = await Promise.all([new Response(process.stdout).text(), new Response(process.stderr).text(), process.exited])
-  if (exit !== 0) throw new Error(`Local D1 fixture command failed (${exit}): ${stdout.slice(-500)} ${stderr.slice(-500)}`)
 }

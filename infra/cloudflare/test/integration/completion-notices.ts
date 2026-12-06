@@ -1,21 +1,16 @@
-import { spawn } from "bun"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import type { Subprocess } from "bun"
+import { rm } from "node:fs/promises"
 import { join } from "node:path"
+import { createLocalWorker, migrateLocal, reservePort, startLocalWorker, type LocalWorker } from "../support/local-worker"
 
 const root = new URL("../../../../", import.meta.url).pathname
-const wrangler = join(root, "node_modules/.bin/wrangler")
-const port = 49000 + Math.floor(Math.random() * 1000)
+const port = await reservePort()
 const origin = `http://127.0.0.1:${port}`
-const config = "infra/cloudflare/wrangler.jsonc"
-let worker: { kill: () => unknown; exited: Promise<number> } | undefined
-let home: string | undefined
+let worker: Subprocess | undefined
+let local: LocalWorker | undefined
 
 try {
-  await mkdir(join(root, ".cache/tmp"), { recursive: true })
-  home = await mkdtemp(join(root, ".cache/tmp/completion-notices-"))
-  const entry = join(home, "worker.js")
-  const persist = join(home, "wrangler")
-  await Bun.write(entry, `
+  local = await createLocalWorker({ name: "ycoding-completion-local", entrypointSource: `
 import { DurableObject } from "cloudflare:workers"
 import { createNoticeStore } from ${JSON.stringify(join(root, "infra/cloudflare/src/relay/notice-store.ts"))}
 import { createRelay } from ${JSON.stringify(join(root, "infra/cloudflare/src/relay/core.ts"))}
@@ -55,17 +50,12 @@ export default {async fetch(request,env){
   if(new URL(request.url).pathname==="/health"){await env.DB.prepare("SELECT 1").first();return new Response("ready")}
   return env.DEVICE_RELAY.getByName("completion-local-proof").fetch(request)
 }}
-`)
+` })
+  await migrateLocal(local, join(root, "infra/cloudflare/migrations"))
   const occupied = await fetch(`${origin}/health`).then(() => true, () => false)
   check(!occupied, "Chosen port belongs to another process")
   const start = async () => {
-    worker = spawn([wrangler, "dev", entry, "--local", "--config", config, "--persist-to", persist, "--port", String(port)],
-      { cwd: root, stdout: "ignore", stderr: "ignore" })
-    for (let attempt = 0; attempt < 150; attempt += 1) {
-      try { if ((await fetch(`${origin}/health`)).status === 200) return } catch {}
-      await Bun.sleep(100)
-    }
-    throw new Error("Local workerd did not start")
+    if (local) worker = await startLocalWorker(local, port)
   }
   await start()
   const call = async (body: unknown) => {
@@ -135,7 +125,7 @@ export default {async fetch(request,env){
 } finally {
   worker?.kill()
   if (worker) await worker.exited
-  if (home) await rm(home, { recursive: true, force: true })
+  if (local) await rm(local.root, { recursive: true, force: true })
 }
 
 function check(condition: boolean, message: string) {

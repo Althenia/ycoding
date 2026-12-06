@@ -4,7 +4,7 @@ import type { RemotePublicKey } from "../../../../apps/shared/src/remote/index"
  * Storage port for durable authentication metadata. The Durable Object and HTTP
  * layer depend on this port, not on SQL, so the state transitions in
  * `auth/service.ts` are exercised against an in-memory store while the D1
- * implementation is verified against real Wrangler/D1.
+ * implementation is verified against local D1 through `cf dev`.
  *
  * Nothing here stores transcripts, session contents, provider payloads, or
  * plaintext credentials.

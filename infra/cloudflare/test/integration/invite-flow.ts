@@ -1,35 +1,20 @@
-import { spawn } from "bun"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import type { Subprocess } from "bun"
+import { rm } from "node:fs/promises"
 import { join } from "node:path"
+import { createLocalWorker, migrateLocal, reservePort, startLocalWorker, type LocalWorker } from "../support/local-worker"
 
 const root = new URL("../../../../", import.meta.url).pathname
-const wrangler = `${root}node_modules/.bin/wrangler`
-const config = "infra/cloudflare/wrangler.jsonc"
-const port = 47000 + Math.floor(Math.random() * 1000)
+const port = await reservePort()
 const origin = `http://127.0.0.1:${port}`
 const adminKey = "A".repeat(48)
-let worker: { kill: () => unknown; exited: Promise<number> } | undefined
-let home: string | undefined
+let worker: Subprocess | undefined
+let local: LocalWorker | undefined
 let socket: WebSocket | undefined
 
 try {
-  await mkdir(join(root, ".cache/tmp"), { recursive: true })
-  home = await mkdtemp(join(root, ".cache/tmp/invite-flow-"))
-  const persist = join(home, "wrangler")
-  const migrate = spawn([wrangler, "d1", "migrations", "apply", "ycoding-prod-db", "--local", "--config", config, "--persist-to", persist],
-    { cwd: root, stdout: "pipe", stderr: "pipe" })
-  const [migrateOut, migrateError, migrated] = await Promise.all([new Response(migrate.stdout).text(), new Response(migrate.stderr).text(), migrate.exited])
-  if (migrated !== 0) throw new Error(`Local migration failed (${migrated}): ${migrateOut.slice(-500)} ${migrateError.slice(-500)}`)
-  worker = spawn([wrangler, "dev", "--config", config, "--persist-to", persist, "--port", String(port), "--var", `ADMIN_API_KEY:${adminKey}`],
-    { cwd: root, stdout: "ignore", stderr: "ignore" })
-  let ready = false
-  for (let attempt = 0; attempt < 150; attempt += 1) {
-    try {
-      if ((await fetch(`${origin}/health`)).status === 200) { ready = true; break }
-    } catch {}
-    await Bun.sleep(100)
-  }
-  if (!ready) throw new Error("Local Worker did not start")
+  local = await createLocalWorker({ name: "ycoding-invite-local", vars: { ADMIN_API_KEY: adminKey } })
+  await migrateLocal(local, join(root, "infra/cloudflare/migrations"))
+  worker = await startLocalWorker(local, port)
   const invitePage = await fetch(`${origin}/remote/invite`)
   if (invitePage.status !== 200 || !invitePage.headers.get("content-type")?.includes("text/html") ||
     !(await invitePage.text()).includes('id="app"')) throw new Error("Worker did not serve the invite SPA route")
@@ -89,7 +74,7 @@ try {
   socket?.close()
   worker?.kill()
   if (worker) await worker.exited
-  if (home) await rm(home, { recursive: true, force: true })
+  if (local) await rm(local.root, { recursive: true, force: true })
 }
 
 function cookie(response: Response): string {
