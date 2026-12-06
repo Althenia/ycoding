@@ -1704,6 +1704,26 @@ done
             .map(str::to_owned)
             .collect();
         assert_eq!(argv_lines.len(), 2);
+        for argv in &argv_lines {
+            assert!(!argv.contains("--dangerously-skip-permissions"));
+            assert!(!argv.contains("\"allow\""));
+            assert!(argv.contains("\"deny\":["));
+            for action in [
+                "read_file",
+                "write_file",
+                "command",
+                "read_url",
+                "execute_url",
+                "download_url",
+                "subagent",
+                "mcp",
+            ] {
+                assert!(
+                    argv.contains(&format!("\"{action}(*)\"")),
+                    "missing deny for {action}: {argv}"
+                );
+            }
+        }
         assert!(argv_lines[0].contains("--input-format stream-json"));
         assert!(argv_lines[0].contains("--output-format stream-json"));
         assert!(argv_lines[0].contains("--model gemini-4-neon-low"));

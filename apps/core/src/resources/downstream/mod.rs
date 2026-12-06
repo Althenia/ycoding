@@ -109,13 +109,13 @@ pub fn antigravity_headless_capability_boundary() -> CapabilityBoundary {
         transport: "ndjson-stdio (agy --input-format stream-json --output-format stream-json)",
         mcp_protocol_version: "none",
         system_prompt_mode: "inline-prefix (prepended to initial user prompt)",
-        native_tools_disabled: false,
+        native_tools_disabled: true,
         isolated_workspace: false,
         parallel_tool_calls: false,
         structured_output_schema: false,
         multimodal_tool_results: false,
         dynamic_tool_list_changed: false,
-        inner_loop_owner: "provider-owned (`agy` owns its inner loop, native tools, and MCP calls outside YCoding per-call permissions and guardrails; YCoding observes streamed tool progress and results)",
+        inner_loop_owner: "text-only (native `agy` actions and MCP calls are denied in session settings with no auto-approval flag, and YCoding cannot bridge tools; any tool step `agy` still reports is recorded as a provider-executed part)",
         context_compaction_boundary: "YCoding owns selective compaction and starts a fresh headless process when history diverges; provider retains live or persisted --conversation state between compatible turns",
         prompt_cache_boundary: "Provider-controlled; YCoding preserves warm process and --conversation affinity and reports usage deltas from cumulative provider counters",
         usage_reporting_boundary: "Provider-reported cumulative NDJSON result usage converted to per-turn deltas and step_update context usage; missing fields stay unreported",
@@ -1339,10 +1339,15 @@ mod tests {
         let headless = antigravity_headless_capability_boundary();
         assert_eq!(headless.provider, "antigravity-headless");
         assert_eq!(headless.mcp_protocol_version, "none");
-        assert!(!headless.native_tools_disabled);
+        assert!(headless.native_tools_disabled);
         assert!(!headless.isolated_workspace);
         assert!(!headless.dynamic_tool_list_changed);
-        assert!(headless.inner_loop_owner.contains("provider-owned"));
+        assert!(headless.inner_loop_owner.contains("text-only"));
+        assert!(
+            headless
+                .inner_loop_owner
+                .contains("denied in session settings")
+        );
     }
 
     #[test]

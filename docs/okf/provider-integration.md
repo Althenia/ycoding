@@ -69,7 +69,7 @@ YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sa
 
 Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
 
-Antigravity headless runs its own inner loop and tools without bridging YCoding MCP tools; YCoding gates process launch, sets `tool_choice: none` on restricted analysis turns, records its tool steps as provider-executed parts, and excludes provider-executed `shell` parts from Goal completion verification.[^arch-doc]
+Antigravity headless denies every native `agy` action and cannot bridge YCoding MCP tools, so it generates text only; YCoding gates process launch, sets `tool_choice: none` on restricted analysis turns, records any reported tool step as a provider-executed part, and excludes provider-executed `shell` parts from Goal completion verification.[^arch-doc]
 
 Antigravity ACP reports usage per prompt, while headless reports cumulative usage that YCoding converts into increments across turns and resumes. Neither substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI routes price reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
 

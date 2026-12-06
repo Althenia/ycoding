@@ -33,7 +33,7 @@ use ycoding_ai::{
 };
 use ycoding_schema::{JsonValue, LosslessString, model};
 
-const HEADLESS_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false}"#;
+const HEADLESS_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"]}}"#;
 const MAX_CONVERSATION_ID_BYTES: usize = 256;
 const MAX_TOKEN_COUNT: u64 = (1 << 53) - 1;
 const MAX_STDOUT_NOISE_LINES: usize = 64;
@@ -872,8 +872,6 @@ fn build_args(slug: &str, text_only: bool, resume_conversation: Option<&str>) ->
     if text_only {
         args.push("--mode".to_owned());
         args.push("plan".to_owned());
-    } else {
-        args.push("--dangerously-skip-permissions".to_owned());
     }
     if let Some(conversation_id) = resume_conversation.filter(|id| valid_conversation_id(id)) {
         args.push("--conversation".to_owned());
@@ -2296,7 +2294,25 @@ done
             1,
             "expected exactly 1 process spawn: {spawns:?}"
         );
-        assert!(spawns[0].contains("--dangerously-skip-permissions"));
+        assert!(!spawns[0].contains("--dangerously-skip-permissions"));
+        assert!(!spawns[0].contains("\"allow\""));
+        assert!(spawns[0].contains("\"deny\":["));
+        for action in [
+            "read_file",
+            "write_file",
+            "command",
+            "read_url",
+            "execute_url",
+            "download_url",
+            "subagent",
+            "mcp",
+        ] {
+            assert!(
+                spawns[0].contains(&format!("\"{action}(*)\"")),
+                "missing deny for {action}: {}",
+                spawns[0]
+            );
+        }
         assert!(!spawns[0].contains("--conversation"));
         assert_eq!(stdins.len(), 2);
         assert_eq!(
@@ -3158,5 +3174,48 @@ done
             1,
             "second turn must not be delivered after shell deny"
         );
+    }
+
+    #[test]
+    fn build_args_denies_all_native_actions_and_never_skips_permissions() {
+        for (text_only, resume) in [
+            (false, None),
+            (true, None),
+            (false, Some("conv-resume-1")),
+            (true, Some("conv-resume-2")),
+        ] {
+            let args = build_args("gemini-4-neon-low", text_only, resume);
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--dangerously-skip-permissions"),
+                "unexpected auto-approve flag in {args:?}"
+            );
+            assert_eq!(args[0], "--settings");
+            let settings: Value = serde_json::from_str(&args[1]).unwrap();
+            assert_eq!(settings["modelProvider"], "");
+            assert_eq!(settings["useG1Credits"], false);
+            assert!(settings.get("mcpServers").is_none());
+            assert!(settings["permissions"].get("allow").is_none());
+            assert_eq!(
+                settings["permissions"]["deny"],
+                json!([
+                    "read_file(*)",
+                    "write_file(*)",
+                    "command(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "subagent(*)",
+                    "mcp(*)",
+                ])
+            );
+            assert_eq!(args.iter().any(|arg| arg == "--mode"), text_only);
+            if let Some(id) = resume {
+                assert!(args.windows(2).any(|pair| pair == ["--conversation", id]));
+            } else {
+                assert!(!args.iter().any(|arg| arg == "--conversation"));
+            }
+        }
     }
 }
