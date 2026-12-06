@@ -156,7 +156,8 @@ No user-facing privacy policy is published from this repository. The durable dat
 
 Current application capability:
 
-- Push delivery emits sanitized `web-push` outcome records; other request paths have no custom diagnostic logging.
+- Push delivery emits sanitized `web-push` outcome records.
+- The v5 relay writes one JSON line per diagnostic with `component: "relay-v5"` (`infra/cloudflare/src/relay/binary-core.ts`, `RelayDiagnostic`). `peer.established` names the leg `role`, its relay-assigned `connection` epoch, wire `mode`, `revision` and 12-digit `contract` prefix. `peer.closed` names the epoch, `initiator` (`relay` or `peer`), the fixed relay `stage` that decided the close, `code`, a fixed `reason`, whether the leg was established and `uptimeMs`. For `session.create`, `session.get`, `session.list`, `session.snapshot` and `workspace.list`, `request.forwarded` joins the browser leg's epoch and request ID to the agent leg's, and `request.settled` records `success`, `error` with the declared error type, or `cancelled` with `elapsedMs`. These records carry no owner, device, Session, workspace or payload data. Other request paths have no custom diagnostic logging.
 - Web latency batches cross the relay as the v5 `telemetry.append` operation, and the runtime appends them to its `web_latency` store table (`apps/runtime/src/handlers.rs:47`, `apps/runtime/src/telemetry.rs:206`, `apps/store/src/resources/records.rs:212`). The Worker does not store or log their sample bodies, and D1 has no latency table.
 - `GET /health` is the only observability endpoint. It runs `SELECT 1` against D1 and returns `{"status":"ok"}` with `200`, or `{"status":"error"}` with `503`. It deliberately omits provider and database detail.
 

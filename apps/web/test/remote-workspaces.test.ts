@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { isRemoteLatencySample } from "@ycoding-ai/remote"
 import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
@@ -76,7 +77,7 @@ describe("remote workspace session creation", () => {
     } finally { await h.stop() }
   })
 
-  test("failed first-prompt upload retains the created Session ID and attachment for explicit retry", async () => {
+  test("failed first-prompt upload retains the created Session ID and attachment for retry without duplicating creation", async () => {
     let failed = true
     const h = await setup((request) => request.operation === "session.attachment.upload"
       ? failed ? { ok: false, code: "invalid_message", message: "Upload failed" } : { ok: true, value: { uri: `ycoding-upload://${String(request.input?.uploadID)}` } }
@@ -85,13 +86,15 @@ describe("remote workspace session creation", () => {
       await loadWorkspaces(h.store)
       const files = [{ uri: "data:image/png;base64,AAAA", name: "capture.png" }]
       expect(await h.store.createSession({ workspaceID: workspace.id, prompt: { text: "Inspect", files } })).toBe(created.id)
-      await waitFor(() => h.store.state().mutations[0]?.state === "failed")
+      await waitFor(() => h.relay.requests.some((request) => request.operation === "session.attachment.upload") && h.store.state().upload === undefined)
       const mutation = h.store.state().mutations[0]!
-      expect(mutation).toMatchObject({ sessionID: created.id, detail: "Upload failed", input: { files } })
+      expect(mutation).toMatchObject({ sessionID: created.id, state: "sending", input: { files } })
+      expect(h.store.state().mutationToasts ?? []).toEqual([])
       expect(h.store.state().sessionCreation).toBeUndefined()
       expect(h.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
       failed = false
       await h.store.retryMutation(mutation.id)
+      await waitFor(() => h.store.state().mutations.length === 0)
       expect(h.store.state().mutations).toEqual([])
       expect(h.relay.requests.filter((request) => request.operation === "session.create")).toHaveLength(1)
       expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
@@ -268,6 +271,48 @@ describe("remote workspace session creation", () => {
       expect(attempts).toBe(1)
       expect(await h.store.retrySessionCreation()).toBe(created.id)
       expect(h.relay.requests.filter((request) => request.operation === "session.create").map((request) => request.input?.id)).toEqual([created.id, created.id])
+    } finally { await h.stop() }
+  })
+
+  test("traces connection, availability and an uncertain creation with joinable IDs and no identifying data", async () => {
+    let attempts = 0
+    const h = await setup((request) => request.operation === "workspace.list"
+      ? { ok: true, value: { data: [workspace] } }
+      : request.operation === "session.create" ? ++attempts === 1 ? "close" : { ok: true, value: { data: created } }
+      : request.operation === "session.get" ? { ok: false, code: "session_not_allowed", message: "Session not found" } : "default")
+    try {
+      expect(await h.store.createSession({ workspaceID: workspace.id })).toBeUndefined()
+      await loadWorkspaces(h.store)
+      await h.store.createSession({ workspaceID: workspace.id })
+      await waitFor(() => h.store.state().connection.kind === "connected" && h.relay.connections >= 2)
+      expect(h.store.state().sessionCreation?.status).toBe("unknown")
+      expect(await h.store.createSession({ workspaceID: workspace.id })).toBeUndefined()
+      expect(await h.store.retrySessionCreation()).toBe(created.id)
+      expect(h.relay.requests.filter((request) => request.operation === "session.create").map((request) => request.input?.id)).toEqual([created.id, created.id])
+
+      const trace = h.store.latency.snapshot().trace
+      const established = trace.flatMap((entry) => entry.kind === "connection" && entry.phase === "established" ? [entry] : [])
+      expect(established).toHaveLength(2)
+      expect(established.map((entry) => entry.reconnect)).toEqual([false, true])
+      expect(established.every((entry) => entry.revision === 5 && /^[0-9a-f]{12}$/.test(entry.contract))).toBe(true)
+      const [first, second] = established.map((entry) => entry.connection)
+      expect(first).not.toBe(second)
+      expect(trace.find((entry) => entry.kind === "connection" && entry.phase === "closed")).toMatchObject({
+        connection: first, initiator: "relay", code: 1012, reason: "EPOCH", established: true,
+      })
+      expect(trace.some((entry) => entry.kind === "connection" && entry.phase === "reconnecting" && entry.attempt === 1)).toBe(true)
+      const creates = trace.flatMap((entry) => entry.kind === "request" && entry.operation === "session.create" ? [entry] : [])
+      expect(creates.map((entry) => [entry.outcome, entry.connection])).toEqual([["unknown", first], ["ok", second]])
+      expect(creates.every((entry) => typeof entry.requestID === "string" && /^[0-9]+$/.test(entry.requestID))).toBe(true)
+      expect(trace.find((entry) => entry.kind === "request" && entry.operation === "session.get")).toMatchObject({ outcome: "failed", connection: second })
+      await waitFor(() => h.store.latency.snapshot().trace.some((entry) => entry.kind === "request" && entry.operation === "session.snapshot"))
+      expect(h.store.latency.snapshot().trace.find((entry) => entry.kind === "request" && entry.operation === "session.snapshot")).toMatchObject({ outcome: "ok", connection: second })
+      expect(trace.flatMap((entry) => entry.kind === "create" ? [entry.cause === undefined ? entry.phase : `${entry.phase}:${entry.cause}`] : [])).toEqual([
+        "unavailable:workspace-list", "started", "unknown:outcome_unknown", "unavailable:unresolved", "reconciling", "accepted",
+      ])
+      const serialized = JSON.stringify(trace)
+      for (const value of [created.id, workspace.id, workspace.directory, workspace.projectID, "Session not found"]) expect(serialized).not.toContain(value)
+      expect(trace.some((entry) => isRemoteLatencySample(entry))).toBe(false)
     } finally { await h.stop() }
   })
 

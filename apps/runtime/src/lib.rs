@@ -76,6 +76,7 @@ mod usage;
 mod usage_accounting;
 mod usage_dashboard;
 mod vcs;
+mod wire_trace;
 
 pub use auth::LocalAuth;
 pub use dispatch::{Boxed, Bulk, Dispatcher, Failure, Invocation, RegistrationError, Settled};

@@ -164,3 +164,13 @@ describe("Ledger Settings composition", () => {
     expect(tsx).toContain('aria-expanded={open()} aria-controls="permission-settings-rules"')
   })
 })
+
+describe("Web latency report", () => {
+  test("counts the tab-only connection trace, copies it with the samples, and clears both", async () => {
+    const tsx = await read("settings.tsx")
+    expect(tsx).toContain("const text = () => JSON.stringify({ version: 1, ...report() }, null, 2)")
+    expect(tsx).toContain("`Connection trace: ${report().trace.length} events (up to 40), kept in this tab only.`")
+    expect(tsx).toContain("disabled={report().samples.length === 0 && report().trace.length === 0}")
+    expect(tsx).toContain("remote.store.latency.clear(); remote.store.latency.clearTrace(); setReport(remote.store.latency.snapshot())")
+  })
+})

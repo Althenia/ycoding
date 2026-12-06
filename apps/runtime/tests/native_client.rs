@@ -67,6 +67,7 @@ async fn connection_ends_record_the_closing_side_and_reason() {
         .await;
         let origin = format!("http://{}", server.address());
         let endpoint = || Endpoint::explicit(&origin, Some("synthetic".into())).unwrap();
+        let start_offset = log.len();
         let client = Client::connect(endpoint()).await.unwrap();
         client
             .close("fixture link lost: event stream interrupted")
@@ -75,7 +76,20 @@ async fn connection_ends_record_the_closing_side_and_reason() {
         log.wait_for(&[
             "v5 peer closed the connection",
             "code=Some(1000)",
-            "reason=\"fixture link lost: event stream interrupted\"",
+            "reason=\"other\"",
+        ])
+        .await;
+        assert!(
+            !log.since(start_offset)
+                .contains("fixture link lost: event stream interrupted"),
+            "free-text peer close reasons must be redacted to fixed labels"
+        );
+        let labelled = Client::connect(endpoint()).await.unwrap();
+        labelled.close("client_closed").await.unwrap();
+        log.wait_for(&[
+            "v5 peer closed the connection",
+            "code=Some(1000)",
+            "reason=\"client_closed\"",
         ])
         .await;
         let _connected = Client::connect(endpoint()).await.unwrap();

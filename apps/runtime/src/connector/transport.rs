@@ -1,5 +1,5 @@
 use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, lock, quota};
-use crate::{Bulk, Dispatcher, Environment, Settled, ids};
+use crate::{Bulk, Dispatcher, Environment, Settled, ids, wire_trace::Trace};
 use axum::http::header::AUTHORIZATION;
 use prost::{Message, Name};
 use std::{
@@ -194,7 +194,12 @@ async fn supervise(
         }
         tracing::info!(
             attempt,
+            connection = lifetime.connection(),
             cause = cause(&result),
+            close_code = match &result {
+                Err(Error::Connection(ConnectionFailure::Closed { code, .. })) => *code,
+                _ => None,
+            },
             established_ms,
             "remote connection attempt ended"
         );
@@ -345,6 +350,7 @@ struct Work {
     cancelled: Arc<AtomicBool>,
     read: Option<tokio::task::AbortHandle>,
     scope: v5::Scope,
+    trace: Option<Trace>,
 }
 
 struct Transfer {
@@ -372,7 +378,7 @@ struct Driver {
 }
 
 struct ConnectionLifetime {
-    opened: std::sync::Mutex<Option<Instant>>,
+    opened: std::sync::Mutex<Option<(Instant, String)>>,
     attempt: u32,
     lost: Option<Instant>,
 }
@@ -386,16 +392,22 @@ impl ConnectionLifetime {
         }
     }
 
-    fn established(&self) {
+    /// Records the relay-assigned connection epoch, which the relay logs for this leg and joins to browser legs.
+    fn established(&self, connection: &str, version: &str, peer_contract: Option<&str>) {
         let Ok(mut opened) = self.opened.lock() else {
             return;
         };
         if opened.is_some() {
             return;
         }
-        *opened = Some(Instant::now());
+        *opened = Some((Instant::now(), connection.to_owned()));
         tracing::info!(
             attempt = self.attempt,
+            %connection,
+            version,
+            revision = limits::REVISION,
+            local_contract = crate::wire_trace::local_contract(),
+            peer_contract,
             recovered_after_ms = self.lost.map(|lost| lost.elapsed().as_millis() as u64),
             "remote connection established"
         );
@@ -405,7 +417,14 @@ impl ConnectionLifetime {
         self.opened
             .lock()
             .ok()
-            .and_then(|opened| opened.map(|opened| opened.elapsed()))
+            .and_then(|opened| opened.as_ref().map(|(opened, _)| opened.elapsed()))
+    }
+
+    fn connection(&self) -> Option<String> {
+        self.opened
+            .lock()
+            .ok()
+            .and_then(|opened| opened.as_ref().map(|(_, connection)| connection.clone()))
     }
 }
 
@@ -445,7 +464,10 @@ impl Drop for Driver {
         }
         self.events.environment.subscriptions.release(&self.epoch);
         self.peer.revoke();
-        for work in self.work.values() {
+        for (id, work) in std::mem::take(&mut self.work) {
+            if let Some(trace) = work.trace {
+                trace.abandoned("remote", &self.epoch, &id, "connection_closed");
+            }
             work.cancelled.store(true, Ordering::Release);
             if let Some(read) = &work.read {
                 read.abort();
@@ -792,7 +814,7 @@ async fn connect(
                     Decision::Send(_) => handed = true,
                     Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
                     Decision::Closed(close) => {
-                        tracing::debug!(category = ?close.category, code = close.code, length, "remote connection closed at handoff");
+                        tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, length, "remote connection closed at handoff");
                         return Err(driver.protocol_close(close.category));
                     }
                     _ => {}
@@ -828,7 +850,7 @@ async fn connect(
             match decision {
                 Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
                 Decision::Closed(close) => {
-                    tracing::debug!(category = ?close.category, code = close.code, "remote connection closed while scheduling");
+                    tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, "remote connection closed while scheduling");
                     return Err(driver.protocol_close(close.category));
                 }
                 _ => {}
@@ -926,6 +948,9 @@ async fn connect(
                     if work.cancelled.load(Ordering::Acquire) {
                         continue;
                     }
+                    if let Some(trace) = work.trace {
+                        trace.settled("remote", &driver.epoch, &id, settled.as_ref());
+                    }
                     let settled = driver.subscription_result(settled, work.scope)?;
                     driver.complete(settled)?;
                 }
@@ -964,6 +989,7 @@ async fn connect(
                 } else {
                     None
                 };
+                let peer_contract = peer_digest.as_deref().map(|digest| &digest[..digest.len().min(12)]);
                 let ordinal = frame.delivery_ordinal;
                 let decisions = driver.machine.accept_incoming(&token, frame, driver.now()).map_err(protocol_error)?;
                 for decision in decisions {
@@ -972,7 +998,7 @@ async fn connect(
                             if let Some(peer_digest) = peer_digest.as_deref().filter(|digest| *digest != CONTRACT_DIGEST) {
                                 tracing::warn!(local_digest = CONTRACT_DIGEST, peer_digest, "Contract digest differs");
                             }
-                            lifetime.established();
+                            lifetime.established(&driver.epoch, &environment.services.identity.version, peer_contract);
                             if let Some(quota_published) = &mut quota_published {
                                 quota_published.borrow_and_update();
                             }
@@ -985,6 +1011,7 @@ async fn connect(
                         Decision::Request(request) => {
                             driver.consume(ordinal)?;
                             let descriptor = dispatcher.descriptor(request.operation_id).ok_or(Error::Incompatible)?;
+                            let trace = Trace::start(descriptor);
                             driver.stash_log(&request, &descriptor.diagnostic_name)?;
                             let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
                             let cancelled = Arc::new(AtomicBool::new(false));
@@ -1012,7 +1039,7 @@ async fn connect(
                                 let settled = dispatcher.invoke_remote(environment, connection_id, &peer, request).await;
                                 let _ = completed.send((id, settled)).await;
                             });
-                            driver.work.insert(request_id, Work { cancelled, read: (!mutation).then(|| job.abort_handle()), scope });
+                            driver.work.insert(request_id, Work { cancelled, read: (!mutation).then(|| job.abort_handle()), scope, trace });
                             tasks.jobs.push(job);
                         },
                         Decision::Control(control) => {
@@ -1032,7 +1059,7 @@ async fn connect(
                         Decision::EventBatchReleased { .. } => {},
                         Decision::Closed(close) => {
                             let reason = close.reason();
-                            tracing::debug!(category = ?close.category, code = close.code, %reason, "remote connection closed while receiving");
+                            tracing::info!(connection = %driver.epoch, initiator = "local", category = ?close.category, code = close.code, "remote connection closed while receiving");
                             carrier.close(close.code, reason.as_ref()).await;
                             return Err(driver.protocol_close(close.category));
                         },
@@ -1182,6 +1209,9 @@ impl Driver {
         if let v5::cancel::Target::RequestId(id) = target
             && let Some(work) = self.work.remove(id)
         {
+            if let Some(trace) = work.trace {
+                trace.abandoned("remote", &self.epoch, id, "cancelled");
+            }
             work.cancelled.store(true, Ordering::Release);
             if let Some(read) = work.read {
                 read.abort();

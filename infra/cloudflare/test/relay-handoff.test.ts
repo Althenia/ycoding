@@ -15,6 +15,8 @@ import {
   event_subscribe_ResultSchema,
   session_create_RequestSchema,
   session_create_ResultSchema,
+  ConflictErrorSchema,
+  ConflictError__tag,
 } from "../../../apps/shared/src/protocol/v5"
 import { frameReservation } from "../../../apps/shared/src/remote/index"
 import type { RelayAuthority } from "../src/relay/binary-core"
@@ -328,4 +330,100 @@ test("relay handoff preserves the rejection of a genuinely regressing clock", as
   await h.attach("client")
   time--
   expect(() => h.relay.sweep()).toThrow("monotonic time")
+})
+
+test("relay diagnostics join both legs by connection epoch and request without identifying data", async () => {
+  const h = await harness({ ownerID: "owner-private", deviceID: "device-private" })
+  const creation = operations.find((item) => item.diagnosticName === "session.create")!
+  const sessionID = encodeLossless("ses_private_create")
+  const createRequest = (client: Awaited<ReturnType<typeof h.attach>>) =>
+    client.request(
+      creation.operationId,
+      create(ScopeSchema, { target: { case: "workspace", value: "wsp_private" } }),
+      encodeStrict(session_create_RequestSchema, create(session_create_RequestSchema, { payload: { id: sessionID } })),
+      512,
+      h.now(),
+    ).requestID!
+  const dispatched = () => {
+    const input = h
+      .receive("agent")
+      .flatMap((entry) => entry.decisions)
+      .find((entry) => entry.type === "dispatch")
+    if (input?.type !== "dispatch") throw new Error("Missing dispatch")
+    return input.requestID
+  }
+
+  const agent = await h.attach("agent", "agent")
+  h.at(5)
+  const client = await h.attach("client")
+  expect(h.diagnostics.filter((record) => record.event === "peer.established")).toEqual([
+    { event: "peer.established", role: "agent", connection: agent.connectionEpoch, mode: "pending", revision: 5, contract: expect.stringMatching(/^[0-9a-f]{12}$/) },
+    { event: "peer.established", role: "client", connection: client.connectionEpoch, mode: "pending", revision: 5, contract: expect.stringMatching(/^[0-9a-f]{12}$/) },
+  ])
+
+  const first = createRequest(client)
+  await h.send("client")
+  const firstUpstream = dispatched()
+  h.at(9)
+  agent.enqueue(
+    {
+      case: "result",
+      value: create(ResultSchema, {
+        requestId: firstUpstream,
+        operationId: creation.operationId,
+        settlement: creation.settlement,
+        outcome: {
+          case: "error",
+          value: {
+            typeName: ConflictErrorSchema.typeName,
+            payload: encodeStrict(
+              ConflictErrorSchema,
+              create(ConflictErrorSchema, { Tag: ConflictError__tag.CONFLICTERROR__TAG_CONFLICTERROR, message: encodeLossless("Busy") }),
+            ),
+          },
+        },
+      }),
+    },
+    512,
+    h.now(),
+  )
+  await h.send("agent")
+  expect(h.receive("client").flatMap((entry) => entry.decisions)).toContainEqual(
+    expect.objectContaining({ type: "settled", requestID: first, status: "rejected" }),
+  )
+
+  const lost = createRequest(client)
+  await h.send("client")
+  const lostUpstream = dispatched()
+  h.at(20)
+  await h.relay.agentClosed(
+    { connectionID: "agent", role: "agent", ownerID: "owner-private", deviceID: "device-private", browserSessionID: "agent", credentialExpiresAt: 1_000_000 },
+    1006,
+  )
+  expect(h.close).toContainEqual({ id: "client", code: 1012, reason: "EPOCH" })
+
+  const traced = { operation: "session.create", client: client.connectionEpoch, agent: agent.connectionEpoch }
+  expect(h.diagnostics.filter((record) => record.event.startsWith("request."))).toEqual([
+    { event: "request.forwarded", ...traced, clientRequest: first, agentRequest: firstUpstream },
+    { event: "request.settled", ...traced, clientRequest: first, agentRequest: firstUpstream, outcome: "error", errorType: "ycoding.v5.ConflictError", elapsedMs: 4 },
+    { event: "request.forwarded", ...traced, clientRequest: lost, agentRequest: lostUpstream },
+    { event: "request.settled", ...traced, clientRequest: lost, agentRequest: lostUpstream, outcome: "cancelled", elapsedMs: 11 },
+  ])
+  expect(h.diagnostics.filter((record) => record.event === "peer.closed")).toEqual([
+    { event: "peer.closed", role: "agent", connection: agent.connectionEpoch, initiator: "peer", stage: "peer-closed", code: 1006, reason: "PEER", established: true, uptimeMs: 20 },
+    { event: "peer.closed", role: "client", connection: client.connectionEpoch, initiator: "relay", stage: "agent-lost", code: 1012, reason: "EPOCH", established: true, uptimeMs: 15 },
+  ])
+
+  const nextAgent = await h.attach("agent-2", "agent")
+  const nextClient = await h.attach("client-2")
+  expect(new Set([nextAgent.connectionEpoch, nextClient.connectionEpoch, agent.connectionEpoch, client.connectionEpoch]).size).toBe(4)
+  expect(h.diagnostics.filter((record) => record.event === "peer.established").map((record) => record.connection)).toEqual([
+    agent.connectionEpoch,
+    client.connectionEpoch,
+    nextAgent.connectionEpoch,
+    nextClient.connectionEpoch,
+  ])
+  const serialized = JSON.stringify(h.diagnostics)
+  for (const secret of ["owner-private", "device-private", "ses_private_create", "wsp_private", "client-2", "agent-2"])
+    expect(serialized).not.toContain(secret)
 })

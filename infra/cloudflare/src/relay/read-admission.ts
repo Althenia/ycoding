@@ -23,7 +23,7 @@ type Authority<P> = {
     readonly authorizeClientCommand: (sessionID: string, deviceID: string) => Promise<RelayAuthority>
     readonly authorizeAgentCommand: (deviceID: string) => Promise<RelayAuthority>
   }
-  readonly drop: (peer: P, code: number, reason: string) => void
+  readonly drop: (peer: P, code: number, reason: string, stage: string) => void
 }
 
 export function relayPeerAlive<P extends RelayPeer>(peers: ReadonlyMap<string, P>, peer: P) {
@@ -33,7 +33,7 @@ export function relayPeerAlive<P extends RelayPeer>(peers: ReadonlyMap<string, P
 export async function authorizeRelayPeer<P extends RelayPeer>(peer: P, { peers, deps, drop }: Authority<P>) {
   if (!relayPeerAlive(peers, peer)) return false
   if (deps.now() >= peer.identity.credentialExpiresAt) {
-    drop(peer, 4401, "DIRECTION")
+    drop(peer, 4401, "DIRECTION", "credential-expired")
     return false
   }
   const authority =
@@ -42,7 +42,7 @@ export async function authorizeRelayPeer<P extends RelayPeer>(peer: P, { peers, 
       : await deps.authorizeClientCommand(peer.identity.browserSessionID, peer.identity.deviceID)
   if (!relayPeerAlive(peers, peer)) return false
   if (deps.now() >= peer.identity.credentialExpiresAt) {
-    drop(peer, 4401, "DIRECTION")
+    drop(peer, 4401, "DIRECTION", "credential-expired")
     return false
   }
   if (!authority.ok || authority.ownerID !== peer.identity.ownerID) {
@@ -50,6 +50,7 @@ export async function authorizeRelayPeer<P extends RelayPeer>(peer: P, { peers, 
       peer,
       !authority.ok && ["revoked_session", "expired_session"].includes(authority.reason) ? 4401 : 4403,
       "DIRECTION",
+      authority.ok ? "owner-mismatch" : "authority-refused",
     )
     return false
   }
