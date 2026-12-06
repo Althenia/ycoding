@@ -60,8 +60,7 @@ test("the native Project release shard checks admission, gating and Goal settlem
   const step = jobStep("verify-source", "Verify native Project orchestration")
   expect(targetSuites("full")).toContain("tui-project")
   expect(step.if).toBe("matrix.suite == 'tui-project'")
-  expect(step.run).toContain("-p ycoding-core --test coordination_admission admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement -- --exact")
-  expect(step.run).toContain("-p ycoding-runtime --test goal_autonomy goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption -- --exact")
+  expect(step.run).toContain("-p ycoding-runtime -p ycoding-core --test coordination_admission --test goal_autonomy -- admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption --exact")
 })
 
 test("the Linux runtime shard runs the exact native recovery cases after the existing contracts", () => {
@@ -70,17 +69,21 @@ test("the Linux runtime shard runs the exact native recovery cases after the exi
   expect(verify).toContain("\n    runs-on: ubuntu-24.04\n")
   const steps = verify.split("\n      - name: ").slice(1).filter((step) => step.startsWith("Verify native contract boundaries\n"))
   expect(steps).toHaveLength(1)
-  const cargo = "cargo test --locked --manifest-path Cargo.toml -p"
+  const cargo = 'cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}"'
   expect(Bun.YAML.parse(`name: ${steps[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
     name: "Verify native contract boundaries",
     if: "matrix.suite == 'tui-runtime'",
     run: [
-      "cargo test --locked -p ycoding-ai --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact",
-      `${cargo} ycoding-schema --test autonomy_review`,
-      `${cargo} ycoding-protocol --test wire_session`,
-      `${cargo} ycoding-protocol --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing`,
-      `${cargo} ycoding-runtime --test daily_workflows restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming -- --exact`,
-      `${cargo} ycoding-runtime --test events reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity -- --exact`,
+      "pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)",
+      `${cargo} --no-run \\`,
+      "  --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \\",
+      "  --test daily_workflows --test events --test service_failed_boot \\",
+      "  --test guardrail_decision --test session_compaction_policy --test session_lifecycle",
+      `${cargo} --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact`,
+      `${cargo} --test autonomy_review`,
+      `${cargo} --test wire_session`,
+      `${cargo} --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing`,
+      `${cargo} --test daily_workflows --test events -- restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity --exact`,
     ].join("\n") + "\n",
   })
 })
@@ -90,14 +93,13 @@ test("release source verification selects the native startup diagnostic regressi
   const steps = verify.split("\n      - name: ").slice(1)
   const selected = steps.filter((step) => step.startsWith("Verify native startup diagnostics\n"))
   expect(selected).toHaveLength(1)
-  const cargo = "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime"
   expect(Bun.YAML.parse(`name: ${selected[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
     name: "Verify native startup diagnostics",
     if: "matrix.suite == 'tui-runtime'",
     run: [
-      `${cargo} --test service_failed_boot failed_composition_registration_deletion_stops_owner_and_releases_listener -- --exact`,
-      `${cargo} --test service_failed_boot failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop -- --exact`,
-      `${cargo} --lib production::tests::retention_settings_fail_startup_when_the_first_load_fails -- --exact`,
+      "pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)",
+      'cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test service_failed_boot -- failed_composition_registration_deletion_stops_owner_and_releases_listener failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop --exact',
+      "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- production::tests::retention_settings_fail_startup_when_the_first_load_fails --exact",
     ].join("\n") + "\n",
   })
   expect(steps.indexOf(selected[0]!)).toBeGreaterThan(steps.findIndex((step) => step.startsWith("Verify native runtime receipt\n")))
@@ -106,10 +108,10 @@ test("release source verification selects the native startup diagnostic regressi
 test("release source verification keeps native assessment boundaries", () => {
   const native = jobStep("verify-source", "Verify native assessment and compaction boundaries")
   expect(native.if).toBe("matrix.suite == 'tui-runtime'")
-  expect(native.run).toContain("qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance -- --exact")
-  expect(native.run).toContain("unqualified_tied_or_conflicting_grades_escalate_with_their_provenance -- --exact")
-  expect(native.run).toContain("refusal_invalid_grades_and_deadline_escalate_without_grades -- --exact")
-  expect(native.run).toContain("constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice -- --exact")
+  expect(native.run).toContain("qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance")
+  expect(native.run).toContain("unqualified_tied_or_conflicting_grades_escalate_with_their_provenance")
+  expect(native.run).toContain("refusal_invalid_grades_and_deadline_escalate_without_grades")
+  expect(native.run).toContain("constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice --exact")
 })
 
 test("release source verification selects duplicate-pin and reclaim durability cases", () => {
@@ -117,14 +119,13 @@ test("release source verification selects duplicate-pin and reclaim durability c
   const steps = verify.split("\n      - name: ").slice(1)
   const selected = steps.filter((step) => step.startsWith("Verify Session pin durability\n"))
   expect(selected).toHaveLength(1)
-  const cargo = "cargo test --locked --manifest-path Cargo.toml -p"
   expect(Bun.YAML.parse(`name: ${selected[0]!.replace(/^ {8}/gm, "")}`)).toEqual({
     name: "Verify Session pin durability",
     if: "matrix.suite == 'tui-runtime'",
     run: [
-      `${cargo} ycoding-core --test session_lifecycle duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin -- --exact`,
-      `${cargo} ycoding-core --test session_lifecycle pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats -- --exact`,
-      `${cargo} ycoding-store --lib engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync -- --exact`,
+      "pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)",
+      'cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact',
+      "cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync --exact",
     ].join("\n") + "\n",
   })
 })
@@ -759,11 +760,11 @@ test("source verification legs start in parallel with the native builds", () => 
     ["Build web application", "matrix.suite == 'web'"],
     ["Verify Cloudflare Worker", "matrix.suite == 'web'"],
     ["Verify Chrome extension suites", "matrix.suite == 'cli'"],
-    ["Verify native Project orchestration", "matrix.suite == 'tui-project'"],
     ["Verify native assessment and compaction boundaries", "matrix.suite == 'tui-runtime'"],
     ["Verify installer and web assets", "matrix.suite == 'web'"],
   ])
     expect(verify).toContain(`      - name: ${step}\n        if: ${condition}\n`)
+  expect(jobStep("verify-source", "Verify native Project orchestration").if).toBe("matrix.suite == 'tui-project'")
   expect(verify).not.toContain("uses: ./.github/actions/verify-browser-host")
   expect(verify).toContain("bun test --cwd extensions/chrome ./test/protocol.test.js ./test/service-worker.test.js ./test/design-md.test.js")
   expect(verify).not.toContain("test:integration:")
@@ -938,7 +939,7 @@ test("test workflow saves generic Rust dependency caches only after workspace ar
   expect(save).toContain("uses: ./.github/actions/setup-rust/save")
   expect(save).toContain("cache-key: ${{ steps.native-rust.outputs.cargo-cache-key }}")
   expect(save).toContain("cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}")
-  expect(save).toContain("build-succeeded: ${{ steps.native-build.outcome == 'success' }}")
+  expect(save).toContain("build-succeeded: ${{ matrix.suite == 'tui-runtime' && steps.native-build.outcome == 'success' || steps.project-tests.outcome == 'success' }}")
   expect(verify).toContain("      - name: Setup Rust for native contracts\n        id: native-rust\n")
   expect(verify).not.toContain("secrets.")
   for (const job of ["build", "native-windows"]) expect(workflowJob(testWorkflow, job)).not.toContain("secrets.")

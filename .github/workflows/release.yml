@@ -165,7 +165,7 @@ jobs:
 
       - name: Build native runtime
         id: native-build
-        if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
+        if: matrix.suite == 'tui-runtime'
         run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
 
       - name: Verify native runtime receipt
@@ -181,40 +181,42 @@ jobs:
       - name: Verify native contract boundaries
         if: matrix.suite == 'tui-runtime'
         run: |
-          cargo test --locked -p ycoding-ai --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-schema --test autonomy_review
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-protocol --test wire_session
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-protocol --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --test daily_workflows restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --test events reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity -- --exact
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --no-run \
+            --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \
+            --test daily_workflows --test events --test service_failed_boot \
+            --test guardrail_decision --test session_compaction_policy --test session_lifecycle
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test autonomy_review
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test wire_session
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test daily_workflows --test events -- restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity --exact
 
       - name: Verify native Project orchestration
+        id: project-tests
         if: matrix.suite == 'tui-project'
         run: |
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test coordination_admission admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --test goal_autonomy goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption -- --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-core --test coordination_admission --test goal_autonomy -- admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption --exact
 
       - name: Verify native startup diagnostics
         if: matrix.suite == 'tui-runtime'
         run: |
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --test service_failed_boot failed_composition_registration_deletion_stops_owner_and_releases_listener -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --test service_failed_boot failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime --lib production::tests::retention_settings_fail_startup_when_the_first_load_fails -- --exact
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test service_failed_boot -- failed_composition_registration_deletion_stops_owner_and_releases_listener failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- production::tests::retention_settings_fail_startup_when_the_first_load_fails --exact
 
       - name: Verify native assessment and compaction boundaries
         if: matrix.suite == 'tui-runtime'
         run: |
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test guardrail_decision qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test guardrail_decision unqualified_tied_or_conflicting_grades_escalate_with_their_provenance -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test guardrail_decision refusal_invalid_grades_and_deadline_escalate_without_grades -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test session_compaction_policy constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice -- --exact
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test guardrail_decision --test session_compaction_policy -- qualifying_grades_settle_with_the_highest_confidence_choice_and_full_provenance unqualified_tied_or_conflicting_grades_escalate_with_their_provenance refusal_invalid_grades_and_deadline_escalate_without_grades constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice --exact
 
       - name: Verify Session pin durability
         if: matrix.suite == 'tui-runtime'
         run: |
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test session_lifecycle duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-core --test session_lifecycle pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats -- --exact
-          cargo test --locked --manifest-path Cargo.toml -p ycoding-store --lib engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync -- --exact
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_and_both_reclaim_passes_sync --exact
 
       - name: Verify installer and web assets
         if: matrix.suite == 'web'
@@ -237,7 +239,7 @@ jobs:
         with:
           cache-key: ${{ steps.native-rust.outputs.cargo-cache-key }}
           cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}
-          build-succeeded: ${{ steps.native-build.outcome == 'success' }}
+          build-succeeded: ${{ matrix.suite == 'tui-runtime' && steps.native-build.outcome == 'success' || steps.project-tests.outcome == 'success' }}
 
   build-desktop-runtime:
     name: build Apple Silicon release packages
@@ -269,7 +271,7 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          cache-profile: ""
+          cache-profile: release
           components: ""
 
       - name: Resolve unsigned Apple Silicon build identity

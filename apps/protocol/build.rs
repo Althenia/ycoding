@@ -52,6 +52,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../protocol")
         .canonicalize()?;
+    #[cfg(windows)]
+    let source = {
+        let raw = source.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{stripped}"))
+        } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            PathBuf::from(stripped)
+        } else {
+            source
+        }
+    };
     println!(
         "cargo:rerun-if-changed={}",
         source.join("ycoding/v5").display()

@@ -28,9 +28,9 @@ debug = "line-tables-only"
 debug = 0
 
 [profile.release]
-opt-level = "z"
+opt-level = 1
 lto = false
-codegen-units = 16
+codegen-units = 256
 strip = "symbols"
 debug = false
 

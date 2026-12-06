@@ -99,6 +99,18 @@ jobs:
           components: ""
           install-protoc: "false"
 
+      - name: Cache Cargo source downloads for audit
+        if: needs.build-inputs.outputs.rust-audit != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
+            ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
+            ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-fetch-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-fetch-
+
       - name: Fetch locked Rust dependencies
         if: needs.build-inputs.outputs.rust-audit != 'false'
         run: cargo fetch --locked --manifest-path Cargo.toml
@@ -366,18 +378,10 @@ jobs:
           cache-profile: desktop-macos-1.100.0
           components: ""
 
-      - name: Install the GPUI toolchain
-        id: gpui-rust
-        if: needs.build-inputs.outputs.appkit != 'false'
-        # The pinned GPUI revision uses the upstream 1.100.0 toolchain.
-        run: rustup toolchain install 1.100.0 --profile minimal
-
       - name: Check native Desktop and acceptance targets
         id: desktop-compile
-        if: steps.gpui-rust.outcome == 'success'
+        if: needs.build-inputs.outputs.appkit != 'false'
         timeout-minutes: 25
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
           diagnostics=$(mktemp)
           trap 'rm -f "$diagnostics"' EXIT
@@ -399,8 +403,6 @@ jobs:
       - name: Test native Desktop
         id: desktop-tests
         if: steps.desktop-compile.outcome == 'success'
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo test --locked --manifest-path Cargo.toml -p ycoding-desktop --no-fail-fast
 
       - name: Test native TUI clipboard, PTY redraw and exit
@@ -414,16 +416,12 @@ jobs:
       - name: Exercise the main-thread AppKit GPUI window
         if: ${{ !cancelled() && steps.desktop-compile.outcome == 'success' }}
         timeout-minutes: 5
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.0"
         run: cargo run --locked --manifest-path Cargo.toml -p ycoding-desktop --example appkit_smoke
 
       - name: Build the native visual acceptance harness
         id: desktop-visual-build
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-compile.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
           cargo build --locked --manifest-path Cargo.toml -p ycoding-desktop --features visual-fixture --example visual_scene
 
@@ -460,8 +458,6 @@ jobs:
         id: desktop-visual
         if: ${{ !cancelled() && inputs.desktop_visual_capture && steps.desktop-visual-build.outcome == 'success' }}
         timeout-minutes: 10
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.0"
         run: |
           fixture="${CARGO_TARGET_DIR:-target}/debug/examples/visual_scene"
           outcome=0

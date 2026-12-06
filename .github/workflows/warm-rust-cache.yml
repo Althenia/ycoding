@@ -50,6 +50,11 @@ jobs:
             cache_profile: desktop-macos-1.100.0
             components: ""
             timeout: 35
+          - name: macos-release
+            os: macos-26
+            cache_profile: release
+            components: ""
+            timeout: 55
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: ${{ matrix.target.timeout }}
     defaults:
@@ -73,10 +78,6 @@ jobs:
         if: steps.rust.outputs.cargo-cache-hit == 'true'
         run: echo "Exact Rust dependency cache hit on default branch; last-access timestamp refreshed."
 
-      - name: Install the GPUI toolchain
-        if: matrix.target.name == 'macos-desktop' && steps.rust.outputs.cargo-cache-hit != 'true'
-        run: rustup toolchain install 1.100.0 --profile minimal
-
       - name: Warm Rust dependency cache
         id: warm-build
         if: steps.rust.outputs.cargo-cache-hit != 'true'
@@ -96,11 +97,22 @@ jobs:
               ;;
             linux-dev)
               cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
+              cargo test --no-run --locked --manifest-path Cargo.toml \
+                -p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol \
+                --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \
+                --test daily_workflows --test events --test service_failed_boot \
+                --test guardrail_decision --test session_compaction_policy --test session_lifecycle \
+                --test coordination_admission --test goal_autonomy
+              cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib
               ;;
             macos-desktop)
-              RUSTUP_TOOLCHAIN=1.100.0 cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-desktop --lib --bins --tests
-              RUSTUP_TOOLCHAIN=1.100.0 cargo build --locked --manifest-path Cargo.toml -p ycoding-desktop --example appkit_smoke
+              cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-desktop --lib --bins --tests
+              cargo build --locked --manifest-path Cargo.toml -p ycoding-desktop --example appkit_smoke
               cargo test --no-run --locked --manifest-path Cargo.toml -p ycoding-tui --bin ycoding-tui --test private_startup
+              ;;
+            macos-release)
+              cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
+              cargo build --locked --release --manifest-path Cargo.toml -p ycoding-desktop --bin ycoding-desktop -p ycoding-tui --bin ycoding-tui
               ;;
             *)
               echo "Unsupported warm target: $WARM_TARGET" >&2

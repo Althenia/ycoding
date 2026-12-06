@@ -8,12 +8,12 @@ const json = (file: string) => JSON.parse(readFileSync(path.join(root, file), "u
 
 test("Rust setup pins tools, skips rustup caching, configures fast Windows Cargo home, and verifies protoc before extraction", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
-  expect(action).toContain('RUST_VERSION: "1.98.1"')
+  expect(action).toContain('RUST_VERSION: "1.100.0"')
   expect(action).toContain('PROTOC_VERSION: "36.2"')
   expect(action).toContain('test "$actual" = "$sha256"')
   expect(action).toContain('echo "PROTOC=$executable" >> "$GITHUB_ENV"')
   expect(action).not.toMatch(/actions\/cache(?:\/[a-z]+)?@(?![a-f0-9]{40}\b)/)
-  expect(action).not.toContain("-rustup-1.98.1")
+  expect(action).not.toContain("-rustup-1.100.0")
   expect(action).not.toContain("~/.rustup/toolchains")
   const before = action.split("- name: Install Rust toolchain")[0]
   expect(before).toContain("CARGO_HOME=$cargo_home")
@@ -29,8 +29,8 @@ test("generic Rust dependency cache keys on toolchain, vendor and lockfile and s
   expect(restore).toContain("if: inputs.cache-profile != ''")
   expect(restore).toContain("id: cargo-cache")
   expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
-  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-\n")
+  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
+  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-\n")
   expect(restore).not.toContain("**/*.rs")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-hit }}")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-primary-key }}")
@@ -90,7 +90,7 @@ test("workspace artifact purge keeps third-party artifacts whose names match wor
 test("vendored timestamps normalize whenever the restored dependency cache matches the current vendor hash", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const step = action.split("- name: Normalize vendored source timestamps\n")[1]?.split("\n    - name: ")[0] ?? ""
-  expect(step).toContain("if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.98.1-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))")
+  expect(step).toContain("if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.100.0-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))")
   expect(step).toContain("run: find vendor -exec touch -t 200001010000 {} +")
   expect(action.indexOf("- name: Restore Rust dependencies and build artifacts")).toBeLessThan(action.indexOf("- name: Normalize vendored source timestamps"))
 })
@@ -114,6 +114,7 @@ test("warm-rust-cache seeds default-branch caches on schedule or manual dispatch
     "ubuntu-24.04:clients",
     "ubuntu-24.04:dev",
     "macos-26:desktop-macos-1.100.0",
+    "macos-26:release",
   ])
   const warmStep = parsed.jobs.warm.steps.find((step) => step.name === "Warm Rust dependency cache")
   expect(warmStep?.if).toBe("steps.rust.outputs.cargo-cache-hit != 'true'")
@@ -151,7 +152,8 @@ test("only the default-branch Apple Silicon producer can seed unsigned executabl
   const identity = step("Resolve unsigned Apple Silicon build identity")
   const restore = step("Restore prepared Apple Silicon executables")
   const save = step("Save prepared Apple Silicon executables")
-  expect(step("Setup Rust")).toContain('cache-profile: ""')
+  expect(step("Setup Rust")).toContain('cache-profile: release')
+  expect(build).not.toContain('uses: ./.github/actions/setup-rust/save')
   expect(action).not.toMatch(/sccache|release-cache:/i)
   expect(identity).toContain('source="$(git rev-parse HEAD)"')
   expect(identity).toContain('test "$source" = "$GITHUB_SHA"')
@@ -193,8 +195,10 @@ test("source verification selects native wire and autonomy contracts", () => {
   const steps = workflow.jobs["verify-source"].steps
   const selected = steps.find((step) => step.name === "Verify native contract boundaries")
   expect(selected?.if).toBe("matrix.suite == 'tui-runtime'")
-  expect(selected?.run).toContain("-p ycoding-schema --test autonomy_review")
-  expect(selected?.run).toContain("-p ycoding-protocol --test wire_session")
+  expect(selected?.run).toContain("-p ycoding-schema")
+  expect(selected?.run).toContain("--test autonomy_review")
+  expect(selected?.run).toContain("-p ycoding-protocol")
+  expect(selected?.run).toContain("--test wire_session")
   expect(selected?.run).not.toContain("--workspace")
 })
 
@@ -212,7 +216,7 @@ test("native contract runtime is built and verified before test feature unificat
   expect(build).toBeLessThan(receipt)
   expect(receipt).toBeLessThan(contracts)
   expect(build).toBeLessThan(project)
-  expect(steps[build]?.if).toBe("matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'")
+  expect(steps[build]?.if).toBe("matrix.suite == 'tui-runtime'")
   expect(steps[build]?.run).toContain("cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime")
   expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh write")
   expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh verify")

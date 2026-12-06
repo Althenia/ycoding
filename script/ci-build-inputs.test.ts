@@ -204,9 +204,8 @@ test("keeps the normal source and native checks successful on a skip and exposes
     for (const command of commands) {
       const build = check.steps.find((step) => typeof step.run === "string" && step.run.split("\n").includes(command))
       if (job === "native-desktop-macos") {
-        expect(check.steps.find((step) => step.id === "gpui-rust")?.if).toBe("needs.build-inputs.outputs.appkit != 'false'")
         expect(build?.if).toBe("steps.desktop-compile.outcome == 'success'")
-        expect(check.steps.find((step) => step.id === "desktop-compile")?.if).toBe("steps.gpui-rust.outcome == 'success'")
+        expect(check.steps.find((step) => step.id === "desktop-compile")?.if).toBe("needs.build-inputs.outputs.appkit != 'false'")
         expect(build).not.toHaveProperty("continue-on-error")
         continue
       }

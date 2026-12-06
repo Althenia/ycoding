@@ -55,7 +55,7 @@ runs:
     - name: Install Rust toolchain
       shell: bash
       env:
-        RUST_VERSION: "1.98.1"
+        RUST_VERSION: "1.100.0"
         RUST_COMPONENTS: ${{ inputs.components }}
       run: |
         set -euo pipefail
@@ -162,13 +162,13 @@ runs:
           ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
           ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
           target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
         restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-
-          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-
 
     - name: Normalize vendored source timestamps
-      if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.98.1-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))
+      if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.100.0-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))
       shell: bash
       run: find vendor -exec touch -t 200001010000 {} +
 

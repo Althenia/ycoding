@@ -61,7 +61,7 @@ async function selectBuilds() {
   try {
     const changed = changedPaths()
     const manifest: { workspaces: { packages: string[] } } = await Bun.file(path.join(root, "package.json")).json()
-    if (!manifest.workspaces.packages.every((workspace) => /^(?:apps|extensions)\/[\w.-]+$/.test(workspace))) {
+    if (!manifest.workspaces.packages.every((workspace) => /^(?:(?:apps|extensions)\/[\w.-]+|infra\/cloudflare(?:\/preview)?)$/.test(workspace))) {
       throw new Error("The workspace manifest uses an unrecognized package layout")
     }
     const workspaceManifests = new Set(manifest.workspaces.packages.map((workspace) => `${workspace}/package.json`))
