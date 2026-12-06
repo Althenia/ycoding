@@ -72,6 +72,7 @@ for name, body, sender in controls:
     ledger = "TINY" if name in {"ping", "pong", "cancel", "credit"} else "NORMAL"
     cases.append((name, "Frame", f"{header} ledger: {ledger} control {{ {name} {{ {body} }} }}", sender))
 cases.append(("http-credit", "Credit", 'ledger: BULK consumed_through: 1 transfer_id: "http-transfer"', 0))
+cases.append(("track-credit", "Credit", 'ledger: EVENT consumed_through: 1 track_id: "session/ses_1/live"', 0))
 cases.append(("notice-quota-pace", "Frame", f"{header} ledger: NORMAL control {{ notice {{ quota_pace {{ quota {{ {quota} }} at: 1800000000001 }} }} }}", 3))
 cases.append(("notice-present-quota-pace", "Frame", f"{header} ledger: NORMAL control {{ notice {{ present {{ items {{ quota_pace {{ {quota} }} }} }} }} }}", 3))
 rows = []
@@ -140,6 +141,9 @@ negatives = [
     ("zero-credit", "Credit", b"\x08\x01\x10\x00", 0),
     ("http-credit-normal", "Credit", encode("Credit", 'ledger: NORMAL consumed_through: 1 transfer_id: "http-transfer"'), 0),
     ("http-credit-empty-id", "Credit", encode("Credit", 'ledger: BULK consumed_through: 1 transfer_id: ""'), 0),
+    ("track-credit-empty", "Credit", encode("Credit", 'ledger: EVENT consumed_through: 1 track_id: ""'), 0),
+    ("track-credit-tiny", "Credit", encode("Credit", 'ledger: TINY consumed_through: 1 track_id: "index"'), 0),
+    ("track-credit-with-transfer", "Credit", encode("Credit", 'ledger: BULK consumed_through: 1 transfer_id: "t" track_id: "bulk/t"'), 0),
     ("stream-end-client", "Frame", encoded["stream-end"], 1),
     ("stream-end-duplicate", "Frame", encoded["stream-end"] + blob(19, b"\x0a\x01s"), 5),
     ("public-event-empty", "PublicEvent", b"", 0),

@@ -1,5 +1,5 @@
 syntax = "proto2";
-package ycoding.extension.v5;
+package ycoding.extension.v6;
 
 enum CapabilityFamily { TOOLS = 1; HOOKS = 2; TRANSFORMS = 3; EVENTS = 4; REGISTRATIONS = 5; MCP = 6; AUTH = 7; SESSION = 8; PROVIDERS = 9; }
 enum AuthMode { AUTO = 1; CODE = 2; }
@@ -62,11 +62,13 @@ message DomainRegistration { required TransformStage domain = 1; required string
 message Subscription { required uint64 id = 1; repeated string families = 2; }
 message OAuthRegistration { required string integration = 1; required Value method = 2; required bool refresh = 3; required bool label = 4; optional uint64 implementation = 5; }
 message RegisterTools { repeated Tool tools = 1; repeated TransformRegistration transforms = 2; repeated DomainRegistration domains = 3; repeated Subscription subscriptions = 4; repeated OAuthRegistration oauth = 5; }
+message AssistantSource { required string message_id = 1; required Text call_id = 2; }
+message ExternalSource { required Text invocation_id = 1; }
 message Call {
   required uint64 invocation = 1;
   required string session_id = 2;
-  required string message_id = 3;
-  required Text call_id = 4;
+  oneof source { AssistantSource assistant = 3; ExternalSource external = 6; }
+  required Text invocation_id = 4;
   required string agent = 5;
 }
 message Execute { required Call call = 1; required string namespace = 2; required string tool = 3; required Value input = 4; optional uint64 implementation = 5; }

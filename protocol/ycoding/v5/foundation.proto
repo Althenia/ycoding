@@ -69,6 +69,7 @@ enum CodePointLimit {
   ALERT_DETAIL_TITLE_MAX_CODEPOINTS = 120;
   BLOCKED_TITLE_MAX_CODEPOINTS = 120;
   COMPLETION_TITLE_MAX_CODEPOINTS = 120;
+  INDEX_NOTICE_TITLE_MAX_CODEPOINTS = 120;
   QUOTA_PACE_PROVIDER_ID_MAX_CODEPOINTS = 64;
   QUOTA_PACE_WINDOW_ID_MAX_CODEPOINTS = 64;
 }
@@ -79,6 +80,7 @@ enum FieldTextPolicy {
   ALERT_DETAIL_TITLE_TEXT_POLICY = 7;
   BLOCKED_TITLE_TEXT_POLICY = 7;
   COMPLETION_TITLE_TEXT_POLICY = 7;
+  INDEX_NOTICE_TITLE_TEXT_POLICY = 7;
   QUOTA_PACE_PROVIDER_ID_TEXT_POLICY = 7;
   QUOTA_PACE_WINDOW_ID_TEXT_POLICY = 7;
 }
@@ -236,7 +238,7 @@ enum LedgerClass { NORMAL = 1; EVENT = 2; BULK = 3; TINY = 4; }
 message Ping { required uint64 id = 1; }
 message Pong { required uint64 id = 1; }
 message Cancel { oneof target { string request_id = 1; string transfer_id = 2; } }
-message Credit { required LedgerClass ledger = 1; required uint64 consumed_through = 2; optional string transfer_id = 3; }
+message Credit { required LedgerClass ledger = 1; required uint64 consumed_through = 2; optional string transfer_id = 3; optional string track_id = 4; }
 message SubscriptionSnapshot { required string client_id = 1; repeated string session_ids = 2; }
 enum PriorityMode { INTERACTIVE = 1; BACKGROUND = 2; }
 message Priority { optional string client_id = 1; required PriorityMode mode = 2; }

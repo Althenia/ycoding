@@ -264,6 +264,7 @@ enum Form_ReplySourceValue1_via {
   FORM_REPLYSOURCEVALUE1_VIA_YOLO = 2 [(ycoding.v5.domain_label) = "yolo"];
   FORM_REPLYSOURCEVALUE1_VIA_GOAL = 3 [(ycoding.v5.domain_label) = "goal"];
   FORM_REPLYSOURCEVALUE1_VIA_COORDINATION = 4 [(ycoding.v5.domain_label) = "coordination"];
+  FORM_REPLYSOURCEVALUE1_VIA_APPROVE_FOR_ME = 5 [(ycoding.v5.domain_label) = "approve-for-me"];
 }
 
 enum PublicEvent_form_cancelled_type {
@@ -1139,13 +1140,13 @@ message PublicEvent_guardrail_asked_data {
   required PublicEvent_guardrail_asked_data_resources resources = 5;
   required PublicEvent_guardrail_asked_data_ruleIDs ruleIDs = 6;
   required LosslessString reason = 7;
-  required bool standard = 8;
-  optional bool hardReview = 9;
   optional Guardrail_Risk risk = 10;
   optional Guardrail_Escalation escalation = 12;
   optional Coordination_Escalation coordinationEscalation = 13;
   optional PublicEvent_guardrail_asked_data_metadata metadata = 11;
   optional Guardrail_Source source = 14;
+  reserved 8, 9;
+  reserved "standard", "hardReview";
 }
 
 message PublicEvent_guardrail_asked_data_resources {
@@ -2267,6 +2268,7 @@ message PublicEvent {
     PublicEvent_catalog_updated catalog_updated = 4 [(ycoding.v5.public_event) = { diagnostic_name: "catalog.updated" durable: false }];
     PublicEvent_agent_updated agent_updated = 5 [(ycoding.v5.public_event) = { diagnostic_name: "agent.updated" durable: false }];
     SessionLogItemValue1 session_created = 6 [(ycoding.v5.public_event) = { diagnostic_name: "session.created" durable: true }];
+    SessionLogItemValue86 session_autonomy_updated = 154 [(ycoding.v5.public_event) = { diagnostic_name: "session.autonomy.updated" durable: true }];
     SessionLogItemValue67 session_dots_access_changed = 131 [(ycoding.v5.public_event) = { diagnostic_name: "session.dots.access.changed" durable: true }];
     SessionLogItemValue2 session_agent_selected = 7 [(ycoding.v5.public_event) = { diagnostic_name: "session.agent.selected" durable: true }];
     SessionLogItemValue3 session_model_selected = 8 [(ycoding.v5.public_event) = { diagnostic_name: "session.model.selected" durable: true }];

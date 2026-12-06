@@ -1,0 +1,573 @@
+mod session;
+mod websocket;
+mod webtransport;
+mod wire;
+
+use bytes::Bytes;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
+
+pub use websocket::{
+    SUBPROTOCOL, accept_websocket, accept_websocket_with_options, dial_websocket,
+    dial_websocket_with_options, offers_subprotocol,
+};
+pub use webtransport::{Listener, Request, dial_webtransport, dial_webtransport_with_options};
+
+pub const ALPN: &str = "moqt-16";
+pub const LOCAL_PATH: &str = "/moq/v5/local";
+pub const AGENT_PATH: &str = "/moq/v5/agent";
+pub const CONTROL_TRACK: &str = "control";
+pub const RESET_DELIVERY_TIMEOUT: u32 = 0x2;
+pub const MAX_PRIORITY: u8 = 3;
+pub const REQUEST_ERROR_UNAUTHORIZED: u64 = 0x1;
+pub const REQUEST_ERROR_NOT_SUPPORTED: u64 = 0x3;
+pub const REQUEST_ERROR_DOES_NOT_EXIST: u64 = 0x10;
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBGROUP_QUEUE_CAP: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapping {
+    Legacy,
+    Tracks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub cap: u64,
+    pub allow_tracks: bool,
+}
+
+impl Options {
+    pub const fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            allow_tracks: true,
+        }
+    }
+
+    pub const fn legacy(cap: u64) -> Self {
+        Self {
+            cap,
+            allow_tracks: false,
+        }
+    }
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishDoneCode {
+    InternalError = 0x0,
+    Unauthorized = 0x1,
+    TrackEnded = 0x2,
+    GoingAway = 0x4,
+    TooFarBehind = 0x6,
+}
+
+impl PublishDoneCode {
+    pub const fn as_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishDoneStatus {
+    Known(PublishDoneCode),
+    Unknown(u64),
+}
+
+impl PublishDoneStatus {
+    pub const fn from_code(code: u64) -> Self {
+        match code {
+            0x0 => Self::Known(PublishDoneCode::InternalError),
+            0x1 => Self::Known(PublishDoneCode::Unauthorized),
+            0x2 => Self::Known(PublishDoneCode::TrackEnded),
+            0x4 => Self::Known(PublishDoneCode::GoingAway),
+            0x6 => Self::Known(PublishDoneCode::TooFarBehind),
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Known(code) => code.as_u64(),
+            Self::Unknown(code) => code,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Initiator,
+    Responder,
+}
+
+impl Side {
+    fn legacy_track(self) -> &'static str {
+        match self {
+            Self::Initiator => "initiator",
+            Self::Responder => "responder",
+        }
+    }
+
+    fn legacy_peer_track(self) -> &'static str {
+        match self {
+            Self::Initiator => "responder",
+            Self::Responder => "initiator",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Incoming {
+    Frame(Bytes),
+    Oversized(u64),
+    Failed,
+    Closed { code: Option<u16>, reason: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrackEvent {
+    Frame {
+        subgroup: u64,
+        payload: Bytes,
+    },
+    SubgroupEnded {
+        subgroup: u64,
+    },
+    SubgroupReset {
+        subgroup: u64,
+        code: u32,
+    },
+    Oversized {
+        subgroup: u64,
+        length: u64,
+    },
+    Done {
+        code: PublishDoneStatus,
+        reason: String,
+    },
+    Rejected {
+        code: u64,
+        reason: String,
+    },
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("the peer refused the upgrade with HTTP {0}")]
+    Status(u16),
+    #[error("the peer did not select the {SUBPROTOCOL} subprotocol")]
+    Subprotocol,
+    #[error("TLS failed")]
+    Tls,
+    #[error("the connection could not be opened: {0:?}")]
+    Io(std::io::ErrorKind),
+    #[error("the peer closed the session with {0:?}")]
+    Closed(Option<u16>),
+    #[error("the peer violated the MoQ carrier contract")]
+    Protocol,
+    #[error("the MoQ handshake timed out")]
+    Timeout,
+    #[error("MoQ transport failed: {0}")]
+    Transport(String),
+}
+
+pub struct Carrier {
+    mapping: Mapping,
+    outgoing: Option<mpsc::UnboundedSender<Bytes>>,
+    incoming: mpsc::Receiver<Incoming>,
+    commands: Option<mpsc::UnboundedSender<session::SessionCmd>>,
+    track_requests: Option<mpsc::UnboundedReceiver<TrackRequest>>,
+    next_local_sub: AtomicU64,
+    close: Option<oneshot::Sender<(u16, String, oneshot::Sender<()>)>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Carrier {
+    pub fn mapping(&self) -> Mapping {
+        self.mapping
+    }
+
+    pub fn send(&self, frame: Vec<u8>) -> bool {
+        let Some(outgoing) = &self.outgoing else {
+            return false;
+        };
+        // A terminated session reports its reason through `recv`, so sending stays accepted.
+        let _ = outgoing.send(Bytes::from(frame));
+        true
+    }
+
+    pub async fn recv(&mut self) -> Incoming {
+        self.incoming.recv().await.unwrap_or(Incoming::Closed {
+            code: None,
+            reason: String::new(),
+        })
+    }
+
+    pub fn subscribe_track(&self, track: impl Into<String>) -> Result<TrackReceiver, Error> {
+        if self.mapping != Mapping::Tracks {
+            return Err(Error::Protocol);
+        }
+        let track = track.into();
+        if track.is_empty() || track == CONTROL_TRACK {
+            return Err(Error::Protocol);
+        }
+        let Some(commands) = &self.commands else {
+            return Err(Error::Closed(None));
+        };
+        let local_id = self.next_local_sub.fetch_add(1, Ordering::Relaxed);
+        let (durable_tx, durable_rx) = mpsc::channel(64);
+        let (delta_tx, delta_rx) = mpsc::channel(64);
+        let (status_tx, status_rx) = mpsc::unbounded_channel();
+        commands
+            .send(session::SessionCmd::Subscribe {
+                local_id,
+                track,
+                durable: durable_tx,
+                delta: delta_tx,
+                status: status_tx,
+            })
+            .map_err(|_| Error::Closed(None))?;
+        Ok(TrackReceiver {
+            local_id,
+            durable: durable_rx,
+            delta: delta_rx,
+            status: status_rx,
+            terminal: None,
+            finished: false,
+            durable_closed: false,
+            delta_closed: false,
+            status_closed: false,
+            commands: Some(commands.clone()),
+        })
+    }
+
+    pub fn take_track_requests(&mut self) -> Option<mpsc::UnboundedReceiver<TrackRequest>> {
+        self.track_requests.take()
+    }
+
+    pub async fn accept_track(&mut self) -> Option<TrackRequest> {
+        self.track_requests.as_mut()?.recv().await
+    }
+
+    pub async fn close(mut self, code: u16, reason: &str) {
+        self.outgoing = None;
+        self.commands = None;
+        let (done, transmitted) = oneshot::channel();
+        if let Some(close) = self.close.take()
+            && close.send((code, reason.into(), done)).is_ok()
+        {
+            let _ = timeout(CLOSE_TIMEOUT, transmitted).await;
+        }
+    }
+}
+
+impl Drop for Carrier {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub struct TrackRequest {
+    track: String,
+    decision: Option<oneshot::Sender<session::TrackDecision>>,
+}
+
+impl TrackRequest {
+    pub fn track(&self) -> &str {
+        &self.track
+    }
+
+    pub fn accept(mut self, priority: u8) -> TrackPublisher {
+        let (cmds_tx, cmds_rx) = mpsc::unbounded_channel();
+        let (abort_tx, abort_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let sent = self.decision.take().is_some_and(|decision| {
+            decision
+                .send(session::TrackDecision::Accept {
+                    priority: priority.min(MAX_PRIORITY),
+                    cmds: cmds_rx,
+                    abort_end: abort_rx,
+                    closed: closed_tx,
+                })
+                .is_ok()
+        });
+        if !sent {
+            let (closed_tx, closed_rx) = watch::channel(true);
+            drop(closed_tx);
+            return TrackPublisher {
+                cmds: None,
+                abort_end: None,
+                next_subgroup: Arc::new(AtomicU64::new(1)),
+                closed: closed_rx,
+            };
+        }
+        TrackPublisher {
+            cmds: Some(cmds_tx),
+            abort_end: Some(abort_tx),
+            next_subgroup: Arc::new(AtomicU64::new(1)),
+            closed: closed_rx,
+        }
+    }
+
+    pub fn reject(mut self, code: u64, reason: &str) {
+        if let Some(decision) = self.decision.take() {
+            let _ = decision.send(session::TrackDecision::Reject {
+                code,
+                reason: reason.into(),
+            });
+        }
+    }
+}
+
+impl Drop for TrackRequest {
+    fn drop(&mut self) {
+        if let Some(decision) = self.decision.take() {
+            let _ = decision.send(session::TrackDecision::Reject {
+                code: REQUEST_ERROR_DOES_NOT_EXIST,
+                reason: "does not exist".into(),
+            });
+        }
+    }
+}
+
+pub struct TrackPublisher {
+    cmds: Option<mpsc::UnboundedSender<session::PublishCmd>>,
+    abort_end: Option<oneshot::Sender<(PublishDoneCode, String)>>,
+    next_subgroup: Arc<AtomicU64>,
+    closed: watch::Receiver<bool>,
+}
+
+impl TrackPublisher {
+    pub fn send(&self, frame: Vec<u8>) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.cmds.as_ref().is_some_and(|cmds| {
+            cmds.send(session::PublishCmd::Frame(Bytes::from(frame)))
+                .is_ok()
+        })
+    }
+
+    pub fn open_subgroup(&self, priority: u8) -> Result<SubgroupPublisher, Error> {
+        if self.is_closed() {
+            return Err(Error::Closed(None));
+        }
+        let Some(cmds) = &self.cmds else {
+            return Err(Error::Closed(None));
+        };
+        let id = self.next_subgroup.fetch_add(1, Ordering::Relaxed);
+        let (sub_tx, sub_rx) = mpsc::channel(SUBGROUP_QUEUE_CAP);
+        let (reset_tx, reset_rx) = oneshot::channel();
+        cmds.send(session::PublishCmd::OpenSubgroup {
+            id,
+            priority: priority.min(MAX_PRIORITY),
+            cmds: sub_rx,
+            reset: reset_rx,
+        })
+        .map_err(|_| Error::Closed(None))?;
+        Ok(SubgroupPublisher {
+            id,
+            cmds: Some(sub_tx),
+            reset: Some(reset_tx),
+            closed: self.closed.clone(),
+        })
+    }
+
+    pub fn end(mut self, code: PublishDoneCode, reason: &str) {
+        if code == PublishDoneCode::TrackEnded {
+            if let Some(cmds) = self.cmds.take() {
+                let _ = cmds.send(session::PublishCmd::End {
+                    code,
+                    reason: reason.into(),
+                });
+            }
+            self.abort_end = None;
+        } else {
+            if let Some(abort) = self.abort_end.take() {
+                let _ = abort.send((code, reason.into()));
+            }
+            self.cmds = None;
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    pub async fn closed(&self) {
+        let mut rx = self.closed.clone();
+        let _ = rx.wait_for(|closed| *closed).await;
+    }
+}
+
+impl Drop for TrackPublisher {
+    fn drop(&mut self) {
+        self.abort_end = None;
+        if let Some(cmds) = self.cmds.take() {
+            let _ = cmds.send(session::PublishCmd::End {
+                code: PublishDoneCode::TrackEnded,
+                reason: String::new(),
+            });
+        }
+    }
+}
+
+pub struct SubgroupPublisher {
+    id: u64,
+    cmds: Option<mpsc::Sender<Bytes>>,
+    reset: Option<oneshot::Sender<u32>>,
+    closed: watch::Receiver<bool>,
+}
+
+impl SubgroupPublisher {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn send(&self, frame: Vec<u8>) -> bool {
+        if *self.closed.borrow() {
+            return false;
+        }
+        self.cmds
+            .as_ref()
+            .is_some_and(|cmds| cmds.try_send(Bytes::from(frame)).is_ok())
+    }
+
+    pub fn finish(mut self) {
+        self.reset = None;
+        self.cmds = None;
+    }
+
+    pub fn reset(mut self, code: u32) {
+        if let Some(reset) = self.reset.take() {
+            let _ = reset.send(code);
+        }
+        self.cmds = None;
+    }
+
+    pub fn reset_timeout(self) {
+        self.reset(RESET_DELIVERY_TIMEOUT);
+    }
+}
+
+impl Drop for SubgroupPublisher {
+    fn drop(&mut self) {
+        self.reset = None;
+        self.cmds = None;
+    }
+}
+
+pub struct TrackReceiver {
+    local_id: u64,
+    durable: mpsc::Receiver<TrackEvent>,
+    delta: mpsc::Receiver<TrackEvent>,
+    status: mpsc::UnboundedReceiver<TrackEvent>,
+    terminal: Option<TrackEvent>,
+    finished: bool,
+    durable_closed: bool,
+    delta_closed: bool,
+    status_closed: bool,
+    commands: Option<mpsc::UnboundedSender<session::SessionCmd>>,
+}
+
+impl TrackReceiver {
+    pub async fn recv(&mut self) -> Option<TrackEvent> {
+        if self.finished {
+            return None;
+        }
+        if let Some(terminal) = self.terminal.take() {
+            if let Ok(event) = self.durable.try_recv() {
+                self.terminal = Some(terminal);
+                return Some(event);
+            }
+            if matches!(
+                terminal,
+                TrackEvent::Done {
+                    code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+                    ..
+                }
+            ) && let Ok(event) = self.delta.try_recv()
+            {
+                self.terminal = Some(terminal);
+                return Some(event);
+            }
+            self.finished = true;
+            self.commands = None;
+            return Some(terminal);
+        }
+        loop {
+            if self.durable_closed && self.delta_closed && self.status_closed {
+                self.finished = true;
+                self.commands = None;
+                return None;
+            }
+            tokio::select! {
+                biased;
+                event = self.durable.recv(), if !self.durable_closed => match event {
+                    Some(event) => return Some(event),
+                    None => self.durable_closed = true,
+                },
+                event = self.status.recv(), if !self.status_closed => match event {
+                    Some(event) => {
+                        if let Ok(durable) = self.durable.try_recv() {
+                            self.terminal = Some(event);
+                            return Some(durable);
+                        }
+                        if matches!(
+                            event,
+                            TrackEvent::Done {
+                                code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+                                ..
+                            }
+                        ) && let Ok(delta) = self.delta.try_recv()
+                        {
+                            self.terminal = Some(event);
+                            return Some(delta);
+                        }
+                        self.finished = true;
+                        self.commands = None;
+                        return Some(event);
+                    }
+                    None => self.status_closed = true,
+                },
+                event = self.delta.recv(), if !self.delta_closed => match event {
+                    Some(event) => return Some(event),
+                    None => self.delta_closed = true,
+                },
+            }
+        }
+    }
+
+    pub fn unsubscribe(mut self) {
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(session::SessionCmd::Unsubscribe {
+                local_id: self.local_id,
+            });
+        }
+    }
+}
+
+impl Drop for TrackReceiver {
+    fn drop(&mut self) {
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(session::SessionCmd::Unsubscribe {
+                local_id: self.local_id,
+            });
+        }
+    }
+}
