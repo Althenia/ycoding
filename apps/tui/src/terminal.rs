@@ -1251,22 +1251,189 @@ pub(crate) fn render_screen(target: &mut ratatui::Frame<'_>, source: &Frame, mon
 }
 
 #[cfg(unix)]
-struct Screen<B: ratatui::backend::Backend> {
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+#[cfg(unix)]
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+#[cfg(unix)]
+trait FrameBackend: ratatui::backend::Backend {
+    fn begin_frame(&mut self) {}
+    fn finish_frame(&mut self) -> Result<(), Self::Error> {
+        self.flush()
+    }
+    fn abort_frame(&mut self) {}
+}
+
+#[cfg(all(unix, test))]
+impl FrameBackend for ratatui::backend::TestBackend {}
+
+#[cfg(unix)]
+struct SyncBackend<W: io::Write> {
+    output: W,
+    buffer: Vec<u8>,
+    syncing: bool,
+}
+
+#[cfg(unix)]
+impl<W: io::Write> SyncBackend<W> {
+    fn new(output: W) -> Self {
+        Self {
+            output,
+            buffer: Vec::new(),
+            syncing: false,
+        }
+    }
+
+    fn drain_output(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            let result = self.output.write_all(&self.buffer);
+            self.buffer.clear();
+            result?;
+        }
+        self.output.flush()
+    }
+
+    fn flush_if_unbuffered(&mut self) -> io::Result<()> {
+        if self.syncing {
+            Ok(())
+        } else {
+            self.drain_output()
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<W: io::Write> FrameBackend for SyncBackend<W> {
+    fn begin_frame(&mut self) {
+        self.buffer.clear();
+        self.buffer.extend_from_slice(SYNC_BEGIN);
+        self.syncing = true;
+    }
+
+    fn finish_frame(&mut self) -> io::Result<()> {
+        self.syncing = false;
+        self.buffer.extend_from_slice(SYNC_END);
+        let result = self
+            .output
+            .write_all(&self.buffer)
+            .and_then(|()| self.output.flush());
+        self.buffer.clear();
+        result
+    }
+
+    fn abort_frame(&mut self) {
+        self.syncing = false;
+        self.buffer.clear();
+    }
+}
+
+#[cfg(unix)]
+impl<W: io::Write> ratatui::backend::Backend for SyncBackend<W> {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).draw(content)
+    }
+
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).append_lines(n)?;
+        self.flush_if_unbuffered()
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).hide_cursor()?;
+        self.flush_if_unbuffered()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).show_cursor()?;
+        self.flush_if_unbuffered()
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+        self.drain_output()?;
+        ratatui_crossterm::CrosstermBackend::new(&mut self.output).get_cursor_position()
+    }
+
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> io::Result<()> {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).set_cursor_position(position)?;
+        self.flush_if_unbuffered()
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.clear_region(ratatui::backend::ClearType::All)
+    }
+
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.buffer).clear_region(clear_type)?;
+        self.flush_if_unbuffered()
+    }
+
+    fn size(&self) -> io::Result<ratatui::layout::Size> {
+        ratatui_crossterm::CrosstermBackend::new(io::sink()).size()
+    }
+
+    fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+        ratatui_crossterm::CrosstermBackend::new(&mut self.output).window_size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_if_unbuffered()
+    }
+}
+
+#[cfg(unix)]
+struct Screen<B: FrameBackend> {
     terminal: ratatui::Terminal<B>,
     frame: Option<Frame>,
     monochrome: bool,
 }
 
 #[cfg(unix)]
-impl<B: ratatui::backend::Backend> Screen<B> {
+impl<B: FrameBackend> Screen<B> {
     fn draw(&mut self, frame: Frame) -> Result<bool, B::Error> {
         if self.frame.as_ref() == Some(&frame) {
             return Ok(false);
         }
-        self.terminal
-            .draw(|target| render_screen(target, &frame, self.monochrome))?;
-        self.frame = Some(frame);
-        Ok(true)
+        self.terminal.backend_mut().begin_frame();
+        match self.paint(&frame) {
+            Ok(()) => {
+                self.terminal.backend_mut().finish_frame()?;
+                self.frame = Some(frame);
+                Ok(true)
+            }
+            Err(error) => {
+                self.terminal.backend_mut().abort_frame();
+                Err(error)
+            }
+        }
+    }
+
+    fn paint(&mut self, frame: &Frame) -> Result<(), B::Error> {
+        self.terminal.hide_cursor()?;
+        self.terminal.autoresize()?;
+        let cursor = {
+            let mut target = self.terminal.get_frame();
+            let area = target.area();
+            render_screen(&mut target, frame, self.monochrome);
+            frame
+                .cursor
+                .filter(|&(column, row)| column < area.width && row < area.height)
+                .map(|(column, row)| ratatui::layout::Position::new(area.x + column, area.y + row))
+        };
+        self.terminal.flush()?;
+        if let Some(position) = cursor {
+            self.terminal.set_cursor_position(position)?;
+            self.terminal.show_cursor()?;
+        }
+        self.terminal.swap_buffers();
+        Ok(())
     }
 
     fn clear(&mut self) -> Result<(), B::Error> {
@@ -1279,7 +1446,7 @@ impl<B: ratatui::backend::Backend> Screen<B> {
 #[cfg(unix)]
 pub(crate) struct Terminal {
     stdout: io::Stdout,
-    screen: Screen<ratatui_crossterm::CrosstermBackend<io::Stdout>>,
+    screen: Screen<SyncBackend<io::Stdout>>,
     input: Input,
     paint_clock: PaintClock,
     title: Option<String>,
@@ -1307,9 +1474,7 @@ impl Terminal {
         use std::{io::Write as _, os::fd::AsFd as _};
         let input = Input::open(io::stdin().as_fd())?;
         let screen = Screen {
-            terminal: ratatui::Terminal::new(ratatui_crossterm::CrosstermBackend::new(
-                io::stdout(),
-            ))?,
+            terminal: ratatui::Terminal::new(SyncBackend::new(io::stdout()))?,
             frame: None,
             monochrome: std::env::var_os("NO_COLOR").is_some(),
         };
@@ -1560,7 +1725,7 @@ mod tests {
     fn ratatui_crossterm_screen_emits_no_output_for_unchanged_frame() {
         let mut output = Vec::new();
         {
-            let backend = ratatui_crossterm::CrosstermBackend::new(&mut output);
+            let backend = SyncBackend::new(&mut output);
             let terminal = ratatui::Terminal::with_options(
                 backend,
                 ratatui::TerminalOptions {
@@ -1579,13 +1744,160 @@ mod tests {
                 cursor: None,
             };
             assert!(screen.draw(frame.clone()).unwrap());
+            let after_first = screen.terminal.backend().output.len();
             assert!(!screen.draw(frame).unwrap());
+            assert_eq!(screen.terminal.backend().output.len(), after_first);
         }
         let mut parser = vt100::Parser::new(2, 8, 0);
         parser.process(&output);
         assert_eq!(parser.screen().cell(0, 0).unwrap().contents(), "A");
         assert_eq!(parser.screen().cell(0, 1).unwrap().contents(), "界");
         assert_eq!(parser.screen().cell(0, 3).unwrap().contents(), "B");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spinner_redraw_hides_cursor_and_flushes_synchronized_frame() {
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Default)]
+        struct FlushState {
+            pending: Vec<u8>,
+            flushes: Vec<Vec<u8>>,
+        }
+
+        #[derive(Clone, Default)]
+        struct FlushLog(Rc<RefCell<FlushState>>);
+
+        impl FlushLog {
+            fn take(&self) -> Vec<Vec<u8>> {
+                std::mem::take(&mut self.0.borrow_mut().flushes)
+            }
+        }
+
+        impl io::Write for FlushLog {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().pending.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                let mut state = self.0.borrow_mut();
+                if !state.pending.is_empty() {
+                    let chunk = std::mem::take(&mut state.pending);
+                    state.flushes.push(chunk);
+                }
+                Ok(())
+            }
+        }
+
+        let log = FlushLog::default();
+        let frame_with = |glyph: &str, cursor: Option<(u16, u16)>| Frame {
+            width: 16,
+            lines: vec![
+                Line::new(format!("   ..{glyph}    shell"), Ink::Normal),
+                Line::new("   draft", Ink::Composer),
+            ],
+            cursor,
+        };
+        let first_flushes;
+        let second_flushes;
+        let hidden_flushes;
+        {
+            let backend = SyncBackend::new(log.clone());
+            let terminal = ratatui::Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 16, 2)),
+                },
+            )
+            .unwrap();
+            let mut screen = Screen {
+                terminal,
+                frame: None,
+                monochrome: false,
+            };
+            assert!(screen.draw(frame_with("⠋", Some((8, 1)))).unwrap());
+            first_flushes = log.take();
+            assert!(screen.draw(frame_with("⠙", Some((8, 1)))).unwrap());
+            second_flushes = log.take();
+            assert!(screen.draw(frame_with("⠸", None)).unwrap());
+            hidden_flushes = log.take();
+        }
+
+        let mut parser = vt100::Parser::new(2, 16, 0);
+        for chunk in &first_flushes {
+            parser.process(chunk);
+        }
+        assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "⠋");
+        assert!(!parser.screen().hide_cursor());
+        assert_eq!(parser.screen().cursor_position(), (1, 8));
+
+        assert_eq!(
+            second_flushes.len(),
+            1,
+            "spinner redraw must flush atomically in one write, got {} flushes",
+            second_flushes.len()
+        );
+        let chunk = &second_flushes[0];
+        assert!(chunk.starts_with(b"\x1b[?2026h"));
+        assert!(chunk.ends_with(b"\x1b[?2026l"));
+        let hide_at = chunk
+            .windows(6)
+            .position(|window| window == b"\x1b[?25l")
+            .expect("spinner redraw must hide hardware cursor before writing cells");
+        let glyph_bytes = "⠙".as_bytes();
+        let glyph_at = chunk
+            .windows(glyph_bytes.len())
+            .position(|window| window == glyph_bytes)
+            .expect("spinner redraw must write updated glyph");
+        let show_at = chunk
+            .windows(6)
+            .position(|window| window == b"\x1b[?25h")
+            .expect("spinner redraw must restore visible composer cursor");
+        assert!(
+            hide_at < glyph_at,
+            "cursor must be hidden before drawing spinner cell"
+        );
+        assert!(
+            glyph_at < show_at,
+            "cursor must remain hidden while drawing spinner cell"
+        );
+        for byte in chunk {
+            parser.process(&[*byte]);
+            if !parser.screen().hide_cursor() {
+                assert_eq!(
+                    parser.screen().cursor_position(),
+                    (1, 8),
+                    "visible hardware cursor strayed away from composer during spinner redraw"
+                );
+            }
+        }
+        assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "⠙");
+        assert!(!parser.screen().hide_cursor());
+        assert_eq!(parser.screen().cursor_position(), (1, 8));
+
+        assert_eq!(hidden_flushes.len(), 1);
+        assert!(hidden_flushes[0].starts_with(b"\x1b[?2026h"));
+        assert!(hidden_flushes[0].ends_with(b"\x1b[?2026l"));
+        assert!(
+            !hidden_flushes[0]
+                .windows(6)
+                .any(|window| window == b"\x1b[?25h"),
+            "hidden-cursor frame must not show the cursor"
+        );
+        for byte in &hidden_flushes[0] {
+            parser.process(&[*byte]);
+            if !parser.screen().hide_cursor() {
+                assert_eq!(
+                    parser.screen().cursor_position(),
+                    (1, 8),
+                    "visible hardware cursor strayed while hiding cursor"
+                );
+            }
+        }
+        assert!(parser.screen().hide_cursor());
+        assert_eq!(parser.screen().cell(0, 5).unwrap().contents(), "⠸");
     }
 
     #[cfg(unix)]
