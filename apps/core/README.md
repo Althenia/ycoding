@@ -3608,7 +3608,7 @@ rejection settle as `Unable to execute command: <command>`. Settlement reads at 
 `MAX_CAPTURE_BYTES` of the capture file and appends the saved-file path when output
 exceeds it; the registry then bounds oversized text through the managed output
 Store. A timeout or memory-limit kill settles with its own message and flag, and
-`exit` is reported otherwise. A running foreground call reports bounded output
+`exit` is reported otherwise. A confined command that exits nonzero with a sandbox-denial marker (permission, read-only filesystem or network errors) in its output gets a trailing hint to retry with `escalate: true`. A running foreground call reports bounded output
 progress once per second and removes its process when the call is cancelled.
 Background execution (`background: true`, a signal on the `Notify` handed to
 `Jobs::foreground`, or the foreground deadline for commands whose timeout exceeds

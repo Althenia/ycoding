@@ -417,7 +417,7 @@ fn user_then_project_overrides_preserve_builtin_identity_and_unspecified_values(
         Some(format!("{}\n\nproject", prompts::PROJECT).into())
     );
     assert_eq!(
-        god.permissions[17..]
+        god.permissions[18..]
             .iter()
             .map(|rule| (&rule.action, &rule.resource, &rule.effect.0))
             .collect::<Vec<_>>(),

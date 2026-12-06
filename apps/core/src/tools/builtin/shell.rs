@@ -412,6 +412,7 @@ impl ShellTool {
             file,
             timeout,
             memory_limit_mb,
+            confined: execution == ExecutionMode::Sandboxed,
         };
         if input.background {
             return self
@@ -584,6 +585,29 @@ struct Watch {
     file: String,
     timeout: u64,
     memory_limit_mb: Option<u64>,
+    confined: bool,
+}
+
+const SANDBOX_DENIAL_MARKERS: [&str; 10] = [
+    "operation not permitted",
+    "read-only file system",
+    "permission denied",
+    "could not resolve host",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "connection refused",
+    "couldn't connect",
+    "enotfound",
+    "eperm",
+];
+
+const SANDBOX_HINT: &str = "The sandbox may have blocked this command. Retry with escalate: true to ask permission to run it unconfined.";
+
+fn sandbox_denied(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    SANDBOX_DENIAL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 impl Outcome {
@@ -772,7 +796,13 @@ async fn settle_shell(shell: &platform::shell::Shell, watch: &Watch) -> io::Resu
             )
         }),
         _ => {
-            let (output, truncated) = capture(shell, &watch.id, &watch.file).await?;
+            let (mut output, truncated) = capture(shell, &watch.id, &watch.file).await?;
+            if watch.confined
+                && settled.exit.is_some_and(|exit| exit.get() != 0.0)
+                && sandbox_denied(&output)
+            {
+                output = format!("{output}\n\n[{SANDBOX_HINT}]");
+            }
             Ok(outcome(output, truncated))
         }
     }

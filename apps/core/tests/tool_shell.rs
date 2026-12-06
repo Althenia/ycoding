@@ -697,6 +697,30 @@ async fn escalate_asks_sandbox_escalation_with_a_posix_prefix_and_runs_unconfine
 }
 
 #[tokio::test]
+async fn sandbox_denied_failures_tell_the_model_to_escalate() {
+    let harness = Harness::plain().await;
+    let denied = harness
+        .call(serde_json::json!({
+            "background": false,
+            "command": "echo 'Operation not permitted' >&2; exit 1"
+        }))
+        .await
+        .unwrap();
+    assert!(texts(&denied)[0].contains("Retry with escalate: true"));
+    let plain = harness
+        .call(serde_json::json!({"background": false, "command": "echo boom >&2; exit 1"}))
+        .await
+        .unwrap();
+    assert!(!texts(&plain)[0].contains("escalate"));
+    let passed = harness
+        .call(serde_json::json!({"background": false, "command": "echo 'permission denied'"}))
+        .await
+        .unwrap();
+    assert!(!texts(&passed)[0].contains("escalate"));
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn guardrail_denies_configured_deny_rules_and_reviews_gate_execution() {
     let harness = Harness::with(
         ToolFixture::new().with_guardrail_rule(guardrail::RuleDecision::Deny, "shell"),
