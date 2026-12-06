@@ -3,7 +3,8 @@ use crate::{
     process::guardrails::Reservation,
     resources::{
         acp::{client::LimitedRead, current_user_prompt, process::Process},
-        downstream::IsolatedWorkspace,
+        downstream::{self, IsolatedWorkspace},
+        provider_mcp::{Bridge, Proposal, Relay},
     },
     session::prompt_cache::sha256,
     tools::{
@@ -14,7 +15,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -31,24 +31,29 @@ use ycoding_ai::{
         LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
     },
 };
-use ycoding_schema::{JsonValue, LosslessString, model};
+use ycoding_schema::{JsonObject, JsonValue, LosslessString, model};
 
-const HEADLESS_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"]}}"#;
+const HEADLESS_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"agentMode":"","toolPermission":"request-review","permissions":{"allow":["mcp(ycoding/*)"],"ask":[],"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)"]}}"#;
+const HEADLESS_TEXT_ONLY_SETTINGS: &str = r#"{"modelProvider":"","useG1Credits":false,"agentMode":"","toolPermission":"request-review","permissions":{"allow":[],"ask":[],"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","subagent(*)","mcp(*)"]}}"#;
 const MAX_CONVERSATION_ID_BYTES: usize = 256;
 const MAX_TOKEN_COUNT: u64 = (1 << 53) - 1;
 const MAX_STDOUT_NOISE_LINES: usize = 64;
 const MAX_STDOUT_NOISE_BYTES: usize = 64 * 1024;
+const MAX_PARALLEL_TOOL_CALLS: usize = 64;
+const PARALLEL_SETTLE_WINDOW: Duration = Duration::from_millis(10);
 const GRACEFUL_EOF_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub(crate) struct Host {
     executable: PathBuf,
+    runtime: PathBuf,
     policy: LeafPolicy,
     store: crate::session::store::Service,
 }
 
 struct Bound {
     executable: PathBuf,
+    runtime: PathBuf,
     link: Arc<()>,
     agent: ycoding_schema::agent::Id,
     selection: model::Ref,
@@ -78,17 +83,120 @@ impl Conversation {
     async fn cancel(&self) {
         self.stopped.cancel();
         if let Some(live) = self.live.lock().await.take() {
-            live.process.shutdown_graceful().await;
+            live.cancel_graceful().await;
         }
     }
+}
+
+struct HeadlessEnvironment {
+    _workspace: IsolatedWorkspace,
+    work_dir: PathBuf,
+    home_dir: PathBuf,
+    linked_cli_dir: Option<PathBuf>,
+}
+
+impl HeadlessEnvironment {
+    fn new(bridge: Option<(&Relay, &downstream::NameMap)>) -> std::io::Result<Self> {
+        let workspace = IsolatedWorkspace::new("ycoding-antigravity-headless-")?;
+        let work_dir = workspace.path().join("work");
+        let home_dir = workspace.path().join("home");
+        let gemini_dir = home_dir.join(".gemini");
+        let config_dir = gemini_dir.join("config");
+        create_private_dir(&work_dir)?;
+        create_private_dir(&home_dir)?;
+        create_private_dir(&gemini_dir)?;
+        create_private_dir(&config_dir)?;
+        write_private_file(&config_dir.join(".migrated"), b"")?;
+
+        let mut linked_cli_dir = None;
+        #[cfg(unix)]
+        if let Some(real_home) = std::env::var_os("HOME") {
+            let real_cli = PathBuf::from(real_home)
+                .join(".gemini")
+                .join("antigravity-cli");
+            if real_cli.is_dir() {
+                let link_path = gemini_dir.join("antigravity-cli");
+                std::os::unix::fs::symlink(&real_cli, &link_path)?;
+                linked_cli_dir = Some(link_path);
+            }
+        }
+
+        let mcp_config = build_mcp_config(bridge);
+        let serialized = serde_json::to_vec(&mcp_config).map_err(std::io::Error::other)?;
+        write_private_file(&config_dir.join("mcp_config.json"), &serialized)?;
+
+        Ok(Self {
+            _workspace: workspace,
+            work_dir,
+            home_dir,
+            linked_cli_dir,
+        })
+    }
+}
+
+impl Drop for HeadlessEnvironment {
+    fn drop(&mut self) {
+        if let Some(link) = self.linked_cli_dir.take() {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)
+}
+
+fn build_mcp_config(bridge: Option<(&Relay, &downstream::NameMap)>) -> Value {
+    let Some((relay, name_map)) = bridge else {
+        return json!({ "mcpServers": {} });
+    };
+    let mut env_map = serde_json::Map::new();
+    for (key, value) in &relay.env {
+        env_map.insert(key.clone(), Value::String(value.clone()));
+    }
+    let mut tools_map = serde_json::Map::new();
+    for mcp_name in name_map.mcp_names() {
+        tools_map.insert(mcp_name, json!({ "eager": true }));
+    }
+    json!({
+        "mcpServers": {
+            downstream::YCODING_MCP_SERVER_NAME: {
+                "command": relay.command.to_string_lossy(),
+                "args": relay.args,
+                "env": env_map,
+                "timeoutSeconds": -1,
+                "tools": tools_map,
+            }
+        }
+    })
 }
 
 struct HeadlessProcess {
     process: Process,
     stdin: Option<ChildStdin>,
     stdout: BufReader<LimitedRead<ChildStdout>>,
+    stdout_buf: Vec<u8>,
     _reservation: Reservation,
-    _lifetime: Option<Arc<dyn Send + Sync>>,
+    _environment: HeadlessEnvironment,
 }
 
 impl HeadlessProcess {
@@ -138,15 +246,45 @@ impl CumulativeUsage {
 
 struct Live {
     process: HeadlessProcess,
+    bridge: Option<Bridge>,
+    name_map: downstream::NameMap,
+    pending: downstream::PendingBatch,
+    turn_in_flight: bool,
     conversation_id: Option<String>,
     executable: PathBuf,
-    cwd: PathBuf,
+    runtime: PathBuf,
+    session_cwd: String,
     slug: String,
     text_only: bool,
+    tools: Value,
     system: String,
     system_updates: Vec<String>,
     history: Vec<Value>,
+    deferred_context: bool,
     cumulative_usage: CumulativeUsage,
+    last_context: Option<(u64, u64)>,
+    context_step: Option<u64>,
+}
+
+impl Live {
+    async fn cancel_graceful(mut self) {
+        let had_pending = !self.pending.is_empty();
+        self.pending
+            .cancel_all("Antigravity headless session closed");
+        drop(self.bridge.take());
+        if had_pending || self.turn_in_flight {
+            self.process.shutdown_now().await;
+        } else {
+            self.process.shutdown_graceful().await;
+        }
+    }
+
+    async fn cancel_now(mut self) {
+        self.pending
+            .cancel_all("Antigravity headless session closed");
+        drop(self.bridge.take());
+        self.process.shutdown_now().await;
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -160,6 +298,8 @@ struct PersistedConversation {
     represented_system_updates: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tools_digest: Option<String>,
     #[serde(default)]
     cumulative_usage: CumulativeUsage,
     #[serde(default)]
@@ -172,7 +312,7 @@ struct HeadlessProtocol;
 
 impl Protocol for HeadlessProtocol {
     fn uses_mcp_tools(&self) -> bool {
-        false
+        true
     }
 
     fn id(&self) -> &'static str {
@@ -181,7 +321,39 @@ impl Protocol for HeadlessProtocol {
 
     fn lower(&self, request: &llm::Request) -> Result<JsonValue, ycoding_ai::Error> {
         let mut request = request.clone();
+        let tool_choice_none = request.tool_choice == Some(llm::ToolChoice::None);
+        if tool_choice_none {
+            request.tools.clear();
+        }
+        let text_only = tool_choice_none || request.tools.is_empty();
+        let base_sections: Vec<String> = request
+            .system
+            .iter()
+            .map(|part| part.text.to_utf8().unwrap_or_default())
+            .collect();
+        let tool_names: Vec<&str> = request
+            .tools
+            .iter()
+            .filter_map(|tool| tool.name.as_str())
+            .collect();
+        let composed = downstream::compose_antigravity_headless_system_prompt(
+            &base_sections,
+            &tool_names,
+            tool_choice_none,
+        );
+        request.system = vec![llm::TextPart::from(LosslessString::from(composed))];
         let mut system_updates = Vec::new();
+        let mut tool_payloads = JsonObject::new();
+        for message in &request.messages {
+            for part in &message.content {
+                if let llm::Part::ToolResult(result) = part {
+                    tool_payloads.insert(
+                        result.id.clone(),
+                        downstream::ToolResultPayload::from_llm_tool_result(result).encode_wire(),
+                    );
+                }
+            }
+        }
         request.messages.retain(|message| {
             if message.role != llm::Role::System {
                 return true;
@@ -192,16 +364,49 @@ impl Protocol for HeadlessProtocol {
             }));
             false
         });
-        let text_only = request.tool_choice == Some(llm::ToolChoice::None);
         let mut body = ycoding_ai::ai_sdk::Protocol.lower(&request)?;
         let JsonValue::Object(fields) = &mut body else {
             return Err(ycoding_ai::Error::invalid(
                 "Invalid Antigravity headless request body",
             ));
         };
+        if let Some(JsonValue::Array(lowered_tools)) = fields.get_mut(&"tools".into()) {
+            for (definition, lowered) in request.tools.iter().zip(lowered_tools.iter_mut()) {
+                let JsonValue::Object(entry) = lowered else {
+                    continue;
+                };
+                let sanitized_input = downstream::sanitize_input_schema(
+                    &definition.input_schema,
+                    downstream::ProviderKind::Antigravity,
+                )
+                .map_err(ycoding_ai::Error::invalid)?;
+                let sanitized_input = ycoding_schema::parse_json(&sanitized_input.to_string())
+                    .map_err(|_| {
+                        ycoding_ai::Error::invalid("Invalid sanitized tool input schema")
+                    })?;
+                entry.insert("inputSchema".into(), sanitized_input);
+                if let Some(output_schema) = &definition.output_schema
+                    && let Some(sanitized_output) =
+                        downstream::sanitize_output_schema(output_schema)
+                {
+                    let sanitized_output =
+                        ycoding_schema::parse_json(&sanitized_output.to_string()).map_err(
+                            |_| ycoding_ai::Error::invalid("Invalid sanitized tool output schema"),
+                        )?;
+                    entry.insert("outputSchema".into(), sanitized_output);
+                }
+                if let Some(metadata) = &definition.metadata {
+                    entry.insert("metadata".into(), metadata.clone());
+                }
+            }
+        }
         fields.insert(
             "headlessSystemUpdates".into(),
             JsonValue::Array(system_updates),
+        );
+        fields.insert(
+            "headlessToolPayloads".into(),
+            JsonValue::Object(tool_payloads),
         );
         fields.insert("headlessTextOnly".into(), JsonValue::Bool(text_only));
         Ok(body)
@@ -218,6 +423,7 @@ impl Protocol for HeadlessProtocol {
 
 struct Attempt {
     executable: PathBuf,
+    runtime: PathBuf,
     policy: LeafPolicy,
     store: crate::session::store::Service,
     slug: String,
@@ -230,11 +436,13 @@ struct Attempt {
 impl Host {
     pub(crate) fn new(
         executable: PathBuf,
+        runtime: PathBuf,
         policy: LeafPolicy,
         store: crate::session::store::Service,
     ) -> Self {
         Self {
             executable,
+            runtime,
             policy,
             store,
         }
@@ -264,6 +472,7 @@ impl Host {
         }
         if !run.0.as_ref().is_some_and(|bound| {
             bound.executable == self.executable
+                && bound.runtime == self.runtime
                 && Arc::ptr_eq(&bound.link, link)
                 && bound.agent == context.agent
                 && &bound.selection == selection
@@ -273,6 +482,7 @@ impl Host {
             run.cancel().await;
             run.0 = Some(Bound {
                 executable: self.executable.clone(),
+                runtime: self.runtime.clone(),
                 link: link.clone(),
                 agent: context.agent.clone(),
                 selection: selection.clone(),
@@ -288,6 +498,7 @@ impl Host {
         route.protocol = Arc::new(HeadlessProtocol);
         route.transport = Transport::Language(Arc::new(Attempt {
             executable: self.executable.clone(),
+            runtime: self.runtime.clone(),
             policy: self.policy.clone(),
             store: self.store.clone(),
             slug: slug.to_owned(),
@@ -308,6 +519,7 @@ impl LanguageAttempt for Attempt {
         Box::pin(async move {
             let (sender, receiver) = mpsc::channel(32);
             let executable = self.executable.clone();
+            let runtime = self.runtime.clone();
             let policy = self.policy.clone();
             let store = self.store.clone();
             let slug = self.slug.clone();
@@ -318,6 +530,7 @@ impl LanguageAttempt for Attempt {
             tokio::spawn(async move {
                 let result = run(
                     executable,
+                    runtime,
                     policy,
                     store,
                     slug,
@@ -356,12 +569,19 @@ impl SpawnFailure {
     }
 }
 
-struct TurnSuccess {
-    conversation_id: Option<String>,
-    usage_frame: Option<Value>,
-    cumulative_usage: CumulativeUsage,
-    context: Option<(u64, u64)>,
-    answered: bool,
+enum TurnOutcome {
+    Tools {
+        calls: Vec<(String, Proposal)>,
+        text_open: bool,
+        reasoning_open: bool,
+    },
+    Finished {
+        conversation_id: Option<String>,
+        usage_frame: Option<Value>,
+        cumulative_usage: CumulativeUsage,
+        context: Option<(u64, u64)>,
+        answered: bool,
+    },
 }
 
 struct TurnFailure {
@@ -371,9 +591,19 @@ struct TurnFailure {
     conversation_missing: bool,
 }
 
+enum Resume {
+    Tool {
+        results: Vec<(String, String, downstream::ToolResultPayload)>,
+        deferred_context: bool,
+    },
+    Turn(String),
+    Fresh,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     executable: PathBuf,
+    runtime: PathBuf,
     policy: LeafPolicy,
     store: crate::session::store::Service,
     slug: String,
@@ -400,6 +630,10 @@ async fn run(
         .as_array()
         .ok_or_else(|| failed("invalid prompt format"))?
         .clone();
+    let tools = body["tools"]
+        .as_array()
+        .ok_or_else(|| failed("invalid tool list"))?
+        .clone();
     let system = prompt
         .iter()
         .filter(|message| message["role"] == "system")
@@ -421,14 +655,13 @@ async fn run(
                 .ok_or_else(|| failed("invalid system instructions"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let text_only = body["headlessTextOnly"].as_bool().unwrap_or(false);
+    let tool_payloads = body.get("headlessToolPayloads").and_then(Value::as_object);
+    let text_only = body["headlessTextOnly"].as_bool().unwrap_or(false) || tools.is_empty();
     let history = prompt
         .into_iter()
         .filter(|message| message["role"] != "system")
         .collect::<Vec<_>>();
-
-    let (cwd, lifetime) = resolve_cwd(bound_cwd.as_deref())
-        .map_err(|_| failed("execution workspace is unavailable"))?;
+    let session_cwd = session_cwd_key(bound_cwd.as_deref());
 
     let cancelled = async {
         tokio::select! {
@@ -447,103 +680,52 @@ async fn run(
 
     let mut stream_started = false;
     let persisted_record = load_record(&store, &context.session_id);
+    let mut had_pending = false;
 
     if let Some(mut previous) = slot.take() {
-        let warm_prompt = can_reuse_live(
+        had_pending = !previous.pending.is_empty();
+        match classify_resume(
             &previous,
             &executable,
-            &cwd,
+            &runtime,
+            &session_cwd,
             &slug,
             text_only,
+            &tools,
+            tool_payloads,
             &system,
             &system_updates,
             &history,
             &input.current_user_inputs,
-        );
-        if let Some(followup) = warm_prompt {
-            if let Err(denied) =
-                ensure_reuse_not_denied(&policy, &context, &executable, &slug, text_only)
-            {
-                previous.process.shutdown_now().await;
-                return Err(denied.into_ai_error());
+        ) {
+            Err(error) => {
+                previous.cancel_now().await;
+                return Err(error);
             }
-            delete_record(&store, &context.session_id).await;
-            ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
-            match execute_turn(
-                &mut previous.process,
-                &followup,
-                previous.conversation_id.clone(),
-                previous.cumulative_usage,
-                false,
-                capacity,
-                sender,
-                &mut cancelled,
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    previous.conversation_id = outcome.conversation_id;
-                    previous.cumulative_usage = outcome.cumulative_usage;
-                    previous.history = history;
-                    previous.system_updates = system_updates;
-                    return settle_success(
-                        &store,
-                        &context,
-                        &mut slot,
-                        previous,
-                        (outcome.usage_frame, outcome.context),
-                        outcome.answered,
-                        sender,
-                        &mut cancelled,
-                    )
-                    .await;
+            Ok(Resume::Tool {
+                results,
+                deferred_context,
+            }) => {
+                if let Err(denied) =
+                    ensure_reuse_not_denied(&policy, &context, &executable, &slug, text_only)
+                {
+                    previous.cancel_now().await;
+                    return Err(denied.into_ai_error());
                 }
-                Err(failure) => {
-                    previous.process.shutdown_now().await;
-                    if !can_fallback_from_warm(&failure) {
-                        return Err(failure.error);
-                    }
-                    tracing::debug!(
-                        "Antigravity warm headless process failed before delivery; attempting resume"
-                    );
+                if let Err(reason) = previous
+                    .pending
+                    .deliver_matched(results, |mcp| previous.name_map.logical_from_mcp(mcp))
+                {
+                    previous.cancel_now().await;
+                    return Err(failed(reason));
                 }
-            }
-        } else {
-            previous.process.shutdown_graceful().await;
-        }
-    }
-
-    if let Some((conversation_id, followup, baseline)) = persisted_resume_from_record(
-        persisted_record,
-        &executable,
-        &cwd,
-        text_only,
-        &system,
-        &system_updates,
-        &history,
-        &input.current_user_inputs,
-    ) {
-        let spawned = spawn_process(
-            &executable,
-            &policy,
-            &context,
-            &cwd,
-            lifetime.clone(),
-            &slug,
-            text_only,
-            Some(&conversation_id),
-            &mut cancelled,
-        )
-        .await;
-        match spawned {
-            Ok(mut process) => {
+                previous.deferred_context |= deferred_context;
                 delete_record(&store, &context.session_id).await;
                 ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
-                match execute_turn(
-                    &mut process,
-                    &followup,
-                    Some(conversation_id),
-                    baseline,
+                match pump_turn(
+                    &mut previous,
+                    &tools,
+                    false,
                     true,
                     capacity,
                     sender,
@@ -552,32 +734,156 @@ async fn run(
                 .await
                 {
                     Ok(outcome) => {
-                        let live = Live {
-                            process,
-                            conversation_id: outcome.conversation_id,
-                            executable,
-                            cwd,
-                            slug,
-                            text_only,
-                            system,
-                            system_updates,
-                            history,
-                            cumulative_usage: outcome.cumulative_usage,
-                        };
-                        return settle_success(
+                        return settle_outcome(
                             &store,
                             &context,
                             &mut slot,
-                            live,
-                            (outcome.usage_frame, outcome.context),
-                            outcome.answered,
+                            previous,
+                            history,
+                            system_updates,
+                            &tools,
+                            outcome,
                             sender,
                             &mut cancelled,
                         )
                         .await;
                     }
                     Err(failure) => {
-                        process.shutdown_now().await;
+                        previous.cancel_now().await;
+                        return Err(failure.error);
+                    }
+                }
+            }
+            Ok(Resume::Turn(followup)) => {
+                if let Err(denied) =
+                    ensure_reuse_not_denied(&policy, &context, &executable, &slug, text_only)
+                {
+                    previous.cancel_now().await;
+                    return Err(denied.into_ai_error());
+                }
+                delete_record(&store, &context.session_id).await;
+                ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
+                match send_and_pump_turn(
+                    &mut previous,
+                    &followup,
+                    &tools,
+                    false,
+                    capacity,
+                    sender,
+                    &mut cancelled,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        return settle_outcome(
+                            &store,
+                            &context,
+                            &mut slot,
+                            previous,
+                            history,
+                            system_updates,
+                            &tools,
+                            outcome,
+                            sender,
+                            &mut cancelled,
+                        )
+                        .await;
+                    }
+                    Err(failure) => {
+                        previous.cancel_now().await;
+                        if !can_fallback_from_warm(&failure) {
+                            return Err(failure.error);
+                        }
+                        tracing::debug!(
+                            "Antigravity warm headless process failed before delivery; attempting resume"
+                        );
+                    }
+                }
+            }
+            Ok(Resume::Fresh) => {
+                previous.cancel_graceful().await;
+            }
+        }
+    }
+
+    if !had_pending
+        && let Some((conversation_id, followup, baseline)) = persisted_resume_from_record(
+            persisted_record,
+            &executable,
+            &session_cwd,
+            text_only,
+            &tools,
+            &system,
+            &system_updates,
+            &history,
+            &input.current_user_inputs,
+        )
+    {
+        let (bridge, name_map) = open_bridge(&tools, &runtime, text_only)?;
+        let spawned = spawn_process(
+            &executable,
+            &policy,
+            &context,
+            &slug,
+            text_only,
+            Some(&conversation_id),
+            bridge.as_ref().map(|bridge| (bridge.relay(), &name_map)),
+            &mut cancelled,
+        )
+        .await;
+        match spawned {
+            Ok(process) => {
+                delete_record(&store, &context.session_id).await;
+                ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
+                let mut live = Live {
+                    process,
+                    bridge,
+                    name_map,
+                    pending: downstream::PendingBatch::default(),
+                    turn_in_flight: false,
+                    conversation_id: Some(conversation_id),
+                    executable: executable.clone(),
+                    runtime: runtime.clone(),
+                    session_cwd: session_cwd.clone(),
+                    slug: slug.clone(),
+                    text_only,
+                    tools: Value::Array(tools.clone()),
+                    system: system.clone(),
+                    system_updates: system_updates.clone(),
+                    history: history.clone(),
+                    deferred_context: false,
+                    cumulative_usage: baseline,
+                    last_context: None,
+                    context_step: None,
+                };
+                match send_and_pump_turn(
+                    &mut live,
+                    &followup,
+                    &tools,
+                    true,
+                    capacity,
+                    sender,
+                    &mut cancelled,
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        return settle_outcome(
+                            &store,
+                            &context,
+                            &mut slot,
+                            live,
+                            history,
+                            system_updates,
+                            &tools,
+                            outcome,
+                            sender,
+                            &mut cancelled,
+                        )
+                        .await;
+                    }
+                    Err(failure) => {
+                        live.cancel_now().await;
                         if !can_fallback_from_resume(&failure) {
                             return Err(failure.error);
                         }
@@ -588,12 +894,16 @@ async fn run(
                 }
             }
             Err(SpawnFailure::Startup) => {
+                drop(bridge);
                 delete_record(&store, &context.session_id).await;
                 tracing::info!(
                     "Antigravity headless --conversation resume startup failed; retrying fresh"
                 );
             }
-            Err(other) => return Err(other.into_ai_error()),
+            Err(other) => {
+                drop(bridge);
+                return Err(other.into_ai_error());
+            }
         }
     }
 
@@ -605,26 +915,46 @@ async fn run(
         &input.current_user_inputs,
     )
     .ok_or_else(|| failed("invalid user message format"))?;
-    let mut process = spawn_process(
+    let (bridge, name_map) = open_bridge(&tools, &runtime, text_only)?;
+    let process = spawn_process(
         &executable,
         &policy,
         &context,
-        &cwd,
-        lifetime,
         &slug,
         text_only,
         None,
+        bridge.as_ref().map(|bridge| (bridge.relay(), &name_map)),
         &mut cancelled,
     )
     .await
     .map_err(SpawnFailure::into_ai_error)?;
 
     ensure_stream_started(sender, &mut stream_started, &mut cancelled).await?;
-    match execute_turn(
-        &mut process,
+    let mut live = Live {
+        process,
+        bridge,
+        name_map,
+        pending: downstream::PendingBatch::default(),
+        turn_in_flight: false,
+        conversation_id: None,
+        executable,
+        runtime,
+        session_cwd,
+        slug,
+        text_only,
+        tools: Value::Array(tools.clone()),
+        system,
+        system_updates: system_updates.clone(),
+        history: history.clone(),
+        deferred_context: false,
+        cumulative_usage: CumulativeUsage::EMPTY,
+        last_context: None,
+        context_step: None,
+    };
+    match send_and_pump_turn(
+        &mut live,
         &prompt_text,
-        None,
-        CumulativeUsage::EMPTY,
+        &tools,
         false,
         capacity,
         sender,
@@ -633,35 +963,99 @@ async fn run(
     .await
     {
         Ok(outcome) => {
-            let live = Live {
-                process,
-                conversation_id: outcome.conversation_id,
-                executable,
-                cwd,
-                slug,
-                text_only,
-                system,
-                system_updates,
-                history,
-                cumulative_usage: outcome.cumulative_usage,
-            };
-            settle_success(
+            settle_outcome(
                 &store,
                 &context,
                 &mut slot,
                 live,
-                (outcome.usage_frame, outcome.context),
-                outcome.answered,
+                history,
+                system_updates,
+                &tools,
+                outcome,
                 sender,
                 &mut cancelled,
             )
             .await
         }
         Err(failure) => {
-            process.shutdown_now().await;
+            live.cancel_now().await;
             Err(failure.error)
         }
     }
+}
+
+fn open_bridge(
+    tools: &[Value],
+    runtime: &Path,
+    text_only: bool,
+) -> Result<(Option<Bridge>, downstream::NameMap), ycoding_ai::Error> {
+    if text_only || tools.is_empty() {
+        return Ok((None, downstream::NameMap::default()));
+    }
+    let failed = |phase: &'static str| {
+        ycoding_ai::Error::output(format!("Antigravity headless session failed: {phase}"))
+    };
+    if !runtime.is_absolute() || !runtime.is_file() {
+        return Err(failed("MCP relay runtime is unavailable"));
+    }
+    let logical_names = tools
+        .iter()
+        .map(|tool| {
+            tool["name"]
+                .as_str()
+                .ok_or_else(|| failed("missing tool name"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let name_map = downstream::NameMap::from_logical_names(
+        downstream::ProviderKind::Antigravity,
+        &logical_names,
+    )
+    .map_err(|_| failed("duplicate or invalid tool names"))?;
+    let definitions = tools
+        .iter()
+        .map(|tool| {
+            let logical_name = tool["name"]
+                .as_str()
+                .ok_or_else(|| failed("missing tool name"))?;
+            let mcp_name = name_map
+                .mcp_name(logical_name)
+                .ok_or_else(|| failed("missing mapped tool name"))?;
+            let description = tool["description"]
+                .as_str()
+                .ok_or_else(|| failed("missing tool description"))?;
+            let schema = ycoding_schema::parse_json(&tool["inputSchema"].to_string())
+                .map_err(|_| failed("invalid tool input schema"))?;
+            let output_schema = match tool.get("outputSchema") {
+                Some(value) if !value.is_null() => Some(
+                    ycoding_schema::parse_json(&value.to_string())
+                        .map_err(|_| failed("invalid tool output schema"))?,
+                ),
+                _ => None,
+            };
+            let metadata = match tool.get("metadata") {
+                Some(value) if !value.is_null() => Some(
+                    ycoding_schema::parse_json(&value.to_string())
+                        .map_err(|_| failed("invalid tool metadata"))?,
+                ),
+                _ => None,
+            };
+            Ok((
+                logical_name.to_owned(),
+                llm::ToolDefinition {
+                    name: mcp_name.into(),
+                    description: description.into(),
+                    input_schema: schema,
+                    output_schema,
+                    cache: None,
+                    metadata,
+                    native: None,
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, ycoding_ai::Error>>()?;
+    let bridge = Bridge::open_for_antigravity_headless_with_names(&definitions, runtime)
+        .map_err(|_| failed("could not start the MCP relay"))?;
+    Ok((Some(bridge), name_map))
 }
 
 fn non_retryable_reason(reason: Reason) -> bool {
@@ -745,45 +1139,112 @@ async fn ensure_stream_started<F: std::future::Future<Output = ()> + Unpin>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn settle_success<F: std::future::Future<Output = ()> + Unpin>(
+async fn settle_outcome<F: std::future::Future<Output = ()> + Unpin>(
     store: &crate::session::store::Service,
     context: &Context,
     slot: &mut Option<Live>,
-    live: Live,
-    (usage_frame, context_sample): (Option<Value>, Option<(u64, u64)>),
-    answered: bool,
+    mut live: Live,
+    history: Vec<Value>,
+    system_updates: Vec<String>,
+    tools: &[Value],
+    outcome: TurnOutcome,
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
     cancelled: &mut F,
 ) -> Result<(), ycoding_ai::Error> {
-    if !answered {
-        tracing::debug!("Antigravity headless turn completed without meaningful text");
+    match outcome {
+        TurnOutcome::Tools {
+            calls,
+            mut text_open,
+            mut reasoning_open,
+        } => {
+            let mut frames = Vec::with_capacity(calls.len());
+            let mut batch = downstream::PendingBatch::default();
+            for (id, proposal) in calls {
+                let Some(logical_name) = live.name_map.logical_from_mcp(&proposal.name) else {
+                    let _ = proposal
+                        .reply
+                        .send(downstream::ToolResultPayload::error("unknown bridged tool"));
+                    batch.cancel_all("unknown bridged tool");
+                    live.cancel_now().await;
+                    return Err(ycoding_ai::Error::output(
+                        "Antigravity headless session failed: unknown bridged tool",
+                    ));
+                };
+                frames.push(json!({
+                    "type": "tool-call",
+                    "toolCallId": id,
+                    "toolName": logical_name,
+                    "input": proposal.arguments.to_string(),
+                }));
+                batch.push(id, proposal);
+            }
+            let context_sample = live.last_context;
+            live.pending = batch;
+            live.history = history;
+            live.system_updates = system_updates;
+            *slot = Some(live);
+            let sent = async {
+                close_blocks(sender, &mut text_open, &mut reasoning_open, cancelled).await?;
+                for frame in frames {
+                    emit(sender, frame, cancelled).await?;
+                }
+                emit_finish(sender, "tool-calls", None, context_sample, cancelled).await
+            }
+            .await;
+            if let Err(error) = sent {
+                if let Some(live) = slot.take() {
+                    live.cancel_now().await;
+                }
+                return Err(error);
+            }
+            Ok(())
+        }
+        TurnOutcome::Finished {
+            conversation_id,
+            usage_frame,
+            cumulative_usage,
+            context: context_sample,
+            answered,
+        } => {
+            if !answered {
+                tracing::debug!("Antigravity headless turn completed without meaningful text");
+            }
+            live.turn_in_flight = false;
+            live.conversation_id = conversation_id;
+            live.cumulative_usage = cumulative_usage;
+            live.history = history;
+            live.system_updates = system_updates;
+            if !live.deferred_context
+                && let Some(conversation_id) = live
+                    .conversation_id
+                    .as_deref()
+                    .filter(|id| valid_conversation_id(id))
+            {
+                let record = PersistedConversation {
+                    conversation_id: conversation_id.to_owned(),
+                    cwd: live.session_cwd.clone(),
+                    system_digest: sha256(&live.system),
+                    represented_messages: live.history.len(),
+                    represented_system_updates: live.system_updates.len(),
+                    history_digest: Some(history_digest(&live.history)),
+                    tools_digest: Some(history_digest(tools)),
+                    cumulative_usage: live.cumulative_usage,
+                    text_only: live.text_only,
+                    executable: live.executable.to_string_lossy().into_owned(),
+                };
+                save_record(store, &context.session_id, &record).await;
+            }
+            *slot = Some(live);
+            let finished =
+                emit_finish(sender, "stop", usage_frame, context_sample, cancelled).await;
+            if finished.is_err()
+                && let Some(live) = slot.take()
+            {
+                live.cancel_now().await;
+            }
+            finished
+        }
     }
-    if let Some(conversation_id) = live
-        .conversation_id
-        .as_deref()
-        .filter(|id| valid_conversation_id(id))
-    {
-        let record = PersistedConversation {
-            conversation_id: conversation_id.to_owned(),
-            cwd: live.cwd.to_string_lossy().into_owned(),
-            system_digest: sha256(&live.system),
-            represented_messages: live.history.len(),
-            represented_system_updates: live.system_updates.len(),
-            history_digest: Some(history_digest(&live.history)),
-            cumulative_usage: live.cumulative_usage,
-            text_only: live.text_only,
-            executable: live.executable.to_string_lossy().into_owned(),
-        };
-        save_record(store, &context.session_id, &record).await;
-    }
-    *slot = Some(live);
-    let finished = emit_finish(sender, usage_frame, context_sample, cancelled).await;
-    if finished.is_err()
-        && let Some(live) = slot.take()
-    {
-        live.process.shutdown_now().await;
-    }
-    finished
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -791,14 +1252,13 @@ async fn spawn_process<F: std::future::Future<Output = ()> + Unpin>(
     executable: &Path,
     policy: &LeafPolicy,
     context: &Context,
-    cwd: &Path,
-    lifetime: Option<Arc<dyn Send + Sync>>,
     slug: &str,
     text_only: bool,
     resume_conversation: Option<&str>,
+    bridge: Option<(&Relay, &downstream::NameMap)>,
     cancelled: &mut F,
 ) -> Result<HeadlessProcess, SpawnFailure> {
-    if !executable.is_absolute() || !executable.is_file() || !cwd.is_absolute() || !cwd.is_dir() {
+    if !executable.is_absolute() || !executable.is_file() {
         return Err(SpawnFailure::Startup);
     }
     let args = build_args(slug, text_only, resume_conversation);
@@ -817,12 +1277,14 @@ async fn spawn_process<F: std::future::Future<Output = ()> + Unpin>(
             result.map_err(|_| SpawnFailure::Permission)?
         }
     };
+    let headless_env = HeadlessEnvironment::new(bridge).map_err(|_| SpawnFailure::Startup)?;
     let mut command = Command::new(executable);
     command
         .args(&args)
-        .current_dir(cwd)
+        .current_dir(&headless_env.work_dir)
         .env_clear()
-        .envs(environment());
+        .envs(environment().filter(|(key, _)| key != "HOME"))
+        .env("HOME", &headless_env.home_dir);
     let (process, stdin, stdout) = tokio::select! {
         biased;
         _ = &mut *cancelled => return Err(SpawnFailure::Cancelled),
@@ -832,22 +1294,16 @@ async fn spawn_process<F: std::future::Future<Output = ()> + Unpin>(
         process,
         stdin: Some(stdin),
         stdout: BufReader::new(LimitedRead::new(stdout)),
+        stdout_buf: Vec::new(),
         _reservation: reservation,
-        _lifetime: lifetime,
+        _environment: headless_env,
     })
 }
 
-fn resolve_cwd(cwd: Option<&Path>) -> Result<(PathBuf, Option<Arc<dyn Send + Sync>>), Error> {
-    if let Some(dir) = cwd.filter(|dir| dir.is_absolute() && dir.is_dir()) {
-        Ok((dir.to_owned(), None))
-    } else {
-        let scratch = Arc::new(
-            IsolatedWorkspace::new("ycoding-antigravity-")
-                .map_err(|_| Error::ConfinementUnavailable)?,
-        );
-        let dir = scratch.path().to_owned();
-        Ok((dir, Some(scratch)))
-    }
+fn session_cwd_key(cwd: Option<&Path>) -> String {
+    cwd.filter(|dir| dir.is_absolute() && dir.is_dir())
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn valid_conversation_id(id: &str) -> bool {
@@ -858,9 +1314,14 @@ fn valid_conversation_id(id: &str) -> bool {
 }
 
 fn build_args(slug: &str, text_only: bool, resume_conversation: Option<&str>) -> Vec<String> {
+    let settings = if text_only {
+        HEADLESS_TEXT_ONLY_SETTINGS
+    } else {
+        HEADLESS_SETTINGS
+    };
     let mut args = vec![
         "--settings".to_owned(),
-        HEADLESS_SETTINGS.to_owned(),
+        settings.to_owned(),
         "--input-format".to_owned(),
         "stream-json".to_owned(),
         "--output-format".to_owned(),
@@ -881,52 +1342,165 @@ fn build_args(slug: &str, text_only: bool, resume_conversation: Option<&str>) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-fn can_reuse_live(
+fn classify_resume(
     previous: &Live,
     executable: &Path,
-    cwd: &Path,
+    runtime: &Path,
+    session_cwd: &str,
     slug: &str,
     text_only: bool,
+    tools: &[Value],
+    tool_payloads: Option<&serde_json::Map<String, Value>>,
     system: &str,
     system_updates: &[String],
     history: &[Value],
     current_user_inputs: &[usize],
-) -> Option<String> {
-    if previous.executable != executable
-        || previous.cwd != cwd
-        || previous.slug != slug
-        || previous.text_only != text_only
-        || previous.system != system
-        || !system_updates.starts_with(&previous.system_updates)
-        || !history.starts_with(&previous.history)
-    {
-        return None;
-    }
-    let tail = history.get(previous.history.len()..)?;
+) -> Result<Resume, ycoding_ai::Error> {
+    let tools_match = previous
+        .tools
+        .as_array()
+        .is_some_and(|known| known == tools);
+    let matches = previous.executable == executable
+        && previous.runtime == runtime
+        && previous.session_cwd == session_cwd
+        && previous.slug == slug
+        && previous.text_only == text_only
+        && tools_match
+        && previous.system == system
+        && system_updates.starts_with(&previous.system_updates)
+        && history.starts_with(&previous.history);
+    let tail = history.get(previous.history.len()..).unwrap_or_default();
     let before = previous
         .history
         .iter()
         .filter(|message| message["role"] == "user")
         .count();
-    let new_updates = system_updates.get(previous.system_updates.len()..)?;
-    followup_prompt(tail, before, current_user_inputs, new_updates)
+    let new_system_updates = system_updates.len() != previous.system_updates.len();
+
+    if !previous.pending.is_empty() {
+        if !previous.turn_in_flight
+            || current_user_inputs.iter().any(|&index| index >= before)
+            || !matches
+            || !tail.iter().any(|entry| entry["role"] == "tool")
+        {
+            return Ok(Resume::Fresh);
+        }
+        return Ok(Resume::Tool {
+            results: extract_tool_results(
+                tail,
+                &previous.pending,
+                &previous.name_map,
+                tool_payloads,
+            )?,
+            deferred_context: new_system_updates
+                || tail.iter().any(|entry| entry["role"] == "user"),
+        });
+    }
+
+    if previous.turn_in_flight || previous.deferred_context || !matches {
+        return Ok(Resume::Fresh);
+    }
+    let Some(new_updates) = system_updates.get(previous.system_updates.len()..) else {
+        return Ok(Resume::Fresh);
+    };
+    match followup_prompt(tail, before, current_user_inputs, new_updates) {
+        Some(prompt) => Ok(Resume::Turn(prompt)),
+        None => Ok(Resume::Fresh),
+    }
+}
+
+fn extract_tool_results(
+    tail: &[Value],
+    pending: &downstream::PendingBatch,
+    name_map: &downstream::NameMap,
+    tool_payloads: Option<&serde_json::Map<String, Value>>,
+) -> Result<Vec<(String, String, downstream::ToolResultPayload)>, ycoding_ai::Error> {
+    let missing = || {
+        ycoding_ai::Error::output(
+            "Antigravity headless session failed: missing or invalid pending tool result",
+        )
+    };
+    let mut results = Vec::with_capacity(pending.len());
+    for (call_id, proposal) in pending.iter() {
+        let logical_name = name_map
+            .logical_from_mcp(&proposal.name)
+            .ok_or_else(missing)?;
+        let matched = tail
+            .iter()
+            .filter(|entry| entry["role"] == "tool")
+            .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+            .filter(|part| {
+                part["toolCallId"].as_str() == Some(call_id)
+                    && part["toolName"].as_str() == Some(logical_name)
+            })
+            .collect::<Vec<_>>();
+        let [part] = matched.as_slice() else {
+            return Err(missing());
+        };
+        let payload = tool_payloads
+            .and_then(|map| map.get(call_id))
+            .and_then(downstream::ToolResultPayload::decode_wire)
+            .or_else(|| {
+                let output = part.get("output").or_else(|| part.get("result"))?;
+                decode_ai_sdk_tool_output(output)
+            })
+            .ok_or_else(missing)?;
+        results.push((call_id.to_owned(), logical_name.to_owned(), payload));
+    }
+    Ok(results)
+}
+
+fn decode_ai_sdk_tool_output(output: &Value) -> Option<downstream::ToolResultPayload> {
+    if output["type"].as_str() == Some("content")
+        && let Some(items) = output.get("value").and_then(Value::as_array)
+        && items
+            .iter()
+            .any(|item| item["type"].as_str() == Some("image-data"))
+    {
+        let normalized = items
+            .iter()
+            .map(|item| {
+                if item["type"].as_str() == Some("image-data") {
+                    let mut cloned = item.clone();
+                    if let Some(map) = cloned.as_object_mut() {
+                        map.insert("type".into(), Value::String("media".into()));
+                    }
+                    cloned
+                } else {
+                    item.clone()
+                }
+            })
+            .collect();
+        return downstream::ToolResultPayload::from_ai_sdk_output(&json!({
+            "type": "content",
+            "value": Value::Array(normalized),
+        }));
+    }
+    downstream::ToolResultPayload::from_ai_sdk_output(output)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn persisted_resume_from_record(
     record: Option<PersistedConversation>,
     executable: &Path,
-    cwd: &Path,
+    session_cwd: &str,
     text_only: bool,
+    tools: &[Value],
     system: &str,
     system_updates: &[String],
     history: &[Value],
     current_user_inputs: &[usize],
 ) -> Option<(String, String, CumulativeUsage)> {
     let record = record?;
+    let expected_tools_digest = history_digest(tools);
+    let tools_match = match record.tools_digest.as_deref() {
+        Some(digest) => digest == expected_tools_digest,
+        None => tools.is_empty(),
+    };
     if !valid_conversation_id(&record.conversation_id)
-        || record.cwd != cwd.to_string_lossy()
+        || record.cwd != session_cwd
         || record.text_only != text_only
+        || !tools_match
         || (!record.executable.is_empty() && record.executable != executable.to_string_lossy())
         || record.system_digest != sha256(system)
         || record.represented_messages == 0
@@ -1087,27 +1661,21 @@ async fn delete_record(
 }
 
 #[allow(clippy::too_many_arguments, clippy::result_large_err)]
-async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
-    process: &mut HeadlessProcess,
+async fn send_and_pump_turn<F: std::future::Future<Output = ()> + Unpin>(
+    live: &mut Live,
     prompt_text: &str,
-    mut conversation_id: Option<String>,
-    previous_usage: CumulativeUsage,
+    tools: &[Value],
     resumed: bool,
     capacity: i64,
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
     cancelled: &mut F,
-) -> Result<TurnSuccess, TurnFailure> {
-    let mut emitted_output = false;
-    let fail = |error: ycoding_ai::Error,
-                emitted_output: bool,
-                prompt_delivered: bool,
-                conversation_missing: bool| TurnFailure {
+) -> Result<TurnOutcome, TurnFailure> {
+    let fail = |error: ycoding_ai::Error| TurnFailure {
         error,
-        emitted_output,
-        prompt_delivered,
-        conversation_missing,
+        emitted_output: false,
+        prompt_delivered: false,
+        conversation_missing: false,
     };
-
     let payload = json!({
         "event": "user",
         "message": {
@@ -1115,89 +1683,220 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
         },
     });
     let mut encoded = serde_json::to_string(&payload).map_err(|_| {
-        fail(
-            ycoding_ai::Error::output("Antigravity headless request encoding failed"),
-            false,
-            false,
-            false,
-        )
+        fail(ycoding_ai::Error::output(
+            "Antigravity headless request encoding failed",
+        ))
     })?;
     encoded.push('\n');
 
-    let stdin = process.stdin.as_mut().ok_or_else(|| {
-        fail(
-            ycoding_ai::Error::output("Antigravity headless stdin unavailable"),
-            false,
-            false,
-            false,
-        )
+    let stdin = live.process.stdin.as_mut().ok_or_else(|| {
+        fail(ycoding_ai::Error::output(
+            "Antigravity headless stdin unavailable",
+        ))
     })?;
     tokio::select! {
         biased;
-        _ = &mut *cancelled => return Err(fail(ycoding_ai::Error::interrupted(), false, false, false)),
+        _ = &mut *cancelled => return Err(fail(ycoding_ai::Error::interrupted())),
         write = async {
             stdin.write_all(encoded.as_bytes()).await?;
             stdin.flush().await
         } => {
             write.map_err(|_| {
-                fail(
-                    ycoding_ai::Error::output("Antigravity headless stdin write failed"),
-                    false,
-                    false,
-                    false,
-                )
+                fail(ycoding_ai::Error::output(
+                    "Antigravity headless stdin write failed",
+                ))
             })?;
         }
     }
-    let prompt_delivered = true;
+    live.turn_in_flight = true;
+    live.last_context = None;
+    live.context_step = None;
+    pump_turn(live, tools, resumed, true, capacity, sender, cancelled).await
+}
 
-    let mut last_context = None;
-    let mut context_step = None;
+async fn next_bridge_proposal(bridge: &mut Option<Bridge>) -> Option<Proposal> {
+    match bridge {
+        Some(bridge) => bridge.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn admit_proposal(
+    proposal: Proposal,
+    tools: &[Value],
+    name_map: &downstream::NameMap,
+) -> Result<(String, Proposal), ycoding_ai::Error> {
+    if proposal.cancelled.is_cancelled() {
+        return Err(ycoding_ai::Error::output(
+            "Antigravity headless session failed: provider cancelled tool call",
+        ));
+    }
+    let authorized = name_map
+        .logical_from_mcp(&proposal.name)
+        .is_some_and(|logical| {
+            tools
+                .iter()
+                .any(|tool| tool["name"].as_str() == Some(logical))
+        });
+    if !authorized {
+        let _ = proposal.reply.send(downstream::ToolResultPayload::error(
+            "unauthorized tool call",
+        ));
+        return Err(ycoding_ai::Error::output(
+            "Antigravity headless session failed: unauthorized tool call",
+        ));
+    }
+    let id = proposal.native_tool_use_id.clone().unwrap_or_else(|| {
+        crate::platform::identifier("agy_mcp_")
+            .unwrap_or_else(|_| format!("agy_mcp_{}", proposal.id))
+    });
+    Ok((id, proposal))
+}
+
+fn cancel_batch(batch: &mut Vec<(String, Proposal)>, reason: &str) {
+    for (_, proposal) in batch.drain(..) {
+        let _ = proposal
+            .reply
+            .send(downstream::ToolResultPayload::error(reason));
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+async fn pump_turn<F: std::future::Future<Output = ()> + Unpin>(
+    live: &mut Live,
+    tools: &[Value],
+    resumed: bool,
+    prompt_delivered: bool,
+    capacity: i64,
+    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    cancelled: &mut F,
+) -> Result<TurnOutcome, TurnFailure> {
+    let mut emitted_output = false;
+    let fail =
+        |error: ycoding_ai::Error, emitted_output: bool, conversation_missing: bool| TurnFailure {
+            error,
+            emitted_output,
+            prompt_delivered,
+            conversation_missing,
+        };
+
     let mut text_open = false;
     let mut reasoning_open = false;
     let mut streamed_text = false;
     let mut answered = false;
-    let mut active_tools: BTreeMap<u64, String> = BTreeMap::new();
-    let mut settled_tools: BTreeSet<u64> = BTreeSet::new();
-    let mut buf = Vec::new();
     let mut noise_lines = 0usize;
     let mut noise_bytes = 0usize;
+    let mut batch: Vec<(String, Proposal)> = Vec::new();
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
 
     loop {
-        buf.clear();
-        let read = tokio::select! {
+        if !batch.is_empty() {
+            let deadline = settle_deadline.expect("settle deadline set for non-empty batch");
+            tokio::select! {
+                biased;
+                _ = &mut *cancelled => {
+                    cancel_batch(&mut batch, "Antigravity headless turn cancelled");
+                    return Err(fail(ycoding_ai::Error::interrupted(), emitted_output, false));
+                }
+                proposal = next_bridge_proposal(&mut live.bridge) => {
+                    let Some(proposal) = proposal else {
+                        cancel_batch(&mut batch, "Antigravity headless MCP bridge disconnected");
+                        return Err(fail(
+                            ycoding_ai::Error::output(
+                                "Antigravity headless session failed: tool bridge disconnected",
+                            ),
+                            emitted_output,
+                            false,
+                        ));
+                    };
+                    match admit_proposal(proposal, tools, &live.name_map) {
+                        Ok(admitted) => {
+                            batch.push(admitted);
+                            if batch.len() >= MAX_PARALLEL_TOOL_CALLS {
+                                return Ok(TurnOutcome::Tools {
+                                    calls: batch,
+                                    text_open,
+                                    reasoning_open,
+                                });
+                            }
+                            settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_SETTLE_WINDOW);
+                        }
+                        Err(error) => {
+                            cancel_batch(&mut batch, "Antigravity headless tool error");
+                            return Err(fail(error, emitted_output, false));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(TurnOutcome::Tools {
+                        calls: batch,
+                        text_open,
+                        reasoning_open,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let bytes = tokio::select! {
             biased;
             _ = &mut *cancelled => {
-                return Err(fail(ycoding_ai::Error::interrupted(), emitted_output, prompt_delivered, false));
+                return Err(fail(ycoding_ai::Error::interrupted(), emitted_output, false));
             }
-            result = process.stdout.read_until(b'\n', &mut buf) => result,
+            proposal = next_bridge_proposal(&mut live.bridge) => {
+                let Some(proposal) = proposal else {
+                    return Err(fail(
+                        ycoding_ai::Error::output(
+                            "Antigravity headless session failed: tool bridge disconnected",
+                        ),
+                        emitted_output,
+                        false,
+                    ));
+                };
+                let admitted = admit_proposal(proposal, tools, &live.name_map)
+                    .map_err(|error| fail(error, emitted_output, false))?;
+                batch.push(admitted);
+                settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_SETTLE_WINDOW);
+                continue;
+            }
+            result = live.process.stdout.read_until(b'\n', &mut live.process.stdout_buf) => {
+                result.map_err(|_| {
+                    fail(
+                        ycoding_ai::Error::output("Antigravity headless stdout read failed"),
+                        emitted_output,
+                        false,
+                    )
+                })?
+            }
         };
-        let bytes = read.map_err(|_| {
-            fail(
-                ycoding_ai::Error::output("Antigravity headless stdout read failed"),
-                emitted_output,
-                prompt_delivered,
-                false,
-            )
-        })?;
-        if bytes == 0 {
+
+        if bytes == 0 && live.process.stdout_buf.is_empty() {
             return Err(fail(
                 ycoding_ai::Error::output(
                     "Antigravity headless stream ended before terminal result",
                 ),
                 emitted_output,
-                prompt_delivered,
                 false,
             ));
         }
-        let decoded = String::from_utf8_lossy(&buf);
+        let line_buf = std::mem::take(&mut live.process.stdout_buf);
+        let decoded = String::from_utf8_lossy(&line_buf);
         let trimmed = decoded.trim();
         if trimmed.is_empty() {
+            if bytes == 0 {
+                return Err(fail(
+                    ycoding_ai::Error::output(
+                        "Antigravity headless stream ended before terminal result",
+                    ),
+                    emitted_output,
+                    false,
+                ));
+            }
             continue;
         }
         if !trimmed.starts_with('{') {
             noise_lines += 1;
-            noise_bytes = noise_bytes.saturating_add(buf.len());
+            noise_bytes = noise_bytes.saturating_add(line_buf.len());
             tracing::debug!(
                 noise_lines,
                 noise_bytes,
@@ -1209,7 +1908,6 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                         "Antigravity headless emitted excessive non-JSON output",
                     ),
                     emitted_output,
-                    prompt_delivered,
                     false,
                 ));
             }
@@ -1219,11 +1917,10 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
             fail(
                 ycoding_ai::Error::output("Antigravity headless emitted invalid JSON"),
                 emitted_output,
-                prompt_delivered,
                 false,
             )
         })?;
-        capture_conversation_id(&obj, &mut conversation_id);
+        capture_conversation_id(&obj, &mut live.conversation_id);
         let Some(event) = obj.get("event").and_then(Value::as_str) else {
             continue;
         };
@@ -1233,9 +1930,8 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                 let Some(update) = obj.get("step_update") else {
                     continue;
                 };
-                capture_conversation_id(update, &mut conversation_id);
+                capture_conversation_id(update, &mut live.conversation_id);
                 let step_index = update.get("step_index").and_then(Value::as_u64);
-                let state = update.get("state").and_then(Value::as_str).unwrap_or("");
                 let step_type = update
                     .get("step_type")
                     .and_then(Value::as_str)
@@ -1254,17 +1950,13 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                                     cancelled,
                                 )
                                 .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
+                                .map_err(|error| fail(error, emitted_output, false))?;
                                 reasoning_open = false;
                             }
                             if !text_open {
                                 emit(sender, json!({"type":"text-start","id":"text"}), cancelled)
                                     .await
-                                    .map_err(|error| {
-                                        fail(error, emitted_output, prompt_delivered, false)
-                                    })?;
+                                    .map_err(|error| fail(error, emitted_output, false))?;
                                 text_open = true;
                             }
                             emit(
@@ -1273,22 +1965,20 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                                 cancelled,
                             )
                             .await
-                            .map_err(|error| {
-                                fail(error, emitted_output, prompt_delivered, false)
-                            })?;
+                            .map_err(|error| fail(error, emitted_output, false))?;
                             emitted_output = true;
                             streamed_text = true;
                             answered |= meaningful_text(delta);
                         }
-                        if step_index >= context_step {
-                            if step_index != context_step {
-                                last_context = None;
-                                context_step = step_index;
+                        if step_index >= live.context_step {
+                            if step_index != live.context_step {
+                                live.last_context = None;
+                                live.context_step = step_index;
                             }
                             if let Some(used) = update.get("usage").and_then(step_context_used)
                                 && capacity > 0
                             {
-                                last_context = Some((used, capacity as u64));
+                                live.last_context = Some((used, capacity as u64));
                             }
                         }
                     }
@@ -1302,9 +1992,7 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                             if text_open {
                                 emit(sender, json!({"type":"text-end","id":"text"}), cancelled)
                                     .await
-                                    .map_err(|error| {
-                                        fail(error, emitted_output, prompt_delivered, false)
-                                    })?;
+                                    .map_err(|error| fail(error, emitted_output, false))?;
                                 text_open = false;
                             }
                             if !reasoning_open {
@@ -1314,9 +2002,7 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                                     cancelled,
                                 )
                                 .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
+                                .map_err(|error| fail(error, emitted_output, false))?;
                                 reasoning_open = true;
                             }
                             emit(
@@ -1325,123 +2011,8 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                                 cancelled,
                             )
                             .await
-                            .map_err(|error| {
-                                fail(error, emitted_output, prompt_delivered, false)
-                            })?;
+                            .map_err(|error| fail(error, emitted_output, false))?;
                             emitted_output = true;
-                        }
-                    }
-                    "tool" => {
-                        let Some(step_index) = step_index else {
-                            continue;
-                        };
-                        let call_id = format!("agy_step_{step_index}");
-                        if state == "ACTIVE" {
-                            if let Some(tool_name) = update
-                                .get("tool_name")
-                                .and_then(Value::as_str)
-                                .filter(|name| !name.is_empty())
-                                && !active_tools.contains_key(&step_index)
-                                && !settled_tools.contains(&step_index)
-                            {
-                                close_blocks(
-                                    sender,
-                                    &mut text_open,
-                                    &mut reasoning_open,
-                                    cancelled,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
-                                emit(
-                                    sender,
-                                    json!({
-                                        "type": "tool-input-start",
-                                        "id": call_id,
-                                        "toolName": tool_name,
-                                        "providerExecuted": true,
-                                    }),
-                                    cancelled,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
-                                emitted_output = true;
-                                active_tools.insert(step_index, tool_name.to_owned());
-                            }
-                        } else if state == "DONE" && !settled_tools.contains(&step_index) {
-                            let tool_info = update.get("tool_info");
-                            let active_name = active_tools.remove(&step_index);
-                            let name = tool_info
-                                .and_then(|info| info.get("name"))
-                                .and_then(Value::as_str)
-                                .filter(|name| !name.is_empty())
-                                .or_else(|| {
-                                    update
-                                        .get("tool_name")
-                                        .and_then(Value::as_str)
-                                        .filter(|name| !name.is_empty())
-                                })
-                                .or(active_name.as_deref())
-                                .unwrap_or("tool");
-                            let parameters = tool_info
-                                .and_then(|info| info.get("parameters"))
-                                .filter(|value| !value.is_null())
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
-                            let (is_error, result_val) = match tool_info
-                                .and_then(|info| info.get("error"))
-                                .filter(|value| !value.is_null())
-                            {
-                                Some(error) => (true, encode_tool_result(true, error.clone())),
-                                None => {
-                                    let output = tool_info
-                                        .and_then(|info| info.get("output"))
-                                        .filter(|value| !value.is_null())
-                                        .cloned()
-                                        .unwrap_or_else(|| Value::String(String::new()));
-                                    (false, encode_tool_result(false, output))
-                                }
-                            };
-                            close_blocks(sender, &mut text_open, &mut reasoning_open, cancelled)
-                                .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
-                            settled_tools.insert(step_index);
-                            emit(
-                                sender,
-                                json!({
-                                    "type": "tool-call",
-                                    "toolCallId": call_id,
-                                    "toolName": name,
-                                    "input": parameters.to_string(),
-                                    "providerExecuted": true,
-                                }),
-                                cancelled,
-                            )
-                            .await
-                            .map_err(|error| {
-                                fail(error, emitted_output, prompt_delivered, false)
-                            })?;
-                            emitted_output = true;
-                            emit(
-                                sender,
-                                json!({
-                                    "type": "tool-result",
-                                    "toolCallId": call_id,
-                                    "toolName": name,
-                                    "result": result_val,
-                                    "isError": is_error,
-                                }),
-                                cancelled,
-                            )
-                            .await
-                            .map_err(|error| {
-                                fail(error, emitted_output, prompt_delivered, false)
-                            })?;
                         }
                     }
                     _ => {}
@@ -1449,58 +2020,13 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
             }
             "result" => {
                 let result_obj = obj.get("result").unwrap_or(&Value::Null);
-                capture_conversation_id(result_obj, &mut conversation_id);
+                capture_conversation_id(result_obj, &mut live.conversation_id);
                 let status = result_obj
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 match status {
                     "SUCCESS" => {
-                        if !active_tools.is_empty() {
-                            close_blocks(sender, &mut text_open, &mut reasoning_open, cancelled)
-                                .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
-                            for (step_index, tool_name) in std::mem::take(&mut active_tools) {
-                                let call_id = format!("agy_step_{step_index}");
-                                settled_tools.insert(step_index);
-                                emit(
-                                    sender,
-                                    json!({
-                                        "type": "tool-call",
-                                        "toolCallId": call_id,
-                                        "toolName": tool_name,
-                                        "input": "{}",
-                                        "providerExecuted": true,
-                                    }),
-                                    cancelled,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
-                                emitted_output = true;
-                                emit(
-                                    sender,
-                                    json!({
-                                        "type": "tool-result",
-                                        "toolCallId": call_id,
-                                        "toolName": tool_name,
-                                        "result": encode_tool_result(
-                                            true,
-                                            Value::String("Tool step did not finish".into()),
-                                        ),
-                                        "isError": true,
-                                    }),
-                                    cancelled,
-                                )
-                                .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
-                            }
-                        }
                         if !streamed_text
                             && let Some(response) = result_obj
                                 .get("response")
@@ -1514,45 +2040,35 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                                     cancelled,
                                 )
                                 .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
+                                .map_err(|error| fail(error, emitted_output, false))?;
                                 reasoning_open = false;
                             }
                             emit(sender, json!({"type":"text-start","id":"text"}), cancelled)
                                 .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
+                                .map_err(|error| fail(error, emitted_output, false))?;
                             emit(
                                 sender,
                                 json!({"type":"text-delta","id":"text","delta":response}),
                                 cancelled,
                             )
                             .await
-                            .map_err(|error| {
-                                fail(error, emitted_output, prompt_delivered, false)
-                            })?;
+                            .map_err(|error| fail(error, emitted_output, false))?;
                             emit(sender, json!({"type":"text-end","id":"text"}), cancelled)
                                 .await
-                                .map_err(|error| {
-                                    fail(error, emitted_output, prompt_delivered, false)
-                                })?;
+                                .map_err(|error| fail(error, emitted_output, false))?;
                             emitted_output = true;
                             answered |= meaningful_text(response);
                         }
                         close_blocks(sender, &mut text_open, &mut reasoning_open, cancelled)
                             .await
-                            .map_err(|error| {
-                                fail(error, emitted_output, prompt_delivered, false)
-                            })?;
+                            .map_err(|error| fail(error, emitted_output, false))?;
                         let (usage_frame, next_usage) =
-                            usage_delta(previous_usage, &result_obj["usage"], resumed);
-                        return Ok(TurnSuccess {
-                            conversation_id,
+                            usage_delta(live.cumulative_usage, &result_obj["usage"], resumed);
+                        return Ok(TurnOutcome::Finished {
+                            conversation_id: live.conversation_id.clone(),
                             usage_frame,
                             cumulative_usage: next_usage,
-                            context: last_context,
+                            context: live.last_context,
                             answered,
                         });
                     }
@@ -1560,35 +2076,18 @@ async fn execute_turn<F: std::future::Future<Output = ()> + Unpin>(
                         return Err(fail(
                             ycoding_ai::Error::interrupted(),
                             emitted_output,
-                            prompt_delivered,
                             false,
                         ));
                     }
                     _ => {
                         let (error, conversation_missing) =
                             classify_result_error(result_obj.get("error"));
-                        return Err(fail(
-                            error,
-                            emitted_output,
-                            prompt_delivered,
-                            conversation_missing,
-                        ));
+                        return Err(fail(error, emitted_output, conversation_missing));
                     }
                 }
             }
             _ => {}
         }
-    }
-}
-
-fn encode_tool_result(is_error: bool, value: Value) -> Value {
-    if is_error {
-        return json!({"type": "error", "value": value});
-    }
-    match value {
-        Value::Object(map) => json!({"type": "json", "value": Value::Object(map)}),
-        Value::String(text) => json!({"type": "text", "value": text}),
-        other => json!({"type": "text", "value": other.to_string()}),
     }
 }
 
@@ -1847,13 +2346,14 @@ async fn close_blocks<F: std::future::Future<Output = ()> + Unpin>(
 
 async fn emit_finish<F: std::future::Future<Output = ()> + Unpin>(
     sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    reason: &str,
     usage: Option<Value>,
     context: Option<(u64, u64)>,
     cancelled: &mut F,
 ) -> Result<(), ycoding_ai::Error> {
     let mut frame = json!({
         "type": "finish",
-        "finishReason": {"unified": "stop"},
+        "finishReason": {"unified": reason},
         "usage": usage.unwrap_or_else(|| json!({"inputTokens":{},"outputTokens":{}})),
     });
     if let Some((used, size)) = context {
@@ -1905,6 +2405,7 @@ mod tests {
                         "ses_recall",
                         "ses_diverge",
                         "ses_fallback",
+                        "ses_mcp_tools",
                     ] {
                         let mut row = crate::test_support::record(id);
                         row.directory = dir_str.clone().into();
@@ -1958,6 +2459,15 @@ mod tests {
             let path = self.dir.join(name);
             fs::write(&path, body).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+
+        fn runtime_path(&self) -> PathBuf {
+            let path = self.dir.join("ycoding-runtime-stub");
+            if !path.exists() {
+                fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             path
         }
 
@@ -2080,6 +2590,7 @@ done
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -2100,7 +2611,7 @@ done
             .unwrap();
         assert_eq!(cap, 200_000);
         assert_eq!(model.route.id, HEADLESS_ROUTE_ID);
-        assert!(!model.route.protocol.uses_mcp_tools());
+        assert!(model.route.protocol.uses_mcp_tools());
 
         let mut req1 = llm::Request::new(model.clone());
         req1.system = vec![llm::TextPart::from(LosslessString::from("Be brief."))];
@@ -2109,30 +2620,15 @@ done
             .await
             .unwrap();
         assert!(events1.iter().any(|e| matches!(e, llm::Event::Finish(_))));
-        assert!(frames1.iter().any(|f| {
-            f["type"] == "tool-call"
-                && f["toolCallId"] == "agy_step_2"
-                && f["toolName"] == "read_file"
-                && f["providerExecuted"] == true
-        }));
-        assert!(frames1.iter().any(|f| {
-            f["type"] == "tool-result"
-                && f["toolCallId"] == "agy_step_2"
-                && f["result"] == json!({"type": "text", "value": "[package]"})
-                && f["isError"] == false
-        }));
-        assert!(frames1.iter().any(|f| {
-            f["type"] == "tool-result"
-                && f["toolCallId"] == "agy_step_3"
-                && f["result"] == json!({"type": "error", "value": "exit 1"})
-                && f["isError"] == true
-        }));
-        assert!(frames1.iter().any(|f| {
-            f["type"] == "tool-result"
-                && f["toolCallId"] == "agy_step_4"
-                && f["result"] == json!({"type": "error", "value": "Tool step did not finish"})
-                && f["isError"] == true
-        }));
+        assert!(
+            !frames1.iter().any(|f| {
+                matches!(
+                    f["type"].as_str(),
+                    Some("tool-input-start" | "tool-call" | "tool-result")
+                )
+            }),
+            "native agy tool step_updates must not synthesize YCoding tool events: {frames1:?}"
+        );
         let finish1 = frames1.iter().find(|f| f["type"] == "finish").unwrap();
         assert_eq!(
             finish1["usage"],
@@ -2191,7 +2687,12 @@ done
                     "#!/bin/sh\nread -r line\nprintf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"status\":\"{status}\",\"error\":{err_json}}}}}'\n"
                 ),
             );
-            let err_host = Host::new(err_script, fixture.policy.clone(), fixture.store.clone());
+            let err_host = Host::new(
+                err_script,
+                fixture.runtime_path(),
+                fixture.policy.clone(),
+                fixture.store.clone(),
+            );
             let mut err_run = Run::default();
             let err_ctx = Context::new("ses_err", "build", "msg_e", "call_e").unwrap();
             let (err_model, _) = err_host
@@ -2244,6 +2745,7 @@ done
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -2295,7 +2797,7 @@ done
             "expected exactly 1 process spawn: {spawns:?}"
         );
         assert!(!spawns[0].contains("--dangerously-skip-permissions"));
-        assert!(!spawns[0].contains("\"allow\""));
+        assert!(spawns[0].contains("\"allow\":[]"));
         assert!(spawns[0].contains("\"deny\":["));
         for action in [
             "read_file",
@@ -2315,10 +2817,10 @@ done
         }
         assert!(!spawns[0].contains("--conversation"));
         assert_eq!(stdins.len(), 2);
-        assert_eq!(
-            stdins[0]["message"]["content"],
-            "System rules\n\nfirst question"
-        );
+        let first_prompt = stdins[0]["message"]["content"].as_str().unwrap();
+        assert!(first_prompt.contains(downstream::ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT));
+        assert!(first_prompt.contains("System rules"));
+        assert!(first_prompt.ends_with("first question"));
         assert_eq!(stdins[1]["message"]["content"], "second question");
     }
 
@@ -2346,6 +2848,7 @@ done
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -2475,6 +2978,7 @@ done
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -2553,6 +3057,7 @@ done
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -2636,6 +3141,7 @@ done
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -2643,6 +3149,8 @@ done
         let ctx = Context::new("ses_fallback", "build", "msg_1", "call_1").unwrap();
 
         // Seed a persisted conversation record as if Turn 1 ran before a restart
+        let composed_sys =
+            downstream::compose_antigravity_headless_system_prompt(&["Sys".into()], &[], false);
         let turn1_history =
             vec![json!({"role":"user","content":[{"type":"text","text":"old turn"}]})];
         save_record(
@@ -2651,12 +3159,13 @@ done
             &PersistedConversation {
                 conversation_id: "conv-stale-99".into(),
                 cwd: fixture.dir.to_string_lossy().into_owned(),
-                system_digest: sha256("Sys"),
+                system_digest: sha256(&composed_sys),
                 represented_messages: 1,
                 represented_system_updates: 0,
                 history_digest: Some(history_digest(&turn1_history)),
+                tools_digest: Some(history_digest(&[])),
                 cumulative_usage: CumulativeUsage::default(),
-                text_only: false,
+                text_only: true,
                 executable: script.to_string_lossy().into_owned(),
             },
         )
@@ -2713,7 +3222,8 @@ done
             .map(|raw| serde_json::from_str(raw).unwrap())
             .unwrap();
         let prompt = ok_stdin["message"]["content"].as_str().unwrap();
-        assert!(prompt.starts_with("Sys\n\n"));
+        assert!(prompt.contains(downstream::ANTIGRAVITY_HEADLESS_DOWNSTREAM_CONTRACT));
+        assert!(prompt.contains("Sys"));
         assert!(prompt.contains("old reply"));
         assert!(prompt.ends_with("Current user request:\nnew turn"));
     }
@@ -2792,6 +3302,7 @@ done
             represented_messages: 1,
             represented_system_updates: 0,
             history_digest: Some(history_digest(&turn1)),
+            tools_digest: Some(history_digest(&[])),
             cumulative_usage: CumulativeUsage::EMPTY,
             text_only: false,
             executable: "/usr/bin/agy-v1".into(),
@@ -2800,8 +3311,9 @@ done
             persisted_resume_from_record(
                 Some(record.clone()),
                 Path::new("/usr/bin/agy-v1"),
-                Path::new("/tmp/ws"),
+                "/tmp/ws",
                 false,
+                &[],
                 "sys",
                 &[],
                 &history,
@@ -2813,8 +3325,23 @@ done
             persisted_resume_from_record(
                 Some(record.clone()),
                 Path::new("/usr/bin/agy-v1"),
-                Path::new("/tmp/ws"),
+                "/tmp/ws",
+                false,
+                &[json!({"name": "read"})],
+                "sys",
+                &[],
+                &history,
+                &[1],
+            )
+            .is_none()
+        );
+        assert!(
+            persisted_resume_from_record(
+                Some(record.clone()),
+                Path::new("/usr/bin/agy-v1"),
+                "/tmp/ws",
                 true,
+                &[],
                 "sys",
                 &[],
                 &history,
@@ -2826,8 +3353,9 @@ done
             persisted_resume_from_record(
                 Some(record),
                 Path::new("/usr/bin/agy-v2"),
-                Path::new("/tmp/ws"),
+                "/tmp/ws",
                 false,
+                &[],
                 "sys",
                 &[],
                 &history,
@@ -2917,11 +3445,14 @@ exit 1
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
         let link = Arc::new(());
         let ctx = Context::new("ses_fallback", "build", "msg_1", "call_1").unwrap();
+        let composed_sys =
+            downstream::compose_antigravity_headless_system_prompt(&["Sys".into()], &[], false);
         let turn1_history =
             vec![json!({"role":"user","content":[{"type":"text","text":"old turn"}]})];
         save_record(
@@ -2930,12 +3461,13 @@ exit 1
             &PersistedConversation {
                 conversation_id: "conv-tainted-1".into(),
                 cwd: fixture.dir.to_string_lossy().into_owned(),
-                system_digest: sha256("Sys"),
+                system_digest: sha256(&composed_sys),
                 represented_messages: 1,
                 represented_system_updates: 0,
                 history_digest: Some(history_digest(&turn1_history)),
+                tools_digest: Some(history_digest(&[])),
                 cumulative_usage: CumulativeUsage::EMPTY,
-                text_only: false,
+                text_only: true,
                 executable: script.to_string_lossy().into_owned(),
             },
         )
@@ -2990,6 +3522,7 @@ exit 1
         );
         let host = Host::new(
             script.clone(),
+            fixture.runtime_path(),
             fixture.policy.clone(),
             fixture.store.clone(),
         );
@@ -3024,7 +3557,12 @@ exit 1
             "agy-bad-json",
             "#!/bin/sh\nread -r line\nprintf '%s\\n' '{malformed-json'\n",
         );
-        let bad_host = Host::new(bad_json, fixture.policy.clone(), fixture.store.clone());
+        let bad_host = Host::new(
+            bad_json,
+            fixture.runtime_path(),
+            fixture.policy.clone(),
+            fixture.store.clone(),
+        );
         let mut bad_run = Run::default();
         let (bad_model, _) = bad_host
             .model(
@@ -3131,7 +3669,12 @@ done
                 log = fixture.log_path.display()
             ),
         );
-        let host = Host::new(script, policy, fixture.store.clone());
+        let host = Host::new(
+            script,
+            fixture.runtime_path(),
+            policy,
+            fixture.store.clone(),
+        );
         let link = Arc::new(());
         let ctx = Context::new("ses_warm", "build", "msg_1", "call_1").unwrap();
         let mut run = Run::default();
@@ -3177,7 +3720,7 @@ done
     }
 
     #[test]
-    fn build_args_denies_all_native_actions_and_never_skips_permissions() {
+    fn build_args_allows_only_ycoding_mcp_when_tools_enabled_and_denies_all_native_actions() {
         for (text_only, resume) in [
             (false, None),
             (true, None),
@@ -3195,21 +3738,40 @@ done
             let settings: Value = serde_json::from_str(&args[1]).unwrap();
             assert_eq!(settings["modelProvider"], "");
             assert_eq!(settings["useG1Credits"], false);
+            assert_eq!(settings["agentMode"], "");
+            assert_eq!(settings["toolPermission"], "request-review");
             assert!(settings.get("mcpServers").is_none());
-            assert!(settings["permissions"].get("allow").is_none());
-            assert_eq!(
-                settings["permissions"]["deny"],
-                json!([
-                    "read_file(*)",
-                    "write_file(*)",
-                    "command(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "download_url(*)",
-                    "subagent(*)",
-                    "mcp(*)",
-                ])
-            );
+            assert_eq!(settings["permissions"]["ask"], json!([]));
+            if text_only {
+                assert_eq!(settings["permissions"]["allow"], json!([]));
+                assert_eq!(
+                    settings["permissions"]["deny"],
+                    json!([
+                        "read_file(*)",
+                        "write_file(*)",
+                        "command(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "download_url(*)",
+                        "subagent(*)",
+                        "mcp(*)",
+                    ])
+                );
+            } else {
+                assert_eq!(settings["permissions"]["allow"], json!(["mcp(ycoding/*)"]));
+                assert_eq!(
+                    settings["permissions"]["deny"],
+                    json!([
+                        "read_file(*)",
+                        "write_file(*)",
+                        "command(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "download_url(*)",
+                        "subagent(*)",
+                    ])
+                );
+            }
             assert_eq!(args.iter().any(|arg| arg == "--mode"), text_only);
             if let Some(id) = resume {
                 assert!(args.windows(2).any(|pair| pair == ["--conversation", id]));
@@ -3217,5 +3779,307 @@ done
                 assert!(!args.iter().any(|arg| arg == "--conversation"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn headless_bridges_ycoding_mcp_tools_with_parallel_calls_and_warm_reuse() {
+        let fixture = TestFixture::new().await;
+        let mcp_config_dump = fixture.dir.join("captured_mcp_config.json");
+        let tool_results_log = fixture.dir.join("captured_tool_results.jsonl");
+        let script = fixture.write_script(
+            "agy-mcp-bridge",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading
+
+home = os.environ["HOME"]
+cfg_path = os.path.join(home, ".gemini", "config", "mcp_config.json")
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+with open({dump:?}, "w", encoding="utf-8") as f:
+    json.dump(cfg, f)
+
+yc = cfg["mcpServers"]["ycoding"]
+sock_path = yc["env"]["YCODING_PROVIDER_MCP_SOCKET"]
+cap = yc["env"]["YCODING_PROVIDER_MCP_CAPABILITY"]
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall(cap.encode("ascii"))
+rfile = s.makefile("r", encoding="utf-8", buffering=1)
+wfile = s.makefile("w", encoding="utf-8", buffering=1)
+lock = threading.Lock()
+pending = {{}}
+
+def reader():
+    for line in rfile:
+        msg = json.loads(line)
+        mid = msg.get("id")
+        if mid in pending:
+            ev, box = pending[mid]
+            box.append(msg)
+            ev.set()
+
+t = threading.Thread(target=reader, daemon=True)
+t.start()
+
+def rpc(mid, method, params=None):
+    ev = threading.Event()
+    box = []
+    pending[mid] = (ev, box)
+    req = {{"jsonrpc": "2.0", "id": mid, "method": method}}
+    if params is not None:
+        req["params"] = params
+    with lock:
+        wfile.write(json.dumps(req) + "\n")
+        wfile.flush()
+    assert ev.wait(timeout=10), f"timeout waiting for {{method}}"
+    return box[0]
+
+def notify(method):
+    with lock:
+        wfile.write(json.dumps({{"jsonrpc": "2.0", "method": method}}) + "\n")
+        wfile.flush()
+
+rpc(1, "initialize", {{
+    "protocolVersion": "2026-07-28",
+    "capabilities": {{}},
+    "clientInfo": {{"name": "fake-agy-headless", "version": "1.0"}},
+}})
+notify("notifications/initialized")
+listed = rpc(2, "tools/list", {{}})
+tool_names = sorted(tool["name"] for tool in listed["result"]["tools"])
+assert tool_names == ["project", "subagent_control"], f"unexpected tools: {{tool_names}}"
+
+sys.stdout.write(json.dumps({{"event": "init", "conversation_id": "conv-mcp-1"}}) + "\n")
+sys.stdout.flush()
+
+turn = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    turn += 1
+    if turn == 1:
+        sys.stdout.write(json.dumps({{"event": "step_update", "step_update": {{"step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "mcp_ycoding_subagent_control"}}}}) + "\n")
+        sys.stdout.flush()
+
+        results = {{}}
+        def invoke(mid, name, args):
+            results[name] = rpc(mid, "tools/call", {{"name": name, "arguments": args}})
+
+        t1 = threading.Thread(target=invoke, args=(10, "subagent_control", {{"action": "list"}}))
+        t2 = threading.Thread(target=invoke, args=(11, "project", {{"action": "status"}}))
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+
+        with open({results_log:?}, "a", encoding="utf-8") as f:
+            f.write(json.dumps(results) + "\n")
+
+        sys.stdout.write(json.dumps({{"event": "step_update", "step_update": {{"step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "mcp_ycoding_subagent_control", "tool_info": {{"name": "mcp_ycoding_subagent_control", "output": "ignored"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"event": "step_update", "step_update": {{"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "Checked subagents and project."}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "Checked subagents and project.", "usage": {{"input_tokens": 120, "output_tokens": 30}}}}}}) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write(json.dumps({{"event": "step_update", "step_update": {{"step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "Follow-up reused warm process."}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "usage": {{"input_tokens": 150, "output_tokens": 45}}}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+                dump = mcp_config_dump.to_string_lossy(),
+                results_log = tool_results_log.to_string_lossy(),
+            ),
+        );
+        let host = Host::new(
+            script.clone(),
+            fixture.runtime_path(),
+            fixture.policy.clone(),
+            fixture.store.clone(),
+        );
+        let link = Arc::new(());
+        let ctx = Context::new("ses_mcp_tools", "build", "msg_1", "call_1").unwrap();
+        let mut run = Run::default();
+        let (model, _) = host
+            .model(
+                &selection("gemini-4-neon", Some("low")),
+                "gemini-4-neon-low",
+                200_000,
+                &link,
+                Some(&fixture.dir),
+                &ctx,
+                &mut run,
+            )
+            .await
+            .unwrap();
+
+        let tools = vec![
+            llm::ToolDefinition {
+                name: "subagent_control".into(),
+                description: "Control YCoding subagents".into(),
+                input_schema: parse_json(
+                    r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}"#,
+                )
+                .unwrap(),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            },
+            llm::ToolDefinition {
+                name: "project".into(),
+                description: "Coordinate YCoding project".into(),
+                input_schema: parse_json(
+                    r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}"#,
+                )
+                .unwrap(),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            },
+        ];
+
+        let mut req1 = llm::Request::new(model.clone());
+        req1.system = vec![llm::TextPart::from(LosslessString::from(
+            "Use YCoding tools.",
+        ))];
+        req1.tools = tools.clone();
+        req1.messages = vec![llm::Message::user("List subagents and project status")];
+        let (frames1, _) = run_request(&model, &req1, "ses_mcp_tools", vec![0])
+            .await
+            .unwrap();
+        let calls: Vec<&Value> = frames1
+            .iter()
+            .filter(|f| f["type"] == "tool-call")
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected 2 parallel bridged tool calls: {frames1:?}"
+        );
+        for call in &calls {
+            assert!(
+                call.get("providerExecuted").is_none(),
+                "bridged YCoding tools must not be marked providerExecuted: {call}"
+            );
+        }
+        let finish1 = frames1.iter().find(|f| f["type"] == "finish").unwrap();
+        assert_eq!(finish1["finishReason"]["unified"], "tool-calls");
+
+        let sub_call = calls
+            .iter()
+            .find(|c| c["toolName"] == "subagent_control")
+            .expect("missing subagent_control call");
+        let prj_call = calls
+            .iter()
+            .find(|c| c["toolName"] == "project")
+            .expect("missing project call");
+        let sub_id = sub_call["toolCallId"].as_str().unwrap().to_owned();
+        let prj_id = prj_call["toolCallId"].as_str().unwrap().to_owned();
+
+        let captured_cfg: Value =
+            serde_json::from_str(&fs::read_to_string(&mcp_config_dump).unwrap()).unwrap();
+        let yc_entry = &captured_cfg["mcpServers"]["ycoding"];
+        assert_eq!(
+            yc_entry["command"],
+            fixture.runtime_path().to_string_lossy().as_ref()
+        );
+        assert_eq!(yc_entry["timeoutSeconds"], -1);
+        assert_eq!(yc_entry["tools"]["subagent_control"]["eager"], true);
+        assert_eq!(yc_entry["tools"]["project"]["eager"], true);
+
+        let mut req2 = llm::Request::new(model.clone());
+        req2.system = req1.system.clone();
+        req2.tools = tools.clone();
+        req2.messages = vec![
+            llm::Message::user("List subagents and project status"),
+            llm::Message::assistant(vec![
+                llm::Part::ToolCall(llm::ToolCall {
+                    id: sub_id.as_str().into(),
+                    name: "subagent_control".into(),
+                    input: parse_json(r#"{"action":"list"}"#).unwrap(),
+                    provider_executed: None,
+                    provider_metadata: None,
+                }),
+                llm::Part::ToolCall(llm::ToolCall {
+                    id: prj_id.as_str().into(),
+                    name: "project".into(),
+                    input: parse_json(r#"{"action":"status"}"#).unwrap(),
+                    provider_executed: None,
+                    provider_metadata: None,
+                }),
+            ]),
+            llm::Message::new(
+                llm::Role::Tool,
+                vec![
+                    llm::Part::ToolResult(llm::ToolResult {
+                        id: sub_id.as_str().into(),
+                        name: "subagent_control".into(),
+                        result: llm::ToolResultValue::Text(JsonValue::String(
+                            "2 active subagents".into(),
+                        )),
+                        output: None,
+                        provider_executed: None,
+                        cache: None,
+                        provider_metadata: None,
+                    }),
+                    llm::Part::ToolResult(llm::ToolResult {
+                        id: prj_id.as_str().into(),
+                        name: "project".into(),
+                        result: llm::ToolResultValue::Text(JsonValue::String(
+                            "project healthy".into(),
+                        )),
+                        output: None,
+                        provider_executed: None,
+                        cache: None,
+                        provider_metadata: None,
+                    }),
+                ],
+            ),
+        ];
+        let (frames2, _) = run_request(&model, &req2, "ses_mcp_tools", vec![0])
+            .await
+            .unwrap();
+        assert!(frames2.iter().any(|f| {
+            f["type"] == "text-delta" && f["delta"] == "Checked subagents and project."
+        }));
+        let finish2 = frames2.iter().find(|f| f["type"] == "finish").unwrap();
+        assert_eq!(finish2["finishReason"]["unified"], "stop");
+
+        let delivered: Value =
+            serde_json::from_str(fs::read_to_string(&tool_results_log).unwrap().trim()).unwrap();
+        assert_eq!(
+            delivered["subagent_control"]["result"]["content"][0]["text"],
+            "2 active subagents"
+        );
+        assert_eq!(
+            delivered["project"]["result"]["content"][0]["text"],
+            "project healthy"
+        );
+
+        let mut req3 = llm::Request::new(model.clone());
+        req3.system = req1.system.clone();
+        req3.tools = tools;
+        req3.messages = req2.messages.clone();
+        req3.messages
+            .push(llm::Message::assistant(vec![llm::Part::Text(
+                "Checked subagents and project.".into(),
+            )]));
+        req3.messages
+            .push(llm::Message::user("Thanks, one more question"));
+        let (frames3, _) = run_request(&model, &req3, "ses_mcp_tools", vec![1])
+            .await
+            .unwrap();
+        assert!(frames3.iter().any(|f| {
+            f["type"] == "text-delta" && f["delta"] == "Follow-up reused warm process."
+        }));
+        let finish3 = frames3.iter().find(|f| f["type"] == "finish").unwrap();
+        assert_eq!(
+            finish3["usage"],
+            json!({
+                "inputTokens": {"total": 30, "noCache": 30, "cacheRead": null, "cacheWrite": null},
+                "outputTokens": {"total": 15, "reasoning": null}
+            })
+        );
+        run.cancel().await;
     }
 }

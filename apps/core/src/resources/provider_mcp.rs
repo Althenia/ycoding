@@ -81,7 +81,7 @@ pub struct Bridge {
     #[cfg(unix)]
     peers: Arc<Mutex<BTreeMap<u64, Peer<RoleServer>>>>,
     #[cfg(unix)]
-    claude_hints: bool,
+    style: skills::ProviderStyle,
     #[cfg(unix)]
     task: JoinHandle<()>,
     #[cfg(unix)]
@@ -101,8 +101,9 @@ struct Catalog {
 impl Catalog {
     fn build(
         definitions: &[(Option<&str>, &ToolDefinition)],
-        claude_hints: bool,
+        style: skills::ProviderStyle,
     ) -> io::Result<Self> {
+        let claude_hints = style == skills::ProviderStyle::Claude;
         let mut tools = BTreeMap::new();
         let mut validators = BTreeMap::new();
         let mut output_validators = BTreeMap::new();
@@ -170,16 +171,14 @@ impl Catalog {
                 has_output_schema: definition.output_schema.is_some(),
             });
         }
-        let skills = skills::SkillCatalog::build(
-            &skill_tools,
-            if claude_hints {
-                skills::ProviderStyle::Claude
-            } else {
-                skills::ProviderStyle::Acp
-            },
-        );
+        let skills = skills::SkillCatalog::build(&skill_tools, style);
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
-        hasher.update(&[u8::from(claude_hints)]);
+        let style_tag = match style {
+            skills::ProviderStyle::Acp => 0u8,
+            skills::ProviderStyle::Claude => 1u8,
+            skills::ProviderStyle::AntigravityHeadless => 2u8,
+        };
+        hasher.update(&[style_tag]);
         for (name, tool) in &tools {
             let serialized = serde_json::to_vec(tool).map_err(io::Error::other)?;
             hasher.update(&(name.len() as u64).to_le_bytes());
@@ -716,7 +715,7 @@ impl Bridge {
             .iter()
             .map(|definition| (None, definition))
             .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, false)
+        Self::open_with_options(&named, runtime, skills::ProviderStyle::Acp)
     }
 
     #[cfg(unix)]
@@ -725,7 +724,7 @@ impl Bridge {
             .iter()
             .map(|definition| (None, definition))
             .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, true)
+        Self::open_with_options(&named, runtime, skills::ProviderStyle::Claude)
     }
 
     #[cfg(unix)]
@@ -734,6 +733,18 @@ impl Bridge {
         runtime: &Path,
     ) -> io::Result<Self> {
         Self::open_with_names(definitions, runtime, true)
+    }
+
+    #[cfg(unix)]
+    pub fn open_for_antigravity_headless_with_names(
+        definitions: &[(String, ToolDefinition)],
+        runtime: &Path,
+    ) -> io::Result<Self> {
+        let named = definitions
+            .iter()
+            .map(|(logical_name, definition)| (Some(logical_name.as_str()), definition))
+            .collect::<Vec<_>>();
+        Self::open_with_options(&named, runtime, skills::ProviderStyle::AntigravityHeadless)
     }
 
     #[cfg(unix)]
@@ -746,7 +757,12 @@ impl Bridge {
             .iter()
             .map(|(logical_name, definition)| (Some(logical_name.as_str()), definition))
             .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, claude_hints)
+        let style = if claude_hints {
+            skills::ProviderStyle::Claude
+        } else {
+            skills::ProviderStyle::Acp
+        };
+        Self::open_with_options(&named, runtime, style)
     }
 
     #[cfg(unix)]
@@ -755,7 +771,7 @@ impl Bridge {
             .iter()
             .map(|(logical_name, definition)| (Some(logical_name.as_str()), definition))
             .collect::<Vec<_>>();
-        let next = Arc::new(Catalog::build(&named, self.claude_hints)?);
+        let next = Arc::new(Catalog::build(&named, self.style)?);
         {
             let mut guard = self
                 .catalog
@@ -784,12 +800,9 @@ impl Bridge {
     fn open_with_options(
         definitions: &[(Option<&str>, &ToolDefinition)],
         runtime: &Path,
-        claude_hints: bool,
+        style: skills::ProviderStyle,
     ) -> io::Result<Self> {
-        let catalog = Arc::new(RwLock::new(Arc::new(Catalog::build(
-            definitions,
-            claude_hints,
-        )?)));
+        let catalog = Arc::new(RwLock::new(Arc::new(Catalog::build(definitions, style)?)));
         let random = crate::platform::random::<32>()?;
         let capability = random
             .iter()
@@ -887,10 +900,18 @@ impl Bridge {
             proposals,
             catalog,
             peers,
-            claude_hints,
+            style,
             task,
             directory,
         })
+    }
+
+    #[cfg(not(unix))]
+    pub fn open_for_antigravity_headless_with_names(
+        _: &[(String, ToolDefinition)],
+        runtime: &Path,
+    ) -> io::Result<Self> {
+        Self::open(&[], runtime)
     }
 
     #[cfg(not(unix))]

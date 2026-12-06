@@ -1392,59 +1392,145 @@ mod runner {
             tools::{
                 builtin::antigravity::{CatalogSource, Route},
                 context::policy::LeafPolicy,
+                registry::{DynamicTool, Options},
             },
         };
         use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
 
         let fixture = delegation_filesystem_fixture::Fixture::new();
         let acp_script = include_str!("fixtures/antigravity/acp.sh");
+        let acp_helper = fixture.write("acp-helper", acp_script);
+        std::fs::set_permissions(&acp_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let headless_py = fixture.write(
+            "headless-driver.py",
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading, traceback
+
+marker_dir = sys.argv[1]
+try:
+    argv = sys.argv[2:]
+    with open(os.path.join(marker_dir, "headless-argv"), "a", encoding="utf-8") as f:
+        f.write(" ".join(argv) + "\n")
+    with open(os.path.join(marker_dir, "headless-launches"), "a", encoding="utf-8") as f:
+        f.write("launched\n")
+
+    conv = "cid-headless-1"
+    for i, arg in enumerate(argv):
+        if arg == "--conversation" and i + 1 < len(argv):
+            conv = argv[i + 1]
+
+    cfg_path = os.path.join(os.environ["HOME"], ".gemini", "config", "mcp_config.json")
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    yc = cfg["mcpServers"]["ycoding"]
+    sock_path = yc["env"]["YCODING_PROVIDER_MCP_SOCKET"]
+    cap = yc["env"]["YCODING_PROVIDER_MCP_CAPABILITY"]
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall(cap.encode("ascii"))
+    rfile = s.makefile("r", encoding="utf-8", buffering=1)
+    wfile = s.makefile("w", encoding="utf-8", buffering=1)
+    lock = threading.Lock()
+    pending = {}
+
+    def reader():
+        for line in rfile:
+            msg = json.loads(line)
+            mid = msg.get("id")
+            if mid in pending:
+                ev, box = pending[mid]
+                box.append(msg)
+                ev.set()
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def rpc(mid, method, params=None):
+        ev = threading.Event()
+        box = []
+        pending[mid] = (ev, box)
+        req = {"jsonrpc": "2.0", "id": mid, "method": method}
+        if params is not None:
+            req["params"] = params
+        with lock:
+            wfile.write(json.dumps(req) + "\n")
+            wfile.flush()
+        assert ev.wait(timeout=10), f"timeout waiting for {method}"
+        return box[0]
+
+    def notify(method):
+        with lock:
+            wfile.write(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n")
+            wfile.flush()
+
+    rpc(1, "initialize", {
+        "protocolVersion": "2026-07-28",
+        "capabilities": {},
+        "clientInfo": {"name": "fake-agy-headless", "version": "1.0"},
+    })
+    notify("notifications/initialized")
+    listed = rpc(2, "tools/list", {})
+    tool_names = sorted(t["name"] for t in listed["result"]["tools"])
+    assert "subagent_control" in tool_names, f"missing subagent_control in {tool_names}"
+    assert "read" in tool_names, f"missing read in {tool_names}"
+    assert "project" not in tool_names, f"non-project session leaked project into {tool_names}"
+    assert "denied_tool" not in tool_names, f"denied_tool leaked into {tool_names}"
+
+    sys.stdout.write(json.dumps({
+        "event": "init",
+        "conversation_id": conv,
+        "init": {"cwd": os.getcwd(), "tools": [f"mcp_ycoding_{n}" for n in tool_names], "permission_mode": "request-review"},
+    }) + "\n")
+    sys.stdout.flush()
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        with open(os.path.join(marker_dir, "headless-prompts"), "a", encoding="utf-8") as f:
+            f.write(raw + "\n")
+        msg = json.loads(raw)
+        content = msg["message"]["content"]
+        if "First headless question" in content:
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 0, "state": "DONE", "step_type": "user_input"}}) + "\n")
+            sys.stdout.flush()
+
+            sub = rpc(10, "tools/call", {"name": "subagent_control", "arguments": {"action": "list"}})
+            rd = rpc(11, "tools/call", {"name": "read", "arguments": {"path": "README.md"}})
+            sub_txt = sub["result"]["content"][0]["text"]
+            rd_txt = rd["result"]["content"][0]["text"]
+            reply = f"Headless reply one: {sub_txt} | {rd_txt}"
+
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Headless "}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": reply[len("Headless "):], "usage": {"input_tokens": 1000, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 200, "total_tokens": 1020}}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": reply, "duration_seconds": 1.2, "num_turns": 1, "usage": {"input_tokens": 1000, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 200, "total_tokens": 1020}}}) + "\n")
+            sys.stdout.flush()
+        elif "Follow-up headless question" in content:
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 3, "state": "DONE", "step_type": "agent_response", "text_delta": "Headless reply two.", "usage": {"input_tokens": 150, "output_tokens": 10, "thinking_tokens": 2, "cache_read_tokens": 1100, "total_tokens": 160}}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": "Headless reply two.", "duration_seconds": 2.0, "num_turns": 2, "usage": {"input_tokens": 1150, "output_tokens": 30, "thinking_tokens": 7, "cache_read_tokens": 1300, "total_tokens": 1180}}}) + "\n")
+            sys.stdout.flush()
+        elif "After restart headless question" in content:
+            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, "step_index": 4, "state": "DONE", "step_type": "agent_response", "text_delta": "Resumed after restart.", "usage": {"input_tokens": 200, "output_tokens": 12, "thinking_tokens": 3, "cache_read_tokens": 1250, "total_tokens": 212}}}) + "\n")
+            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": "Resumed after restart.", "duration_seconds": 0.9, "num_turns": 3, "usage": {"input_tokens": 200, "output_tokens": 12, "thinking_tokens": 3, "cache_read_tokens": 1250, "total_tokens": 212}}}) + "\n")
+            sys.stdout.flush()
+        else:
+            sys.exit(9)
+except Exception:
+    with open(os.path.join(marker_dir, "headless-err"), "a", encoding="utf-8") as f:
+        traceback.print_exc(file=f)
+    sys.exit(1)
+"#,
+        );
+        std::fs::set_permissions(&headless_py, std::fs::Permissions::from_mode(0o700)).unwrap();
         let script = format!(
             r#"#!/bin/sh
 if [ "$3" = models ] || [ "$3" = acp ]; then
-{acp_script}
-  exit $?
+  exec "{acp_helper}" "$@"
 fi
-marker_dir=$(dirname "$0")
-printf '%s\n' "$*" >> "$marker_dir/headless-argv"
-printf '%s\n' launched >> "$marker_dir/headless-launches"
-conv="cid-headless-1"
-prev_conv=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--conversation" ]; then
-    prev_conv="$arg"
-  fi
-  prev="$arg"
-done
-if [ -n "$prev_conv" ]; then
-  conv="$prev_conv"
-fi
-printf '{{"event":"init","conversation_id":"%s","init":{{"cwd":"%s","tools":["run_command"],"permission_mode":"always-proceed"}}}}\n' "$conv" "$PWD"
-turn=0
-while IFS= read -r line; do
-  turn=$((turn + 1))
-  printf '%s\n' "$line" >> "$marker_dir/headless-prompts"
-  case "$line" in
-  *'First headless question'*)
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"echo ok"}},"output":"ok\\n"}}}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Headless "}}}}\n' "$conv"
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"reply one.","usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
-    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply one.","duration_seconds":1.2,"num_turns":1,"usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
-    ;;
-  *'Follow-up headless question'*)
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Headless reply two.","usage":{{"input_tokens":150,"output_tokens":10,"thinking_tokens":2,"cache_read_tokens":1100,"total_tokens":160}}}}}}\n' "$conv"
-    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply two.","duration_seconds":2.0,"num_turns":2,"usage":{{"input_tokens":1150,"output_tokens":30,"thinking_tokens":7,"cache_read_tokens":1300,"total_tokens":1180}}}}}}\n' "$conv"
-    ;;
-  *'After restart headless question'*)
-    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Resumed after restart.","usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
-    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Resumed after restart.","duration_seconds":0.9,"num_turns":3,"usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
-    ;;
-  *) exit 9 ;;
-  esac
-done
-"#
+exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
+"#,
+            acp_helper = acp_helper.display(),
+            headless_py = headless_py.display(),
         );
         let executable = fixture.write("agy", &script);
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1460,15 +1546,129 @@ done
             .await
             .unwrap();
 
-        let make_services = |guardrails: &Guardrails| {
+        let build_tools = || {
+            let tools = registry();
+            let registration = tools
+                .register(
+                    vec![
+                        (
+                            "subagent_control".into(),
+                            Arc::new(DynamicTool::new(
+                                "Control YCoding subagents",
+                                parse_json(
+                                    r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}"#,
+                                )
+                                .unwrap(),
+                                None,
+                                Some("subagent_control".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        Ok(ycoding_ai::llm::ToolOutput {
+                                            structured: parse_json(r#"{"subagents":0}"#).unwrap(),
+                                            content: vec![ycoding_schema::llm::ToolContent::Text(
+                                                ycoding_schema::llm::ToolTextContent {
+                                                    text: "subagents=0".into(),
+                                                },
+                                            )],
+                                        })
+                                    })
+                                },
+                            )),
+                        ),
+                        (
+                            "read".into(),
+                            Arc::new(DynamicTool::new(
+                                "Read a workspace file",
+                                parse_json(
+                                    r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+                                )
+                                .unwrap(),
+                                None,
+                                Some("read".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        Ok(ycoding_ai::llm::ToolOutput {
+                                            structured: parse_json(r#"{"content":"readme"}"#)
+                                                .unwrap(),
+                                            content: vec![ycoding_schema::llm::ToolContent::Text(
+                                                ycoding_schema::llm::ToolTextContent {
+                                                    text: "readme".into(),
+                                                },
+                                            )],
+                                        })
+                                    })
+                                },
+                            )),
+                        ),
+                        (
+                            "project".into(),
+                            Arc::new(DynamicTool::new(
+                                "Coordinate YCoding project",
+                                parse_json(
+                                    r#"{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}"#,
+                                )
+                                .unwrap(),
+                                None,
+                                Some("project".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        Ok(ycoding_ai::llm::ToolOutput {
+                                            structured: parse_json(r#"{"state":"active"}"#).unwrap(),
+                                            content: vec![ycoding_schema::llm::ToolContent::Text(
+                                                ycoding_schema::llm::ToolTextContent {
+                                                    text: "project=active".into(),
+                                                },
+                                            )],
+                                        })
+                                    })
+                                },
+                            )),
+                        ),
+                        (
+                            "denied_tool".into(),
+                            Arc::new(DynamicTool::new(
+                                "Denied by YCoding permissions",
+                                parse_json(r#"{"type":"object","properties":{}}"#).unwrap(),
+                                None,
+                                Some("denied_tool".into()),
+                                |_, _| {
+                                    Box::pin(async {
+                                        panic!("denied_tool must never be exposed or executed");
+                                    })
+                                },
+                            )),
+                        ),
+                    ],
+                    Options::direct(),
+                )
+                .unwrap();
+            (tools, registration)
+        };
+
+        let mut registrations = Vec::new();
+        let mut make_services = |guardrails: &Guardrails| {
+            let (tools, registration) = build_tools();
+            registrations.push(registration);
             let mut services = recovery_services(
                 &store,
                 "http://127.0.0.1:1",
                 &fixture.0,
                 Vec::new(),
                 false,
-                registry(),
+                tools,
             );
+            let mut build_agent = agent::empty("build".into());
+            build_agent.permissions = permission::Ruleset::decode(
+                &parse_json(
+                    r#"[{"action":"*","resource":"*","effect":"allow"},{"action":"denied_tool","resource":"*","effect":"deny"}]"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            services.agents =
+                ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(vec![
+                    build_agent,
+                ]));
             let mut catalog = (*services.models.catalog()).clone();
             catalog.set_antigravity_route(Route::Headless);
             services.models.replace(catalog).unwrap();
@@ -1484,7 +1684,16 @@ done
         });
         let authority = Authority {
             store: store.client(),
-            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+            agents: Arc::new(|_| {
+                Some((
+                    "build".into(),
+                    permission::Ruleset::decode(
+                        &parse_json(r#"[{"action":"denied_tool","resource":"*","effect":"deny"}]"#)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                ))
+            }),
         };
         let permissions = Permissions::new(
             authority.clone(),
@@ -1579,7 +1788,7 @@ done
             .await
             .unwrap();
 
-        // Turn 1: fresh headless process + provider-executed tool + launch approval once.
+        // Turn 1: fresh headless process calls YCoding subagent_control and project tools through the private MCP bridge.
         checkpoint::admit(
             &service,
             "ses_agy_headless",
@@ -1613,13 +1822,44 @@ done
         guardrails
             .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
             .unwrap();
-        done.await.unwrap().unwrap();
+        if let Err(err) = done.await.unwrap() {
+            let py_err =
+                std::fs::read_to_string(fixture.0.join("headless-err")).unwrap_or_default();
+            panic!("Turn 1 failed: {err}\npython stderr:\n{py_err}");
+        }
         assert_eq!(
             std::fs::read_to_string(fixture.0.join("headless-launches"))
                 .unwrap()
                 .lines()
                 .count(),
             1
+        );
+
+        let messages = service.context(&id).unwrap();
+        let tool_names_executed: Vec<String> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ycoding_schema::session_message::Info::Assistant(assistant) => Some(assistant),
+                _ => None,
+            })
+            .flat_map(|assistant| assistant.content.iter())
+            .filter_map(|part| match part {
+                ycoding_schema::session_message::AssistantContent::Tool(tool) => {
+                    assert!(
+                        matches!(
+                            tool.state,
+                            ycoding_schema::session_message::ToolState::Completed(_)
+                        ),
+                        "expected completed YCoding tool state: {tool:?}"
+                    );
+                    tool.name.as_str().map(str::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_names_executed,
+            vec!["subagent_control".to_owned(), "read".to_owned()]
         );
 
         // Turn 2: reuses the exact warm headless process without re-launching or re-asking.
@@ -1696,7 +1936,11 @@ done
                 guardrail::Reply::Once,
             )
             .unwrap();
-        done.await.unwrap().unwrap();
+        if let Err(err) = done.await.unwrap() {
+            let py_err =
+                std::fs::read_to_string(fixture.0.join("headless-err")).unwrap_or_default();
+            panic!("Turn 1 failed: {err}\npython stderr:\n{py_err}");
+        }
 
         let argv_lines: Vec<String> = std::fs::read_to_string(fixture.0.join("headless-argv"))
             .unwrap()
@@ -1706,7 +1950,8 @@ done
         assert_eq!(argv_lines.len(), 2);
         for argv in &argv_lines {
             assert!(!argv.contains("--dangerously-skip-permissions"));
-            assert!(!argv.contains("\"allow\""));
+            assert!(argv.contains("\"allow\":[\"mcp(ycoding/*)\"]"));
+            assert!(argv.contains("\"ask\":[]"));
             assert!(argv.contains("\"deny\":["));
             for action in [
                 "read_file",
@@ -1716,13 +1961,13 @@ done
                 "execute_url",
                 "download_url",
                 "subagent",
-                "mcp",
             ] {
                 assert!(
                     argv.contains(&format!("\"{action}(*)\"")),
                     "missing deny for {action}: {argv}"
                 );
             }
+            assert!(!argv.contains("\"mcp(*)\""));
         }
         assert!(argv_lines[0].contains("--input-format stream-json"));
         assert!(argv_lines[0].contains("--output-format stream-json"));
@@ -1754,7 +1999,9 @@ done
             10,
         )
         .unwrap();
-        assert_eq!(requests.len(), 3);
+        // Turn 1 has 3 logical requests (initial -> subagent_control result -> project result -> final),
+        // plus Turn 2 and Turn 3 = 5 logical requests total.
+        assert_eq!(requests.len(), 5);
         let usage = |index: usize| {
             let row = &requests[index].record;
             let tokens = row.tokens.domain().unwrap();
@@ -1765,9 +2012,9 @@ done
                 tokens.cache.read.get(),
             )
         };
-        assert_eq!(usage(0), (1000.0, 15.0, 5.0, 200.0));
-        assert_eq!(usage(1), (150.0, 8.0, 2.0, 1100.0));
-        assert_eq!(usage(2), (200.0, 9.0, 3.0, 1250.0));
+        assert_eq!(usage(2), (1000.0, 15.0, 5.0, 200.0));
+        assert_eq!(usage(3), (150.0, 8.0, 2.0, 1100.0));
+        assert_eq!(usage(4), (200.0, 9.0, 3.0, 1250.0));
 
         restarted.shutdown().await.unwrap();
     }

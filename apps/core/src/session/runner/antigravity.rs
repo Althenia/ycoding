@@ -419,7 +419,12 @@ impl AntigravityHost {
         catalog: &antigravity::LinkedCatalog,
         store: crate::session::store::Service,
     ) -> antigravity::headless::Host {
-        antigravity::headless::Host::new(catalog.executable.clone(), self.policy.clone(), store)
+        antigravity::headless::Host::new(
+            catalog.executable.clone(),
+            self.runtime.clone(),
+            self.policy.clone(),
+            store,
+        )
     }
 }
 
