@@ -37,6 +37,8 @@ runs:
         {
           echo "CARGO_HOME=$cargo_home"
           echo "YCODING_CARGO_CACHE_HOME=$cache_home"
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_GHA_ENABLED=true"
         } >> "$GITHUB_ENV"
 
     - name: Exclude Windows build paths from Defender
@@ -99,6 +101,9 @@ runs:
             clippy) cargo clippy --version ;;
           esac
         done
+
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.11 # pin to commit SHA before merge
 
     - name: Cache protoc archive
       if: inputs.install-protoc != 'false'

@@ -317,7 +317,7 @@ jobs:
         if: needs.build-inputs.outputs.clients != 'false'
         uses: ./.github/actions/setup-rust
         with:
-          cache-profile: clients
+          cache-profile: linux-debug
 
       - name: Check native client formatting
         if: needs.build-inputs.outputs.clients != 'false'

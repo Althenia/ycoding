@@ -156,7 +156,7 @@ Test rules:
 
 - TUI and web share one release version and one nonempty note at `docs/releases/v<version>.md`. When preparing a release, add its user-facing changes to `apps/web/src/content/changelog.ts` in newest-first order and update the changelog test.
 - Push a version tag only after its commit is on `main` and its notes are ready. Only a tag run publishes.
-- Do not start GitHub Actions on branch pushes to `main`, `dev` or `v2`.
+- Do not start GitHub Actions on branch pushes to `main`, `dev` or `v2`, except for release-note pushes to the default branch that change `docs/releases/**` and trigger the `prepare` build.
 - Keep CI tests file- or case-selected and limited to unit, stub and mock boundaries. Keep production builds, signing, archive-layout and checksum validation real.
 - Never delete a replaced release asset, and never add an ad-hoc signing fallback.
 - Fail closed on a broken release pipeline: as soon as any job in a release workflow run fails or times out, cancel the entire workflow run (`gh run cancel <run-id>`) instead of waiting for sibling jobs to finish, fix the root cause, and rerun.

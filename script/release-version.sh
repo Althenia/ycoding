@@ -11,7 +11,13 @@ if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
     refs/tags/desktop-v*) target=desktop ;;
     refs/tags/web-v*) target=web ;;
     refs/tags/v*) target=full ;;
-    *) target=unknown ;;
+    *)
+      if [[ -n ${RELEASE_DEFAULT_BRANCH:-} && ${GITHUB_REF:-} == "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
+        target=prepare
+      else
+        target=unknown
+      fi
+      ;;
   esac
   if [[ $target == unknown && ${1:-} != --target ]]; then target=full; fi
 else
@@ -22,10 +28,11 @@ case $target in
   desktop) tag_prefix=desktop-v tag_notes=docs/releases/desktop suites='["types","cli","tui-project","tui-runtime"]' ;;
   web) tag_prefix=web-v tag_notes=docs/releases/web suites='["types","web"]' ;;
   prepare)
-    if [[ ${GITHUB_EVENT_NAME:-} != workflow_dispatch || -z ${RELEASE_DEFAULT_BRANCH:-} || ${GITHUB_REF:-} != "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
-      echo 'Release cache preparation requires a manual run on the default branch' >&2
+    if [[ -z ${RELEASE_DEFAULT_BRANCH:-} || ${GITHUB_REF:-} != "refs/heads/$RELEASE_DEFAULT_BRANCH" ]]; then
+      echo 'Release cache preparation requires a run on the default branch' >&2
       exit 1
     fi
+    tag_prefix=v tag_notes=docs/releases
     suites='[]'
     ;;
   *) echo 'Invalid release target' >&2; exit 1 ;;
@@ -65,7 +72,7 @@ if [[ -z $version ]]; then
 fi
 
 [[ $version =~ $pattern ]] || { echo 'Invalid release version' >&2; exit 1; }
-if [[ ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} != "refs/tags/$prefix$version" ]]; then
+if [[ ${GITHUB_EVENT_NAME:-} == push && $target != prepare && ${GITHUB_REF:-} != "refs/tags/$prefix$version" ]]; then
   echo 'Release version does not match the pushed tag' >&2
   exit 1
 fi

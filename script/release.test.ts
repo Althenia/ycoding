@@ -31,7 +31,7 @@ const skipsPreparation = "needs.release-target.outputs.target != 'prepare'"
 const packagesAppleRuntime = `${targetIs("full")} || ${targetIs("desktop")}`
 const completeNativeSet = `${targetIs("full")} || ${targetIs("prepare")}`
 const needsNativeCompile = "steps.prepared.outputs.usable != 'true'"
-const defaultBranchDispatch = "github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+const defaultBranchDispatch = "(github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
 const tuiPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} }}`
 const desktopPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/desktop-v') && ${targetIs("desktop")} }}`
 const webDeployment = `\${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} && needs.release-tui.result == 'success' && ${webOptIn} }}`
@@ -789,7 +789,7 @@ test("one release run gates publication and deployment on its own verification a
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)
   const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
   const dependencies = [
-    ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag})) }}`],
+    ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag} || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}`],
     ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", skipsPreparation],
     [darwinJob, "build Apple Silicon release packages", "release-target", buildsAppleRuntime],
     ["finalize-release", "finalize release archives and checksums", `[release-target, verify-source, ${darwinJob}]`, buildsDesktop],
@@ -1250,6 +1250,7 @@ test.each([
   ["a web-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0" }, "web", ["types", "web"]],
   ["a tag push that ignores a stray target input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", REQUESTED_RELEASE_TARGET: "desktop" }, "web", ["types", "web"]],
   ["a tag push that ignores the preparation input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.13.7", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main" }, "full", fullSuites],
+  ["a release-note push to the default branch", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", RELEASE_DEFAULT_BRANCH: "main" }, "prepare", []],
   ["a manual run without a target", { GITHUB_EVENT_NAME: "workflow_dispatch" }, "full", fullSuites],
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "full", fullSuites],
   ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
@@ -1273,7 +1274,7 @@ test.each([
 ] as const)("manual preparation refuses %s before selecting any jobs", (_, ref, branch) => {
   const result = releaseTarget({ GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: ref, REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: branch })
   expect(result.exitCode).toBe(1)
-  expect(result.stderr).toBe("Release cache preparation requires a manual run on the default branch\n")
+  expect(result.stderr).toBe("Release cache preparation requires a run on the default branch\n")
   expect(result.output).toBe("")
 })
 
@@ -1393,7 +1394,7 @@ test("preparation builds the full unsigned native set without running Desktop pa
   ])
   const conditional = Object.fromEntries(steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
   expect(conditional).toEqual({
-    "Verify release tag provenance": "github.event_name == 'push'",
+    "Verify release tag provenance": "github.event_name == 'push' && needs.release-target.outputs.target != 'prepare'",
     "Restore prepared Apple Silicon executables": "steps.native-key.outcome == 'success'",
     "Check prepared Apple Silicon executables": "steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'",
     "Compile native release launchers": needsNativeCompile,

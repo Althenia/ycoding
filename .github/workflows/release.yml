@@ -6,6 +6,10 @@ on:
       - v*
       - desktop-v*
       - web-v*
+    branches:
+      - main
+    paths:
+      - 'docs/releases/**'
   workflow_dispatch:
     inputs:
       version:
@@ -41,7 +45,7 @@ env:
 jobs:
   release-target:
     name: resolve release target
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v'))) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v') || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -160,7 +164,7 @@ jobs:
         if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
         uses: ./.github/actions/setup-rust
         with:
-          cache-profile: dev
+          cache-profile: linux-debug
           components: ""
 
       - name: Build native runtime
@@ -259,7 +263,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify release tag provenance
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && needs.release-target.outputs.target != 'prepare'
         run: bash script/release-version.sh --verify-tag
 
       - name: Resolve release version
@@ -396,7 +400,7 @@ jobs:
           fi
 
       - name: Save prepared Apple Silicon executables
-        if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && needs.release-target.outputs.target == 'prepare'
+        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && needs.release-target.outputs.target == 'prepare'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
