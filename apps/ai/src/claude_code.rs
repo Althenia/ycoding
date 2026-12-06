@@ -646,11 +646,14 @@ pub fn repair_pairs(messages: Vec<JsonValue>) -> Vec<JsonValue> {
     if uses.keys().chain(results.keys()).all(adjacent) {
         return messages;
     }
-    messages
+    let messages: Vec<_> = messages
         .into_iter()
         .enumerate()
         .filter_map(|(index, mut message)| {
-            let Some(content) = get(&message, "content").and_then(json::array) else {
+            let Some(content) = get(&message, "content")
+                .and_then(json::array)
+                .filter(|content| !content.is_empty())
+            else {
                 return Some(message);
             };
             let content: Vec<_> = content
@@ -672,7 +675,8 @@ pub fn repair_pairs(messages: Vec<JsonValue>) -> Vec<JsonValue> {
             json::set(&mut message, "content", JsonValue::Array(content));
             Some(message)
         })
-        .collect()
+        .collect();
+    crate::anthropic::place_repaired_system(messages)
 }
 
 struct Parser(Box<dyn StreamParser>);

@@ -3,8 +3,8 @@ use crate::{
     cache::{Capabilities, Hint, ThinkingMode, anthropic_capabilities},
     json::{self, get, s},
     llm::{
-        BlockEvent, DeltaEvent, Event, Finish, FinishReason, Media, MediaData, Part, Request, Role,
-        ToolCall, ToolChoice, ToolInputEvent, ToolResult, ToolResultValue, Usage,
+        BlockEvent, DeltaEvent, Event, Finish, FinishReason, Media, MediaData, Message, Part,
+        Request, Role, ToolCall, ToolChoice, ToolInputEvent, ToolResult, ToolResultValue, Usage,
     },
     provider_error::{Failure, classify},
     route::{Executor, Prepared, Protocol, StreamParser},
@@ -163,6 +163,131 @@ fn append_user(
         ("content", JsonValue::Array(content)),
     ]));
 }
+// A content-bearing system group must follow a user turn and precede an
+// assistant turn or end the array; empty effort-only directives are judged
+// with the group they touch. An update followed by user input before any
+// assistant turn moves after that input so it keeps system authority; an
+// update that cannot follow a user turn stays in place for wrapping, which
+// keeps already-sent wrapped history byte-identical.
+pub(crate) fn place_system_updates(messages: &[Message]) -> Vec<(&Message, bool)> {
+    let directive = |message: &&Message| message.role == Role::System && message.content.is_empty();
+    let mut placed = Vec::with_capacity(messages.len());
+    let mut held = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::System || message.content.is_empty() {
+            if message.role == Role::Assistant {
+                placed.append(&mut held);
+            }
+            placed.push((message, false));
+            continue;
+        }
+        let follows = messages[..index]
+            .iter()
+            .rev()
+            .find(|message| !directive(message))
+            .is_some_and(|message| matches!(message.role, Role::User | Role::Tool | Role::System));
+        let precedes = messages[index + 1..]
+            .iter()
+            .find(|message| message.role != Role::System)
+            .is_none_or(|message| message.role == Role::Assistant);
+        if follows && !precedes {
+            held.push((message, true));
+            continue;
+        }
+        if follows {
+            placed.append(&mut held);
+        }
+        placed.push((message, follows));
+    }
+    placed.append(&mut held);
+    placed
+}
+pub(crate) fn wrap_system<'a>(texts: impl Iterator<Item = &'a LosslessString>) -> LosslessString {
+    let mut units = Vec::new();
+    for (i, text) in texts.enumerate() {
+        if i > 0 {
+            units.push(10);
+        }
+        for unit in text.code_units() {
+            match unit {
+                38 => units.extend("&amp;".encode_utf16()),
+                60 => units.extend("&lt;".encode_utf16()),
+                62 => units.extend("&gt;".encode_utf16()),
+                _ => units.push(unit),
+            }
+        }
+    }
+    LosslessString::from_utf16(
+        "<system-update>\n"
+            .encode_utf16()
+            .chain(units)
+            .chain("\n</system-update>".encode_utf16())
+            .collect(),
+    )
+}
+// Pair repair drops messages after lowering. A system update stranded before
+// user input moves after it; one left without a preceding user turn and with
+// no user input after it is wrapped as user text.
+pub(crate) fn place_repaired_system(messages: Vec<JsonValue>) -> Vec<JsonValue> {
+    let role = |message: &JsonValue| get(message, "role").and_then(json::text).map(str::to_owned);
+    let content = |message: &JsonValue| {
+        get(message, "content")
+            .and_then(json::array)
+            .unwrap_or(&[])
+            .to_vec()
+    };
+    let roles = messages.iter().map(role).collect::<Vec<_>>();
+    let mut placed: Vec<JsonValue> = Vec::with_capacity(messages.len());
+    let mut held = Vec::new();
+    for (index, message) in messages.into_iter().enumerate() {
+        let blocks = content(&message);
+        if roles[index].as_deref() != Some("system") || blocks.is_empty() {
+            if roles[index].as_deref() == Some("assistant") {
+                placed.append(&mut held);
+            }
+            placed.push(message);
+            continue;
+        }
+        let next = roles[index + 1..]
+            .iter()
+            .find(|role| role.as_deref() != Some("system"));
+        if next.is_some_and(|role| role.as_deref() == Some("user")) {
+            held.push(message);
+            continue;
+        }
+        let follows = placed
+            .iter()
+            .rev()
+            .find(|message| {
+                role(message).as_deref() != Some("system") || !content(message).is_empty()
+            })
+            .is_some_and(|message| matches!(role(message).as_deref(), Some("user" | "system")));
+        if follows {
+            placed.append(&mut held);
+            placed.push(message);
+            continue;
+        }
+        let texts = blocks
+            .iter()
+            .filter_map(|block| get(block, "text").and_then(json::string))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut block = text_block(wrap_system(texts.iter()));
+        if let Some(control) = blocks
+            .iter()
+            .rev()
+            .find_map(|block| get(block, "cache_control"))
+        {
+            json::set(&mut block, "cache_control", control.clone());
+        }
+        placed.push(json::object([
+            ("role", s("user")),
+            ("content", JsonValue::Array(vec![block])),
+        ]));
+    }
+    placed.append(&mut held);
+    placed
+}
 fn server_type(name: &LosslessString) -> Option<&'static str> {
     match name.as_str() {
         Some("web_search") => Some("web_search_tool_result"),
@@ -302,7 +427,16 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
     let mut messages = Vec::new();
     let mut pending = Vec::new();
     let mut last_user_volatile = false;
-    for (index, message) in request.messages.iter().enumerate() {
+    let placed = if capabilities.mid_conversation_system {
+        place_system_updates(&request.messages)
+    } else {
+        request
+            .messages
+            .iter()
+            .map(|message| (message, false))
+            .collect()
+    };
+    for (message, native) in placed {
         if let Some(effort) = crate::effort::update(message, crate::effort::Provider::Anthropic) {
             let valid = ["low", "medium", "high", "xhigh", "max"].contains(&effort)
                 || crate::effort::openrouter_endpoint(&request.model.route.endpoint.base_url)
@@ -343,18 +477,6 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let previous = index
-                .checked_sub(1)
-                .and_then(|index| request.messages.get(index));
-            let native = capabilities.mid_conversation_system
-                && previous.is_some_and(|message| {
-                    matches!(message.role, Role::User | Role::Tool | Role::System)
-                        || message.role == Role::Assistant
-                            && matches!(
-                                message.content.last(),
-                                Some(Part::ToolCall(call)) if call.provider_executed == Some(true)
-                            )
-                });
             if native {
                 last_user_volatile = false;
                 messages.push(json::object([
@@ -373,27 +495,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                     ),
                 ]));
             } else {
-                let mut units = Vec::new();
-                for (i, part) in parts.iter().enumerate() {
-                    if i > 0 {
-                        units.push(10);
-                    }
-                    for unit in part.text.code_units() {
-                        match unit {
-                            38 => units.extend("&amp;".encode_utf16()),
-                            60 => units.extend("&lt;".encode_utf16()),
-                            62 => units.extend("&gt;".encode_utf16()),
-                            _ => units.push(unit),
-                        }
-                    }
-                }
-                let text = LosslessString::from_utf16(
-                    "<system-update>\n"
-                        .encode_utf16()
-                        .chain(units)
-                        .chain("\n</system-update>".encode_utf16())
-                        .collect(),
-                );
+                let text = wrap_system(parts.iter().map(|part| &part.text));
                 append_user(
                     &mut messages,
                     &mut last_user_volatile,

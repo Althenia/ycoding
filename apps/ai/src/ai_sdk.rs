@@ -262,21 +262,6 @@ fn latest_cache(message: &Message) -> Option<&Hint> {
     })
 }
 
-fn native_system_update(request: &Request, index: usize) -> bool {
-    if !anthropic_capabilities(&request.model.id).mid_conversation_system {
-        return false;
-    }
-    let Some(previous) = index
-        .checked_sub(1)
-        .and_then(|index| request.messages.get(index))
-    else {
-        return false;
-    };
-    let server_tool = previous.role == Role::Assistant
-        && matches!(previous.content.last(), Some(Part::ToolCall(call)) if call.provider_executed == Some(true));
-    matches!(previous.role, Role::User | Role::Tool | Role::System) || server_tool
-}
-
 fn prompt(request: &Request) -> Result<Vec<JsonValue>, Error> {
     let system = join_text(
         request
@@ -302,10 +287,21 @@ fn prompt(request: &Request) -> Result<Vec<JsonValue>, Error> {
         ));
     }
     let mut last_user_volatile = false;
-    for (index, message) in request.messages.iter().enumerate() {
+    let placed = if anthropic_route(request)
+        && anthropic_capabilities(&request.model.id).mid_conversation_system
+    {
+        crate::anthropic::place_system_updates(&request.messages)
+    } else {
+        request
+            .messages
+            .iter()
+            .map(|message| (message, false))
+            .collect()
+    };
+    for (message, native) in placed {
         if message.role == Role::System {
             let cache = cache_options(request, latest_cache(message));
-            if anthropic_route(request) && native_system_update(request, index) {
+            if native {
                 last_user_volatile = false;
                 messages.push(with_options(
                     json::object([
