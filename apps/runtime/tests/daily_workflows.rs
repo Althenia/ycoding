@@ -116,7 +116,7 @@ fn restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resumi
                     vec![tool_call(
                         CALL,
                         "shell",
-                        r#"{"command":"sh -c 'printf started >> in-flight.marker; exec sleep 30'"}"#,
+                        r#"{"command":"printf started >> in-flight.marker; exec sleep 30","background":false}"#,
                     )]
                 } else {
                     vec![]
@@ -133,6 +133,13 @@ fn restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resumi
                 .await;
                 let session = id(SESSION);
                 if starting {
+                    core.autonomy
+                        .set_execution(
+                            &session,
+                            ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+                        )
+                        .await
+                        .unwrap();
                     let (_, services) = core.locations.session(&session).unwrap();
                     admit(&core, SESSION, "msg_daily_in_flight", "Run the marker tool").await;
                     let _running = resume(&core, SESSION);
@@ -549,7 +556,7 @@ async fn approval_flow(host: &production_owner::Host, root: PathBuf) {
         tool_call(
             "call_approved",
             "shell",
-            r#"{"command":"printf approved >> approved.marker"}"#,
+            r#"{"command":"printf approved >> approved.marker","background":false}"#,
         ),
         text("Approved effect finished"),
         tool_call(
@@ -569,6 +576,13 @@ async fn approval_flow(host: &production_owner::Host, root: PathBuf) {
     )
     .await;
     let id = id(SESSION);
+    core.autonomy
+        .set_execution(
+            &id,
+            ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+        )
+        .await
+        .unwrap();
     let project = root.join("project");
     let (_, services) = core.locations.session(&id).unwrap();
 
@@ -624,7 +638,13 @@ async fn approval_flow(host: &production_owner::Host, root: PathBuf) {
     )
     .await;
     let _running = resume(&core, SESSION);
-    until(|| services.permissions.for_session(&id).into_iter().next()).await;
+    until(|| {
+        core.locations
+            .session(&id)
+            .ok()
+            .and_then(|(_, current)| current.permissions.for_session(&id).into_iter().next())
+    })
+    .await;
     assert!(!project.join("pending.marker").exists());
     println!("\n{PENDING_APPROVAL}");
     std::future::pending::<()>().await;
