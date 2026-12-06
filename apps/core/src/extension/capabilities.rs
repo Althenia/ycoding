@@ -1,0 +1,128 @@
+pub const PRE: &[&str] = &[
+    "ycoding.wellknown",
+    "ycoding.agent",
+    "ycoding.command",
+    "ycoding.skill",
+    "ycoding.tool.conversation-compact",
+    "ycoding.tool.computer",
+    "ycoding.system-prompt.openai",
+    "ycoding.system-prompt.google",
+    "ycoding.system-prompt.anthropic",
+    "ycoding.system-prompt.kimi",
+    "ycoding.system-prompt.arcee",
+    "ycoding.models-dev",
+    "ycoding.provider.anthropic",
+    "ycoding.provider.google",
+    "ycoding.provider.openai-compatible",
+    "ycoding.provider.openai",
+    "ycoding.provider.openrouter",
+    "ycoding.provider.dynamic",
+    "ycoding.tool.patch",
+    "ycoding.tool.edit",
+    "ycoding.tool.glob",
+    "ycoding.tool.grep",
+    "ycoding.tool.question",
+    "ycoding.tool.read",
+    "ycoding.tool.shell",
+    "ycoding.tool.skill",
+    "ycoding.tool.subagent",
+    "ycoding.tool.subagent-control",
+    "ycoding.tool.subagent-report",
+    "ycoding.tool.todowrite",
+    "ycoding.tool.task-complete",
+    "ycoding.tool.memory",
+    "ycoding.tool.webfetch",
+    "ycoding.tool.websearch",
+    "ycoding.tool.write",
+    "ycoding.tool.goal",
+    "ycoding.tool.decision",
+    "ycoding.tool.browser",
+    "ycoding.tool.interaction",
+    "ycoding.tool.worktree",
+];
+
+pub const POST: &[&str] = &[
+    "ycoding.config.reference",
+    "ycoding.config.agent",
+    "ycoding.config.command",
+    "ycoding.config.skill",
+    "ycoding.config.provider",
+    "ycoding.variant",
+    "ycoding.config.policy",
+];
+
+pub const DISABLEABLE: &[&str] = &[
+    "ycoding.command",
+    "ycoding.skill",
+    "ycoding.system-prompt.openai",
+    "ycoding.system-prompt.google",
+    "ycoding.system-prompt.anthropic",
+    "ycoding.system-prompt.kimi",
+    "ycoding.system-prompt.arcee",
+    "ycoding.provider.dynamic",
+    "ycoding.tool.patch",
+    "ycoding.tool.edit",
+    "ycoding.tool.glob",
+    "ycoding.tool.grep",
+    "ycoding.tool.question",
+    "ycoding.tool.read",
+    "ycoding.tool.shell",
+    "ycoding.tool.skill",
+    "ycoding.tool.subagent",
+    "ycoding.tool.subagent-control",
+    "ycoding.tool.subagent-report",
+    "ycoding.tool.todowrite",
+    "ycoding.tool.task-complete",
+    "ycoding.tool.memory",
+    "ycoding.tool.webfetch",
+    "ycoding.tool.websearch",
+    "ycoding.tool.write",
+    "ycoding.tool.goal",
+    "ycoding.tool.decision",
+    "ycoding.tool.browser",
+    "ycoding.tool.interaction",
+    "ycoding.tool.computer",
+    "ycoding.tool.worktree",
+    "ycoding.variant",
+];
+
+pub fn tool_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "ycoding.tool.patch" => "patch",
+        "ycoding.tool.edit" => "edit",
+        "ycoding.tool.glob" => "glob",
+        "ycoding.tool.grep" => "grep",
+        "ycoding.tool.question" => "question",
+        "ycoding.tool.read" => "read",
+        "ycoding.tool.shell" => "shell",
+        "ycoding.tool.skill" => "skill",
+        "ycoding.tool.subagent" => "subagent",
+        "ycoding.tool.subagent-control" => "subagent_control",
+        "ycoding.tool.subagent-report" => "subagent_report",
+        "ycoding.tool.todowrite" => "todowrite",
+        "ycoding.tool.task-complete" => "task_complete",
+        "ycoding.tool.memory" => "memory",
+        "ycoding.tool.webfetch" => "webfetch",
+        "ycoding.tool.websearch" => "websearch",
+        "ycoding.tool.write" => "write",
+        "ycoding.tool.goal" => "goal",
+        "ycoding.tool.decision" => "decision",
+        "ycoding.tool.browser" => "browser",
+        "ycoding.tool.interaction" => "interaction",
+        "ycoding.tool.computer" => "computer",
+        "ycoding.tool.worktree" => "worktree",
+        _ => return None,
+    })
+}
+#[cfg(test)]
+mod interaction_tests {
+    #[test]
+    fn interaction_has_a_disableable_builtin_tool_capability() {
+        assert!(super::PRE.contains(&"ycoding.tool.interaction"));
+        assert!(super::DISABLEABLE.contains(&"ycoding.tool.interaction"));
+        assert_eq!(
+            super::tool_name("ycoding.tool.interaction"),
+            Some("interaction")
+        );
+    }
+}

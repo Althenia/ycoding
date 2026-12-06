@@ -1,0 +1,51 @@
+# Session guide
+
+`src/session` is the durable Session engine: admission, the run coordinator, projection of events into rows, history, compaction, review items, retention and the runner. It must never run model work for an input that is not durably admitted, and never resume interrupted work on its own, except the single goal continuation the managed service admits at startup for a root Session with an active Goal ([goal restart continuation](../../../../docs/runtime.md#goal-restart-continuation)). The invariants for admission, Steps, recovery and pruning are in the [root guide](../../../../AGENTS.md#sessions-and-events); this guide adds the folder layout.
+
+## Owns
+
+- Admission, pending inputs, promotion, the drain loop around the runner, and startup settlement of interrupted runs.
+- Projection of durable events into `ycoding-store` session tables, history reads and live state.
+- Compaction, revert, fork, removal, retention and history pruning; autonomy, subagent orchestration and Step request assembly (instructions, system prompt, Recall).
+
+It does not own tool execution or permission decisions (`../tools`), guardrail classification (`../process`), Project ownership (`../coordination`), provider wire formats (`apps/ai`) or event shapes (`apps/schema`).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `pending.rs` | One-transaction admission (`admit_in`), pending rows, steer and queue delivery. |
+| `run_coordinator.rs`, `execution.rs`, `execution/interrupted.rs` | One drain per Session, wakes, the process-global `Execution`, settlement of interrupted runs. |
+| `runner/` | The only prompt loop ([guide](./runner/AGENTS.md)). |
+| `projector.rs`, `store.rs`, `history.rs`, `live_state.rs` | Event to row projection, the store `Service`, history reads. |
+| `lifecycle.rs`, `completion.rs`, `snapshot.rs`, `revert.rs`, `fork.rs` | Archive, pin and rename changes, work completion, Git file snapshots, revert, fork. |
+| `compaction*.rs`, `context_*.rs`, `prompt_cache.rs` | Checkpoints, summaries, admission estimates, prompt-cache identity. |
+| `autonomy/`, `goal*.rs`, `review*.rs` | Autonomy, Goal, decision loop and its startup restart pass (`goal_decisions/restart.rs`), review box ([autonomy guide](./autonomy/AGENTS.md)). |
+| `orchestration/` | Subagent launch, ceilings, notifications, child recovery ([guide](./orchestration/AGENTS.md)). |
+| `retention.rs`, `history_pruning*`, `removal.rs` | Retention sweep, pruning, deletion. |
+| `recall.rs`, `skill*.rs`, `instruction_*.rs`, `system_prompt/` | Recall selection, skill activation, instruction entries, model-family prompt text. |
+| `standalone.rs` | Standalone scope state; only `question`, `todowrite`, `goal` and `task_complete` are registered. |
+
+## Rules
+
+- The projector inserts the message row and removes the pending row in the same write that records promotion.
+- Every `session.created.2` emitter writes `"scope"` explicitly. Duplicate `inputID` retries return the first admission without committing a staged revert, without waking an already-consumed Session, and without failing a deactivated explicit skill activation.
+- History assembly appends: tool results, skill messages, TeamView observations and new prompts never rewrite earlier provider input on the same model, account and instruction epoch. Changes to `model_history.rs`, `instruction_assembly*` or `system_prompt/` extend `apps/core/tests/prompt_prefix_stability.rs` with the real transition ([provider rules](../../../../AGENTS.md#providers-and-usage)).
+- Keep Session history, OKF memory, Recall receipts and Harness² guidance separate; compaction summaries are never written to memory.
+
+## Changing it
+
+1. Reproduce in `tests/session_<area>.rs` first; fixtures are `tests/session_support/`, `session_flow_support/` and `session_orchestration/`.
+2. A new durable event needs its type in `apps/schema` (`event_manifest.rs` or `durable_event_manifest.rs`), a projector arm in `projector.rs` and the read-model change in the same commit.
+3. Update [Durable admission, Steps and provider attempts, Restart safety](../../../../docs/runtime.md#durable-admission) and [failure and recovery](../../../../docs/architecture.md#failure-and-recovery).
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-core --test session_admission --test session_execution --test session_step_lifecycle --test session_restart
+cargo test --locked -p ycoding-core --test session_projector --test session_retention --test prompt_prefix_stability
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-core --all-targets -- -D warnings
+```
+
+Other targets by area: `session_compaction_runner`, `session_history_pruning`, `session_revert`, `session_snapshot`, `session_goal`, `session_orchestration`.

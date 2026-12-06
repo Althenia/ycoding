@@ -1,0 +1,587 @@
+use super::service::{Blocked, Error, Prepared};
+use crate::{
+    process::guardrails::{Guardrails, Input, Reservation},
+    resources::{agent, attachment_store, credential, domain_state::DomainState, model},
+    session::{
+        compaction_policy, model_switch,
+        prompt_cache::{canonical_json, sha256},
+        runner::{AntigravityHost, antigravity_launch_context, messages},
+        store,
+    },
+    tools::{builtin::antigravity, policy::permissions::Permissions},
+};
+use std::sync::Arc;
+use ycoding_schema::coordination::SubagentRequestBlockedReason as Reason;
+use ycoding_schema::{
+    DomainEncode, LosslessString, ObjectEncoder, permission, session,
+    session_event::ProfileBinding, session_message,
+};
+
+pub struct Request {
+    pub agent: ycoding_schema::agent::Id,
+    pub model: Option<ycoding_schema::model::Ref>,
+    pub caller: Option<ycoding_schema::agent::Id>,
+}
+
+pub struct ToolCall {
+    pub agent: LosslessString,
+    pub source: ycoding_schema::tool_invocation::Source,
+    pub invocation_id: LosslessString,
+}
+
+#[derive(Clone)]
+pub struct Preflight {
+    sessions: store::Service,
+    agents: DomainState<agent::Service>,
+    models: Arc<model::Resolver>,
+    credentials: credential::Service,
+    antigravity: Option<Arc<AntigravityHost>>,
+}
+
+impl Preflight {
+    pub fn new(
+        sessions: store::Service,
+        agents: DomainState<agent::Service>,
+        models: Arc<model::Resolver>,
+        credentials: credential::Service,
+    ) -> Self {
+        Self {
+            sessions,
+            agents,
+            models,
+            credentials,
+            antigravity: None,
+        }
+    }
+
+    pub fn with_antigravity(mut self, host: Option<Arc<AntigravityHost>>) -> Self {
+        self.antigravity = host;
+        self
+    }
+
+    pub fn model_switch(
+        &self,
+        compaction: compaction_policy::Resolved,
+        attachments: Arc<attachment_store::Store>,
+    ) -> ModelSwitch {
+        let mut switch = ModelSwitch::new(
+            self.sessions.clone(),
+            self.models.clone(),
+            self.credentials.clone(),
+            compaction,
+            attachments,
+        );
+        switch.antigravity = self.antigravity.clone();
+        switch
+    }
+
+    pub async fn prepare(
+        &self,
+        parent_id: &session::Id,
+        request: &Request,
+    ) -> Result<Prepared, Error> {
+        let agents = self.agents.snapshot();
+        let parent = self
+            .sessions
+            .get(parent_id)?
+            .ok_or_else(|| Error::SessionNotFound(parent_id.clone()))?;
+        let target = agents
+            .resolve(Some(&request.agent))
+            .ok_or_else(|| missing(format!("Unknown agent: {}", text(&request.agent))))?;
+        if target.mode.as_str() == Some("primary") {
+            return Err(missing(format!(
+                "Agent {} cannot run as a subagent",
+                text(&request.agent)
+            )));
+        }
+        let caller = agents
+            .resolve(request.caller.as_ref().or(parent.agent.as_ref()))
+            .ok_or_else(|| missing("Parent agent is unavailable".into()))?;
+        let explicit = request.model.as_ref().or(target.model.as_ref());
+        if let Some(selection) = explicit.filter(|selection| {
+            selection.provider_id.0.as_str() == Some("antigravity")
+                && selection.id.as_str() == Some("headless")
+        }) {
+            return Err(unroutable(invalid(
+                antigravity::unavailable_reason(&self.credentials, selection).to_string(),
+            )));
+        }
+        let rebind = explicit.is_some_and(|selected| selected.profile.is_some());
+        let (selection, binding) = self
+            .select(&parent, explicit, rebind)
+            .await
+            .map_err(unroutable)?;
+        Ok(Prepared {
+            agent: target.id.clone(),
+            caller_permissions: caller.permissions.clone(),
+            model: selection,
+            profile_binding: binding,
+        })
+    }
+
+    async fn select(
+        &self,
+        parent: &session::Info,
+        explicit: Option<&ycoding_schema::model::Ref>,
+        rebind: bool,
+    ) -> Result<(ycoding_schema::model::Ref, Option<ProfileBinding>), Error> {
+        let saved = self
+            .credentials
+            .all()
+            .map_err(|_| invalid("Credentials could not be read".into()))?;
+        let selection = explicit
+            .or(parent.model.as_ref())
+            .cloned()
+            .or_else(|| self.models.catalog().default_selection(&saved))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "No model is available for session {}",
+                    text(parent.id.as_lossless())
+                ))
+            })?;
+        let catalog = self.models.catalog();
+        if catalog.uses_antigravity_acp(&selection) {
+            if selection.provider_id.0.as_str() == Some("agy") {
+                return Err(invalid(antigravity::Error::ReselectionRequired.to_string()));
+            }
+            if !catalog.provider_policy_allows(&selection.provider_id) {
+                return Err(invalid(antigravity::Error::ModelUnavailable.to_string()));
+            }
+            let empty = antigravity::CatalogSource::default();
+            let source = self
+                .antigravity
+                .as_ref()
+                .map_or(&empty, |host| host.catalog());
+            let catalog = source
+                .selection(&selection)
+                .await
+                .map_err(|cause| invalid(cause.to_string()))?;
+            catalog
+                .resolve(&selection)
+                .map_err(|cause| invalid(cause.to_string()))?;
+            return Ok((selection, None));
+        }
+        let provider = catalog
+            .provider(&selection.provider_id)
+            .ok_or_else(|| invalid("Selected provider is unavailable".into()))?;
+        let integration = provider
+            .integration_id
+            .as_ref()
+            .map(|id| id.as_lossless())
+            .unwrap_or(&provider.id.0);
+        let unavailable =
+            || invalid("Selected profile is unavailable; select the profile again".into());
+        let saved_binding = if rebind {
+            None
+        } else {
+            self.sessions.profile_binding(&parent.id)?
+        };
+        let binding = selection
+            .profile
+            .as_ref()
+            .map(|profile| {
+                match saved_binding.as_ref().filter(|binding| {
+                    binding.provider_id == selection.provider_id && binding.profile == *profile
+                }) {
+                    Some(binding) => Ok(credential::Binding::from_domain(binding.clone())),
+                    None => self.credentials.bind(
+                        selection.provider_id.0.clone(),
+                        integration.clone(),
+                        profile.0.clone(),
+                    ),
+                }
+            })
+            .transpose()
+            .map_err(|_| unavailable())?;
+        let connection = match (&binding, &selection.profile) {
+            (Some(binding), Some(profile)) => Some(
+                self.credentials
+                    .resolve_selection(&selection.provider_id.0, integration, &profile.0, binding)
+                    .map_err(|_| unavailable())?,
+            ),
+            _ => self
+                .credentials
+                .active(integration)
+                .map_err(|_| invalid("Provider account is unavailable".into()))?,
+        };
+        self.models
+            .resolve(&selection, &saved, connection.as_ref())
+            .map_err(|error| invalid(error.to_string()))?;
+        let binding = binding
+            .map(|binding| binding.domain())
+            .transpose()
+            .map_err(|_| invalid("Selected profile binding is invalid".into()))?;
+        Ok((selection, binding))
+    }
+}
+
+pub async fn authorize(
+    permissions: &Permissions,
+    parent_id: &session::Id,
+    target: &ycoding_schema::agent::Id,
+    call: &ToolCall,
+) -> Result<(), Error> {
+    let request = permission::Request {
+        id: permission::Id::new(
+            crate::platform::identifier("per_")
+                .map_err(|error| invalid(format!("Permission identifier unavailable: {error}")))?,
+        )
+        .map_err(|error| invalid(error.to_string()))?,
+        session_id: parent_id.clone(),
+        action: "subagent".into(),
+        resources: vec![target.clone()],
+        save: Some(vec![target.clone()]),
+        metadata: None,
+        source: Some(call.source.clone()),
+        escalation: None,
+        coordination_escalation: None,
+    };
+    permissions
+        .assert(request, Some(call.agent.clone()))
+        .await
+        .map_err(|error| invalid(format!("Subagent denied: {} ({error:?})", text(target))))
+}
+
+pub async fn reserve(
+    guardrails: &Guardrails,
+    parent_id: &session::Id,
+    target: &ycoding_schema::agent::Id,
+    description: &str,
+    call: &ToolCall,
+) -> Result<Reservation, Error> {
+    let rejected = |error: crate::process::guardrails::Error| {
+        if let Some(message) = error.capacity_message() {
+            return Blocked::error(Reason::ConcurrencyCeiling, message);
+        }
+        Blocked::error(
+            Reason::PermissionDenied,
+            error.review_message().unwrap_or_else(|| {
+                format!("Session guardrail rejected subagent: {}", text(target))
+            }),
+        )
+    };
+    let mut metadata = ycoding_schema::JsonObject::new();
+    metadata.insert(
+        "description".into(),
+        ycoding_schema::JsonValue::String(description.into()),
+    );
+    let admission = guardrails
+        .assert(Input {
+            session_id: parent_id.clone(),
+            action: "subagent".into(),
+            resources: vec![target.clone()],
+            metadata: Some(metadata),
+            skip_review: false,
+            holder: Some(call.invocation_id.clone()),
+            source: Some(call.source.clone()),
+        })
+        .map_err(rejected)?;
+    if let Some(wait) = admission.wait {
+        return wait
+            .await
+            .map_err(|_| invalid("Subagent guardrail wait was cancelled".into()))?
+            .map_err(rejected);
+    }
+    admission
+        .reservation
+        .ok_or_else(|| invalid("Guardrail admission has no reservation".into()))
+}
+
+fn invalid(message: String) -> Error {
+    Error::InvalidRequest(message)
+}
+
+fn missing(message: String) -> Error {
+    Blocked::error(Reason::AgentMissing, message)
+}
+
+fn unroutable(error: Error) -> Error {
+    match error {
+        Error::InvalidRequest(message) => Blocked::error(Reason::RouteUnavailable, message),
+        other => other,
+    }
+}
+
+#[derive(Clone)]
+pub struct ModelSwitch {
+    sessions: store::Service,
+    models: Arc<model::Resolver>,
+    credentials: credential::Service,
+    compaction: compaction_policy::Resolved,
+    attachments: Arc<attachment_store::Store>,
+    antigravity: Option<Arc<AntigravityHost>>,
+}
+
+pub struct ResolvedSwitch {
+    pub binding: Option<ProfileBinding>,
+    pub digest: LosslessString,
+    pub budget: i64,
+}
+
+impl ModelSwitch {
+    pub fn new(
+        sessions: store::Service,
+        models: Arc<model::Resolver>,
+        credentials: credential::Service,
+        compaction: compaction_policy::Resolved,
+        attachments: Arc<attachment_store::Store>,
+    ) -> Self {
+        Self {
+            sessions,
+            models,
+            credentials,
+            compaction,
+            attachments,
+            antigravity: None,
+        }
+    }
+
+    pub(super) fn uses_antigravity_acp(&self, target: &ycoding_schema::model::Ref) -> bool {
+        self.models.catalog().uses_antigravity_acp(target)
+    }
+
+    pub(super) async fn resolve_antigravity(
+        &self,
+        child: &session::Info,
+        target: &ycoding_schema::model::Ref,
+        prior: Option<&ResolvedSwitch>,
+    ) -> Result<ResolvedSwitch, Error> {
+        if target.provider_id.0.as_str() == Some("agy") {
+            return Err(Error::ModelResolution(
+                antigravity::Error::ReselectionRequired.to_string(),
+            ));
+        }
+        let catalog = self.models.catalog();
+        if !catalog.uses_antigravity_acp(target)
+            || !catalog.provider_policy_allows(&target.provider_id)
+        {
+            return Err(Error::ModelResolution(
+                antigravity::Error::ModelUnavailable.to_string(),
+            ));
+        }
+        let unavailable = |cause: antigravity::Error| Error::ModelResolution(cause.to_string());
+        let host = self
+            .antigravity
+            .as_ref()
+            .ok_or_else(|| unavailable(antigravity::Error::MissingExecutable))?;
+        let catalog = host
+            .catalog()
+            .selection(target)
+            .await
+            .map_err(unavailable)?;
+        let choice = catalog.resolve(target).map_err(unavailable)?;
+        let digest = sha256(&canonical_json(
+            &ObjectEncoder::new()
+                .field("selection", target)
+                .field("cliSlug", choice.slug)
+                .finish(),
+        ))
+        .into();
+        let budget = if let Some(prior) = prior {
+            prior.budget
+        } else {
+            let agent = child
+                .agent
+                .as_ref()
+                .ok_or_else(|| Error::Authorization("The child has no selected agent".into()))?;
+            let message = session_message::Id::from_event(
+                &crate::session::projector::random_event_id()
+                    .map_err(|cause| Error::ModelResolution(cause.to_string()))?,
+            );
+            let context = antigravity_launch_context(&child.id, agent, message);
+            let capacity = host
+                .capacity(&catalog, target, choice.slug, &context)
+                .await
+                .map_err(unavailable)?;
+            self.models.catalog().effective_context_window(
+                &target.provider_id,
+                &target.id,
+                capacity,
+            ) - self.compaction.context_safety_margin_tokens
+        };
+        Ok(ResolvedSwitch {
+            binding: None,
+            digest,
+            budget,
+        })
+    }
+
+    pub fn resolve(
+        &self,
+        target: &ycoding_schema::model::Ref,
+        saved_binding: Option<&ProfileBinding>,
+    ) -> Result<ResolvedSwitch, Error> {
+        if target.provider_id.is_retired() {
+            return Err(Error::ModelResolution(format!(
+                "{}: {}/{}",
+                ycoding_schema::provider::RETIRED_DIAGNOSTIC,
+                text(&target.provider_id.0),
+                text(&target.id),
+            )));
+        }
+        let saved = self
+            .credentials
+            .all()
+            .map_err(|error| switch_credential_error(error, target))?;
+        let catalog = self.models.catalog();
+        let provider = catalog.provider(&target.provider_id).ok_or_else(|| {
+            Error::ModelResolution(format!(
+                "Model unavailable: {}/{}",
+                text(&target.provider_id.0),
+                text(&target.id)
+            ))
+        })?;
+        let integration = provider
+            .integration_id
+            .as_ref()
+            .map(|id| id.as_lossless())
+            .unwrap_or(&provider.id.0);
+        let profile_unavailable = |target: &ycoding_schema::model::Ref| Error::ProfileUnavailable {
+            provider_id: target.provider_id.0.clone(),
+            profile: target
+                .profile
+                .as_ref()
+                .map_or_else(LosslessString::default, |profile| profile.0.clone()),
+        };
+        let binding = target
+            .profile
+            .as_ref()
+            .map(|profile| {
+                match saved_binding.filter(|binding| {
+                    binding.provider_id == target.provider_id && binding.profile == *profile
+                }) {
+                    Some(binding) => Ok(credential::Binding::from_domain(binding.clone())),
+                    None => self.credentials.bind(
+                        target.provider_id.0.clone(),
+                        integration.clone(),
+                        profile.0.clone(),
+                    ),
+                }
+            })
+            .transpose()
+            .map_err(|_| profile_unavailable(target))?;
+        let connection = match (&binding, &target.profile) {
+            (Some(binding), Some(profile)) => Some(
+                self.credentials
+                    .resolve_selection(&target.provider_id.0, integration, &profile.0, binding)
+                    .map_err(|_| profile_unavailable(target))?,
+            ),
+            _ => self
+                .credentials
+                .active(integration)
+                .map_err(|error| switch_credential_error(error, target))?,
+        };
+        let resolved = self
+            .models
+            .resolve(target, &saved, connection.as_ref())
+            .map_err(|error| match error {
+                model::Error::ProfileUnavailable => profile_unavailable(target),
+                model::Error::ModelUnavailable => Error::ModelResolution(format!(
+                    "Model unavailable: {}/{}",
+                    text(&target.provider_id.0),
+                    text(&target.id)
+                )),
+                model::Error::VariantUnavailable => Error::ModelResolution(format!(
+                    "Variant unavailable for {}/{}: {}",
+                    text(&target.provider_id.0),
+                    text(&target.id),
+                    target.variant.as_ref().map_or("", |variant| text(variant))
+                )),
+                other => Error::ModelResolution(other.to_string()),
+            })?;
+        let binding = binding
+            .map(|binding| binding.domain())
+            .transpose()
+            .map_err(|_| profile_unavailable(target))?;
+        let digest = sha256(&canonical_json(
+            &ObjectEncoder::new()
+                .field("provider", &resolved.info.provider_id)
+                .field("model", &resolved.info.id)
+                .field("apiModel", &resolved.info.model_id)
+                .optional("variant", &target.variant)
+                .optional(
+                    "credential",
+                    &connection.as_ref().map(|info| info.id().clone()),
+                )
+                .optional(
+                    "generation",
+                    &connection.as_ref().map(|info| info.generation() as f64),
+                )
+                .optional(
+                    "accountGeneration",
+                    &connection
+                        .as_ref()
+                        .map(|info| info.account_generation() as f64),
+                )
+                .optional("binding", &binding.as_ref().map(|binding| binding.encode()))
+                .finish(),
+        ));
+        Ok(ResolvedSwitch {
+            binding,
+            digest: digest.into(),
+            budget: crate::session::context_pressure::hard_input_cap_tokens(
+                &crate::session::context_pressure::capabilities(
+                    &resolved.info,
+                    self.compaction.context_safety_margin_tokens,
+                ),
+            ),
+        })
+    }
+
+    pub fn context_tokens(
+        &self,
+        session: &session::Info,
+        target: &ycoding_schema::model::Ref,
+    ) -> Result<i64, Error> {
+        let history = self
+            .sessions
+            .model_history(&session.id)?
+            .into_iter()
+            .map(|entry| match entry.message {
+                session_message::Info::User(mut user) => {
+                    user.files = None;
+                    session_message::Info::User(user)
+                }
+                message => message,
+            })
+            .collect::<Vec<_>>();
+        let lowered = messages::convert(
+            &history,
+            &self.attachments,
+            &messages::Replay {
+                model: target.clone(),
+                metadata_key: String::new(),
+                accounts: Default::default(),
+                states: Default::default(),
+                cache_shared_context: false,
+            },
+            None,
+        );
+        Ok(model_switch::estimate(&lowered))
+    }
+}
+
+fn switch_credential_error(error: credential::Error, target: &ycoding_schema::model::Ref) -> Error {
+    match error {
+        credential::Error::ProfileUnavailable => Error::ProfileUnavailable {
+            provider_id: target.provider_id.0.clone(),
+            profile: target
+                .profile
+                .as_ref()
+                .map_or_else(LosslessString::default, |profile| profile.0.clone()),
+        },
+        credential::Error::Rejected
+        | credential::Error::CodeRequired
+        | credential::Error::ProviderRetired => Error::Authorization(error.to_string()),
+        other => Error::ModelResolution(other.to_string()),
+    }
+}
+
+fn text(value: &LosslessString) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+pub use crate::resources::decision::workflows::{
+    DelegationAssessmentInput, DelegationAssessmentOutcome, DelegationRoleCandidate,
+    assess_delegation,
+};

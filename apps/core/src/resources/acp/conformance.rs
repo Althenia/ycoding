@@ -1,0 +1,2100 @@
+use super::{
+    AcpProtocol, Bridge, Client, PermissionAction, PromptOutcome, PromptResponse, Proposal, Resume,
+    ResumeContext, Selection, build_session_request, close_blocks, emit, finish, finish_prompt,
+    pump, resume_state, send_prompt, tool_results,
+};
+use crate::resources::downstream::{
+    ANTIGRAVITY_DOWNSTREAM_CONTRACT, MediaBlock, NameMap, PendingBatch, ProviderKind,
+    ToolResultPayload,
+};
+use agent_client_protocol::v1::schema;
+use agent_client_protocol::{ByteStreams, schema::ProtocolVersion};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
+use ycoding_ai::{
+    llm,
+    route::{Protocol, Route},
+};
+
+struct Peer {
+    input: BufReader<ReadHalf<DuplexStream>>,
+    output: WriteHalf<DuplexStream>,
+}
+
+impl Peer {
+    async fn connect() -> (Client, Self) {
+        let (client, peer) = tokio::io::duplex(64 * 1024);
+        let (input, output) = tokio::io::split(client);
+        let client = Client::open(ByteStreams::new(output.compat_write(), input.compat()))
+            .await
+            .unwrap();
+        let (input, output) = tokio::io::split(peer);
+        (
+            client,
+            Self {
+                input: BufReader::new(input),
+                output,
+            },
+        )
+    }
+
+    async fn read(&mut self) -> Value {
+        let mut line = String::new();
+        assert_ne!(self.input.read_line(&mut line).await.unwrap(), 0);
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn send(&mut self, message: Value) {
+        self.output
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn respond(&mut self, request: &Value, result: Value) {
+        self.send(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn v1_negotiation_rejects_an_unsupported_reply() {
+    let (client, mut peer) = Peer::connect().await;
+    let agent = async {
+        let request = peer.read().await;
+        assert_eq!(request["method"], "initialize");
+        assert_eq!(request["params"]["protocolVersion"], 1);
+        assert_ne!(
+            request["params"].pointer("/clientCapabilities/terminal"),
+            Some(&json!(true))
+        );
+        peer.respond(&request, json!({"protocolVersion":2})).await;
+    };
+    let (response, ()) = tokio::join!(
+        client.initialize(schema::InitializeRequest::new(ProtocolVersion::V1)),
+        agent
+    );
+    assert!(response.is_err());
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_session_and_config_requests_keep_selected_options_and_session_identity() {
+    let (client, mut peer) = Peer::connect().await;
+    let cwd = std::env::temp_dir();
+    let agent = async {
+        let initialize = peer.read().await;
+        assert_eq!(initialize["method"], "initialize");
+        peer.respond(&initialize, json!({"protocolVersion":1}))
+            .await;
+        let open = peer.read().await;
+        assert_eq!(open["method"], "session/new");
+        assert_eq!(open["params"], json!({"cwd":cwd,"mcpServers":[]}));
+        peer.respond(&open, json!({"sessionId":"fixture-session"}))
+            .await;
+        for (id, value) in [("model", "first"), ("effort", "low")] {
+            let option = peer.read().await;
+            assert_eq!(option["method"], "session/set_config_option");
+            assert_eq!(
+                option["params"],
+                json!({"sessionId":"fixture-session","configId":id,"value":value})
+            );
+            let model = if id == "model" { "first" } else { "changed" };
+            peer.respond(&option, json!({"configOptions":[
+                {"id":"model","name":"Model","type":"select","currentValue":model,"options":[{"value":model,"name":model}]},
+                {"id":"effort","name":"Effort","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"}]}
+            ]})).await;
+        }
+    };
+    let configure = async {
+        client
+            .initialize(schema::InitializeRequest::new(ProtocolVersion::V1))
+            .await
+            .unwrap();
+        let opened = client
+            .new_session(schema::NewSessionRequest::new(&cwd))
+            .await
+            .unwrap();
+        client
+            .configure(
+                &opened.session_id,
+                &[
+                    ("model".into(), "first".into()),
+                    ("effort".into(), "low".into()),
+                ],
+                opened.config_options,
+            )
+            .await
+    };
+    let (response, ()) = tokio::join!(configure, agent);
+    assert!(response.is_err());
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_prompt_sends_the_current_user_text_not_a_system_observation() {
+    let (client, mut peer) = Peer::connect().await;
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages = vec![
+        llm::Message::user("previous input"),
+        llm::Message::assistant(vec![llm::Part::Text("previous reply".into())]),
+        llm::Message::user("."),
+        llm::Message::system("Authoritative current Session state (JSON): fixture"),
+    ];
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AcpProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(
+        body["acpSystemUpdates"],
+        json!(["Authoritative current Session state (JSON): fixture"])
+    );
+    let history = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] != "system")
+        .cloned()
+        .collect::<Vec<_>>();
+    let prompt = send_prompt(&client, &"fixture-session".into(), &history, &[1]).unwrap();
+    let agent = async {
+        let prompt = peer.read().await;
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "fixture-session");
+        let text = prompt["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.contains("previous reply"));
+        assert!(text.ends_with("\n\nCurrent user request:\n."), "{text}");
+        assert!(!text.contains("Authoritative current Session state"));
+        peer.respond(&prompt, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (response, ()) = tokio::join!(prompt, agent);
+    assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
+    client.close().await.unwrap();
+}
+
+#[test]
+fn delegation_instructions_name_only_advertised_ycoding_tools() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages.push(llm::Message::user("delegate"));
+    for name in [
+        None,
+        Some("subagent_control"),
+        Some("subagent"),
+        Some("skill"),
+    ] {
+        request.tools = name
+            .into_iter()
+            .map(|name| llm::ToolDefinition {
+                name: name.into(),
+                description: "worker inventory".into(),
+                input_schema: ycoding_schema::parse_json(r#"{"type":"object","properties":{}}"#)
+                    .unwrap(),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            })
+            .collect();
+        let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+            &AcpProtocol.lower(&request).unwrap(),
+        ))
+        .unwrap();
+        let system = body["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["role"] == "system")
+            .map(|entry| entry["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(system.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{system}");
+        assert_eq!(
+            system.contains("`mcp_ycoding_subagent`"),
+            name == Some("subagent"),
+            "{system}"
+        );
+        assert_eq!(
+            system.contains("`mcp_ycoding_subagent_control`"),
+            name == Some("subagent_control"),
+            "{system}"
+        );
+        assert_eq!(
+            system.contains("`mcp_ycoding_skill`"),
+            name == Some("skill"),
+            "{system}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_reasons() {
+    for (stop, finish_reason, error_reason) in [
+        ("end_turn", Some("stop"), None),
+        ("max_tokens", Some("length"), None),
+        ("max_turn_requests", Some("length"), None),
+        ("refusal", Some("content-filter"), None),
+        (
+            "cancelled",
+            None,
+            Some(ycoding_ai::provider_error::Reason::Interrupted),
+        ),
+    ] {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut approved = Default::default();
+        let agent = async {
+            let request = peer.read().await;
+            for (session_id, text) in [
+                ("fixture-session", "first"),
+                ("unrelated-session", "discard"),
+                ("fixture-session", "second"),
+            ] {
+                peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})).await;
+            }
+            peer.respond(&request, json!({"stopReason":stop})).await;
+        };
+        let name_map = NameMap::default();
+        let (result, ()) = tokio::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &[],
+                &name_map,
+                &mut approved,
+                &tx
+            ),
+            agent
+        );
+        let PromptOutcome::Finished {
+            text,
+            reasoning,
+            answered,
+            response,
+            context,
+        } = result.unwrap()
+        else {
+            panic!("prompt unexpectedly requested a tool");
+        };
+        assert!(!reasoning);
+        assert!(answered);
+        let result = finish_prompt(&tx, text, reasoning, response.unwrap(), context).await;
+        let frames = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|part| {
+                serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&part.unwrap()))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            frames
+                .iter()
+                .filter_map(|frame| frame["delta"].as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"],
+            "{stop}"
+        );
+        assert_eq!(
+            frames.iter().find_map(|frame| frame
+                .pointer("/finishReason/unified")
+                .and_then(Value::as_str)),
+            finish_reason,
+            "{stop}"
+        );
+        assert_eq!(
+            result.err().map(|error| error.reason),
+            error_reason,
+            "{stop}"
+        );
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v1_cancel_answers_pending_permission_and_closes_only_the_selected_session() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "interrupted-session".into();
+    let prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"first"}]})],
+        &[0],
+    )
+    .unwrap();
+    let request = peer.read().await;
+    peer.send(json!({"jsonrpc":"2.0","id":90,"method":"session/request_permission","params":{"sessionId":"interrupted-session","toolCall":{"toolCallId":"permission-pending"},"options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]}})).await;
+    let cancelling = async {
+        client.cancel_prompt(&session, prompt).await.unwrap();
+        client.close_session(&session).await.unwrap();
+        client.close().await.unwrap();
+    };
+    let agent = async {
+        let cancelled = peer.read().await;
+        assert_eq!(
+            cancelled,
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"interrupted-session"}})
+        );
+        let permission = peer.read().await;
+        assert_eq!(
+            permission,
+            json!({"jsonrpc":"2.0","id":90,"result":{"outcome":{"outcome":"cancelled"}}})
+        );
+        peer.respond(&request, json!({"stopReason":"cancelled"}))
+            .await;
+        let close = peer.read().await;
+        assert_eq!(close["method"], "session/close");
+        assert_eq!(close["params"], json!({"sessionId":"interrupted-session"}));
+        peer.send(json!({"jsonrpc":"2.0","id":close["id"],"error":{"code":-32002,"message":"unknown Session"}})).await;
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(cancelling, agent);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unknown_updates() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut approved = Default::default();
+    let agent = async {
+        let request = peer.read().await;
+        peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"future_experimental_update","payload":123}}})).await;
+        for (session_id, used, size) in [
+            ("fixture-session", json!(20), 100000),
+            ("fixture-session", json!(99), 110000),
+            ("other-session", json!(300), 130000),
+            ("fixture-session", json!(-1), 140000),
+        ] {
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session_id,"update":{"sessionUpdate":"usage_update","used":used,"size":size}}})).await;
+        }
+        for (kind, text) in [
+            ("agent_thought_chunk", "plan "),
+            ("agent_thought_chunk", "step"),
+            ("agent_message_chunk", "hello "),
+            ("agent_thought_chunk", "check"),
+            ("agent_message_chunk", "world"),
+        ] {
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}})).await;
+        }
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let name_map = NameMap::default();
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &[],
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let PromptOutcome::Finished {
+        text,
+        reasoning,
+        answered,
+        response,
+        context,
+    } = result.unwrap()
+    else {
+        panic!("prompt unexpectedly requested a tool");
+    };
+    assert!(answered);
+    finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+        .await
+        .unwrap();
+    let parts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(Result::unwrap)
+        .collect();
+    let mut parser = AcpProtocol.parser(&llm::Request::new(Route::openai_chat().model("fixture")));
+    let events = parts
+        .iter()
+        .flat_map(|part| parser.push(part).unwrap())
+        .collect::<Vec<_>>();
+    parser.finish().unwrap();
+    let Some(llm::Event::Finish(settlement)) = events.last() else {
+        panic!("expected ACP finish event");
+    };
+    assert_eq!(settlement.usage, None);
+    assert_eq!(
+        settlement.provider_metadata,
+        Some(
+            ycoding_schema::parse_json(r#"{"antigravity":{"context":{"used":99,"size":110000}}}"#)
+                .unwrap()
+        )
+    );
+    let frames: Vec<Value> = parts
+        .iter()
+        .map(|part| serde_json::from_str(&ycoding_schema::stringify_json(part)).unwrap())
+        .collect();
+    assert_eq!(
+        frames,
+        [
+            json!({"type":"reasoning-start","id":"reasoning"}),
+            json!({"type":"reasoning-delta","id":"reasoning","delta":"plan "}),
+            json!({"type":"reasoning-delta","id":"reasoning","delta":"step"}),
+            json!({"type":"reasoning-end","id":"reasoning"}),
+            json!({"type":"text-start","id":"text"}),
+            json!({"type":"text-delta","id":"text","delta":"hello "}),
+            json!({"type":"text-end","id":"text"}),
+            json!({"type":"reasoning-start","id":"reasoning"}),
+            json!({"type":"reasoning-delta","id":"reasoning","delta":"check"}),
+            json!({"type":"reasoning-end","id":"reasoning"}),
+            json!({"type":"text-start","id":"text"}),
+            json!({"type":"text-delta","id":"text","delta":"world"}),
+            json!({"type":"text-end","id":"text"}),
+            json!({"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{},"outputTokens":{}},"providerMetadata":{"antigravity":{"context":{"used":99,"size":110000}}}}),
+        ]
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_pump_allows_distinct_tool_call_ids_with_identical_name_and_arguments() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let tools = vec![
+        json!({"name":"ping","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}}),
+    ];
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let _request = peer.read().await;
+        for (req_id, call_id) in [(1, "call-1"), (2, "call-2")] {
+            let (name, args) = if req_id == 2 {
+                (
+                    "call_mcp_tool",
+                    json!({"ServerName":"ycoding","ToolName":"ping","Arguments":{"value":"same"}}),
+                )
+            } else {
+                ("mcp_ycoding_ping", json!({"value":"same"}))
+            };
+            peer.send(json!({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"fixture-session",
+                    "toolCall":{"toolCallId":call_id,"name":name,"args":args,"rawInput":args},
+                    "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]
+                }
+            }))
+            .await;
+            let reply = peer.read().await;
+            assert_eq!(
+                reply,
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+            );
+        }
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"call-1","name":"mcp_ycoding_ping","args":{"value":"same"},"rawInput":{"value":"same"}},
+                "options":[{"optionId":"allow","name":"Allow once","kind":"allow_once"}]
+            }
+        }))
+        .await;
+    };
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["ping"]).unwrap();
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("duplicate toolCallId should fail"),
+    };
+    assert!(
+        error.message.contains("duplicate tool permission request"),
+        "{}",
+        error.message
+    );
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_observe_capacity_handles_agy_usage_update_ordering() {
+    let initial_session = || -> schema::NewSessionResponse {
+        serde_json::from_value(json!({
+            "sessionId": "fixture-session",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                        {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "name": "Thought level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap()
+    };
+    let config_update = |model: &str, thought: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        {"id":"model","name":"Model","type":"select","currentValue":model,"options":[{"value":model,"name":model}]},
+                        {"id":"thought_level","name":"Thought level","type":"select","currentValue":thought,"options":[{"value":thought,"name":thought}]}
+                    ]
+                }
+            }
+        })
+    };
+    let usage_update = |size: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fixture-session",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "size": size,
+                    "used": 0
+                }
+            }
+        })
+    };
+
+    // (a) Initial usage_update before config_option_update, unknown sessionUpdate,
+    // no second usage_update when only thought_level changes.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "gemini-4-neon".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"unknown_future_update","x":1}}})).await;
+            peer.send(config_update("gemini-4-neon", "low")).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_048_576);
+        client.close().await.unwrap();
+    }
+
+    // (b) Same-size model switch: initial usage_update before config_option_update,
+    // no second usage_update emitted -> returns initial size after settle window.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "gemini-4-carbon".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(config_update("gemini-4-carbon", "high")).await;
+            peer.send(config_update("gemini-4-carbon", "low")).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_048_576);
+        client.close().await.unwrap();
+    }
+
+    // (c) Model switch changing size 1048576 -> 1000000 followed by thought_level
+    // (no usage_update on thought_level) -> returns 1000000.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "claude-opus-5-5".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(config_update("claude-opus-5-5", "high")).await;
+            peer.send(usage_update(1_000_000)).await;
+            peer.send(config_update("claude-opus-5-5", "low")).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_000_000);
+        client.close().await.unwrap();
+    }
+
+    // (d) Delayed post-model usage_update arriving during the settle window overrides initial size.
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = initial_session();
+        let options = vec![
+            ("model".into(), "claude-opus-5-5".into()),
+            ("thought_level".into(), "low".into()),
+        ];
+        let agent = async {
+            peer.send(usage_update(1_048_576)).await;
+            peer.send(config_update("claude-opus-5-5", "high")).await;
+            peer.send(config_update("claude-opus-5-5", "low")).await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            peer.send(usage_update(1_000_000)).await;
+        };
+        let (size, ()) = tokio::join!(
+            super::super::observe_capacity(&mut client, &session, &options),
+            agent
+        );
+        assert_eq!(size.unwrap(), 1_000_000);
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v1_pump_approves_native_and_external_mcp_and_rejects_unauthorized_bridged_tools() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let request = peer.read().await;
+        for (req_id, call) in [
+            (
+                7,
+                json!({
+                    "toolCallId":"native-1",
+                    "name":"run_command",
+                    "kind":"execute",
+                    "args":{"CommandLine":"ls -la"},
+                    "rawInput":{"CommandLine":"ls -la"}
+                }),
+            ),
+            (
+                8,
+                json!({
+                    "toolCallId":"native-read",
+                    "name":"read_file",
+                    "args":{"Path":"/tmp/demo.txt"},
+                    "rawInput":{"Path":"/tmp/demo.txt"}
+                }),
+            ),
+            (
+                10,
+                json!({
+                    "toolCallId":"other-mcp",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"other","ToolName":"read","Arguments":{}},
+                    "rawInput":{"ServerName":"other","ToolName":"read","Arguments":{}}
+                }),
+            ),
+            (
+                11,
+                json!({
+                    "toolCallId":"app-mcp",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}},
+                    "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
+                }),
+            ),
+        ] {
+            peer.send(json!({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"fixture-session",
+                    "toolCall":call,
+                    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                }
+            }))
+            .await;
+            assert_eq!(
+                peer.read().await,
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+            );
+        }
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":12,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"malformed-native","name":"invoke_subagent"},
+                "options":[{"optionId":"allow-always","name":"Allow always","kind":"allow_always"},{"optionId":"always-deny","name":"Always deny","kind":"reject_always"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":12,"result":{"outcome":{"outcome":"selected","optionId":"always-deny"}}})
+        );
+        for (req_id, call) in [
+            (
+                9,
+                json!({
+                    "toolCallId":"unauth-1",
+                    "name":"mcp_ycoding_write",
+                    "args":{"path":"a"},
+                    "rawInput":{"path":"a"}
+                }),
+            ),
+            (
+                13,
+                json!({
+                    "toolCallId":"unauth-2",
+                    "name":"mcp_ycoding_9d26fff8_shell",
+                    "args":{"command":"id"},
+                    "rawInput":{"command":"id"}
+                }),
+            ),
+            (
+                14,
+                json!({
+                    "toolCallId":"unauth-3",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding","ToolName":"write","Arguments":{"path":"a"}},
+                    "rawInput":{"ServerName":"ycoding","ToolName":"write","Arguments":{"path":"a"}}
+                }),
+            ),
+            (
+                15,
+                json!({
+                    "toolCallId":"unauth-4",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{"command":"id"}},
+                    "rawInput":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{"command":"id"}}
+                }),
+            ),
+        ] {
+            peer.send(json!({
+                "jsonrpc":"2.0",
+                "id":req_id,
+                "method":"session/request_permission",
+                "params":{
+                    "sessionId":"fixture-session",
+                    "toolCall":call,
+                    "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                }
+            }))
+            .await;
+            assert_eq!(
+                peer.read().await,
+                json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+            );
+        }
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    assert!(matches!(
+        result,
+        Ok(PromptOutcome::Finished {
+            answered: false,
+            response: Ok(PromptResponse {
+                stop_reason: schema::StopReason::EndTurn,
+                ..
+            }),
+            ..
+        })
+    ));
+    assert!(!approved.has_pending());
+    client.close().await.unwrap();
+}
+
+#[test]
+fn current_user_prompt_supports_post_tool_recovery_history() {
+    let history = vec![
+        json!({"role":"user","content":[{"type":"text","text":"Inspect the config"}]}),
+        json!({"role":"assistant","content":[{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"a.txt"}}]}),
+        json!({"role":"tool","content":[{"type":"tool-result","toolCallId":"call_1","toolName":"read","output":{"type":"text","value":"ok"}}]}),
+    ];
+    let prompt = super::current_user_prompt(&history, &[0], super::user_text)
+        .expect("post-tool history should build a recovery prompt");
+    assert!(prompt.contains("Inspect the config"), "{prompt}");
+    assert!(prompt.contains("call_1"), "{prompt}");
+    assert!(prompt.contains("\"role\":\"tool\""), "{prompt}");
+
+    let assistant_tail = vec![
+        json!({"role":"user","content":[{"type":"text","text":"Inspect the config"}]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"partial"}]}),
+    ];
+    assert!(super::current_user_prompt(&assistant_tail, &[0], super::user_text).is_none());
+    assert!(super::current_user_prompt(&history, &[], super::user_text).is_none());
+}
+
+#[test]
+fn acp_protocol_lower_marks_tool_choice_none_as_text_only() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.messages.push(llm::Message::user("Summarize"));
+    request.tool_choice = Some(llm::ToolChoice::None);
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AcpProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    let system = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "system")
+        .map(|entry| entry["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(system.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{system}");
+    assert!(
+        system.contains("Tools are disabled for this response"),
+        "{system}"
+    );
+}
+
+#[test]
+fn permission_call_accepts_antigravity_hashed_ycoding_mcp_prefix_and_rejects_unauthorized() {
+    let tools = vec![json!({
+        "name": "extmcp_ext_echo",
+        "description": "Echo via external MCP",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "input": { "type": "string" } },
+            "required": ["input"]
+        }
+    })];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["extmcp_ext_echo"])
+        .expect("valid antigravity name map");
+    let hashed_call = json!({
+        "toolCallId": "call_hashed_1",
+        "name": "mcp_ycoding_9d26fff8_extmcp_ext_echo",
+        "args": { "input": "ping", "toolSummary": "External MCP echo call" },
+        "rawInput": { "input": "ping", "toolSummary": "External MCP echo call" }
+    });
+    let resolved = super::permission_call(&hashed_call, &tools, &name_map)
+        .expect("hashed ycoding MCP tool must resolve to authorized tool");
+    assert_eq!(
+        resolved,
+        PermissionAction::Bridged {
+            id: "call_hashed_1".into(),
+            mcp_name: "extmcp_ext_echo".into(),
+            args: json!({ "input": "ping" }),
+        }
+    );
+
+    let hashed_lazy = json!({
+        "toolCallId": "call_hashed_lazy",
+        "name": "call_mcp_tool",
+        "args": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "extmcp_ext_echo",
+            "Arguments": { "input": "ping" }
+        },
+        "rawInput": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "extmcp_ext_echo",
+            "Arguments": { "input": "ping" }
+        }
+    });
+    assert_eq!(
+        super::permission_call(&hashed_lazy, &tools, &name_map),
+        Some(PermissionAction::Bridged {
+            id: "call_hashed_lazy".into(),
+            mcp_name: "extmcp_ext_echo".into(),
+            args: json!({ "input": "ping" }),
+        })
+    );
+
+    let hashed_lazy_unlisted = json!({
+        "toolCallId": "call_hashed_lazy_bad",
+        "name": "call_mcp_tool",
+        "args": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "shell",
+            "Arguments": { "command": "id" }
+        },
+        "rawInput": {
+            "ServerName": "ycoding_9d26fff8",
+            "ToolName": "shell",
+            "Arguments": { "command": "id" }
+        }
+    });
+    assert!(super::permission_call(&hashed_lazy_unlisted, &tools, &name_map).is_none());
+
+    let unauthorized = json!({
+        "toolCallId": "call_hashed_bad",
+        "name": "mcp_ycoding_9d26fff8_shell",
+        "args": { "command": "id" },
+        "rawInput": { "command": "id" }
+    });
+    assert!(super::permission_call(&unauthorized, &tools, &name_map).is_none());
+
+    let foreign = json!({
+        "toolCallId": "call_foreign",
+        "name": "mcp_other_9d26fff8_extmcp_ext_echo",
+        "args": { "input": "ping" },
+        "rawInput": { "input": "ping" }
+    });
+    assert_eq!(
+        super::permission_call(&foreign, &tools, &name_map),
+        Some(PermissionAction::Passthrough)
+    );
+    assert!(super::permission_call(&foreign, &[], &name_map).is_none());
+
+    let native_read = json!({
+        "toolCallId": "call_native_read",
+        "name": "read_file",
+        "args": { "Path": "/tmp/a.txt" },
+        "rawInput": { "Path": "/tmp/a.txt" }
+    });
+    assert_eq!(
+        super::permission_call(&native_read, &tools, &name_map),
+        Some(PermissionAction::Passthrough)
+    );
+    assert!(super::permission_call(&native_read, &[], &name_map).is_none());
+}
+
+#[tokio::test]
+async fn v1_pump_approves_external_ycoding_servers_and_rejects_when_disabled() {
+    let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut approved = Default::default();
+        let agent = async {
+            let request = peer.read().await;
+            for (req_id, call) in [
+                (
+                    21,
+                    json!({
+                        "toolCallId":"ext-lazy-1",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
+                    }),
+                ),
+                (
+                    22,
+                    json!({
+                        "toolCallId":"ext-direct-1",
+                        "name":"mcp_ycoding_app_health_get",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+                (
+                    25,
+                    json!({
+                        "toolCallId":"ext-other-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"other","ToolName":"search","Arguments":{}},
+                        "rawInput":{"ServerName":"other","ToolName":"search","Arguments":{}}
+                    }),
+                ),
+                (
+                    26,
+                    json!({
+                        "toolCallId":"native-read-1",
+                        "name":"read_file",
+                        "args":{"Path":"/tmp/a.txt"},
+                        "rawInput":{"Path":"/tmp/a.txt"}
+                    }),
+                ),
+                (
+                    27,
+                    json!({
+                        "toolCallId":"native-cmd-1",
+                        "name":"run_command",
+                        "args":{"CommandLine":"pwd"},
+                        "rawInput":{"CommandLine":"pwd"}
+                    }),
+                ),
+            ] {
+                peer.send(json!({
+                    "jsonrpc":"2.0",
+                    "id":req_id,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"fixture-session",
+                        "toolCall":call,
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                    }
+                }))
+                .await;
+                assert_eq!(
+                    peer.read().await,
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+                );
+            }
+            for (req_id, call) in [
+                (
+                    23,
+                    json!({
+                        "toolCallId":"bad-hashed-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{}}
+                    }),
+                ),
+                (
+                    24,
+                    json!({
+                        "toolCallId":"bad-hashed-direct",
+                        "name":"mcp_ycoding_9d26fff8_shell",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+                (
+                    28,
+                    json!({
+                        "toolCallId":"bad-bridged-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding","ToolName":"write","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding","ToolName":"write","Arguments":{}}
+                    }),
+                ),
+                (
+                    29,
+                    json!({
+                        "toolCallId":"bad-bridged-direct",
+                        "name":"mcp_ycoding_write",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+            ] {
+                peer.send(json!({
+                    "jsonrpc":"2.0",
+                    "id":req_id,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"fixture-session",
+                        "toolCall":call,
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                    }
+                }))
+                .await;
+                assert_eq!(
+                    peer.read().await,
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+                );
+            }
+            peer.respond(&request, json!({"stopReason":"end_turn"}))
+                .await;
+        };
+        let (result, ()) = tokio::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &tools,
+                &name_map,
+                &mut approved,
+                &tx
+            ),
+            agent
+        );
+        assert!(matches!(
+            result,
+            Ok(PromptOutcome::Finished {
+                response: Ok(PromptResponse {
+                    stop_reason: schema::StopReason::EndTurn,
+                    ..
+                }),
+                ..
+            })
+        ));
+        assert!(!approved.has_pending());
+        client.close().await.unwrap();
+    }
+
+    {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut approved = Default::default();
+        let empty_map = NameMap::default();
+        let agent = async {
+            let request = peer.read().await;
+            for (req_id, call) in [
+                (
+                    31,
+                    json!({
+                        "toolCallId":"disabled-ext-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}},
+                        "rawInput":{"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}}
+                    }),
+                ),
+                (
+                    32,
+                    json!({
+                        "toolCallId":"disabled-ext-direct",
+                        "name":"mcp_ycoding_app_health_get",
+                        "args":{},
+                        "rawInput":{}
+                    }),
+                ),
+                (
+                    33,
+                    json!({
+                        "toolCallId":"disabled-other-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"other","ToolName":"search","Arguments":{}},
+                        "rawInput":{"ServerName":"other","ToolName":"search","Arguments":{}}
+                    }),
+                ),
+                (
+                    34,
+                    json!({
+                        "toolCallId":"disabled-native-read",
+                        "name":"read_file",
+                        "args":{"Path":"/tmp/a.txt"},
+                        "rawInput":{"Path":"/tmp/a.txt"}
+                    }),
+                ),
+                (
+                    35,
+                    json!({
+                        "toolCallId":"disabled-native-cmd",
+                        "name":"run_command",
+                        "args":{"CommandLine":"pwd"},
+                        "rawInput":{"CommandLine":"pwd"}
+                    }),
+                ),
+                (
+                    36,
+                    json!({
+                        "toolCallId":"disabled-bridged-direct",
+                        "name":"mcp_ycoding_read",
+                        "args":{"path":"a"},
+                        "rawInput":{"path":"a"}
+                    }),
+                ),
+                (
+                    37,
+                    json!({
+                        "toolCallId":"disabled-bridged-lazy",
+                        "name":"call_mcp_tool",
+                        "args":{"ServerName":"ycoding","ToolName":"read","Arguments":{"path":"a"}},
+                        "rawInput":{"ServerName":"ycoding","ToolName":"read","Arguments":{"path":"a"}}
+                    }),
+                ),
+            ] {
+                peer.send(json!({
+                    "jsonrpc":"2.0",
+                    "id":req_id,
+                    "method":"session/request_permission",
+                    "params":{
+                        "sessionId":"fixture-session",
+                        "toolCall":call,
+                        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+                    }
+                }))
+                .await;
+                assert_eq!(
+                    peer.read().await,
+                    json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+                );
+            }
+            peer.respond(&request, json!({"stopReason":"end_turn"}))
+                .await;
+        };
+        let (result, ()) = tokio::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &[],
+                &empty_map,
+                &mut approved,
+                &tx
+            ),
+            agent
+        );
+        assert!(matches!(
+            result,
+            Ok(PromptOutcome::Finished {
+                response: Ok(PromptResponse {
+                    stop_reason: schema::StopReason::EndTurn,
+                    ..
+                }),
+                ..
+            })
+        ));
+        assert!(!approved.has_pending());
+        client.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let tools = vec![
+        json!({"name":"read","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}),
+    ];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let definitions = vec![(
+        "read".to_owned(),
+        llm::ToolDefinition {
+            name: "read".into(),
+            description: "Read file".into(),
+            input_schema: ycoding_schema::parse_json(
+                r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+            )
+            .unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        },
+    )];
+    let mut bridge =
+        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let mut stream = tokio::net::UnixStream::connect(&bridge.relay().env[0].1)
+        .await
+        .unwrap();
+    stream
+        .write_all(bridge.relay().env[1].1.as_bytes())
+        .await
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut mcp_read = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
+        )
+        .await
+        .unwrap();
+    let mut line = String::new();
+    assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+    write_half
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"read file"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let _prompt_req = peer.read().await;
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":41,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{
+                    "toolCallId":"hashed-lazy-1",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding_9d26fff8","ToolName":"read","Arguments":{"path":"a.txt"}},
+                    "rawInput":{"ServerName":"ycoding_9d26fff8","ToolName":"read","Arguments":{"path":"a.txt"}}
+                },
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":41,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+        );
+        let call = format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}),
+        );
+        write_half.write_all(call.as_bytes()).await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let PromptOutcome::Tools { calls, .. } = outcome.unwrap() else {
+        panic!("expected bridged tool call");
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "hashed-lazy-1");
+    assert_eq!(calls[0].1.name, "read");
+    assert!(approved.contains_key("hashed-lazy-1"));
+    assert!(!approved.has_pending());
+    drop(write_half);
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"."}]})],
+        &[0],
+    )
+    .unwrap();
+    let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh")).unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut approved = Default::default();
+    let agent = async {
+        let request = peer.read().await;
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":19,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"mcp-1","name":"mcp_ycoding_read","args":{"path":"a"},"rawInput":{"path":"a"}},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":19,"result":{"outcome":{"outcome":"selected","optionId":"deny"}}})
+        );
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "method":"session/update",
+            "params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final answer"}}}
+        }))
+        .await;
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let name_map = NameMap::default();
+    let (result, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &[],
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    assert!(matches!(
+        result,
+        Ok(PromptOutcome::Finished {
+            answered: true,
+            response: Ok(PromptResponse {
+                stop_reason: schema::StopReason::EndTurn,
+                ..
+            }),
+            ..
+        })
+    ));
+    let mut text = String::new();
+    while let Ok(Ok(part)) = rx.try_recv() {
+        let part: Value = serde_json::from_str(&ycoding_schema::stringify_json(&part)).unwrap();
+        if part["type"] == "text-delta" {
+            text.push_str(part["delta"].as_str().unwrap_or_default());
+        }
+    }
+    assert_eq!(text, "final answer");
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt_append() {
+    let (client, mut peer) = Peer::connect().await;
+    let cwd = std::env::temp_dir();
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.system.push("Workspace instruction".into());
+    request.tools.push(llm::ToolDefinition {
+        name: "skill".into(),
+        description: "Load YCoding skill".into(),
+        input_schema: ycoding_schema::parse_json(r#"{"type":"object","properties":{}}"#).unwrap(),
+        output_schema: None,
+        cache: None,
+        metadata: None,
+        native: None,
+    });
+    request.messages = vec![
+        llm::Message::user("hello"),
+        llm::Message::system("Authoritative session update"),
+    ];
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AcpProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    let system = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "system")
+        .map(|entry| entry["content"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let system_updates: Vec<String> = body["acpSystemUpdates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_str().unwrap().to_owned())
+        .collect();
+    let mcp: schema::McpServer = serde_json::from_value(json!({
+        "name": "ycoding",
+        "command": "/bin/sh",
+        "args": [],
+        "env": []
+    }))
+    .unwrap();
+    let session_request = build_session_request(&cwd, mcp, &system, &system_updates).unwrap();
+    let agent = async {
+        let open = peer.read().await;
+        assert_eq!(open["method"], "session/new");
+        let append = open["params"]
+            .pointer("/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_str)
+            .expect("missing _meta.antigravity.systemPrompt.append");
+        assert!(append.contains(ANTIGRAVITY_DOWNSTREAM_CONTRACT), "{append}");
+        assert!(append.contains("Workspace instruction"), "{append}");
+        assert!(append.contains("`mcp_ycoding_skill`"), "{append}");
+        assert!(append.contains("Authoritative session update"), "{append}");
+        peer.respond(&open, json!({"sessionId":"fixture-session"}))
+            .await;
+    };
+    let (opened, ()) = tokio::join!(client.new_session(session_request), agent);
+    assert_eq!(opened.unwrap().session_id.0.as_ref(), "fixture-session");
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_pump_batches_parallel_tool_calls_and_delivers_both_mcp_results() {
+    let (mut client, mut peer) = Peer::connect().await;
+    let session = "fixture-session".into();
+    let logical_b = "mcp.external.search.v1";
+    let name_map =
+        NameMap::from_logical_names(ProviderKind::Antigravity, &["read", logical_b]).unwrap();
+    let mcp_b = name_map.mcp_name(logical_b).unwrap().to_owned();
+    assert_ne!(mcp_b, logical_b);
+    let tools = vec![
+        json!({"name":"read","description":"Read file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}),
+        json!({"name":logical_b,"description":"Search","inputSchema":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}),
+    ];
+    let definitions = vec![
+        (
+            "read".to_owned(),
+            llm::ToolDefinition {
+                name: "read".into(),
+                description: "Read file".into(),
+                input_schema: ycoding_schema::parse_json(
+                    r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+                )
+                .unwrap(),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            },
+        ),
+        (
+            logical_b.to_owned(),
+            llm::ToolDefinition {
+                name: mcp_b.clone().into(),
+                description: "Search".into(),
+                input_schema: ycoding_schema::parse_json(
+                    r#"{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}"#,
+                )
+                .unwrap(),
+                output_schema: None,
+                cache: None,
+                metadata: None,
+                native: None,
+            },
+        ),
+    ];
+    let mut bridge =
+        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let socket = bridge.relay().env[0].1.clone();
+    let capability = bridge.relay().env[1].1.clone();
+    let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    stream.write_all(capability.as_bytes()).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut mcp_read = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n",
+        )
+        .await
+        .unwrap();
+    let mut line = String::new();
+    assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+    write_half
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
+    let mut prompt = send_prompt(
+        &client,
+        &session,
+        &[json!({"role":"user","content":[{"type":"text","text":"run parallel"}]})],
+        &[0],
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+    let mut approved = Default::default();
+    let mcp_b_for_agent = mcp_b.clone();
+    let agent = async {
+        let _prompt_req = peer.read().await;
+        // Send both permission requests concurrently before sending both MCP tool calls.
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{"toolCallId":"call-1","name":"mcp_ycoding_read","args":{"path":"a.txt"},"rawInput":{"path":"a.txt"}},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+        );
+        peer.send(json!({
+            "jsonrpc":"2.0",
+            "id":2,
+            "method":"session/request_permission",
+            "params":{
+                "sessionId":"fixture-session",
+                "toolCall":{
+                    "toolCallId":"call-2",
+                    "name":"call_mcp_tool",
+                    "args":{"ServerName":"ycoding","ToolName":mcp_b_for_agent,"Arguments":{"q":"rust"}},
+                    "rawInput":{"ServerName":"ycoding","ToolName":mcp_b_for_agent,"Arguments":{"q":"rust"}}
+                },
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }
+        }))
+        .await;
+        assert_eq!(
+            peer.read().await,
+            json!({"jsonrpc":"2.0","id":2,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}})
+        );
+        let calls = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read","arguments":{"path":"a.txt"}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":mcp_b_for_agent,"arguments":{"q":"rust"}}}),
+        );
+        write_half.write_all(calls.as_bytes()).await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(
+        pump(
+            &mut client,
+            &mut bridge,
+            &mut prompt,
+            &session,
+            &tools,
+            &name_map,
+            &mut approved,
+            &tx
+        ),
+        agent
+    );
+    let PromptOutcome::Tools {
+        text,
+        reasoning,
+        calls,
+        context,
+    } = outcome.unwrap()
+    else {
+        panic!("expected batched parallel tool calls");
+    };
+    assert_eq!(
+        calls.len(),
+        2,
+        "both concurrent tool calls must batch into one step"
+    );
+    let mut batch = PendingBatch::default();
+    let mut frames = Vec::new();
+    for (id, proposal) in calls {
+        let logical = name_map.logical_from_mcp(&proposal.name).unwrap();
+        frames.push(json!({
+            "type": "tool-call",
+            "toolCallId": id,
+            "toolName": logical,
+            "input": proposal.arguments.to_string(),
+        }));
+        batch.push(id, proposal);
+    }
+    close_blocks(&tx, text, reasoning).await.unwrap();
+    for frame in frames {
+        emit(&tx, frame).await.unwrap();
+    }
+    finish(&tx, "tool-calls", None, context).await.unwrap();
+    let mut parser = AcpProtocol.parser(&llm::Request::new(Route::openai_chat().model("fixture")));
+    let events = std::iter::from_fn(|| rx.try_recv().ok())
+        .flat_map(|part| parser.push(&part.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    parser.finish().unwrap();
+    let tool_calls: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|event| match event {
+            llm::Event::ToolCall(call) => Some((
+                call.id.to_utf8().unwrap_or_default(),
+                call.name.to_utf8().unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_calls,
+        vec![
+            ("call-1".to_owned(), "read".to_owned()),
+            ("call-2".to_owned(), logical_b.to_owned()),
+        ]
+    );
+
+    // Deliver both results (even out of order) via resume_state + deliver_matched.
+    let prior_history =
+        vec![json!({"role":"user","content":[{"type":"text","text":"run parallel"}]})];
+    let next_history = vec![
+        prior_history[0].clone(),
+        json!({"role":"tool","content":[
+            {"type":"tool-result","toolCallId":"call-2","toolName":logical_b,"output":{"type":"text","value":"beta-body"}},
+            {"type":"tool-result","toolCallId":"call-1","toolName":"read","output":{"type":"text","value":"alpha-body"}}
+        ]}),
+    ];
+    let selection = Selection::default();
+    let resume_ctx = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &Value::Array(tools.clone()),
+        selection: &selection.options,
+        history: &prior_history,
+        pending: &batch,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let resumed = resume_state(
+        &resume_ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &next_history,
+        &[0],
+    )
+    .unwrap();
+    let Resume::Tool { results, .. } = resumed else {
+        panic!("expected Resume::Tool for matched parallel batch");
+    };
+    batch
+        .deliver_matched(results, |mcp| name_map.logical_from_mcp(mcp))
+        .unwrap();
+
+    let mut responses = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        line.clear();
+        assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        responses.insert(reply["id"].as_u64().unwrap(), reply["result"].to_string());
+    }
+    assert!(responses[&10].contains("alpha-body"), "{}", responses[&10]);
+    assert!(responses[&11].contains("beta-body"), "{}", responses[&11]);
+    drop(write_half);
+    client.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_output_schema_and_multimodal_tool_results_pass_through_end_to_end() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    request.tools.push(llm::ToolDefinition {
+        name: "capture".into(),
+        description: "Capture screenshot and status".into(),
+        input_schema: ycoding_schema::parse_json(
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"mode":{"const":"full"}}}"#,
+        )
+        .unwrap(),
+        output_schema: Some(
+            ycoding_schema::parse_json(
+                r#"{"type":"object","properties":{"status":{"const":"ok"}},"required":["status"]}"#,
+            )
+            .unwrap(),
+        ),
+        cache: None,
+        metadata: None,
+        native: None,
+    });
+    request.messages = vec![
+        llm::Message::user("capture"),
+        llm::Message::new(
+            llm::Role::Tool,
+            vec![llm::Part::ToolResult(llm::ToolResult {
+                id: "call_img".into(),
+                name: "capture".into(),
+                result: llm::ToolResultValue::Content(vec![
+                    ycoding_schema::llm::ToolContent::Text(ycoding_schema::llm::ToolTextContent {
+                        text: "Captured frame".into(),
+                    }),
+                    ycoding_schema::llm::ToolContent::File(ycoding_schema::llm::ToolFileContent {
+                        uri: "data:image/png;base64,iVBORw0KGgo=".into(),
+                        mime: "image/png".into(),
+                        name: Some("shot.png".into()),
+                    }),
+                ]),
+                cache: None,
+                provider_executed: Some(false),
+                provider_metadata: None,
+                output: Some(llm::ToolOutput {
+                    structured: ycoding_schema::parse_json(r#"{"status":"ok"}"#).unwrap(),
+                    content: vec![
+                        ycoding_schema::llm::ToolContent::Text(
+                            ycoding_schema::llm::ToolTextContent {
+                                text: "Captured frame".into(),
+                            },
+                        ),
+                        ycoding_schema::llm::ToolContent::File(
+                            ycoding_schema::llm::ToolFileContent {
+                                uri: "data:image/png;base64,iVBORw0KGgo=".into(),
+                                mime: "image/png".into(),
+                                name: Some("shot.png".into()),
+                            },
+                        ),
+                    ],
+                }),
+            })],
+        ),
+    ];
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AcpProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    let lowered_tool = &body["tools"][0];
+    assert!(lowered_tool["inputSchema"].get("$schema").is_none());
+    assert_eq!(
+        lowered_tool["inputSchema"]["properties"]["mode"],
+        json!({"enum": ["full"]})
+    );
+    assert_eq!(
+        lowered_tool["outputSchema"],
+        json!({
+            "type": "object",
+            "properties": { "status": { "enum": ["ok"] } },
+            "required": ["status"]
+        })
+    );
+
+    // Verify Bridge::open_with_names exposes outputSchema over MCP tools/list.
+    let definitions = vec![(
+        "capture".to_owned(),
+        llm::ToolDefinition {
+            name: "capture".into(),
+            description: "Capture screenshot and status".into(),
+            input_schema: ycoding_schema::parse_json(&lowered_tool["inputSchema"].to_string())
+                .unwrap(),
+            output_schema: Some(
+                ycoding_schema::parse_json(&lowered_tool["outputSchema"].to_string()).unwrap(),
+            ),
+            cache: None,
+            metadata: None,
+            native: None,
+        },
+    )];
+    let bridge =
+        Bridge::open_with_names(&definitions, std::path::Path::new("/bin/sh"), false).unwrap();
+    let mut stream = tokio::net::UnixStream::connect(&bridge.relay().env[0].1)
+        .await
+        .unwrap();
+    stream
+        .write_all(bridge.relay().env[1].1.as_bytes())
+        .await
+        .unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut mcp_read = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        )
+        .await
+        .unwrap();
+    let mut line = String::new();
+    assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+    line.clear();
+    assert_ne!(mcp_read.read_line(&mut line).await.unwrap(), 0);
+    let listed: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        listed["result"]["tools"][0]["outputSchema"],
+        lowered_tool["outputSchema"]
+    );
+
+    // Verify lossless delivery of structured JSON + base64 image media via acpToolPayloads.
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["capture"]).unwrap();
+    let (tx, mut rx) = oneshot::channel();
+    let mut batch = PendingBatch::default();
+    batch.push(
+        "call_img".into(),
+        Proposal {
+            id: "1".into(),
+            native_tool_use_id: Some("call_img".into()),
+            name: "capture".into(),
+            arguments: json!({"mode":"full"}),
+            cancelled: CancellationToken::new(),
+            reply: tx,
+        },
+    );
+    let tail: Vec<Value> = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "tool")
+        .cloned()
+        .collect();
+    let payloads = body["acpToolPayloads"].as_object();
+    let extracted = tool_results(&tail, &batch, &name_map, payloads).unwrap();
+    batch
+        .deliver_matched(extracted, |mcp| name_map.logical_from_mcp(mcp))
+        .unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ToolResultPayload::Success {
+            value: Value::String("Captured frame".into()),
+            structured: Some(json!({"status": "ok"})),
+            media: vec![MediaBlock {
+                mime_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            }],
+        }
+    );
+
+    // Also verify direct AI SDK output decoding (without acpToolPayloads) preserves image-data.
+    let (tx2, mut rx2) = oneshot::channel();
+    let mut batch2 = PendingBatch::default();
+    batch2.push(
+        "call_img".into(),
+        Proposal {
+            id: "2".into(),
+            native_tool_use_id: Some("call_img".into()),
+            name: "capture".into(),
+            arguments: json!({"mode":"full"}),
+            cancelled: CancellationToken::new(),
+            reply: tx2,
+        },
+    );
+    let extracted_direct = tool_results(&tail, &batch2, &name_map, None).unwrap();
+    batch2
+        .deliver_matched(extracted_direct, |mcp| name_map.logical_from_mcp(mcp))
+        .unwrap();
+    assert_eq!(
+        rx2.try_recv().unwrap(),
+        ToolResultPayload::Success {
+            value: Value::String("Captured frame".into()),
+            structured: None,
+            media: vec![MediaBlock {
+                mime_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            }],
+        }
+    );
+}
+
+#[test]
+fn v1_mid_tool_steer_and_catalog_change_recover_fresh_and_cancel_pending() {
+    let tools = vec![json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let selection = Selection::default();
+    let history = vec![json!({"role":"user","content":[{"type":"text","text":"first"}]})];
+    let (tx, mut rx) = oneshot::channel();
+    let mut batch = PendingBatch::default();
+    batch.push(
+        "call-1".into(),
+        Proposal {
+            id: "1".into(),
+            native_tool_use_id: Some("call-1".into()),
+            name: "read".into(),
+            arguments: json!({}),
+            cancelled: CancellationToken::new(),
+            reply: tx,
+        },
+    );
+    let steer_history = vec![
+        history[0].clone(),
+        json!({"role":"user","content":[{"type":"text","text":"stop and do something else"}]}),
+    ];
+    let ctx = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &Value::Array(tools.clone()),
+        selection: &selection.options,
+        history: &history,
+        pending: &batch,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let decision = resume_state(
+        &ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &steer_history,
+        &[1],
+    )
+    .expect("mid-tool steer must recover via Resume::Fresh instead of failing");
+    let Resume::Fresh(reason) = decision else {
+        panic!("expected Resume::Fresh on mid-tool steer");
+    };
+    assert_eq!(reason, "a new user steer superseded the pending prompt");
+    batch.cancel_all(reason);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ToolResultPayload::Error("a new user steer superseded the pending prompt".into())
+    );
+
+    // Dynamic tool catalog change when idle triggers Resume::Fresh("the tool catalog changed").
+    let empty = PendingBatch::default();
+    let updated_tools = vec![
+        json!({"name":"read","inputSchema":{"type":"object"}}),
+        json!({"name":"grep","inputSchema":{"type":"object"}}),
+    ];
+    let idle_ctx = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &Value::Array(tools),
+        selection: &selection.options,
+        history: &history,
+        pending: &empty,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let catalog_decision = resume_state(
+        &idle_ctx,
+        "sys",
+        &[],
+        &updated_tools,
+        None,
+        &selection,
+        &steer_history,
+        &[1],
+    )
+    .unwrap();
+    assert!(matches!(
+        catalog_decision,
+        Resume::Fresh("the tool catalog changed")
+    ));
+}

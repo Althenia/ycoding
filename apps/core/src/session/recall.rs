@@ -1,0 +1,862 @@
+use super::{compaction_gate, context_pressure, shared_context};
+use crate::{
+    resources::memory::{self, Scope},
+    tools::policy::{Effect, permissions::Permissions},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use ycoding_ai::llm;
+use ycoding_schema::{DomainDecode, LosslessString, session, session_message};
+
+pub(crate) mod replay;
+
+pub use crate::resources::decision::workflows::{
+    RecallAssessmentInput, RecallAssessmentOutcome, RecallCandidate, assess_recall_candidates,
+};
+
+pub const AUTOMATIC_TOKEN_LIMIT: usize = 2048;
+
+pub fn message_tokens(message: &llm::Message) -> usize {
+    context_pressure::estimate_json(&context_pressure::message_value(message)) as usize + 8
+}
+
+pub(super) fn fit_automatic(
+    request: &mut llm::Request,
+    automatic_skills: &BTreeSet<LosslessString>,
+    replayed: &mut BTreeMap<usize, Vec<(String, String)>>,
+    input_limit: i64,
+) -> (usize, BTreeSet<LosslessString>) {
+    let mut omitted = BTreeSet::new();
+    if automatic_skills.is_empty() && replayed.is_empty() {
+        return (AUTOMATIC_TOKEN_LIMIT, omitted);
+    }
+    let mut optional = Vec::new();
+    for (index, message) in std::mem::take(&mut request.messages)
+        .into_iter()
+        .enumerate()
+    {
+        if replayed.contains_key(&index)
+            || message
+                .id
+                .as_ref()
+                .is_some_and(|id| automatic_skills.contains(id))
+        {
+            optional.push((index, message));
+        } else {
+            request.messages.push(message);
+        }
+    }
+    let headroom =
+        input_limit.saturating_sub(compaction_gate::estimated_provider_input_tokens(request));
+    let mut remaining = AUTOMATIC_TOKEN_LIMIT.min(headroom.max(0) as usize);
+    // Merge in original order without cloning mandatory messages and their attachments.
+    let mut mandatory = std::mem::take(&mut request.messages).into_iter();
+    let mut index = 0;
+    for (position, message) in optional {
+        request
+            .messages
+            .extend(mandatory.by_ref().take(position - index));
+        index = position + 1;
+        let cost = message_tokens(&message);
+        if cost > remaining {
+            if replayed.remove(&position).is_none() {
+                omitted.insert(message.id.expect("automatic skill message has an id"));
+            }
+        } else {
+            remaining -= cost;
+            request.messages.push(message);
+        }
+    }
+    request.messages.extend(mandatory);
+    (remaining, omitted)
+}
+
+pub struct Appended {
+    pub injected: bool,
+    pub items: Vec<ycoding_schema::recall::Item>,
+    selection: Option<replay::Block>,
+}
+
+impl Appended {
+    pub(super) fn none() -> Self {
+        Self {
+            injected: false,
+            items: Vec::new(),
+            selection: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Window {
+    pub input_limit: i64,
+    pub automatic_budget: usize,
+}
+
+pub struct Context {
+    pub memory: Arc<memory::Service>,
+    pub permissions: Permissions,
+}
+
+pub struct Delegation<'a> {
+    pub store: &'a super::store::Service,
+    pub child: &'a session::Info,
+    pub agent: &'a LosslessString,
+    pub resolver: Option<&'a dyn super::skill::Resolver>,
+    pub local_skills: &'a BTreeSet<ycoding_schema::skill::Id>,
+    pub configuration: Option<&'a crate::resources::config::Configuration>,
+    pub input_limit: i64,
+    pub automatic_budget: usize,
+}
+
+impl Context {
+    fn allowed(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        action: &str,
+        resource: &LosslessString,
+    ) -> bool {
+        matches!(
+            self.permissions
+                .evaluate_effective(session, Some(agent), &action.into(), resource),
+            Ok(Effect::Allow)
+        )
+    }
+
+    pub async fn assess_recall_candidates(
+        &self,
+        engine: &crate::resources::decision::engine::DecisionEngine,
+        session: &session::Id,
+        agent: &LosslessString,
+        mut input: RecallAssessmentInput,
+        cancellation: &crate::tools::code_mode::Cancellation,
+    ) -> RecallAssessmentOutcome {
+        let Ok(state) = self.memory.status(Scope::Repository) else {
+            input.memory_allowed = false;
+            input.memory_read_allowed = false;
+            return assess_recall_candidates(engine, session, input, cancellation).await;
+        };
+        let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
+        input.memory_allowed = state.enabled && self.allowed(session, agent, "memory", &resource);
+        input.memory_read_allowed =
+            state.enabled && self.allowed(session, agent, "memory_read", &resource);
+        assess_recall_candidates(engine, session, input, cancellation).await
+    }
+
+    pub async fn restore_delegation(
+        &self,
+        request: &mut llm::Request,
+        delegation: Delegation<'_>,
+    ) -> Result<Appended, ycoding_store::Error> {
+        let Delegation {
+            store,
+            child,
+            agent,
+            resolver,
+            local_skills,
+            configuration,
+            input_limit,
+            automatic_budget,
+        } = delegation;
+        let Some(parent) = &child.parent_id else {
+            return Ok(Appended::none());
+        };
+        let mut previous = BTreeMap::new();
+        let mut after = None;
+        loop {
+            let page = store.log(parent, after, 512)?;
+            if page.events.is_empty() {
+                break;
+            }
+            after = page.events.last().map(|event| event.seq);
+            for entry in page.events {
+                if entry.event.0.event_type.as_str() != Some("session.recall.recorded") {
+                    continue;
+                }
+                let Some(value) = entry.event.0.data.0.get(&"items".into()) else {
+                    continue;
+                };
+                let Ok(items) = ycoding_schema::recall::Items::decode(value) else {
+                    continue;
+                };
+                for item in items.0 {
+                    if matches!(
+                        item.stage,
+                        ycoding_schema::recall::Stage::Injected
+                            | ycoding_schema::recall::Stage::Restored
+                    ) {
+                        previous.insert(
+                            (
+                                item.kind.as_str().to_owned(),
+                                item.id.to_utf8().unwrap_or_default(),
+                            ),
+                            item,
+                        );
+                    }
+                }
+            }
+        }
+        let remaining = input_limit
+            .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
+            .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
+        let remaining = remaining.min(automatic_budget);
+        if remaining == 0 {
+            return Ok(Appended::none());
+        }
+        let state = self.memory.status(Scope::Repository).ok();
+        let allowed = |action: &str, resource: &LosslessString| {
+            self.allowed(&child.id, agent, action, resource)
+        };
+        let mut values = Vec::new();
+        let mut items = Vec::new();
+        let mut checks = Vec::new();
+        let mut memory_revisions = Vec::new();
+        let catalog = match resolver {
+            Some(resolver) => resolver.list().await.ok(),
+            None => None,
+        };
+        let active_skills = store.skills(parent, &[])?;
+        for (_, mut item) in previous {
+            item.activation_message_id = None;
+            let value = match item.kind {
+                ycoding_schema::recall::Kind::Memory => {
+                    let Some(state) = state.as_ref().filter(|state| state.enabled) else {
+                        continue;
+                    };
+                    let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
+                    if !request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name.as_str() == Some("memory"))
+                        || !allowed("memory", &resource)
+                        || !allowed("memory_read", &resource)
+                    {
+                        continue;
+                    }
+                    let Some(id) = item.id.as_str() else { continue };
+                    let Ok(read) = self.memory.read_at(state, id) else {
+                        continue;
+                    };
+                    if item.source.revision.as_str()
+                        != Some(format!("sha256:{}", read.digest).as_str())
+                    {
+                        continue;
+                    }
+                    let Ok(concept) = memory::format::parse(id, &read.content, self.memory.now())
+                    else {
+                        continue;
+                    };
+                    if concept.summary.signals.stale
+                        || matches!(concept.summary.meta.status, memory::okf::Status::Deprecated)
+                        || concept.summary.meta.superseded_by.is_some()
+                    {
+                        continue;
+                    }
+                    checks.push(("memory", resource.clone()));
+                    checks.push(("memory_read", resource));
+                    memory_revisions.push((id.to_owned(), read.digest.clone()));
+                    serde_json::json!({"kind":"memory","scope":"repository","origin":state.repository.as_ref().map(|repo| &repo.id),"matches":[{"id":id,"mode":"delegation"}],"sha256":read.digest,"content":read.content})
+                }
+                ycoding_schema::recall::Kind::Skill => {
+                    if local_skills.contains(&item.id) {
+                        continue;
+                    }
+                    if !active_skills.iter().any(|status| {
+                        status.id.as_str() == item.id.as_str()
+                            && status.state == ycoding_schema::session_skill_status::State::Active
+                    }) {
+                        continue;
+                    }
+                    let Some(resolver) = resolver else { continue };
+                    let Some(info) = catalog.as_ref().and_then(|items| {
+                        items
+                            .iter()
+                            .find(|info| info.id.as_str() == item.id.as_str())
+                    }) else {
+                        continue;
+                    };
+                    if !super::skill::in_scope(info, child, configuration) {
+                        continue;
+                    }
+                    if !allowed("skill", &item.id) {
+                        continue;
+                    }
+                    let text = info.content.to_utf8().unwrap_or_default();
+                    if super::activation::source(item.id.as_str().unwrap_or_default(), &text)
+                        .revision
+                        != item.source.revision
+                    {
+                        continue;
+                    }
+                    let Ok(content) = resolver.instructions(info).await else {
+                        continue;
+                    };
+                    if !allowed("skill", &item.id) {
+                        continue;
+                    }
+                    checks.push(("skill", item.id.clone()));
+                    serde_json::json!({"kind":"skill","id":item.id.as_str(),"content":content.to_utf8().unwrap_or_default()})
+                }
+            };
+            values.push(value);
+            let message = replay::message(true, &values);
+            if message_tokens(&message) > remaining {
+                values.pop();
+                item =
+                    super::activation::refused(item, ycoding_schema::recall::Rejection::OverBudget);
+            } else {
+                item.stage = ycoding_schema::recall::Stage::Restored;
+            }
+            items.push(item);
+        }
+        if values.is_empty() {
+            return Ok(Appended {
+                injected: false,
+                items,
+                selection: None,
+            });
+        }
+        if checks
+            .iter()
+            .any(|(action, resource)| !allowed(action, resource))
+            || state
+                .as_ref()
+                .is_some_and(|state| self.memory.status(Scope::Repository).as_ref() != Ok(state))
+            || state.as_ref().is_some_and(|state| {
+                memory_revisions.iter().any(|(id, digest)| {
+                    !self
+                        .memory
+                        .read_at(state, id)
+                        .is_ok_and(|read| read.digest == *digest)
+                })
+            })
+        {
+            return Ok(Appended::none());
+        }
+        request.messages.push(replay::message(true, &values));
+        Ok(Appended {
+            injected: true,
+            items,
+            selection: Some(replay::Block::capture(true, values)),
+        })
+    }
+
+    pub async fn append(
+        &self,
+        session: &session::Id,
+        agent: &LosslessString,
+        history: &[session_message::Info],
+        request: &mut llm::Request,
+        window: Window,
+        delivered: &[(String, String)],
+    ) -> Appended {
+        let Window {
+            input_limit,
+            automatic_budget,
+        } = window;
+        if !request
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_str() == Some("memory"))
+        {
+            return Appended::none();
+        }
+        let Some(user) = history.iter().rev().find_map(|message| match message {
+            session_message::Info::User(user) => Some(user),
+            _ => None,
+        }) else {
+            return Appended::none();
+        };
+        let Ok(query) = shared_context::task_text(&user.text, user.metadata.as_ref()).to_utf8()
+        else {
+            return Appended::none();
+        };
+        if query.trim().is_empty() || query.encode_utf16().count() > 1024 {
+            return Appended::none();
+        }
+        let remaining = input_limit
+            .saturating_sub(compaction_gate::estimated_provider_input_tokens(request))
+            .clamp(0, AUTOMATIC_TOKEN_LIMIT as i64) as usize;
+        let remaining = remaining.min(automatic_budget);
+        if remaining == 0 {
+            return Appended::none();
+        }
+        let Ok(state) = self.memory.status(Scope::Repository) else {
+            return Appended::none();
+        };
+        let resource: LosslessString = state.root.to_string_lossy().as_ref().into();
+        let allowed = || {
+            ["memory", "memory_read"]
+                .into_iter()
+                .all(|action| self.allowed(session, agent, action, &resource))
+        };
+        if !state.enabled || !allowed() {
+            return Appended::none();
+        }
+        let memory = self.memory.clone();
+        let approved = state.clone();
+        let delivered = delivered.to_vec();
+        let gathered =
+            tokio::task::spawn_blocking(move || gather(&memory, &approved, &query, &delivered))
+                .await;
+        let Ok(Some((items, candidates))) = gathered else {
+            return Appended::none();
+        };
+        if !allowed()
+            || !self
+                .memory
+                .status(Scope::Repository)
+                .is_ok_and(|current| current == state)
+        {
+            return Appended::none();
+        }
+        let (selection, items) = suffix(items, candidates, remaining);
+        if selection.is_empty() {
+            return Appended {
+                injected: false,
+                items,
+                selection: None,
+            };
+        }
+        request.messages.push(replay::message(false, &selection));
+        Appended {
+            injected: true,
+            items,
+            selection: Some(replay::Block::capture(false, selection)),
+        }
+    }
+}
+
+type Gathered = (
+    Vec<serde_json::Value>,
+    Vec<(usize, ycoding_schema::recall::Item)>,
+);
+
+fn gather(
+    memory: &memory::Service,
+    state: &memory::State,
+    query: &str,
+    delivered: &[(String, String)],
+) -> Option<Gathered> {
+    let origin = &state.repository.as_ref()?.id;
+    let result = memory
+        .search_at(
+            state,
+            memory::Search {
+                query,
+                limit: Some(5),
+                type_: None,
+                tag: None,
+            },
+        )
+        .ok()?;
+    let mut groups = BTreeMap::<String, (Vec<serde_json::Value>, String)>::new();
+    let mut order = Vec::new();
+    let mut hits = Vec::new();
+    for hit in result.hits {
+        let Some(candidate) = hit.automatic.as_ref() else {
+            continue;
+        };
+        let reason = candidate.reason.as_str();
+        if result.warnings.iter().any(|w| w.id == hit.summary.id) {
+            continue;
+        }
+        let Ok(read) = memory.read_at(state, &hit.summary.id) else {
+            continue;
+        };
+        if read.digest != hit.summary.digest {
+            continue;
+        }
+        let mut item = memory_item(&hit.summary, reason, hit.score, hits.len(), &read.content);
+        let ranked = super::activation::item(
+            candidate,
+            item.source.clone(),
+            None,
+            item.tokens.map_or(0, |n| n.get()),
+        );
+        item.method = ranked.method;
+        item.scores = ranked.scores;
+        if hit.summary.signals.stale
+            || matches!(hit.summary.meta.status, memory::okf::Status::Deprecated)
+            || hit.summary.meta.superseded_by.is_some()
+        {
+            hits.push((
+                String::new(),
+                super::activation::refused(item, ycoding_schema::recall::Rejection::Stale),
+            ));
+            continue;
+        }
+        if delivered.iter().any(|(id, revision)| {
+            *id == hit.summary.id && item.source.revision.as_str() == Some(revision.as_str())
+        }) {
+            hits.push((
+                String::new(),
+                super::activation::refused(item, ycoding_schema::recall::Rejection::Duplicate),
+            ));
+            continue;
+        }
+        hits.push((read.digest.clone(), item));
+        let group = groups.entry(read.digest.clone()).or_insert_with(|| {
+            order.push(read.digest);
+            (Vec::new(), read.content)
+        });
+        group.0.push(
+            serde_json::json!({"id":read.id,"mode":match candidate.method {
+                crate::resources::recall::candidate::Method::Semantic => "semantic",
+                crate::resources::recall::candidate::Method::Rrf => "hybrid",
+                _ => "lexical",
+            },"reason":reason}),
+        );
+    }
+    let positions = order.clone();
+    let items = order.into_iter().filter_map(|digest| {
+        let (matches,content)=groups.remove(&digest)?;
+        Some(serde_json::json!({"kind":"memory","scope":"repository","origin":origin,"matches":matches,"sha256":digest,"content":content}))
+    }).collect();
+    let candidates = hits
+        .into_iter()
+        .filter_map(|(digest, item)| {
+            if item.stage == ycoding_schema::recall::Stage::Rejected {
+                Some((usize::MAX, item))
+            } else {
+                Some((positions.iter().position(|d| *d == digest)?, item))
+            }
+        })
+        .collect();
+    Some((items, candidates))
+}
+
+fn memory_item(
+    summary: &memory::Summary,
+    reason: &str,
+    score: f64,
+    rank: usize,
+    content: &str,
+) -> ycoding_schema::recall::Item {
+    use memory::okf::{Deadline, Status, Trust};
+    use ycoding_schema::recall;
+
+    let mut item =
+        super::activation::memory_item(&summary.id, &summary.digest, reason, score, rank, content);
+    item.source.id = format!("memory:repository/{}", summary.id).into();
+    if reason != "lexical"
+        && let Some(scores) = &mut item.scores
+    {
+        scores.bm25 = None;
+    }
+    if (1..=128).contains(&summary.type_.len()) {
+        item.okf = Some(recall::Okf {
+            kind: summary.type_.clone(),
+            trust: match summary.signals.trust {
+                Trust::Unverified => recall::Trust::Unverified,
+                Trust::MachineConfirmed | Trust::HumanReviewed => recall::Trust::Trusted,
+            },
+            freshness: match &summary.meta.stale_after {
+                Deadline::Absent | Deadline::Malformed(_) => recall::Freshness::Unknown,
+                Deadline::At(_) if summary.signals.stale => recall::Freshness::Stale,
+                Deadline::At(_) => recall::Freshness::Fresh,
+            },
+            lifecycle: match &summary.meta.status {
+                Status::Stable => recall::Lifecycle::Active,
+                Status::Draft => recall::Lifecycle::Draft,
+                Status::Deprecated if summary.meta.superseded_by.is_some() => {
+                    recall::Lifecycle::Superseded
+                }
+                Status::Deprecated => recall::Lifecycle::Deprecated,
+                Status::Unknown(status) if status.eq_ignore_ascii_case("archived") => {
+                    recall::Lifecycle::Archived
+                }
+                Status::Unknown(_) => recall::Lifecycle::Unknown,
+            },
+        });
+    }
+    item
+}
+
+fn suffix(
+    items: Vec<serde_json::Value>,
+    candidates: Vec<(usize, ycoding_schema::recall::Item)>,
+    budget: usize,
+) -> (Vec<serde_json::Value>, Vec<ycoding_schema::recall::Item>) {
+    let mut selected = Vec::new();
+    let mut fitted = Vec::new();
+    for (group, item) in items.into_iter().enumerate() {
+        selected.push(item);
+        let message = replay::message(false, &selected);
+        if message_tokens(&message) <= budget {
+            fitted.push(group);
+        } else {
+            selected.pop();
+        }
+    }
+    let candidates = candidates
+        .into_iter()
+        .map(|(group, item)| {
+            if item.stage == ycoding_schema::recall::Stage::Rejected {
+                item
+            } else if fitted.contains(&group) {
+                super::activation::delivered(item, budget)
+            } else {
+                super::activation::refused(item, ycoding_schema::recall::Rejection::OverBudget)
+            }
+        })
+        .collect();
+    (selected, candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_schema::{DomainDecode, DomainEncode, recall};
+
+    #[test]
+    fn memory_events_use_scope_qualified_source() {
+        let content = "---\ntype: Decision\n---\nexample\n";
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let summary = memory::format::parse("path/example", content, now)
+            .unwrap()
+            .summary;
+        let item = memory_item(&summary, "lexical", 1.0, 0, content);
+        assert_eq!(
+            item.source.id.as_str(),
+            Some("memory:repository/path/example")
+        );
+        assert_eq!(
+            item.source.revision.as_str(),
+            Some(format!("sha256:{}", summary.digest).as_str())
+        );
+    }
+
+    #[test]
+    fn exact_memory_match_does_not_claim_a_bm25_score() {
+        let content = "---\ntype: Decision\n---\nexample\n";
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let summary = memory::format::parse("path/example", content, now)
+            .unwrap()
+            .summary;
+        let exact = memory_item(&summary, "exact-id", 1.0, 0, content);
+        assert_eq!(exact.method, recall::Method::Exact);
+        assert_eq!(exact.scores.unwrap().bm25, None);
+        let lexical = memory_item(&summary, "lexical", 2.0, 0, content);
+        assert_eq!(lexical.method, recall::Method::Bm25);
+        assert_eq!(lexical.scores.unwrap().bm25, Some(2.0));
+    }
+
+    #[test]
+    fn memory_events_report_source_and_okf_metadata() {
+        let cases = [
+            (
+                "",
+                recall::Trust::Unverified,
+                recall::Freshness::Unknown,
+                recall::Lifecycle::Active,
+            ),
+            (
+                "verified: [{ by: \"human:reviewer\", at: \"2025-01-01T00:00:00Z\" }]\nstale_after: \"2099-01-01T00:00:00Z\"\nstatus: draft\n",
+                recall::Trust::Trusted,
+                recall::Freshness::Fresh,
+                recall::Lifecycle::Draft,
+            ),
+            (
+                "stale_after: \"2020-01-01T00:00:00Z\"\nstatus: deprecated\nsuperseded_by: replacement\n",
+                recall::Trust::Unverified,
+                recall::Freshness::Stale,
+                recall::Lifecycle::Superseded,
+            ),
+            (
+                "stale_after: tomorrow\nstatus: archived\n",
+                recall::Trust::Unverified,
+                recall::Freshness::Unknown,
+                recall::Lifecycle::Archived,
+            ),
+            (
+                "status: other\n",
+                recall::Trust::Unverified,
+                recall::Freshness::Unknown,
+                recall::Lifecycle::Unknown,
+            ),
+            (
+                "status: { unexpected: value }\n",
+                recall::Trust::Unverified,
+                recall::Freshness::Unknown,
+                recall::Lifecycle::Unknown,
+            ),
+            (
+                "status: deprecated\n",
+                recall::Trust::Unverified,
+                recall::Freshness::Unknown,
+                recall::Lifecycle::Deprecated,
+            ),
+        ];
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for (fields, trust, freshness, lifecycle) in cases {
+            let content = format!("---\ntype: Decision\n{fields}---\nexample\n");
+            let summary = memory::format::parse("path/example", &content, now)
+                .unwrap()
+                .summary;
+            let item = memory_item(&summary, "lexical", 1.0, 0, &content);
+            let okf = item.okf.as_ref().expect("OKF metadata is present");
+            assert_eq!(okf.kind.as_str(), Some("Decision"));
+            assert_eq!(
+                (okf.trust, okf.freshness, okf.lifecycle),
+                (trust, freshness, lifecycle)
+            );
+            assert_eq!(
+                item.source.id.as_str(),
+                Some("memory:repository/path/example")
+            );
+            assert_eq!(
+                item.source.revision.as_str(),
+                Some(format!("sha256:{}", summary.digest).as_str())
+            );
+            assert_eq!(recall::Item::decode(&item.encode()).unwrap(), item);
+        }
+
+        let content = format!("---\ntype: {}\n---\nexample\n", "😀".repeat(64));
+        let summary = memory::format::parse("long-type", &content, now)
+            .unwrap()
+            .summary;
+        let item = memory_item(&summary, "lexical", 1.0, 0, &content);
+        assert_eq!(item.okf.as_ref().unwrap().kind, summary.type_);
+        assert_eq!(recall::Item::decode(&item.encode()).unwrap(), item);
+
+        let content = format!("---\ntype: {}\n---\nexample\n", "z".repeat(129));
+        let summary = memory::format::parse("long-type", &content, now)
+            .unwrap()
+            .summary;
+        let item = memory_item(&summary, "lexical", 1.0, 0, &content);
+        assert!(item.okf.is_none());
+        assert_eq!(recall::Item::decode(&item.encode()).unwrap(), item);
+    }
+
+    #[test]
+    fn automatic_skills_share_token_headroom_and_leave_explicit_history_intact() {
+        let mut request =
+            llm::Request::new(ycoding_ai::route::Route::openai_responses().model("fixture"));
+        let skill = |id: &str, text: &str| {
+            let mut message = llm::Message::user(text);
+            message.id = Some(id.into());
+            message
+        };
+        let explicit = skill("msg_selected", &"x".repeat(9000));
+        let fitting = skill("msg_fitting", &"語".repeat(2500));
+        let oversized = skill("msg_large", &"a".repeat(9000));
+        request.messages = vec![explicit.clone()];
+        let mandatory = compaction_gate::estimated_provider_input_tokens(&request);
+        let cost = message_tokens(&fitting);
+        let ids = ["msg_large".into(), "msg_fitting".into()]
+            .into_iter()
+            .collect();
+        for (headroom, fits) in [(cost, true), (cost - 1, false)] {
+            request.messages = vec![oversized.clone(), explicit.clone(), fitting.clone()];
+            let (_, omitted) = fit_automatic(
+                &mut request,
+                &ids,
+                &mut BTreeMap::new(),
+                mandatory + headroom as i64,
+            );
+            assert!(omitted.contains(&LosslessString::from("msg_large")));
+            assert_eq!(
+                omitted.contains(&LosslessString::from("msg_fitting")),
+                !fits
+            );
+            assert_eq!(request.messages.first(), Some(&explicit));
+            assert_eq!(request.messages.contains(&fitting), fits);
+        }
+    }
+
+    #[test]
+    fn replay_uses_provider_headroom_without_truncating_the_reference() {
+        let mut request =
+            llm::Request::new(ycoding_ai::route::Route::openai_responses().model("fixture"));
+        let prompt = llm::Message::user("next prompt");
+        let reference = super::replay::message(
+            false,
+            &[serde_json::json!({
+                "kind": "memory", "matches": [{"id":"review/fixture"}], "content": "x".repeat(800),
+            })],
+        );
+        request.messages = vec![prompt.clone()];
+        let mandatory = compaction_gate::estimated_provider_input_tokens(&request);
+        let cost = message_tokens(&reference);
+        for (headroom, fits) in [(cost, true), (cost - 1, false)] {
+            request.messages = vec![reference.clone(), prompt.clone()];
+            let mut replayed = [(
+                0,
+                vec![("review/fixture".to_owned(), "sha256:fixture".to_owned())],
+            )]
+            .into_iter()
+            .collect();
+            let (remaining, omitted) = fit_automatic(
+                &mut request,
+                &BTreeSet::new(),
+                &mut replayed,
+                mandatory + headroom as i64,
+            );
+            assert!(omitted.is_empty());
+            assert_eq!(replayed.len(), usize::from(fits));
+            assert_eq!(request.messages.last(), Some(&prompt));
+            assert_eq!(request.messages.contains(&reference), fits);
+            assert_eq!(remaining, if fits { 0 } else { headroom });
+        }
+    }
+
+    #[test]
+    fn oversized_first_group_does_not_claim_later_delivery() {
+        let large = serde_json::json!({"id":"large","content":"x".repeat(4096)});
+        let small = serde_json::json!({"matches":["small","small-alias"],"content":"fits"});
+        let candidates = ["large", "small", "small-alias"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let item = super::super::activation::memory_item(id, id, "lexical", 1.0, index, id);
+                let group = usize::from(index != 0);
+                (group, item)
+            })
+            .collect::<Vec<_>>();
+        let (message, candidates) = suffix(vec![large, small], candidates, 512);
+        assert_eq!(message.len(), 1);
+        let message = super::replay::message(false, &message);
+        let serialized = ycoding_schema::stringify_json(&context_pressure::message_value(&message));
+        assert!(serialized.contains("small"));
+        assert!(serialized.contains("small-alias"));
+        assert!(!serialized.contains("large"));
+        assert_eq!(candidates[0].stage, ycoding_schema::recall::Stage::Rejected);
+        assert_eq!(
+            candidates[0].rejection,
+            Some(ycoding_schema::recall::Rejection::OverBudget)
+        );
+        assert_eq!(candidates[1].stage, ycoding_schema::recall::Stage::Injected);
+        assert_eq!(candidates[2].stage, ycoding_schema::recall::Stage::Injected);
+    }
+
+    #[test]
+    fn provenance_and_body_fit_together_or_are_omitted() {
+        let item = serde_json::json!({"kind":"memory","origin":"repository","ids":["build/linker"],"content":"診断"});
+        let candidate = super::super::activation::memory_item(
+            "build/linker",
+            "digest",
+            "lexical",
+            1.0,
+            0,
+            "診断",
+        );
+        let full = suffix(vec![item.clone()], vec![(0, candidate.clone())], 2048).0;
+        let used = message_tokens(&super::replay::message(false, &full));
+        let (message, candidates) = suffix(vec![item.clone()], vec![(0, candidate.clone())], used);
+        assert_eq!(message, full);
+        assert_eq!(candidates[0].stage, ycoding_schema::recall::Stage::Injected);
+        let (message, candidates) = suffix(vec![item], vec![(0, candidate)], used - 1);
+        assert!(message.is_empty());
+        assert_eq!(candidates[0].stage, ycoding_schema::recall::Stage::Rejected);
+    }
+}
