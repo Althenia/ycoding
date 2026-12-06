@@ -438,6 +438,7 @@ async fn stale_replay(owner: crate::Handle) {
                 locations: core.locations.clone(),
                 git,
                 orchestration: core.orchestration.clone(),
+                coordination_runtime: core.coordination_runtime.clone(),
                 reviews: core.reviews.clone(),
                 events: core.events.clone(),
                 catalogs: Arc::new(|_, _| panic!("approval does not resolve Session catalogs")),

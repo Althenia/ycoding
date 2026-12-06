@@ -2,7 +2,11 @@ use super::{
     core_adapter::{StdioContext, StdioPush},
     native_events,
 };
+mod present;
+
 use crate::connector::mcp::direct_outcome;
+pub use present::{BoardReader, BoardSummary};
+use present::{Presentation, board_change, board_presentation, describe, label};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
@@ -34,12 +38,14 @@ use ycoding_core::{
 
 const NON_APPROVAL_DISCLAIMER: &str =
     "Event delivery is informational; it approves nothing and answers no decision.";
-const SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active. End your turn now and do not poll; YCoding will wake this thread with a [YCoding Event] message when matching events fire.";
+const SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active. End your turn now and do not poll; YCoding will wake this thread with a short event message when matching events fire.";
 const PENDING_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active, and pending decisions already exist. Inspect and resolve the listed pending items first using their followUpTools before ending your turn; future events will be pushed automatically.";
-const MCP_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active over the established MCP connection (notifications/message). YCoding will push matching events directly on this MCP connection while it remains open; use events_wait if your host does not wake turns from MCP notifications.";
-const MCP_FALLBACK_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription bound to the established MCP connection (notifications/message) because the Dots push wake endpoint could not resolve this thread. Matching events are pushed directly on this MCP connection while it remains open; use events_wait if your host does not wake turns from MCP notifications, or subscribe from a deliverable coordinator thread for idle-turn wakes.";
-const PENDING_MCP_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription active over the established MCP connection (notifications/message), and pending decisions already exist. Inspect and resolve the listed pending items first using their followUpTools; matching events will be pushed directly on this MCP connection while it remains open.";
-const WAKE_END_TURN_GUIDANCE: &str = "Act on this event; if the Session continues running, end your turn and wait for the next pushed event without polling.";
+const MCP_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription bound to the established MCP connection (notifications/message). Frames written to the connection are transport sends only: YCoding has no host receipt or wake confirmation for them, so do not end your turn expecting a wake. Call events_wait while the connection stays open, or have a deliverable coordinator Dot thread subscribe for idle-turn wakes.";
+const MCP_FALLBACK_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription bound to the established MCP connection (notifications/message) because the Dots push wake endpoint could not resolve this thread. Frames written to the connection are transport sends only: YCoding has no host receipt or wake confirmation for them, so do not end your turn expecting a wake. Call events_wait while the connection stays open, or have a deliverable coordinator Dot thread subscribe for idle-turn wakes.";
+const PENDING_MCP_SUBSCRIPTION_INSTRUCTIONS: &str = "Subscription bound to the established MCP connection (notifications/message), and pending decisions already exist. Inspect and resolve the listed pending items first using their followUpTools. Frames written to the connection are transport sends only, with no host receipt or wake confirmation, so call events_wait while the connection stays open instead of ending your turn to wait.";
+const WAKE_UNSUPPORTED_CODE: &str = "wake.unsupported";
+const WAKE_UNSUPPORTED_MESSAGE: &str = "The MCP connection carries notifications only. No documented host capability confirms that a notification reaches an idle operator or starts its next turn, so YCoding counts frames written to the connection as transport sends and never as host receipt or wake.";
+const WAKE_UNSUPPORTED_ACTION: &str = "Do not end your turn expecting a wake. Call events_wait while this connection stays open, or have a deliverable coordinator Dot thread subscribe for the wake.";
 const DEFAULT_RETRY_DELAYS_MS: [u64; 3] = [2_000, 5_000, 15_000];
 const MAX_RECENT_DEDUP_KEYS: usize = 256;
 const MAX_TRACKED_METADATA: usize = 512;
@@ -278,8 +284,15 @@ fn is_turn_already_active(error: &ConversationError) -> bool {
         .is_some_and(|message| message.to_ascii_lowercase().contains("turn already active"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Started,
+    Steered,
+    Duplicate,
+}
+
 enum DeliveryOutcome {
-    Delivered,
+    Delivered(Admission),
     Unknown,
     Busy(String),
     Rejected(String),
@@ -289,7 +302,9 @@ enum DeliveryOutcome {
 fn classify_send_result(result: Result<JsonValue, MessengerError>) -> DeliveryOutcome {
     match result {
         Ok(value) => match text(get(&value, "admission")) {
-            Some("started" | "steered" | "duplicate") => DeliveryOutcome::Delivered,
+            Some("started") => DeliveryOutcome::Delivered(Admission::Started),
+            Some("steered") => DeliveryOutcome::Delivered(Admission::Steered),
+            Some("duplicate") => DeliveryOutcome::Delivered(Admission::Duplicate),
             _ => DeliveryOutcome::Unknown,
         },
         Err(error) => match error.kind {
@@ -350,12 +365,21 @@ struct MappedEvent {
     reason: Option<String>,
     created: i64,
     seq: u64,
+    revision: Option<u64>,
     is_question_form: bool,
     is_child_question: bool,
 }
 
 impl MappedEvent {
     fn encode(&self) -> JsonValue {
+        self.encoder().finish()
+    }
+
+    fn encode_with_summary(&self, summary: &str) -> JsonValue {
+        self.encoder().field("summary", summary).finish()
+    }
+
+    fn encoder(&self) -> ObjectEncoder {
         ObjectEncoder::new()
             .field("name", self.name)
             .field("state", self.state.as_str())
@@ -382,9 +406,15 @@ impl MappedEvent {
                 &self.category.as_deref().map(LosslessString::from),
             )
             .optional("reason", &self.reason.as_deref().map(LosslessString::from))
+            .optional(
+                "sourceID",
+                &Some(self.source_id.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(LosslessString::from),
+            )
+            .optional("revision", &self.revision.map(|value| value as f64))
             .field("seq", &(self.seq as f64))
             .field("createdAt", &(self.created as f64))
-            .finish()
     }
 }
 
@@ -409,6 +439,47 @@ struct SubscriptionFingerprint {
     delivery: SubscriptionDelivery,
 }
 
+impl SubscriptionFingerprint {
+    fn same_route(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.include_descendants == other.include_descendants
+            && self.events == other.events
+            && match (&self.delivery, &other.delivery) {
+                (
+                    SubscriptionDelivery::DotThread {
+                        resolved_thread_id: left,
+                        ..
+                    },
+                    SubscriptionDelivery::DotThread {
+                        resolved_thread_id: right,
+                        ..
+                    },
+                ) => left == right,
+                (
+                    SubscriptionDelivery::Mcp {
+                        connection_id: left,
+                        ..
+                    },
+                    SubscriptionDelivery::Mcp {
+                        connection_id: right,
+                        ..
+                    },
+                ) => left == right,
+                _ => false,
+            }
+    }
+}
+
+fn wake_required_failure(reason: Option<&str>) -> external::Outcome {
+    let message = match reason {
+        Some(reason) => {
+            format!("{WAKE_UNSUPPORTED_MESSAGE} {WAKE_UNSUPPORTED_ACTION} (Dot push: {reason})")
+        }
+        None => format!("{WAKE_UNSUPPORTED_MESSAGE} {WAKE_UNSUPPORTED_ACTION}"),
+    };
+    failed(WAKE_UNSUPPORTED_CODE, &message)
+}
+
 struct CancelOnDrop(watch::Sender<bool>);
 
 impl Drop for CancelOnDrop {
@@ -421,15 +492,44 @@ struct QueuedWake {
     payload: JsonValue,
 }
 
+#[derive(Default)]
+struct DeliveryStats {
+    transport_sent: u64,
+    host_received: u64,
+    recipient_woke: u64,
+    last_transport_sent_at: Option<i64>,
+    last_host_received_at: Option<i64>,
+    last_recipient_wake_at: Option<i64>,
+}
+
+impl DeliveryStats {
+    fn frame_written(&mut self, now: i64) {
+        self.transport_sent += 1;
+        self.last_transport_sent_at = Some(now);
+    }
+
+    fn admission_unknown(&mut self, now: i64) {
+        self.frame_written(now);
+    }
+
+    fn admitted(&mut self, admission: Admission, now: i64) {
+        self.frame_written(now);
+        self.host_received += 1;
+        self.last_host_received_at = Some(now);
+        if admission == Admission::Started {
+            self.recipient_woke += 1;
+            self.last_recipient_wake_at = Some(now);
+        }
+    }
+}
+
 type DedupKey = (&'static str, String, String);
 
 struct SubscriptionEntry {
     id: String,
-    request_id: String,
     fingerprint: SubscriptionFingerprint,
     created_at: i64,
-    delivered_count: u64,
-    last_delivered_at: Option<i64>,
+    stats: DeliveryStats,
     last_error: Option<String>,
     next_seq: u64,
     recent_keys: BTreeSet<DedupKey>,
@@ -456,6 +556,16 @@ impl SubscriptionEntry {
 
     fn encode(&self) -> JsonValue {
         self.encode_with_pending(None)
+    }
+
+    fn is_visible_to(&self, context: &StdioContext) -> bool {
+        match &self.fingerprint.delivery {
+            SubscriptionDelivery::DotThread { .. } => true,
+            SubscriptionDelivery::Mcp { connection_id, .. } => context
+                .push
+                .as_ref()
+                .is_some_and(|push| &push.connection_id == connection_id),
+        }
     }
 
     fn encode_with_pending(&self, pending: Option<&[PendingDecision]>) -> JsonValue {
@@ -491,6 +601,20 @@ impl SubscriptionEntry {
                 encoder = encoder
                     .field("target", target.as_str())
                     .field("resolvedThreadID", resolved_thread_id.as_str())
+                    .field(
+                        "receiver",
+                        &ObjectEncoder::new()
+                            .field("kind", "dot_thread")
+                            .field("threadID", resolved_thread_id.as_str())
+                            .finish(),
+                    )
+                    .field(
+                        "wake",
+                        &ObjectEncoder::new()
+                            .field("support", "supported")
+                            .field("signal", "dot_admission")
+                            .finish(),
+                    )
                     .field("deliveryMode", "dot_thread")
                     .optional(
                         "mcpConnectionID",
@@ -514,6 +638,18 @@ impl SubscriptionEntry {
                     MCP_SUBSCRIPTION_INSTRUCTIONS
                 };
                 encoder = encoder
+                    .field(
+                        "receiver",
+                        &ObjectEncoder::new()
+                            .field("kind", "mcp_connection")
+                            .field("connectionID", connection_id.as_str())
+                            .optional(
+                                "threadID",
+                                &current_thread_id.as_deref().map(LosslessString::from),
+                            )
+                            .finish(),
+                    )
+                    .field("wake", &wake_unsupported())
                     .field("deliveryMode", "mcp")
                     .field("mcpConnectionID", connection_id.as_str())
                     .optional(
@@ -530,10 +666,20 @@ impl SubscriptionEntry {
         encoder = encoder
             .field("instructions", instructions)
             .field("createdAt", &(self.created_at as f64))
-            .field("deliveredCount", &(self.delivered_count as f64))
+            .field("transportSentCount", &(self.stats.transport_sent as f64))
+            .field("hostReceivedCount", &(self.stats.host_received as f64))
+            .field("recipientWakeCount", &(self.stats.recipient_woke as f64))
             .optional(
-                "lastDeliveredAt",
-                &self.last_delivered_at.map(|value| value as f64),
+                "lastTransportSentAt",
+                &self.stats.last_transport_sent_at.map(|value| value as f64),
+            )
+            .optional(
+                "lastHostReceivedAt",
+                &self.stats.last_host_received_at.map(|value| value as f64),
+            )
+            .optional(
+                "lastRecipientWakeAt",
+                &self.stats.last_recipient_wake_at.map(|value| value as f64),
             )
             .optional(
                 "lastError",
@@ -553,6 +699,48 @@ impl SubscriptionEntry {
     }
 }
 
+fn wake_unsupported() -> JsonValue {
+    ObjectEncoder::new()
+        .field("support", "unsupported")
+        .field("code", WAKE_UNSUPPORTED_CODE)
+        .field("message", WAKE_UNSUPPORTED_MESSAGE)
+        .field("action", WAKE_UNSUPPORTED_ACTION)
+        .field("receipt", "none")
+        .finish()
+}
+
+const MAX_TRACKED_BOARDS: usize = 128;
+
+pub(crate) fn board_reader(runtime: ycoding_core::coordination::runtime::Runtime) -> BoardReader {
+    Arc::new(move |group| {
+        let runtime = runtime.clone();
+        Box::pin(async move {
+            let group_id = ycoding_core::ycoding_schema::coordination::GroupId::new(group).ok()?;
+            let info = runtime.coordination().get(&group_id).ok()?;
+            let board = runtime.board(&group_id).await.ok()?;
+            let count = |state: ycoding_core::ycoding_schema::coordination::TaskState| {
+                board
+                    .tasks
+                    .iter()
+                    .filter(|task| task.state == state)
+                    .count() as u32
+            };
+            Some(BoardSummary {
+                name: info.name.as_str().unwrap_or_default().to_owned(),
+                revision: info.revision.get().max(0) as u64,
+                paused: info.paused_reason.is_some(),
+                members: info.member_session_ids.len() as u32,
+                completed: count(ycoding_core::ycoding_schema::coordination::TaskState::Completed),
+                failed: count(ycoding_core::ycoding_schema::coordination::TaskState::Failed),
+                blocked: count(ycoding_core::ycoding_schema::coordination::TaskState::Blocked),
+                running: count(ycoding_core::ycoding_schema::coordination::TaskState::Running),
+                queued: count(ycoding_core::ycoding_schema::coordination::TaskState::Queued),
+                reviews: board.reviews.len() as u32,
+            })
+        })
+    })
+}
+
 #[derive(Default)]
 struct RouterState {
     subscriptions: BTreeMap<String, SubscriptionEntry>,
@@ -563,9 +751,52 @@ struct RouterState {
     question_forms_order: VecDeque<String>,
     review_meta: BTreeMap<String, (Option<String>, Option<String>)>,
     review_meta_order: VecDeque<String>,
+    boards: BTreeMap<String, BoardSummary>,
+    boards_order: VecDeque<String>,
 }
 
 impl RouterState {
+    fn remember_board(&mut self, group: &str, summary: BoardSummary) {
+        if self.boards.insert(group.to_owned(), summary).is_none() {
+            self.boards_order.push_back(group.to_owned());
+            while self.boards_order.len() > MAX_TRACKED_BOARDS {
+                if let Some(evicted) = self.boards_order.pop_front() {
+                    self.boards.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn retire_closed_connections(&mut self) {
+        let closed = self
+            .subscriptions
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry.fingerprint.delivery, SubscriptionDelivery::Mcp { .. })
+                    && !entry.mcp_push.as_ref().is_some_and(StdioPush::is_open)
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in closed {
+            self.remove_subscription(&id);
+        }
+        for entry in self.subscriptions.values_mut() {
+            if matches!(
+                entry.fingerprint.delivery,
+                SubscriptionDelivery::DotThread { .. }
+            ) && entry.mcp_push.as_ref().is_some_and(|push| !push.is_open())
+            {
+                entry.mcp_push = None;
+            }
+        }
+    }
+
+    fn remove_subscription(&mut self, id: &str) -> bool {
+        let removed = self.subscriptions.remove(id).is_some();
+        self.by_request.retain(|_, subscription| subscription != id);
+        removed
+    }
+
     fn track_question_form(&mut self, form_id: String) {
         if !self.question_forms.insert(form_id.clone()) {
             return;
@@ -614,6 +845,7 @@ struct RouterInner {
     messenger: Option<Arc<dyn DotMessenger>>,
     host: Option<native::Host>,
     pending_reader: OnceLock<PendingReader>,
+    board_reader: OnceLock<BoardReader>,
     store_client: OnceLock<ycoding_store::Client>,
     retry_delays: Vec<Duration>,
     state: Mutex<RouterState>,
@@ -678,6 +910,7 @@ impl DotEventRouter {
             messenger,
             host: host.clone(),
             pending_reader: OnceLock::new(),
+            board_reader: OnceLock::new(),
             store_client: OnceLock::new(),
             retry_delays,
             state: Mutex::new(RouterState::default()),
@@ -763,6 +996,11 @@ impl DotEventRouter {
         self
     }
 
+    pub fn with_board_reader(self, reader: BoardReader) -> Self {
+        let _ = self.0.board_reader.set(reader);
+        self
+    }
+
     pub fn with_locations(
         self,
         locations: crate::Locations,
@@ -809,6 +1047,8 @@ impl DotEventRouter {
         state.by_request.clear();
         state.unsubscribed_requests.clear();
         state.webhook_requests.clear();
+        state.boards.clear();
+        state.boards_order.clear();
     }
 
     fn pending_decisions(
@@ -875,6 +1115,29 @@ impl DotEventRouter {
             .as_deref()
             .map(|id| ancestor_chain(&self.0.sessions, id))
             .unwrap_or_default();
+        let wanted = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.retire_closed_connections();
+            state.subscriptions.values().any(|sub| {
+                matches_filter(
+                    &mapped,
+                    &chain,
+                    sub.fingerprint.session_id.as_deref(),
+                    sub.fingerprint.include_descendants,
+                    &sub.fingerprint.events,
+                )
+            })
+        };
+        if !wanted {
+            return;
+        }
+        let Some(presentation) = self.present(&mapped, true).await else {
+            return;
+        };
         let mut mcp_deliveries = Vec::new();
         {
             let mut state = self
@@ -892,19 +1155,23 @@ impl DotEventRouter {
                 ) {
                     continue;
                 }
-                if let Some(req_id) = mapped.request_id.as_deref()
-                    && !sub.record_dedup(mapped.name, req_id, &mapped.state)
+                let identity = match mapped.request_id.as_deref() {
+                    Some(request_id) => Some(request_id.to_owned()),
+                    None => (!mapped.source_id.is_empty())
+                        .then(|| format!("source:{}", mapped.source_id)),
+                };
+                if let Some(identity) = identity
+                    && !sub.record_dedup(mapped.name, &identity, &mapped.state)
                 {
                     continue;
                 }
                 sub.next_seq += 1;
                 let sub_seq = sub.next_seq;
-                let wake_text = format_wake_message(&mapped, sub_seq);
                 match &sub.fingerprint.delivery {
                     SubscriptionDelivery::Mcp { .. } => {
                         if let Some(push) = sub.mcp_push.clone() {
                             let frame =
-                                format_mcp_notification(&sub.id, &mapped, sub_seq, &wake_text);
+                                format_mcp_notification(&sub.id, &mapped, sub_seq, &presentation);
                             mcp_deliveries.push((sub.id.clone(), push, frame, true));
                         } else {
                             sub.last_error = Some("established MCP connection closed".to_owned());
@@ -917,7 +1184,7 @@ impl DotEventRouter {
                             && push.is_open()
                         {
                             let frame =
-                                format_mcp_notification(&sub.id, &mapped, sub_seq, &wake_text);
+                                format_mcp_notification(&sub.id, &mapped, sub_seq, &presentation);
                             mcp_deliveries.push((sub.id.clone(), push, frame, false));
                         }
                         let Some(sender) = sub.sender.as_ref() else {
@@ -934,7 +1201,10 @@ impl DotEventRouter {
                             .field(
                                 "payload",
                                 &ObjectEncoder::new()
-                                    .field("text", wake_text.as_str())
+                                    .field(
+                                        "text",
+                                        presentation.with_references(&mapped, sub_seq).as_str(),
+                                    )
                                     .field("clientMessageID", client_message_id.as_str())
                                     .field("mode", "queue")
                                     .finish(),
@@ -960,8 +1230,7 @@ impl DotEventRouter {
                     .unwrap_or_else(|error| error.into_inner());
                 if let Some(sub) = state.subscriptions.get_mut(&sub_id) {
                     if sent {
-                        sub.delivered_count += 1;
-                        sub.last_delivered_at = Some(now);
+                        sub.stats.frame_written(now);
                         sub.last_error = None;
                     } else {
                         sub.last_error = Some("established MCP connection closed".to_owned());
@@ -969,6 +1238,57 @@ impl DotEventRouter {
                 }
             }
         }
+    }
+
+    fn session_label(&self, session_id: Option<&str>, fallback: &str) -> String {
+        let title = session_id
+            .and_then(|id| session::Id::new(id).ok())
+            .and_then(|id| self.0.sessions.get(&id).ok().flatten())
+            .and_then(|info| info.title.as_str().map(str::to_owned));
+        label(title.as_deref(), fallback)
+    }
+
+    async fn present(&self, mapped: &MappedEvent, track: bool) -> Option<Presentation> {
+        if mapped.name != "coordination.updated" {
+            return Some(describe(
+                mapped,
+                self.session_label(mapped.session_id.as_deref(), "Session"),
+            ));
+        }
+        let group = mapped.item_id.clone();
+        let summary = match (self.0.board_reader.get(), group.as_ref()) {
+            (Some(reader), Some(group)) => reader(group.clone()).await,
+            _ => None,
+        };
+        let (Some(summary), Some(group)) = (summary, group) else {
+            return Some(describe(
+                mapped,
+                self.session_label(mapped.session_id.as_deref(), "Project"),
+            ));
+        };
+        let change = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let change = board_change(state.boards.get(&group), &summary);
+            if track {
+                state.remember_board(&group, summary.clone());
+                if change.is_unchanged() {
+                    return None;
+                }
+            }
+            change
+        };
+        if change.is_unchanged() {
+            return Some(describe(
+                mapped,
+                self.session_label(mapped.session_id.as_deref(), "Project"),
+            ));
+        }
+        let name = Some(summary.name.as_str()).filter(|name| !name.trim().is_empty());
+        Some(board_presentation(label(name, "Project"), &change))
     }
 
     fn map_item_tracked(&self, item: &Item, seq: u64) -> Option<MappedEvent> {
@@ -997,11 +1317,19 @@ impl DotEventRouter {
         if !matches_tool(name) {
             return None;
         }
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retire_closed_connections();
         let outcome = match name {
             "events_list" => self.tool_list(arguments, context).await,
-            "events_subscriptions" => self.tool_subscriptions(arguments),
+            "events_subscriptions" => self.tool_subscriptions(arguments, context),
             "events_subscribe" => self.tool_subscribe(arguments, context, native_events).await,
-            "events_unsubscribe" => self.tool_unsubscribe(arguments, native_events).await,
+            "events_unsubscribe" => {
+                self.tool_unsubscribe(arguments, context, native_events)
+                    .await
+            }
             "events_wait" => self.tool_wait(arguments, context, cancellation).await,
             _ => return None,
         };
@@ -1031,7 +1359,7 @@ impl DotEventRouter {
         } else {
             delivery_modes.push(JsonValue::String("wait".into()));
         }
-        let subscriptions = self.list_subscriptions();
+        let subscriptions = self.list_subscriptions(context);
         let (root_thread_id, threads) = match self.0.messenger.as_ref() {
             Some(messenger) => match messenger
                 .call(
@@ -1061,29 +1389,55 @@ impl DotEventRouter {
                 )
                 .optional("rootThreadID", &root_thread_id)
                 .optional("threads", &threads)
+                .field(
+                    "deliveryCapabilities",
+                    &ObjectEncoder::new()
+                        .field(
+                            "dot_thread",
+                            &ObjectEncoder::new()
+                                .field("available", &self.has_dot_delivery())
+                                .field("hostReceipt", "dot_admission")
+                                .field("wake", "dot_admission")
+                                .finish(),
+                        )
+                        .field(
+                            "mcp",
+                            &ObjectEncoder::new()
+                                .field("available", &context.push.is_some())
+                                .field("hostReceipt", "none")
+                                .field("wake", "unsupported")
+                                .finish(),
+                        )
+                        .finish(),
+                )
                 .field("subscriptions", &subscriptions)
                 .finish(),
         )
     }
 
-    fn tool_subscriptions(&self, arguments: &JsonValue) -> external::Outcome {
+    fn tool_subscriptions(
+        &self,
+        arguments: &JsonValue,
+        context: &StdioContext,
+    ) -> external::Outcome {
         if let Err(message) = check_object_keys(arguments, &[]) {
             return invalid(message);
         }
         completed(
             ObjectEncoder::new()
-                .field("subscriptions", &self.list_subscriptions())
+                .field("subscriptions", &self.list_subscriptions(context))
                 .finish(),
         )
     }
 
-    fn list_subscriptions(&self) -> Vec<JsonValue> {
+    fn list_subscriptions(&self, context: &StdioContext) -> Vec<JsonValue> {
         self.0
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .subscriptions
             .values()
+            .filter(|entry| entry.is_visible_to(context))
             .map(SubscriptionEntry::encode)
             .collect()
     }
@@ -1103,12 +1457,17 @@ impl DotEventRouter {
                 "events",
                 "target",
                 "delivery",
+                "requireWake",
             ],
         ) {
             return invalid(message);
         }
         let Some(request_id) = required_id(arguments, "requestID") else {
             return invalid("requestID must be nonempty text (1-256 characters)");
+        };
+        let require_wake = match optional_bool(arguments, "requireWake", false) {
+            Ok(value) => value,
+            Err(message) => return invalid(message),
         };
         let session_id = match optional_session_id(arguments) {
             Ok(session_id) => session_id,
@@ -1133,6 +1492,9 @@ impl DotEventRouter {
                     {
                         return invalid("target cannot be combined with delivery.mode \"mcp\"");
                     }
+                    if require_wake {
+                        return wake_required_failure(None);
+                    }
                     let Some(push) = context.push.clone().filter(StdioPush::is_open) else {
                         return failed(
                             "tool.unavailable",
@@ -1155,6 +1517,9 @@ impl DotEventRouter {
                     )
                 }
                 Some("webhook") => {
+                    if require_wake {
+                        return invalid("requireWake does not apply to webhook delivery");
+                    }
                     self.subscribe_webhook(
                         &request_id,
                         session_id.as_deref(),
@@ -1206,6 +1571,9 @@ impl DotEventRouter {
                 if !explicit_target
                     && let Some(push) = context.push.clone().filter(StdioPush::is_open)
                 {
+                    if require_wake {
+                        return wake_required_failure(Some(&message));
+                    }
                     return self.register_subscription(
                         request_id,
                         SubscriptionFingerprint {
@@ -1250,13 +1618,36 @@ impl DotEventRouter {
         if let Some(existing_id) = state.by_request.get(&request_id).cloned()
             && let Some(existing) = state.subscriptions.get(&existing_id)
         {
-            if existing.fingerprint == fingerprint {
+            if existing.fingerprint.same_route(&fingerprint) {
                 return completed(existing.encode_with_pending(Some(&pending)));
             }
             return failed(
                 "tool.conflict",
                 "requestID was already used for a different subscription",
             );
+        }
+        if let Some(existing_id) = state
+            .subscriptions
+            .iter()
+            .find(|(_, entry)| entry.fingerprint.same_route(&fingerprint))
+            .map(|(id, _)| id.clone())
+        {
+            state.by_request.insert(request_id, existing_id.clone());
+            let Some(existing) = state.subscriptions.get_mut(&existing_id) else {
+                return failed(
+                    "tool.unavailable",
+                    "Subscription disappeared during registration",
+                );
+            };
+            if mcp_push.is_some()
+                && existing
+                    .mcp_push
+                    .as_ref()
+                    .is_none_or(|push| !push.is_open())
+            {
+                existing.mcp_push = mcp_push;
+            }
+            return completed(existing.encode_with_pending(Some(&pending)));
         }
         let id = format!("evsub_{}", self.0.next_id.fetch_add(1, Ordering::Relaxed));
         let (sender, cancel) = match (&fingerprint.delivery, self.0.messenger.clone()) {
@@ -1284,11 +1675,9 @@ impl DotEventRouter {
         };
         let entry = SubscriptionEntry {
             id: id.clone(),
-            request_id: request_id.clone(),
             fingerprint,
             created_at: crate::ids::now_millis(),
-            delivered_count: 0,
-            last_delivered_at: None,
+            stats: DeliveryStats::default(),
             last_error: None,
             next_seq: 0,
             recent_keys: BTreeSet::new(),
@@ -1467,6 +1856,14 @@ impl DotEventRouter {
                 )
             })?;
         let root_thread = text(get(&listed, "rootThreadID")).map(str::to_owned);
+        let listed_threads = match get(&listed, "threads") {
+            Some(JsonValue::Array(items)) => items
+                .iter()
+                .filter_map(|item| text(get(item, "threadID")))
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         let desired = match target {
             "current" => context
                 .thread_id
@@ -1486,6 +1883,16 @@ impl DotEventRouter {
             })?,
             literal => literal.to_owned(),
         };
+        if let Some(own) = context.thread_id.as_deref()
+            && root_thread.as_deref() != Some(own)
+            && !listed_threads.iter().any(|thread| thread == own)
+            && desired != own
+        {
+            return Err((
+                "tool.forbidden",
+                "This connection's thread is not a listed Dot thread, so it can only receive events for itself; subscribe with target \"current\" or delivery.mode \"mcp\"".to_owned(),
+            ));
+        }
         if root_thread.as_deref() == Some(desired.as_str()) {
             return Ok(desired);
         }
@@ -1512,6 +1919,7 @@ impl DotEventRouter {
     async fn tool_unsubscribe(
         &self,
         arguments: &JsonValue,
+        context: &StdioContext,
         native_events: Option<(&native_events::Connection, &Authority)>,
     ) -> external::Outcome {
         if let Err(message) = check_object_keys(
@@ -1557,11 +1965,20 @@ impl DotEventRouter {
                 "requestID was already used for a different unsubscribe",
             );
         }
-        let removed = if let Some(entry) = state.subscriptions.remove(&subscription_id) {
-            state.by_request.remove(&entry.request_id);
-            true
-        } else {
-            false
+        let removable = state
+            .subscriptions
+            .get(&subscription_id)
+            .is_some_and(|entry| entry.is_visible_to(context));
+        let aliases = state
+            .by_request
+            .iter()
+            .filter(|(_, id)| **id == subscription_id)
+            .map(|(request, _)| request.clone())
+            .collect::<Vec<_>>();
+        let removed = match aliases.as_slice() {
+            _ if !removable => false,
+            [_, released, ..] => state.by_request.remove(released).is_some(),
+            _ => state.remove_subscription(&subscription_id),
         };
         state
             .unsubscribed_requests
@@ -1723,8 +2140,10 @@ impl DotEventRouter {
                                 session_id.as_deref(),
                                 include_descendants,
                                 &events,
-                            ) {
-                                collected.push(mapped.encode());
+                            ) && let Some(presentation) = self.present(&mapped, false).await
+                            {
+                                collected
+                                    .push(mapped.encode_with_summary(&presentation.headline()));
                             }
                         }
                     }
@@ -1870,6 +2289,7 @@ pub fn definitions_for(has_dot_delivery: bool) -> Vec<ToolDefinition> {
                     ("events", events_array_schema.clone()),
                     ("target", text_schema(256)),
                     ("delivery", delivery_schema),
+                    ("requireWake", bool_schema()),
                 ],
                 ["requestID"],
             ),
@@ -2030,16 +2450,16 @@ async fn run_subscription_worker(worker: SubscriptionWorker) {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 match outcome {
-                    DeliveryOutcome::Delivered => {
+                    DeliveryOutcome::Delivered(admission) => {
                         if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
-                            sub.delivered_count += 1;
-                            sub.last_delivered_at = Some(now);
+                            sub.stats.admitted(admission, now);
                             sub.last_error = None;
                         }
                         NextAction::Done
                     }
                     DeliveryOutcome::Unknown => {
                         if let Some(sub) = state.subscriptions.get_mut(&subscription_id) {
+                            sub.stats.admission_unknown(now);
                             sub.last_error = Some("delivery admission unknown".to_owned());
                         }
                         NextAction::Done
@@ -2504,6 +2924,7 @@ fn map_item(
     let mut reason = None;
     let mut is_question_form = false;
     let mut is_child_question = false;
+    let mut revision = None;
     let (name, state) = match kind {
         "question.asked" => {
             request_id = text(get(&data, "id")).map(str::to_owned);
@@ -2855,6 +3276,10 @@ fn map_item(
         }
         "coordination.updated" => {
             item_id = text(get(&data, "groupID")).map(str::to_owned);
+            revision = match get(&data, "revision") {
+                Some(JsonValue::Number(value)) if *value >= 0.0 => Some(*value as u64),
+                _ => None,
+            };
             ("coordination.updated", "updated".to_owned())
         }
         _ => return None,
@@ -2879,6 +3304,7 @@ fn map_item(
         reason,
         created,
         seq,
+        revision,
         is_question_form,
         is_child_question,
     })
@@ -2989,20 +3415,33 @@ fn format_mcp_notification(
     subscription_id: &str,
     event: &MappedEvent,
     seq: u64,
-    wake_text: &str,
+    presentation: &Presentation,
 ) -> String {
     let tools = follow_up_tools(event.name, &event.state, event.reason.as_deref())
         .iter()
         .map(|tool| JsonValue::String((*tool).into()))
         .collect::<Vec<_>>();
+    let summary = ObjectEncoder::new()
+        .field("label", presentation.label.as_str())
+        .field("change", presentation.change.as_str())
+        .optional(
+            "next",
+            &presentation.next.as_deref().map(LosslessString::from),
+        )
+        .field("actionable", &presentation.actionable)
+        .finish();
+    let advice = ObjectEncoder::new()
+        .field("followUpTools", &tools)
+        .field("disclaimer", NON_APPROVAL_DISCLAIMER)
+        .finish();
     let data = ObjectEncoder::new()
         .field("type", "ycoding.event")
         .field("subscriptionID", subscription_id)
         .field("seq", &(seq as f64))
         .field("event", &event.encode())
-        .field("wakeText", wake_text)
-        .field("followUpTools", &tools)
-        .field("disclaimer", NON_APPROVAL_DISCLAIMER)
+        .field("wakeText", presentation.compact().as_str())
+        .field("presentation", &summary)
+        .field("advice", &advice)
         .finish();
     let notification = ObjectEncoder::new()
         .field("jsonrpc", "2.0")
@@ -3017,53 +3456,6 @@ fn format_mcp_notification(
         )
         .finish();
     stringify_json(&notification)
-}
-
-fn format_wake_message(event: &MappedEvent, seq: u64) -> String {
-    let mut lines = vec![format!(
-        "[YCoding Event] {} (state={}, seq={})",
-        event.name, event.state, seq
-    )];
-    if let Some(session_id) = &event.session_id {
-        lines.push(format!("sessionID: {session_id}"));
-    }
-    if let Some(parent_session_id) = &event.parent_session_id {
-        lines.push(format!("parentSessionID: {parent_session_id}"));
-    }
-    if let Some(root_session_id) = &event.root_session_id {
-        lines.push(format!("rootSessionID: {root_session_id}"));
-    }
-    if let Some(request_id) = &event.request_id {
-        lines.push(format!("requestID: {request_id}"));
-    }
-    if let Some(item_id) = &event.item_id {
-        lines.push(format!("itemID: {item_id}"));
-    }
-    if let Some(task_id) = &event.task_id {
-        lines.push(format!("taskID: {task_id}"));
-    }
-    if let Some(category) = &event.category {
-        lines.push(format!("category: {category}"));
-    }
-    if let Some(reason) = &event.reason {
-        lines.push(format!("reason: {reason}"));
-    }
-    if !event.source_id.is_empty() {
-        lines.push(format!("sourceID: {}", event.source_id));
-    }
-    lines.push(format!(
-        "Follow-up tools: {}",
-        follow_up_tools(event.name, &event.state, event.reason.as_deref()).join(", ")
-    ));
-    if event.name == "session.status" && event.state == "idle" {
-        lines.push(
-            "Note: Idle is not work completion and can coexist with pending work or decisions."
-                .to_owned(),
-        );
-    }
-    lines.push(WAKE_END_TURN_GUIDANCE.to_owned());
-    lines.push(NON_APPROVAL_DISCLAIMER.to_owned());
-    lines.join("\n")
 }
 
 fn default_subscribe_events() -> Vec<String> {
@@ -3238,6 +3630,10 @@ fn integer_schema(min: u64, max: u64) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
+    #[macro_use]
+    mod delivery;
+    mod presentation;
+
     use super::*;
     use crate::dots::carrier::test_support::HostFixture;
     use ycoding_core::{
@@ -3718,39 +4114,34 @@ mod tests {
             let payload = get(message, "payload").unwrap();
             assert_eq!(text(get(payload, "mode")), Some("queue"));
             let body = text(get(payload, "text")).unwrap();
-            assert!(body.contains(NON_APPROVAL_DISCLAIMER));
-            assert!(body.contains("mcp__ycoding_app__"));
+            assert!(
+                !body.contains("[YCoding Event]") && body.len() < 400,
+                "{body}"
+            );
         }
         let bodies = delivered
             .iter()
             .filter_map(|msg| text(get(msg, "payload").and_then(|p| get(p, "text"))))
             .collect::<Vec<_>>();
-        assert!(
-            bodies.iter().any(|b| b.contains("session.question.changed")
-                && b.contains("rootSessionID: ses_root_1"))
-        );
-        assert!(
-            bodies
-                .iter()
-                .any(|b| b.contains("session.guardrail.changed"))
-        );
-        assert!(
-            bodies
-                .iter()
-                .any(|b| b.contains("session.permission.changed"))
-        );
-        assert!(bodies.iter().any(|b| b.contains("session.form.changed")));
-        assert!(bodies.iter().any(|b| b.contains("session.review.changed")));
-        assert!(bodies.iter().any(|b| b.contains("session.task.updated")));
+        for expected in [
+            "waiting for an answer\nNext: answer it with session_question_reply",
+            "waiting for a guardrail decision",
+            "waiting for a permission decision",
+            "session_form_reply",
+            "waiting for a review decision",
+            "subagent launched",
+            ": completed",
+            "failed (provider.timeout)",
+        ] {
+            assert!(
+                bodies.iter().any(|b| b.contains(expected)),
+                "missing {expected}: {bodies:#?}"
+            );
+        }
         assert!(
             bodies
                 .iter()
-                .any(|b| b.contains("session.completed") && b.contains("work_completed"))
-        );
-        assert!(
-            bodies
-                .iter()
-                .any(|b| b.contains("session.error") && b.contains("provider.timeout"))
+                .any(|b| b.contains("session ses_root_1, request"))
         );
 
         let subs = structured(
@@ -3770,7 +4161,7 @@ mod tests {
         };
         assert_eq!(sub_list.len(), 1);
         assert_eq!(
-            get(&sub_list[0], "deliveredCount"),
+            get(&sub_list[0], "hostReceivedCount"),
             Some(&JsonValue::Number(8.0))
         );
 
@@ -3832,7 +4223,7 @@ mod tests {
         assert!(
             text(get(&last, "payload").and_then(|p| get(p, "text")))
                 .unwrap()
-                .contains("coordination.updated")
+                .contains("board updated")
         );
 
         host.access.set(false, 1).await.unwrap();
@@ -4268,8 +4659,8 @@ mod tests {
         let delivered = messenger.sent().pop().unwrap();
         let wake_text =
             text(get(&delivered, "payload").and_then(|payload| get(payload, "text"))).unwrap();
-        assert!(wake_text.contains("session.completed"));
-        assert!(wake_text.contains("without polling"));
+        assert!(wake_text.contains(": completed"), "{wake_text}");
+        assert!(!wake_text.contains("without polling"));
 
         let subs = structured(
             router
@@ -4287,7 +4678,7 @@ mod tests {
             panic!("expected subscriptions array");
         };
         assert_eq!(
-            get(&items[0], "deliveredCount"),
+            get(&items[0], "hostReceivedCount"),
             Some(&JsonValue::Number(1.0))
         );
         assert_eq!(get(&items[0], "lastError"), None);
@@ -4373,7 +4764,7 @@ mod tests {
             panic!("expected subscriptions array");
         };
         assert_eq!(
-            get(&items[0], "deliveredCount"),
+            get(&items[0], "hostReceivedCount"),
             Some(&JsonValue::Number(0.0))
         );
         assert_eq!(
@@ -4834,56 +5225,37 @@ mod tests {
             .filter_map(|msg| text(get(msg, "payload").and_then(|p| get(p, "text"))))
             .collect::<Vec<_>>();
         assert_eq!(bodies.len(), 10, "unexpected wake count: {bodies:#?}");
-        assert!(bodies.iter().any(
-            |b| b.contains("session.permission.changed (state=cancelled")
-                && b.contains("requestID: per_cancel_1")
-        ));
-        assert!(
-            bodies
-                .iter()
-                .any(|b| b.contains("session.guardrail.changed (state=cancelled")
-                    && b.contains("requestID: grq_cancel_1")
-                    && b.contains("reason: expired"))
-        );
-        assert!(!bodies.iter().any(|b| b.contains("reason: allow")));
-        assert!(
-            bodies
-                .iter()
-                .any(|b| b.contains("session.guardrail.changed (state=resolved")
-                    && b.contains("reason: deny"))
-        );
+        let count = |needle: &str| bodies.iter().filter(|b| b.contains(needle)).count();
+        assert_eq!(count("permission request closed"), 1, "{bodies:#?}");
+        assert_eq!(count("guardrail review closed"), 1, "{bodies:#?}");
+        assert_eq!(count("guardrail decision recorded"), 2, "{bodies:#?}");
         assert_eq!(
             bodies
                 .iter()
-                .filter(|b| b.contains("requestID: grq_dup_1") && b.contains("state=pending"))
+                .filter(|b| b.contains("request grq_dup_1") && b.contains("waiting for a guardrail"))
                 .count(),
-            1
-        );
-        assert_eq!(
-            bodies
-                .iter()
-                .filter(|b| b.contains("requestID: grq_dup_1") && b.contains("state=resolved"))
-                .count(),
-            1
+            1,
+            "{bodies:#?}"
         );
         assert!(
             bodies
                 .iter()
-                .any(|b| b.contains("session.task.updated (state=question_asked")
-                    && b.contains("requestID: qst_sub_1")
-                    && b.contains("mcp__ycoding_app__session_subagent_answer"))
+                .any(|b| b.contains("subagent is waiting for an answer")
+                    && b.contains("request qst_sub_1")
+                    && b.contains("session_subagent_answer")),
+            "{bodies:#?}"
         );
-        assert!(bodies.iter().any(|b| b.contains("itemID: rvw_rec_1")
-            && b.contains("category: recovery")
-            && b.contains("reason: continue")));
-        assert!(bodies.iter().any(|b| b.contains("itemID: rvw_dis_1")
-            && b.contains("category: question")
-            && b.contains("reason: dismissed")));
-        assert!(bodies.iter().any(|b| b.contains("itemID: rvw_w_1")
-            && b.contains("state=cancelled")
-            && b.contains("category: permission")
-            && b.contains("requestID: per_w_1")
-            && b.contains("reason: reverted")));
+        assert_eq!(count("review decided"), 2, "{bodies:#?}");
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("waiting for a review decision")
+                    && b.contains("item rvw_w_1")
+                    && b.contains("request per_w_1")),
+            "{bodies:#?}"
+        );
+        assert_eq!(count("review withdrawn"), 1, "{bodies:#?}");
+        assert!(!bodies.iter().any(|b| b.contains("allow")));
 
         router.shutdown().await;
     }
@@ -5007,13 +5379,9 @@ mod tests {
         assert!(
             bodies
                 .iter()
-                .any(|b| b.contains("requestID: frm_q_1") && b.contains("state=pending"))
+                .any(|b| b.contains("request frm_q_1") && b.contains("waiting for an answer"))
         );
-        assert!(
-            bodies
-                .iter()
-                .any(|b| b.contains("requestID: frm_q_1") && b.contains("state=resolved"))
-        );
+        assert!(bodies.iter().any(|b| b.contains("form answered")));
         assert!(!bodies.iter().any(|b| b.contains("frm_plain_1")));
         router.shutdown().await;
     }
@@ -5205,7 +5573,7 @@ mod tests {
         assert!(sent.iter().any(|msg| {
             text(get(msg, "payload").and_then(|p| get(p, "text")))
                 .unwrap_or_default()
-                .contains("session.completed")
+                .contains(": completed")
         }));
         router.shutdown().await;
     }
@@ -5767,42 +6135,33 @@ mod tests {
         assert_eq!(bodies.len(), 4, "bodies: {bodies:#?}");
         assert!(
             bodies.iter().any(|body| {
-                body.contains("requestID: frm_open_1")
-                    && body.contains("state=pending")
-                    && body.contains("session_form_list")
+                body.contains("request frm_open_1")
+                    && body.contains("waiting for an answer")
                     && body.contains("session_form_reply")
             }),
             "missing open form pending wake: {bodies:#?}"
         );
         assert!(
-            bodies.iter().any(|body| {
-                body.contains("requestID: frm_open_1")
-                    && body.contains("state=resolved")
-                    && body.contains("session_form_list")
-                    && body.contains("session_form_reply")
-            }),
+            bodies.iter().any(|body| { body.contains("form answered") }),
             "missing open form resolved wake: {bodies:#?}"
         );
         assert!(
             bodies.iter().any(|body| {
-                body.contains("state=question_asked")
-                    && body.contains("sessionID: ses_q_grandchild")
-                    && body.contains("parentSessionID: ses_q_child")
-                    && body.contains("rootSessionID: ses_q_root")
-                    && body.contains("taskID: ses_q_grandchild")
-                    && body.contains("requestID: qst_child_1")
-                    && body.contains("mcp__ycoding_app__session_subagent_answer")
+                body.contains("subagent is waiting for an answer")
+                    && body.contains("session ses_q_grandchild")
+                    && body.contains("request qst_child_1")
+                    && body.contains("session_subagent_answer")
             }),
             "missing live child question_asked wake: {bodies:#?}"
         );
         assert!(
-            bodies.iter().any(|body| {
-                body.contains("state=question_answered") && body.contains("requestID: qst_child_1")
-            }),
+            bodies
+                .iter()
+                .any(|body| { body.contains("subagent question answered") }),
             "missing live child question_answered wake: {bodies:#?}"
         );
         assert!(!bodies.iter().any(|body| body.contains("frm_plain_2")));
-        assert!(!bodies.iter().any(|body| body.contains("state=progressed")));
+        assert!(!bodies.iter().any(|body| body.contains("progressed")));
 
         router.shutdown().await;
     }
@@ -5971,29 +6330,14 @@ mod tests {
                 .unwrap()
                 .to_owned();
         assert!(
-            idle_wake.contains("[YCoding Event] session.status (state=idle"),
+            idle_wake.contains(": idle (not a completion)"),
             "idle wake header mismatch: {idle_wake}"
-        );
-        assert!(
-            !idle_wake.contains("session.completed"),
-            "idle wake must not conflate with session.completed: {idle_wake}"
-        );
-        let idle_lower = idle_wake.to_ascii_lowercase();
-        assert!(
-            idle_wake.contains("Idle is not work completion")
-                || (idle_lower.contains("idle")
-                    && idle_lower.contains("not")
-                    && idle_lower.contains("completion")),
-            "idle wake must distinguish idle from completion: {idle_wake}"
         );
         assert!(
             idle_wake.contains("session_outstanding"),
             "idle wake must point to session_outstanding: {idle_wake}"
         );
-        assert!(
-            idle_wake.contains(NON_APPROVAL_DISCLAIMER),
-            "idle wake must carry non-approval disclaimer: {idle_wake}"
-        );
+        assert!(!idle_wake.contains("completed"), "{idle_wake}");
 
         sessions
             .publish(NewEvent {
@@ -6023,12 +6367,12 @@ mod tests {
                 .unwrap()
                 .to_owned();
         assert!(
-            retry_wake.contains("[YCoding Event] session.status (state=retry"),
+            retry_wake.contains(": retrying (provider.rate_limit)"),
             "retry wake header mismatch: {retry_wake}"
         );
         assert!(
-            retry_wake.contains("provider.rate_limit"),
-            "retry wake must include error category or reason: {retry_wake}"
+            !retry_wake.contains("429"),
+            "retry wake must not carry provider message text: {retry_wake}"
         );
 
         let routine_goal = Goal::new("Ship clean tests", None, Some(3));
@@ -6120,9 +6464,8 @@ mod tests {
         for expected_state in ["waiting", "stalled", "exhausted"] {
             assert!(
                 autonomy_wakes.iter().any(|body| {
-                    body.contains(&format!(
-                        "[YCoding Event] session.autonomy.updated (state={expected_state}"
-                    )) && body.contains("session_autonomy_get")
+                    body.contains(&format!("goal is {expected_state}"))
+                        && body.contains("session_autonomy_get")
                 }),
                 "missing autonomy {expected_state} wake: {autonomy_wakes:#?}"
             );
@@ -6152,11 +6495,11 @@ mod tests {
                 .unwrap()
                 .to_owned();
         assert!(
-            blocked_wake.contains("[YCoding Event] session.task.updated (state=blocked"),
+            blocked_wake.contains(": subagent launch blocked (concurrency-ceiling)"),
             "blocked subagent wake header mismatch: {blocked_wake}"
         );
         assert!(
-            blocked_wake.contains("reason: concurrency-ceiling"),
+            blocked_wake.contains("session_family_activity"),
             "blocked subagent wake missing reason: {blocked_wake}"
         );
 
@@ -6204,11 +6547,10 @@ mod tests {
                 .unwrap()
                 .to_owned();
         assert!(
-            recovery_wake.contains("[YCoding Event] session.review.changed (state=deferred"),
+            recovery_wake.contains(": waiting for a review decision"),
             "recovery review wake header mismatch: {recovery_wake}"
         );
-        assert!(recovery_wake.contains("itemID: rvw_rec_1"));
-        assert!(recovery_wake.contains("category: recovery"));
+        assert!(recovery_wake.contains("item rvw_rec_1"));
         assert!(recovery_wake.contains("session_review_decide"));
 
         feed.publish(Ephemeral {
@@ -6238,10 +6580,10 @@ mod tests {
                 .unwrap()
                 .to_owned();
         assert!(
-            escalated_wake.contains("[YCoding Event] session.permission.changed (state=escalated"),
+            escalated_wake.contains(": waiting for a permission decision"),
             "escalated permission wake header mismatch: {escalated_wake}"
         );
-        assert!(escalated_wake.contains("requestID: per_esc_1"));
+        assert!(escalated_wake.contains("request per_esc_1"));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(messenger.sent().len(), 8);
@@ -7014,19 +7356,13 @@ mod tests {
                 && room_texts.iter().any(|t| t.contains("qst_route_child_1"))
                 && room_texts.iter().any(|t| t.contains("per_route_1"))
                 && room_texts.iter().any(|t| t.contains("grq_route_1"))
+                && room_texts.iter().any(|t| t.contains(": retrying"))
+                && room_texts.iter().any(|t| t.contains("goal is stalled"))
+                && room_texts.iter().any(|t| t.contains(": completed"))
+                && room_texts.iter().any(|t| t.contains("subagent completed"))
                 && room_texts
                     .iter()
-                    .any(|t| t.contains("session.status (state=retry"))
-                && room_texts
-                    .iter()
-                    .any(|t| t.contains("session.autonomy.updated (state=stalled"))
-                && room_texts.iter().any(|t| t.contains("work_completed"))
-                && room_texts
-                    .iter()
-                    .any(|t| t.contains("session.task.updated (state=completed"))
-                && room_texts
-                    .iter()
-                    .any(|t| t.contains("session.status (state=idle"));
+                    .any(|t| t.contains("idle (not a completion)"));
             if root_ready && sub_turns >= 2 {
                 break;
             }
@@ -7103,7 +7439,7 @@ mod tests {
             .filter_map(turn_text)
             .collect::<Vec<_>>();
         assert!(sub_texts.iter().any(|t| t.contains("que_sub_1")));
-        assert!(sub_texts.iter().any(|t| t.contains("session.completed")));
+        assert!(sub_texts.iter().any(|t| t.contains(": completed")));
         assert!(!sub_texts.iter().any(|t| t.contains("ses_route_sub_child")));
         assert!(
             !sub_texts
@@ -7192,7 +7528,7 @@ mod tests {
             "rejected subagent wake must never redirect to root room"
         );
         assert_eq!(
-            get(&dead_entry, "deliveredCount"),
+            get(&dead_entry, "hostReceivedCount"),
             Some(&JsonValue::Number(0.0))
         );
         assert!(
@@ -7301,7 +7637,7 @@ mod tests {
             .find(|item| text(get(item, "subscriptionID")) == Some(uncertain_sub_id.as_str()))
             .unwrap();
         assert_eq!(
-            get(uncertain_entry, "deliveredCount"),
+            get(uncertain_entry, "hostReceivedCount"),
             Some(&JsonValue::Number(0.0))
         );
         assert_eq!(
@@ -7793,12 +8129,12 @@ mod tests {
                         && let Some(entry) = items.iter().find(|item| {
                             text(get(item, "subscriptionID")) == Some(coord_sub_id.as_str())
                         })
-                        && get(entry, "deliveredCount") == Some(&JsonValue::Number(target))
+                        && get(entry, "hostReceivedCount") == Some(&JsonValue::Number(target))
                     {
                         return entry.clone();
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        panic!("timed out waiting for deliveredCount={target}; subs={subs:?}");
+                        panic!("timed out waiting for hostReceivedCount={target}; subs={subs:?}");
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -7807,19 +8143,100 @@ mod tests {
 
         let first = wait_delivered(1.0).await;
         assert_eq!(get(&first, "lastError"), None);
+        assert_eq!(
+            get(&first, "transportSentCount"),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            get(&first, "recipientWakeCount"),
+            Some(&JsonValue::Number(1.0))
+        );
         assert_eq!(sub_pushed.lock().unwrap().len(), 1);
         assert_eq!(coord_pushed.lock().unwrap().len(), 1);
+        let sub_frame = sub_pushed.lock().unwrap()[0].clone();
         assert_eq!(
-            text(get(&sub_pushed.lock().unwrap()[0], "method")),
+            text(get(&sub_frame, "method")),
             Some("notifications/message")
         );
-        assert!(
-            !ws_requests.lock().unwrap().iter().any(|(method, params)| {
-                matches!(method.as_str(), "turn/start" | "turn/addUserMessage")
-                    && text(get(params, "threadId")) == Some("thr_sub_ephemeral")
-            }),
-            "unresolvable subagent bound to established MCP must never send WS turn/start"
+        let sub_data = get(get(&sub_frame, "params").unwrap(), "data").unwrap();
+        assert_eq!(
+            text(get(get(sub_data, "event").unwrap(), "name")),
+            Some("session.completed")
         );
+        assert_eq!(
+            text(get(get(sub_data, "event").unwrap(), "sessionID")),
+            Some("ses_coord_1")
+        );
+        assert_eq!(
+            text(get(sub_data, "wakeText")),
+            Some("Test Session: completed\nNext: read the reply with session_messages.")
+        );
+        let sub_listed = structured(
+            router
+                .call(
+                    "events_subscriptions",
+                    &ObjectEncoder::new().finish(),
+                    &sub_stdio_ctx,
+                    None,
+                    Cancellation::default(),
+                )
+                .await
+                .unwrap(),
+        );
+        let sub_entry = match get(&sub_listed, "subscriptions") {
+            Some(JsonValue::Array(items)) => items
+                .iter()
+                .find(|item| {
+                    text(get(item, "subscriptionID")) == text(get(&sub_mcp_sub, "subscriptionID"))
+                })
+                .expect("subagent MCP subscription must be listed on its own connection"),
+            other => panic!("missing subagent subscriptions: {other:?}"),
+        };
+        assert_eq!(
+            get(sub_entry, "transportSentCount"),
+            Some(&JsonValue::Number(1.0))
+        );
+        assert_eq!(
+            get(sub_entry, "hostReceivedCount"),
+            Some(&JsonValue::Number(0.0))
+        );
+        assert_eq!(
+            get(sub_entry, "recipientWakeCount"),
+            Some(&JsonValue::Number(0.0))
+        );
+        assert_eq!(
+            text(get(get(sub_entry, "wake").unwrap(), "support")),
+            Some("unsupported")
+        );
+        {
+            let requests = ws_requests.lock().unwrap();
+            let coord_turn = requests
+                .iter()
+                .find(|(method, params)| {
+                    method == "turn/start"
+                        && text(get(params, "threadId")) == Some("thr_work_coord")
+                })
+                .expect("coordinator thread must receive matching turn/start wake");
+            let coord_text = get(&coord_turn.1, "input")
+                .and_then(|input| match input {
+                    JsonValue::Array(items) => items.first(),
+                    _ => None,
+                })
+                .and_then(|item| text(get(item, "text")))
+                .unwrap_or_default();
+            assert!(
+                coord_text.contains("Test Session: completed")
+                    && coord_text.contains("Ref #1: session ses_coord_1."),
+                "coordinator wake text must match concise format with session ref: {coord_text}"
+            );
+            assert!(
+                !requests.iter().any(|(method, params)| {
+                    matches!(method.as_str(), "turn/start" | "turn/addUserMessage")
+                        && text(get(params, "threadId")) == Some("thr_sub_ephemeral")
+                }),
+                "unresolvable subagent bound to established MCP must never send WS turn/start"
+            );
+        }
 
         sub_open.store(false, Ordering::Release);
 
@@ -7874,17 +8291,14 @@ mod tests {
         let sub_sub_id = text(get(&sub_mcp_sub, "subscriptionID"))
             .unwrap()
             .to_owned();
-        let sub_entry = match get(&subs_after, "subscriptions") {
-            Some(JsonValue::Array(items)) => items
-                .iter()
-                .find(|item| text(get(item, "subscriptionID")) == Some(sub_sub_id.as_str()))
-                .cloned()
-                .unwrap(),
-            _ => panic!("missing subscriptions"),
+        let Some(JsonValue::Array(remaining)) = get(&subs_after, "subscriptions") else {
+            panic!("missing subscriptions");
         };
-        assert_eq!(
-            text(get(&sub_entry, "lastError")),
-            Some("established MCP connection closed")
+        assert!(
+            !remaining
+                .iter()
+                .any(|item| text(get(item, "subscriptionID")) == Some(sub_sub_id.as_str())),
+            "a closed MCP connection must retire its subscription: {remaining:?}"
         );
 
         router.shutdown().await;

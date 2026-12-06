@@ -259,6 +259,7 @@ async fn journey(owner: Handle) {
                 sessions.clone(),
                 Arc::new(LocalExecution(execution)),
             ),
+            coordination_runtime: None,
             reviews: crate::session_review::service(sessions).0,
             events: Feed::attach(&client),
             client,

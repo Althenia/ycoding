@@ -857,6 +857,7 @@ impl Core {
                 locations: locations.clone(),
                 git: factory.git.clone(),
                 orchestration: orchestration.clone(),
+                coordination_runtime: Some(coordination_runtime.clone()),
                 reviews: reviews.clone(),
                 events: events.clone(),
                 catalogs: native_catalogs,
