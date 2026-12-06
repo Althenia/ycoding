@@ -34,12 +34,15 @@ test("permission display escapes resources and limits remembered approval to rep
   expect(permissionDisplay({ action, resources: ["connector-42"], metadata }).always).toBeUndefined()
   expect(permissionDisplay({ action, resources: ["connector-42"], save: ["*"], metadata }).always).toBeUndefined()
   expect(permissionDisplay({ action: "shell", resources: ["cmd\u202e\n"], save: ["src/\u001b*"] })).toEqual({
-    action: "Shell", resources: ["cmd\\u202e\\u000a"], always: "Allow Shell for these resource patterns in this Session: src/\\u001b*",
+    action: "Shell", resources: ["cmd\\u202e\\u000a"], always: "src/\\u001b*",
+  })
+  expect(permissionDisplay({ action: "shell", resources: ["python run.py"], save: ["python *"] })).toEqual({
+    action: "Shell", resources: ["python run.py"], always: "python *",
   })
   expect(permissionDisplay({ action, resources: ["connector-42"], save: ["connector-42"] })).toEqual({
-    action: "ChatGPT · List Events", resources: ["connector-42"], always: "Allow ChatGPT · List Events for these resource patterns in this Session: connector-42",
+    action: "ChatGPT · List Events", resources: ["connector-42"], always: "connector-42",
   })
-  expect(permissionDisplay({ action: "read", resources: [], save: ["*"] }).always).toBe("Allow Read for all resources in this Session.")
+  expect(permissionDisplay({ action: "read", resources: [], save: ["*"] }).always).toBe("All resources")
   expect(permissionDisplay({ action: "read", resources: [], save: [] }).always).toBeUndefined()
 })
 

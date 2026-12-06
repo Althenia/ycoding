@@ -95,7 +95,6 @@ const INVARIANT_LAYOUT = {
 const COMPOSITIONAL_LAYOUT = {
   "--yc-content-max": "1200px",
   "--yc-public-max": "1440px",
-  "--yc-content-max-wide": "1600px",
   "--yc-rail-w": "256px",
   "--yc-rail-min-w": "232px",
   "--yc-rail-max-w": "360px",
@@ -222,6 +221,7 @@ describe("approved token contract", () => {
     const light = rootDeclarations(sheet)
     expect(pick(light, Object.keys(COMPOSITIONAL_LAYOUT))).toEqual(COMPOSITIONAL_LAYOUT)
     // Two surfaces must not name the same row with two different tokens.
+    expect(light["--yc-content-max-wide"]).toBeUndefined()
     expect(light["--yc-header-height"]).toBeUndefined()
     expect(light["--yc-bottom-nav-height"]).toBeUndefined()
   })

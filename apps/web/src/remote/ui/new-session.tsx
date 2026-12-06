@@ -9,9 +9,9 @@ import { Link } from "../../ui/link"
 import { LoadingPlaceholder } from "./loading"
 import type { PaletteModelBinding } from "./command-palette-model"
 
-export function NewSessionButton(props: { readonly disabled: boolean; readonly onClick: () => void; readonly labeled?: boolean; readonly newChat?: boolean; readonly workspace?: string }): JSX.Element {
+export function NewSessionButton(props: { readonly disabled: boolean; readonly onClick: () => void; readonly labeled?: boolean; readonly newChat?: boolean; readonly workspace?: string; readonly secondary?: boolean }): JSX.Element {
   const label = () => props.workspace ? `New chat in ${props.workspace}` : "New chat"
-  return <button type="button" class={`button button--primary button--small new-session__trigger${props.labeled ? " new-session__trigger--labeled" : ""}`} aria-label={label()} data-tooltip={label()} disabled={props.disabled} onClick={() => props.onClick()}><Icon name="plus" size={20} /><Show when={props.labeled}><span>{label()}</span><Show when={props.newChat}><kbd>⌘ N</kbd></Show></Show></button>
+  return <button type="button" class={`button ${props.secondary ? "button--secondary" : "button--primary"} button--small new-session__trigger${props.labeled ? " new-session__trigger--labeled" : ""}`} aria-label={label()} data-tooltip={label()} disabled={props.disabled} onClick={() => props.onClick()}><Icon name="plus" size={20} /><Show when={props.labeled}><span>{label()}</span><Show when={props.newChat}><kbd>⌘ N</kbd></Show></Show></button>
 }
 
 export function NewSessionComposer(props: { readonly workspaceID?: string; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
@@ -35,16 +35,24 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
   }
   const originUnavailable = () => props.workspaceID !== undefined && workspaceStatus() === "ready" && !workspace()
   const repositoryRequired = () => props.repositoryRequired !== false
-  const display = () => newSessionDisplayView({
+  const holdRepository = () => workspaceID() !== "" || props.workspaceID !== undefined
+  const baseDisplay = () => newSessionDisplayView({
     connected: connected(),
     workspaceStatus: workspaceStatus(),
     workspaceCount: workspaces().length,
     selectedWorkspaceName: selectedWorkspaceName(),
     originUnavailable: originUnavailable(),
-    repositoryRequired: repositoryRequired(),
+    repositoryRequired: repositoryRequired() || holdRepository() && workspaceStatus() === "error",
     errorMessage: listed().error?.message,
     creating: !!creation(),
   })
+  const display = () => {
+    const base = baseDisplay()
+    const status = workspaceStatus()
+    if (!connected() || !holdRepository() || (status !== "idle" && status !== "loading")) return base
+    const message = "Checking the selected repository. Your draft stays here."
+    return { ...base, sendBlocked: true, sendBlockedReason: message, message }
+  }
   const disabled = () => display().sendBlocked
 
   createEffect(() => props.onWorkspaceChange?.(workspace()?.id))
@@ -52,7 +60,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
 
   createEffect(() => {
     if (props.workspaceID !== undefined) { setWorkspaceID(props.workspaceID); return }
-    if (workspaceID() && !workspaces().some((item) => item.id === workspaceID())) setWorkspaceID("")
+    if (workspaceStatus() === "ready" && workspaceID() && !workspace()) setWorkspaceID("")
   })
   const create = async (submission: ComposerSubmission) => {
     if (disabled()) return false
@@ -92,7 +100,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     </div>
     <div class="new-session-composer__surface">
       <div class="new-session-composer__repository" classList={{ "new-session-composer__repository--required": display().repositoryHighlight, "new-session-composer__repository--selected": Boolean(workspace()) }}>
-        <Show when={workspaceStatus() === "loading"} fallback={<ComposerPicker label="Repository" icon="folder" placeholder={display().repositoryPlaceholder} value={workspaceID()} options={workspaces().map((item) => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} disabled={!connected() || props.workspaceID !== undefined || workspaces().length === 0} required={repositoryRequired()} describedBy={helperId} badge={display().repositoryHighlight ? "Required" : undefined} onChange={setWorkspaceID} />}>
+        <Show when={workspaceStatus() === "loading" && !workspace()} fallback={<ComposerPicker label="Repository" icon="folder" placeholder={display().repositoryPlaceholder} value={workspaceID()} options={workspaces().map((item) => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} disabled={!connected() || props.workspaceID !== undefined || workspaces().length === 0} required={repositoryRequired()} describedBy={helperId} badge={display().repositoryHighlight ? "Required" : undefined} onChange={setWorkspaceID} />}>
           <LoadingPlaceholder kind="repository" label="Loading previously opened repositories…" />
         </Show>
         <button type="button" class="new-session-composer__refresh" classList={{ "new-session-composer__refresh--primary": display().refreshHighlight }} aria-label="Refresh repositories" data-tooltip="Refresh repositories" disabled={!connected() || workspaceStatus() === "loading"} onClick={() => void listed().refetch()}><Icon name="refresh" /></button>

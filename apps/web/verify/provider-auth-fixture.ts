@@ -20,7 +20,7 @@ export function createProviderAuthFixture() {
         { id: "openrouter", name: "OpenRouter", providers: ["openrouter"], profiles: [{ name: "Shared gateway", active: true, kind: "key", status: "connected" }], methods: [{ type: "key", label: "API key", available: true }] },
         { id: "anthropic", name: "Claude", providers: ["anthropic"], profiles: [{ name: "Claude account", active: false, kind: "oauth", status: "expired" }], methods: [{ type: "oauth", id: "claude-code", label: "Claude Code account", available: true }] },
         { id: "custom-openai", name: "Environment provider", providers: ["custom-openai"], profiles: [{ name: "Local endpoint", active: true, kind: "key", status: "connected" }], methods: [] },
-        ...(includeRetired ? ["antigravity", "muse"].map((id) => ({ id, name: id, providers: [id], profiles: [], methods: [] })) : []),
+        ...(includeRetired ? ["muse", "cursor", "github-copilot", "AntiGravity"].map((id) => ({ id, name: id, providers: [id], profiles: [], methods: [] })) : []),
       ] } }
       if (operation === "provider.auth.key") {
         acceptedKey = input.key === "synthetic-test-key"

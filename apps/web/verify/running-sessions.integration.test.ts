@@ -122,22 +122,24 @@ describe("running Sessions across workspaces", () => {
         if (count === 0) { expect(result.dots).toBe(0); continue }
         expect(result.snap).toContain("mandatory")
         expect(result.labels).toEqual(Array.from({ length: count }, (_, index) => `${index + 1} of ${count}`))
-        expect(result.dots).toBe(result.overflow ? count : 0)
-        if (result.overflow) expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__pagination button')].map(button => ({ name: button.getAttribute('aria-label'), current: button.getAttribute('aria-current') }))`)).toEqual(Array.from({ length: count }, (_, index) => ({ name: `Show Session ${index + 1} of ${count}`, current: index === 0 ? "true" : null })))
+        expect(result.dots).toBe(result.overflow ? 2 : 0)
+        if (result.overflow) expect(await page.evaluate(`({ names: [...document.querySelectorAll('.running-sessions__pagination button')].map(button => button.getAttribute('aria-label')), position: document.querySelector('.running-sessions__position').textContent.trim(), previousDisabled: document.querySelector('.running-sessions__pagination button').disabled })`)).toEqual({ names: ["Previous Session", "Next Session"], position: `1 of ${count}`, previousDisabled: true })
         if (width < 768) { expect(result.cardWidth).toBeGreaterThan(width * 0.7); if (count > 1) expect(result.peek).toBe(true) }
         else expect(result.cardWidth).toBeGreaterThanOrEqual(280)
         if (count !== 7) continue
         expect(await page.evaluate(`(() => { const title = document.querySelector('.running-sessions__list li:last-child .running-sessions__title'); return title.scrollWidth > title.clientWidth && getComputedStyle(title).textOverflow === 'ellipsis' })()`)).toBe(true)
         expect(await page.evaluate(`(() => { const track = document.querySelector('.running-sessions__list').getBoundingClientRect(); const first = document.querySelector('.running-sessions__list li').getBoundingClientRect(); return Math.abs(first.left - track.left) <= 1 })()`)).toBe(true)
         if (width === 390 || width === 1440) await Bun.write(new URL(`../../../.cache/tmp/running-carousel-${theme}-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-        await page.evaluate(`document.querySelector('.running-sessions__pagination button:last-child').click()`)
-        for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.running-sessions__pagination button:last-child')?.getAttribute('aria-current') === 'true'`); attempt += 1) await Bun.sleep(20)
+        for (let step = 1; step < count; step += 1) {
+          await page.evaluate(`document.querySelector('.running-sessions__pagination button:last-child').click()`)
+          for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.running-sessions__position')?.textContent.trim() === '${step + 1} of ${count}'`); attempt += 1) await Bun.sleep(20)
+        }
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`(() => { const track = document.querySelector('.running-sessions__list'); const card = track.querySelector('li:last-child').getBoundingClientRect(); const box = track.getBoundingClientRect(); return track.scrollLeft > 0 && card.left < box.right && card.right > box.left })()`); attempt += 1) await Bun.sleep(20)
-        const last = await page.evaluate(`(() => { const track = document.querySelector('.running-sessions__list'); const card = track.querySelector('li:last-child'); const box = track.getBoundingClientRect(); const end = card.getBoundingClientRect(); return { active: document.querySelector('.running-sessions__pagination button:last-child')?.getAttribute('aria-current') === 'true', visible: end.left < box.right && end.right > box.left, scrolled: track.scrollLeft > 0 } })()`)
+        const last = await page.evaluate(`(() => { const track = document.querySelector('.running-sessions__list'); const card = track.querySelector('li:last-child'); const box = track.getBoundingClientRect(); const end = card.getBoundingClientRect(); return { active: document.querySelector('.running-sessions__position')?.textContent.trim() === '${count} of ${count}' && document.querySelector('.running-sessions__pagination button:last-child').disabled, visible: end.left < box.right && end.right > box.left, scrolled: track.scrollLeft > 0 } })()`)
         expect(last).toEqual({ active: true, visible: true, scrolled: true })
         await page.evaluate(`const track = document.querySelector('.running-sessions__list'); track.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaX: -400 })); track.scrollLeft = 0; track.dispatchEvent(new Event('scroll'))`)
-        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.running-sessions__pagination button:first-child')?.getAttribute('aria-current') === 'true'`); attempt += 1) await Bun.sleep(20)
-        expect(await page.evaluate(`document.querySelector('.running-sessions__pagination button:first-child')?.getAttribute('aria-current') === 'true'`)).toBe(true)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.running-sessions__position')?.textContent.trim() === '1 of ${count}'`); attempt += 1) await Bun.sleep(20)
+        expect(await page.evaluate(`document.querySelector('.running-sessions__position')?.textContent.trim() === '1 of ${count}' && document.querySelector('.running-sessions__pagination button:first-child').disabled`)).toBe(true)
       }
       await page.setViewport(390, 844)
       await page.setReducedMotion(true)
@@ -179,20 +181,18 @@ describe("running Sessions across workspaces", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("keeps overflowing page dots 24 px apart while each stays a 24 px target", async () => {
+  test("keeps the overflowing carousel pager to Previous, position and Next inside the row", async () => {
     const page = await browser!.openPage()
     try {
       for (const width of [390, 1440]) {
         await page.setViewport(width, 844)
         await page.navigate(`http://127.0.0.1:${port}/verify/running-sessions-fixture.html?theme=dark&count=7`)
-        for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelectorAll('.running-sessions__pagination button').length`) !== 7; attempt += 1) await Bun.sleep(50)
-        const dots = await page.evaluate(`[...document.querySelectorAll('.running-sessions__pagination button')].map(button => { const box = button.getBoundingClientRect(); return { center: box.left + box.width / 2, width: box.width, height: box.height } })`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, center: (decodeNumber)(record["center"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } }))
-        expect(dots).toHaveLength(7)
-        for (const dot of dots) {
-          expect(dot.width).toBeGreaterThanOrEqual(24)
-          expect(dot.height).toBeGreaterThanOrEqual(24)
-        }
-        expect(dots.slice(1).map((dot, index) => dot.center - dots[index]!.center)).toEqual(Array.from({ length: 6 }, () => 24))
+        for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelectorAll('.running-sessions__pagination button').length`) !== 2; attempt += 1) await Bun.sleep(50)
+        const pager = await page.evaluate(`(() => { const group = document.querySelector('.running-sessions__pagination'), running = document.querySelector('.running-sessions').getBoundingClientRect(), box = group.getBoundingClientRect(); return { buttons: [...group.querySelectorAll('button')].map(button => { const rect = button.getBoundingClientRect(); return { width: rect.width, height: rect.height } }), position: group.querySelector('.running-sessions__position').textContent.trim(), inside: box.left >= running.left - 1 && box.right <= running.right + 1, overflow: document.documentElement.scrollWidth > innerWidth } })()`, decodeRecord)
+        expect(pager["position"]).toBe("1 of 7")
+        expect(pager["inside"]).toBe(true)
+        expect(pager["overflow"]).toBe(false)
+        for (const button of decodeArray(decodeRecord)(pager["buttons"])) { expect(decodeNumber(button["width"])).toBeGreaterThanOrEqual(36); expect(decodeNumber(button["height"])).toBeGreaterThanOrEqual(36) }
       }
     } finally { await page.close() }
   })

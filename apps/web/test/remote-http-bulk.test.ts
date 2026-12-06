@@ -12,10 +12,9 @@ test("pairs an attachment GET with its request and waits for the socket terminal
   const bytes = Uint8Array.from({ length: 65539 }, (_, index) => index % 251)
   const terminal = Promise.withResolvers<() => void>()
   const f = transportFixture({ handler: (_request, dispatch, peer) => {
-    const send = peer.message.bind(peer)
-    peer.message = (raw) => {
-      if (typeof raw !== "string" && decodeStrict(FrameSchema, new Uint8Array(raw)).body.case === "bulkEnd")
-        terminal.resolve(() => send(raw))
+    const send = peer.deliver.bind(peer)
+    peer.deliver = (raw) => {
+      if (decodeStrict(FrameSchema, raw).body.case === "bulkEnd") terminal.resolve(() => send(raw))
       else send(raw)
     }
     peer.asset(dispatch, bytes, "image/png", true)

@@ -186,4 +186,29 @@ describe("captured file changes", () => {
       expect(test.relay.requests.filter((request) => request.operation === "session.capturedChanges.list")).toHaveLength(1)
     } finally { await test.stop() }
   })
+
+  test("keeps last-confirmed captured changes on transient failures and clears only when unsupported", async () => {
+    let mode: "ok" | "transient" | "unsupported" = "ok"
+    const test = await harness({ handler: (request) => {
+      if (request.operation !== "session.capturedChanges.list") return "default"
+      if (mode === "ok") return { ok: true, value: { data: [change("src/kept.ts")] } }
+      if (mode === "transient") return { ok: false, code: "internal_error", message: "temporary read failure" }
+      return { ok: false, code: "unknown_operation", message: "unsupported" }
+    } })
+    try {
+      await connect(test)
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().view?.capturedChanges?.length === 1)
+      mode = "transient"
+      test.relay.dropConnections(1006, "")
+      await test.runUntil(() => test.relay.requests.filter((request) => request.operation === "session.capturedChanges.list").length >= 2)
+      await test.flush()
+      expect(test.store.state().view?.capturedChanges).toMatchObject([{ path: "src/kept.ts" }])
+      mode = "unsupported"
+      test.relay.dropConnections(1006, "")
+      await test.runUntil(() => test.relay.requests.filter((request) => request.operation === "session.capturedChanges.list").length >= 3)
+      await test.runUntil(() => test.store.state().view?.capturedChanges === undefined)
+      expect(test.store.state().view?.capturedChanges).toBeUndefined()
+    } finally { await test.stop() }
+  })
 })

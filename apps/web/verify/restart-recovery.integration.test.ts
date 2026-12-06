@@ -19,7 +19,7 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 const ready = () => fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)
-const card = '.workspace__main .review-box [data-review-item="rvw_recovery"]'
+const card = '.review-box [data-review-item="rvw_recovery"]'
 const decisions = (page: Page) => page.evaluate(`window.remoteMutationReport().filter((entry) => entry.operation === 'session.review.decide').map((entry) => entry.input)`, decodeArray((value: unknown) => value))
 const click = (page: Page, selector: string, label: string) => page.evaluate(`[...document.querySelectorAll(${JSON.stringify(selector)})].find((button) => button.textContent.trim() === ${JSON.stringify(label)}).click()`)
 async function wait(page: Page, expression: string) {
@@ -31,7 +31,11 @@ async function openReview(extra = "", width = 1440, theme: "light" | "dark" = "l
   await page.setViewport(width, 900)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&review=recovery${extra}`)
   await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
-  await wait(page, `document.querySelector('${card}') !== null`)
+  await wait(page, `document.querySelector('[aria-label="Open Review"]') !== null`)
+  await page.evaluate(`document.querySelector('[aria-label="Open Review"]').click()`)
+  await wait(page, `document.querySelector('[data-review-row="rvw_recovery"]') !== null`)
+  await page.evaluate(`document.querySelector('[data-review-row="rvw_recovery"]').click()`)
+  await wait(page, `document.querySelector('${card}')?.getBoundingClientRect().height > 0`)
   return page
 }
 

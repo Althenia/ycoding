@@ -28,13 +28,21 @@ test("pending permission, guardrail and question requests show the whole Project
     try {
       await page.setViewport(width, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&projectEscalation=1&grades=1`)
-      await wait(page, `document.querySelectorAll('#pending-requests .request [data-project-escalation]').length === document.querySelectorAll('#pending-requests .request').length && document.querySelectorAll('#pending-requests .request').length >= 3`)
-      for (const kind of ["permission", "guardrail", "form"]) {
-        expect(await chainOf(page, `#pending-requests .request--${kind}`)).toEqual(expected)
-        expect(await page.evaluate(`document.querySelector('#pending-requests .request--${kind} [data-project-escalation] [role=status]').textContent`)).toContain("Project escalation")
-      }
-      expect(await page.evaluate(`document.querySelector('#pending-requests .request--guardrail').textContent`)).toContain("Decision model escalated")
+      await wait(page, `document.querySelector('#pending-requests .request--permission [data-project-escalation]') !== null`)
+      expect(await chainOf(page, "#pending-requests .request--permission")).toEqual(expected)
+      expect(await page.evaluate(`document.querySelector('#pending-requests .request--permission [data-project-escalation] [role=status]').textContent`)).toContain("Project escalation")
       expect(await page.evaluate(`document.querySelector('#pending-requests .request--permission [data-project-escalation]').textContent`)).not.toContain("Decision model")
+      expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+      await page.evaluate(`[...document.querySelectorAll('#pending-requests .request--permission .request__actions button')].find(button => button.textContent.trim() === 'Allow once').click()`)
+      await wait(page, `document.querySelector('#pending-requests .request--guardrail [data-project-escalation]') !== null`)
+      expect(await chainOf(page, "#pending-requests .request--guardrail")).toEqual(expected)
+      expect(await page.evaluate(`document.querySelector('#pending-requests .request--guardrail [data-project-escalation] [role=status]').textContent`)).toContain("Project escalation")
+      expect(await page.evaluate(`document.querySelector('#pending-requests .request--guardrail').textContent`)).toContain("Decision model escalated")
+      expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+      await page.evaluate(`[...document.querySelectorAll('#pending-requests .request--guardrail .request__actions button')].find(button => button.textContent.trim() === 'Allow once').click()`)
+      await wait(page, `document.querySelector('#pending-requests .request--form [data-project-escalation]') !== null`)
+      expect(await chainOf(page, "#pending-requests .request--form")).toEqual(expected)
+      expect(await page.evaluate(`document.querySelector('#pending-requests .request--form [data-project-escalation] [role=status]').textContent`)).toContain("Project escalation")
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     } finally { await page.close() }
   }
@@ -44,7 +52,7 @@ test("requests without a Project chain show no Project escalation", async () => 
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none`)
-    await wait(page, `document.querySelectorAll('#pending-requests .request').length >= 3`)
+    await wait(page, `document.querySelectorAll('#pending-requests .request').length === 1`)
     expect(await page.evaluate(`document.querySelectorAll('[data-project-escalation]').length`)).toBe(0)
   } finally { await page.close() }
 }, 30_000)
@@ -55,8 +63,17 @@ test("the review box shows the chain on permission, guardrail and form items and
     try {
       await page.setViewport(width, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&review=1&projectEscalation=1`)
-      await wait(page, `document.querySelectorAll('.workspace__main .review-box [data-review-item]').length === 5`)
-      for (const id of ["rvw_hard", "rvw_outside", "rvw_permission", "rvw_question"]) expect(await chainOf(page, `.review-box [data-review-item="${id}"]`)).toEqual(expected)
+      await wait(page, `document.querySelector('[aria-label="Open Review"]') !== null`)
+      await page.evaluate(`document.querySelector('[aria-label="Open Review"]').click()`)
+      await wait(page, `document.querySelector('#team-panel-review:not([hidden]) .review-box [data-review-item]') !== null`)
+      expect(await page.evaluate(`document.querySelectorAll('#team-panel-review .review-box [data-review-item]').length`)).toBe(5)
+      for (const id of ["rvw_delete", "rvw_hosts", "rvw_permission", "rvw_question"]) {
+        await page.evaluate(`document.querySelector('[data-review-row="${id}"]').click()`)
+        expect(await page.evaluate(`document.querySelector('[data-review-item="${id}"]').getClientRects().length > 0`)).toBe(true)
+        expect(await chainOf(page, `.review-box [data-review-item="${id}"]`)).toEqual(expected)
+        if (width < 768) await page.evaluate(`document.querySelector('.review-box__back').click()`)
+      }
+      await page.evaluate(`document.querySelector('[data-review-row="rvw_child"]').click()`)
       expect(await chainOf(page, `.review-box [data-review-item="rvw_child"]`)).toEqual([])
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     } finally { await page.close() }

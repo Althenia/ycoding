@@ -9,6 +9,40 @@ import type { RemoteRequestOutcome } from "./transport"
 const sessionID = "ses_prompt"
 const workspace: RemoteWorkspaceInfo = { id: "work_one", projectID: "project_hash", directory: "/workspace/ycoding", name: "YCoding" }
 
+test("large prompt text is staged before admission", async () => {
+  const requests: { operation: string; input?: Readonly<Record<string, unknown>> }[] = []
+  const admitted = Promise.withResolvers<void>()
+  const store = promptStore(requests, async () => ({ status: "ok", value: {} }), () => admitted.resolve())
+  try {
+    store.connect("dev_1")
+    await store.selectSession(sessionID)
+    const file = btoa("f".repeat(50_000))
+    expect(await store.sendPrompt({ text: "x".repeat(70_000), delivery: "steer", files: [{ uri: `data:text/plain;base64,${file}`, name: "file.txt" }] })).toBe(true)
+    await admitted.promise
+    const chunks = requests.filter((request) => request.operation === "session.attachment.upload")
+    expect(chunks.length).toBeGreaterThan(1)
+    const prompt = requests.find((request) => request.operation === "session.prompt")?.input
+    const textID = String(prompt?.textUpload).replace("ycoding-upload://", "")
+    const textChunks = chunks.filter((chunk) => chunk.input?.uploadID === textID)
+    const fileChunks = chunks.filter((chunk) => chunk.input?.uploadID !== textID)
+    expect(textChunks.map((chunk) => new TextDecoder().decode(chunk.input?.data as Uint8Array)).join("")).toBe("x".repeat(70_000))
+    expect(fileChunks.map((chunk) => new TextDecoder().decode(chunk.input?.data as Uint8Array)).join("")).toBe("f".repeat(50_000))
+    expect(prompt).toMatchObject({ text: "", textUpload: expect.stringMatching(/^ycoding-upload:\/\//), files: [{ name: "file.txt", uri: expect.stringMatching(/^ycoding-upload:\/\//) }] })
+  } finally { store.dispose() }
+})
+
+test("oversized prompt text with an unpaired surrogate is rejected locally", async () => {
+  const requests: { operation: string; input?: Readonly<Record<string, unknown>> }[] = []
+  const store = promptStore(requests, async () => ({ status: "ok", value: {} }))
+  try {
+    store.connect("dev_1")
+    await store.selectSession(sessionID)
+    requests.length = 0
+    expect(await store.sendPrompt({ text: `${"x".repeat(70_000)}\ud800`, delivery: "steer" })).toBe(false)
+    expect(requests.some((request) => request.operation === "session.prompt" || request.operation === "session.attachment.upload")).toBe(false)
+  } finally { store.dispose() }
+})
+
 test("an empty /prompt intent is a notice and sends nothing", async () => {
   const requests: { operation: string }[] = []
   const store = promptStore(requests, async () => ({ status: "ok", value: { status: "generated", text: "Do not send" } }))
@@ -168,6 +202,7 @@ test("Steer and Queue are hidden without a Session, and a queue draft shows its 
 function promptStore(
   requests: { operation: string; sessionID?: string; workspaceID?: string; input?: Readonly<Record<string, unknown>> }[],
   generate: () => Promise<RemoteRequestOutcome>,
+  onPrompt?: () => void,
 ) {
   return createRemoteStore({
     http: createRemoteHttp(),
@@ -180,6 +215,8 @@ function promptStore(
       status: () => ({ kind: "open" as const }),
       request: async (operation, request) => {
         requests.push({ operation, sessionID: request?.sessionID, ...(request?.workspaceID === undefined ? {} : { workspaceID: request.workspaceID }), input: request?.input })
+        if (operation === "session.prompt") onPrompt?.()
+        if (operation === "session.attachment.upload") return { status: "ok" as const, value: request?.input?.last ? { uri: `ycoding-upload://${request.input.uploadID}` } : { received: Number(request?.input?.offset) + (request?.input?.data as Uint8Array).length } }
         if (operation === "session.promptGenerate") return generate()
         if (operation === "event.subscribe") return { status: "ok" as const, value: { subscription_id: `sub-${request?.sessionID}` } }
         if (operation === "session.create") {

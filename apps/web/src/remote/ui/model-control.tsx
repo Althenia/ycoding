@@ -17,14 +17,14 @@ const sparkles = [
 
 export function ReasoningEffort(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly disabled?: boolean; readonly onChange: (model: ModelRefView) => void }) {
   const option = () => props.models.find((item) => item.providerID === props.selected?.providerID && item.id === props.selected?.id)
-  const stops = () => orderedVariants(variantsForModel(option(), props.selected?.profile), option())
+  const stops = () => orderedVariants(variantsForModel(option(), props.selected?.profile))
   const stale = () => props.selected?.variant !== undefined && !stops().includes(props.selected.variant)
   const choose = (variant?: string) => {
     const current = props.selected
     if (!current) return
     props.onChange({ providerID: current.providerID, id: current.id, ...(current.profile === undefined ? {} : { profile: current.profile }), ...(variant === undefined ? {} : { variant }) })
   }
-  return <SharedEffortControl variants={stops().map((value) => ({ value, label: effortLabel(value, option()) }))} current={props.selected?.variant} currentLabel={props.selected?.variant === undefined ? "Model default" : effortLabel(props.selected.variant, option())} available={option() !== undefined} stale={stale()} selected={props.selected !== undefined} disabled={props.disabled} onSelect={choose} />
+  return <SharedEffortControl variants={stops().map((value) => ({ value, label: effortLabel(value) }))} current={props.selected?.variant} currentLabel={props.selected?.variant === undefined ? "Model default" : effortLabel(props.selected.variant)} available={option() !== undefined} stale={stale()} selected={props.selected !== undefined} disabled={props.disabled} onSelect={choose} />
 }
 
 export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
@@ -42,15 +42,15 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const option = createMemo(() => props.models.find((item) => item.providerID === selected()?.providerID && item.id === selected()?.id))
   const speeds = createMemo(() => modelSpeeds(props.models, selected()))
   const displayOption = () => speeds()?.base ?? option()
-  const stops = () => orderedVariants(variantsForModel(option(), selected()?.profile), option())
+  const stops = () => orderedVariants(variantsForModel(option(), selected()?.profile))
   const selectedIndex = () => {
     const variant = selected()?.variant
     return variant === undefined ? 0 : Math.max(0, stops().indexOf(variant))
   }
   const fraction = () => drag()?.fraction ?? (stops().length < 2 ? 0 : selectedIndex() / (stops().length - 1))
-  const level = () => selection().blocked || selected()?.variant === undefined ? "unselected" : effortLevel(selected()?.variant, option())
+  const level = () => selection().blocked || selected()?.variant === undefined ? "unselected" : effortLevel(selected()?.variant)
   const glow = () => selected()?.variant === undefined ? 0 : (drag()?.fraction ?? (selectedIndex() + 1) / stops().length)
-  const effort = () => selection().blocked ? `Unavailable: ${selected()?.variant ?? selected()?.id}` : selected()?.variant === undefined ? "Model settings" : effortLabel(selected()!.variant!, option())
+  const effort = () => selection().blocked ? `Unavailable: ${selected()?.variant ?? selected()?.id}` : selected()?.variant === undefined ? "Model settings" : effortLabel(selected()!.variant!)
   const profileLabel = () => selected()?.profile === undefined ? option()?.enabled === false ? "Choose a profile" : "Default"
     : option()?.profiles?.some((profile) => profile.name === selected()?.profile) ? selected()!.profile : `Unavailable: ${selected()!.profile}`
   const profiles = () => [...(option()?.enabled === false ? [] : [{ value: "", label: "Use provider default", detail: "Use the provider's default profile" }]), ...(option()?.profiles ?? []).map((profile) => ({ value: profile.name, label: profile.name, detail: profile.active ? "Global provider default" : undefined }))]
@@ -220,7 +220,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
             chooseVariant(next)
           }} onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); setDrag({ pointerID:event.pointerId, fraction:pointerFraction(event) }) }} onPointerMove={(event) => { if (drag()?.pointerID === event.pointerId) setDrag({ pointerID:event.pointerId, fraction:pointerFraction(event) }) }} onPointerUp={(event) => { if (drag()?.pointerID !== event.pointerId) return; const next = Math.round(pointerFraction(event) * (stops().length - 1)); setDrag(undefined); chooseVariant(next) }} onPointerCancel={(event) => { if (drag()?.pointerID === event.pointerId) setDrag(undefined) }} onLostPointerCapture={(event) => { if (drag()?.pointerID === event.pointerId) setDrag(undefined) }}>
             <div class="model-control__track" style={{ "--composer-effort-fraction": String(fraction()), "--composer-effort-glow": String(glow()) }}><div class="model-control__fill"><For each={[JSON.stringify(selected())]}>{() => <div class="model-control__sparkles" aria-hidden="true"><For each={sparkles}>{(sparkle) => <i style={{ left: `${sparkle.x}%`, top: `${sparkle.y}%`, "--composer-sparkle-delay": `${-sparkle.delay}s`, "--composer-sparkle-size": `${sparkle.size}px` }} />}</For></div>}</For></div><span class="model-control__thumb" /></div>
-            <div class="model-control__labels" style={{ "grid-template-columns": `repeat(${stops().length}, minmax(0, 1fr))` }}><For each={stops()}>{(variant) => <span>{effortLabel(variant, option())}</span>}</For></div>
+            <div class="model-control__labels" style={{ "grid-template-columns": `repeat(${stops().length}, minmax(0, 1fr))` }}><For each={stops()}>{(variant) => <span>{effortLabel(variant)}</span>}</For></div>
           </div></Show>
         </Show>
         <Show when={listing()}><input ref={search} class="mini-picker__search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={models().length ? `${id}-${activeIndex()}` : undefined} aria-label="Search models" placeholder="Search models…" value={query()} onInput={(event) => { setQuery(event.currentTarget.value); setActive(0) }} onKeyDown={(event) => {

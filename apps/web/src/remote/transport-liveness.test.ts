@@ -10,13 +10,12 @@ test("a mismatched Ready revision reports both versions and does not open the br
   const f = transportFixture({ open: false })
   try {
     const socket = f.sockets[0]!
-    const receive = socket.message.bind(socket)
-    socket.message = (data) => {
-      if (typeof data === "string") throw new Error("Expected binary Ready")
-      const frame = decodeStrict(FrameSchema, new Uint8Array(data))
+    const deliver = socket.deliver.bind(socket)
+    socket.deliver = (bytes) => {
+      const frame = decodeStrict(FrameSchema, bytes)
       if (frame.body.case !== "ready") throw new Error("Expected Ready")
       frame.body.value.revision = 6
-      receive(encodeStrict(FrameSchema, frame).slice().buffer)
+      deliver(encodeStrict(FrameSchema, frame))
     }
     socket.open()
     expect(f.statuses.some((status) => status.kind === "open")).toBe(false)
@@ -67,7 +66,7 @@ test("a silent OPEN socket recovers without awaiting close or replaying sent and
   } finally { f.transport.close() }
 })
 
-test("any received frame satisfies the liveness probe and repeated return signals coalesce", () => {
+test("an unrelated frame extends the liveness window without disarming a pending probe", () => {
   const f = transportFixture(probe)
   try {
     const first = f.sockets[0]!
@@ -84,6 +83,9 @@ test("any received frame satisfies the liveness probe and repeated return signal
     f.advance(1)
     expect(first.closes).toEqual([])
     expect(f.transport.status().kind).toBe("open")
+    f.advance(9)
+    expect(first.closes).toEqual([{ code: 4000, reason: "Relay heartbeat timed out" }])
+    expect(f.transport.status().kind).toBe("reconnecting")
   } finally { f.transport.close() }
 })
 

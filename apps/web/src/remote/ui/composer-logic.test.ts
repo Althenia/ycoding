@@ -8,7 +8,7 @@ const models: ModelOption[] = [
   { providerID: "anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", variants: ["high", "max"] },
   { providerID: "anthropic", id: "claude-opus-5-5-fast", name: "Claude Opus 5.5 Fast", variants: ["medium", "high"] },
   { providerID: "openai", id: "gpt-6-lite", name: "GPT-6 Lite", variants: [] },
-  { providerID: "zai", id: "glm-fast-latest", name: "GLM Fast Latest", variants: [] },
+  { providerID: "openrouter", id: "router-fast-latest", name: "Router Fast Latest", variants: [] },
   { providerID: "openai", id: "quant-fp8-fast", name: "Quant FP8 Fast", variants: [] },
 ]
 
@@ -36,7 +36,7 @@ test("model selection uses only offered effort and explains unsupported incoming
 })
 
 test("paired fast models hide from the picker and switch model identity without changing an offered effort", () => {
-  expect(visibleModels(models).map((item) => item.id)).toEqual(["gpt-6-sol", "claude-opus-5-5", "gpt-6-lite", "glm-fast-latest", "quant-fp8-fast"])
+  expect(visibleModels(models).map((item) => item.id)).toEqual(["gpt-6-sol", "claude-opus-5-5", "gpt-6-lite", "router-fast-latest", "quant-fp8-fast"])
   const normal = { providerID: "openai", id: "gpt-6-sol", variant: "high" }
   const fast = { providerID: "openai", id: "gpt-6-sol-fast", variant: "high" }
   expect(modelSpeeds(models, normal)).toMatchObject({ base: models[0], active: "standard" })
@@ -45,7 +45,7 @@ test("paired fast models hide from the picker and switch model identity without 
   expect(switchModelSpeed(models, fast, "standard")).toEqual(normal)
   expect(switchModelSpeed(models, { ...normal, variant: "medium" }, "fast")).toEqual({ providerID: "openai", id: "gpt-6-sol-fast" })
   expect(switchModelSpeed(models, { providerID: "anthropic", id: "claude-opus-5-5-fast", variant: "medium" }, "standard")).toEqual({ providerID: "anthropic", id: "claude-opus-5-5" })
-  expect(modelSpeeds(models, { providerID: "zai", id: "glm-fast-latest" })?.options.map((entry) => entry.speed)).toEqual(["standard"])
+  expect(modelSpeeds(models, { providerID: "openrouter", id: "router-fast-latest" })?.options.map((entry) => entry.speed)).toEqual(["standard"])
   expect(switchModelSpeed(models, { providerID: "openai", id: "gpt-6-lite" }, "fast")).toBeUndefined()
 })
 
@@ -53,18 +53,18 @@ test("speed siblings group only exact offered provider IDs, including fast plus 
   const catalog: ModelOption[] = [
     ...models,
     { providerID: "openai", id: "gpt-6-sol-ultrafast", name: "GPT-6 Sol Ultrafast", variants: ["high"] },
-    { providerID: "cursor", id: "gpt-6-sol-ultrafast", name: "Orphan Ultrafast", variants: [] },
-    { providerID: "cursor", id: "pair-fast", name: "Pair Fast", variants: [] },
-    { providerID: "cursor", id: "pair-ultrafast", name: "Pair Ultrafast", variants: [] },
+    { providerID: "openrouter", id: "gpt-6-sol-ultrafast", name: "Orphan Ultrafast", variants: [] },
+    { providerID: "openrouter", id: "pair-fast", name: "Pair Fast", variants: [] },
+    { providerID: "openrouter", id: "pair-ultrafast", name: "Pair Ultrafast", variants: [] },
   ]
   expect(visibleModels(catalog).map((item) => [item.providerID, item.id])).toEqual([
     ...visibleModels(models).map((item) => [item.providerID, item.id]),
-    ["cursor", "gpt-6-sol-ultrafast"], ["cursor", "pair-fast"],
+    ["openrouter", "gpt-6-sol-ultrafast"], ["openrouter", "pair-fast"],
   ])
   expect(modelSpeeds(catalog, { providerID: "openai", id: "gpt-6-sol-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Standard", "Fast", "Ultrafast"])
-  expect(modelSpeeds(catalog, { providerID: "cursor", id: "pair-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Fast", "Ultrafast"])
-  expect(modelSpeeds(catalog, { providerID: "cursor", id: "gpt-6-sol-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Ultrafast"])
-  expect(switchModelSpeed(catalog, { providerID: "cursor", id: "gpt-6-sol-ultrafast" }, "standard")).toBeUndefined()
+  expect(modelSpeeds(catalog, { providerID: "openrouter", id: "pair-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Fast", "Ultrafast"])
+  expect(modelSpeeds(catalog, { providerID: "openrouter", id: "gpt-6-sol-ultrafast" })?.options.map((entry) => entry.label)).toEqual(["Ultrafast"])
+  expect(switchModelSpeed(catalog, { providerID: "openrouter", id: "gpt-6-sol-ultrafast" }, "standard")).toBeUndefined()
   expect(switchModelSpeed(catalog, { providerID: "openai", id: "gpt-6-sol", variant: "high" }, "ultrafast")).toEqual({ providerID: "openai", id: "gpt-6-sol-ultrafast", variant: "high" })
   expect(modelSpeeds(catalog.filter((item) => item.id !== "gpt-6-sol-fast"), { providerID: "openai", id: "gpt-6-sol" })?.options.map((entry) => entry.label)).toEqual(["Standard", "Ultrafast"])
   expect(switchModelSpeed(catalog, { providerID: "openai", id: "gpt-6-sol", variant: "medium" }, "ultrafast")).toEqual({ providerID: "openai", id: "gpt-6-sol-ultrafast" })
@@ -94,14 +94,14 @@ test("same-provider changes retain unavailable profile identity and block it whi
 
 test("named profiles use only their own variants, and disabled provider defaults require an explicit profile", () => {
   const catalog = readCatalog({ agents: [], commands: [], skills: [], references: [], resources: [], defaultModel: null,
-    models: [{ providerID: "cursor", id: "claude", name: "Claude", enabled: false, variants: ["high", "low"], profiles: [
+    models: [{ providerID: "anthropic", id: "claude", name: "Claude", enabled: false, variants: ["high", "low"], profiles: [
       { name: "work", active: true, variants: ["high"] }, { name: "personal", active: false, variants: ["low"] },
     ] }] })!
-  expect(modelSelection(catalog.models, { providerID: "cursor", id: "claude" })).toMatchObject({ blocked: true })
-  expect(modelSelection(catalog.models, { providerID: "cursor", id: "claude", profile: "work", variant: "high" }).blocked).toBeUndefined()
-  expect(modelSelection(catalog.models, { providerID: "cursor", id: "claude", profile: "personal", variant: "low" }).blocked).toBeUndefined()
-  expect(modelSelection(catalog.models, { providerID: "cursor", id: "claude", profile: "personal", variant: "high" })).toMatchObject({ blocked: true })
-  expect(modelSelection(catalog.models, { providerID: "cursor", id: "claude", profile: "work", variant: "low" })).toMatchObject({ blocked: true })
+  expect(modelSelection(catalog.models, { providerID: "anthropic", id: "claude" })).toMatchObject({ blocked: true })
+  expect(modelSelection(catalog.models, { providerID: "anthropic", id: "claude", profile: "work", variant: "high" }).blocked).toBeUndefined()
+  expect(modelSelection(catalog.models, { providerID: "anthropic", id: "claude", profile: "personal", variant: "low" }).blocked).toBeUndefined()
+  expect(modelSelection(catalog.models, { providerID: "anthropic", id: "claude", profile: "personal", variant: "high" })).toMatchObject({ blocked: true })
+  expect(modelSelection(catalog.models, { providerID: "anthropic", id: "claude", profile: "work", variant: "low" })).toMatchObject({ blocked: true })
   const unlisted = readCatalog({ agents: [], commands: [], skills: [], references: [], resources: [], models: [
     { providerID: "openai", id: "gpt", name: "GPT", variants: ["high"], profiles: [{ name: "work", active: true }] },
   ] })!
@@ -127,22 +127,22 @@ test("pending model selections are fenced by connection device and generation", 
 
 test("model rows show available recents once before the selected provider and stable remaining provider groups", () => {
   const catalog = [
-    { providerID: "zai", id: "zai-a", name: "Zai A", variants: [] },
+    { providerID: "openrouter", id: "router-a", name: "Router A", variants: [] },
     { providerID: "openai", id: "gpt-a", name: "GPT A", variants: [] },
     { providerID: "anthropic", id: "claude-a", name: "Claude A", variants: [] },
     { providerID: "openai", id: "gpt-b", name: "GPT B", variants: [] },
     { providerID: "openai", id: "gpt-b-fast", name: "GPT B Fast", variants: [] },
   ] satisfies ModelOption[]
   expect(orderedModelOptions(catalog, [
-    { providerID: "zai", id: "zai-a" },
+    { providerID: "openrouter", id: "router-a" },
     { providerID: "openai", id: "gpt-b" },
     { providerID: "openai", id: "gpt-b" },
     { providerID: "missing", id: "gone" },
   ], { providerID: "openai", id: "gpt-a" }).map((item) => item.id)).toEqual([
-    "zai-a", "gpt-b", "gpt-a", "claude-a",
+    "router-a", "gpt-b", "gpt-a", "claude-a",
   ])
   expect(orderedModelOptions(catalog, [], { providerID: "missing", id: "gone" }).map((item) => item.id)).toEqual([
-    "claude-a", "gpt-a", "gpt-b", "zai-a",
+    "claude-a", "gpt-a", "gpt-b", "router-a",
   ])
   expect(orderedModelOptions(catalog, [{ providerID: "openai", id: "gpt-a", profile: "work" }, { providerID: "openai", id: "gpt-a", profile: "personal" }], undefined).map((item) => item.id).slice(0, 2)).toEqual(["gpt-a", "gpt-a"])
 })
@@ -151,29 +151,15 @@ test("effort levels map known variants exactly and unknown variants to one deter
   expect(["none", "minimal", "low", "medium", "high", "xhigh", "max", "CUSTOM"].map((variant) => effortLevel(variant))).toEqual(["none", "minimal", "low", "medium", "high", "xhigh", "max", "fallback"])
 })
 
-test("effort presentation cleans only recognized levels and the exact selected Cursor model prefix", () => {
-  const grok: ModelOption = { providerID: "cursor", id: "grok-4.7", name: "Grok 4.7", variants: ["Grok 4.7 Low", "medium", "high", "xhigh"] }
-  expect(grok.variants.map((variant) => effortLabel(variant, grok))).toEqual(["Low", "Medium", "High", "Extra High"])
-  expect(effortLabel("Grok 4.7 Extra High", grok)).toBe("Extra High")
-  expect(effortLabel("grok-4.7 High", grok)).toBe("High")
-  expect(effortLabel("Grok 4.7 experimental", grok)).toBe("Grok 4.7 experimental")
-  expect(effortLabel("Other model High", grok)).toBe("Other model High")
-  expect(effortLabel("Grok 4.7 Low", { ...grok, providerID: "xai" })).toBe("Grok 4.7 Low")
-  expect(["constructor", "__proto__", "toString"].map((variant) => effortLabel(variant, grok))).toEqual(["constructor", "__proto__", "toString"])
-  expect(effortLabel("max", models[2])).toBe("Max")
-  expect(orderedVariants(["xhigh", "Grok 4.7 Low", "high", "medium"], grok)).toEqual([...grok.variants])
-  expect(effortLevel("Grok 4.7 Low", grok)).toBe("low")
-  expect(submission("Use original", [], undefined, "steer", undefined, { providerID: "cursor", id: grok.id, variant: grok.variants[0] })).toMatchObject({ input: { model: { variant: "Grok 4.7 Low" } } })
-})
-
-test("verified Cursor fast and context labels stay clean while zero-width source IDs remain intact", () => {
-  const raw = "Grok 4.7 Extra High Fast\u200b\u200b"
-  const model: ModelOption = { providerID: "cursor", id: "grok-4.7-500k-fast", name: "Grok 4.7 Fast 500k", variants: [raw] }
-  expect(effortLabel(raw, model)).toBe("Extra High")
-  expect(effortLevel(raw, model)).toBe("xhigh")
-  expect(effortLabel("Grok 4.7 Low", { ...model, id: "grok-4.7-500k", name: "Grok 4.7 500k" })).toBe("Low")
-  expect(effortLabel("Grok 4.7 Experimental Fast\u200b", model)).toBe("Grok 4.7 Experimental Fast\u200b")
-  expect(submission("Use original", [], undefined, "steer", undefined, { providerID: "cursor", id: model.id, variant: raw })).toMatchObject({ input: { model: { variant: raw } } })
+test("effort presentation maps recognized levels and keeps unknown or prefixed labels verbatim", () => {
+  expect(["none", "minimal", "low", "medium", "high", "xhigh", "extra high", "max", "default"].map((variant) => effortLabel(variant)))
+    .toEqual(["None", "Minimal", "Low", "Medium", "High", "Extra High", "Extra High", "Max", "Default"])
+  expect(effortLabel("GPT-6 Sol Low")).toBe("GPT-6 Sol Low")
+  expect(effortLabel("experimental")).toBe("experimental")
+  expect(["constructor", "__proto__", "toString"].map((variant) => effortLabel(variant))).toEqual(["constructor", "__proto__", "toString"])
+  expect(orderedVariants(["xhigh", "low", "high", "medium"])).toEqual(["low", "medium", "high", "xhigh"])
+  expect(effortLevel("extra high")).toBe("xhigh")
+  expect(submission("Use original", [], undefined, "steer", undefined, { providerID: "openai", id: "gpt-6-sol", variant: "high" })).toMatchObject({ input: { model: { variant: "high" } } })
 })
 
 const catalog: CatalogView = {
@@ -182,7 +168,7 @@ const catalog: CatalogView = {
     { id: "reviewer", name: "Reviewer", mode: "subagent", hidden: false },
     { id: "btw", name: "BTW", mode: "subagent", hidden: false },
     { id: "secret", name: "Secret", mode: "subagent", hidden: true },
-    { id: "yolo-evaluator", name: "YOLO evaluator", mode: "subagent", hidden: true },
+    { id: "decision", name: "Decision", mode: "subagent", hidden: true },
   ], models: [], commands: [{ name: "plan", description: "Plan work" }],
   skills: [{ id: "research", name: "Research", slash: true }, { id: "audit", name: "Audit", slash: false }],
   references: [{ name: "guide", uri: "file:///guide" }], resources: [{ name: "docs", uri: "mcp://docs" }],
@@ -196,7 +182,9 @@ describe("composer input semantics", () => {
     const large = { ...catalog, skills: Array.from({ length: 63 }, (_, index) => ({ id: `skill-${index}`, name: `Skill ${index}`, slash: true })), commands: Array.from({ length: 24 }, (_, index) => ({ name: `command-${index}` })) }
     expect(optionsForTrigger("$", "", large, [])).toHaveLength(63)
     const commands = optionsForTrigger("/", "", large, [])
-    expect(commands).toHaveLength(94)
+    expect(commands).toHaveLength(97)
+    expect(commands.map((option) => option.label)).toEqual(expect.arrayContaining(["/always-ask", "/approve-for-me", "/auto", "/sandbox"]))
+    expect(commands.map((option) => option.label)).not.toContain("/yolo")
     expect(commands.map(option => option.label)).toContain("/defer")
     expect(commands.map(option => option.label)).not.toContain("/sleep")
     expect(commands.map(option => option.label)).not.toContain("/wake")
@@ -212,13 +200,13 @@ describe("composer input semantics", () => {
   })
 
   test("sources slash commands and skills, references/agents/resources/files, and name-filtered #", () => {
-    expect(optionsForTrigger("/", "pla", catalog, []).map((item) => item.label)).toEqual(["/plan"])
-    expect(optionsForTrigger("/", "res", catalog, []).map((item) => item.label)).toEqual(["/research", "/defer", "/suggest"])
+    expect(optionsForTrigger("/", "pla", catalog, []).map((item) => item.label)).toEqual(["/plan", "/always-ask", "/approve-for-me", "/auto"])
+    expect(optionsForTrigger("/", "res", catalog, []).map((item) => item.label)).toEqual(["/research", "/defer", "/suggest", "/always-ask"])
     expect(optionsForTrigger("@", "", catalog, [{ path: "src/main.ts", uri: "file:///main", kind: "file" }]).map((item) => item.label)).toEqual(["@docs", "@guide", "@reviewer", "@src/main.ts"])
     expect(optionsForTrigger("$", "audit", catalog, []).map((item) => item.label)).toEqual(["$audit"])
     expect(optionsForTrigger("#", "review", catalog, []).map((item) => item.label)).toEqual(["Reviewer"])
     expect(optionsForTrigger("@", "secret", catalog, [])).toEqual([])
-    expect(optionsForTrigger("@", "yolo", catalog, [])).toEqual([])
+    expect(optionsForTrigger("@", "decision", catalog, [])).toEqual([])
   })
 
   test("tracks mention ranges across edits and drops edited mention text", () => {

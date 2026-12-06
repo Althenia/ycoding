@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { encodeStrict, PublicEventSchema } from "@ycoding-ai/remote"
+import { SessionAdmissionReceiptSchema } from "../../shared/src/protocol/generated/v5/index"
 import { readWireMessage, writeWireMessage } from "../src/remote/wire"
 
 const guardrailAsked = {
@@ -14,9 +15,20 @@ const guardrailAsked = {
     resources: ["build"],
     ruleIDs: ["rule_1"],
     reason: "Deletion",
-    standard: true,
   },
 }
+
+test("admission receipt kinds and deliveries round-trip without prompt content", () => {
+  for (const [type, delivery] of [
+    ["user", "steer"],
+    ["synthetic", "queue"],
+  ]) {
+    const receipt = { admittedSeq: 2, id: "msg_receipt", sessionID: "ses_receipt", timeCreated: 10, type, delivery }
+    const message = writeWireMessage(SessionAdmissionReceiptSchema, receipt)
+    expect(() => encodeStrict(SessionAdmissionReceiptSchema, message)).not.toThrow()
+    expect(readWireMessage(SessionAdmissionReceiptSchema, message)).toEqual(receipt)
+  }
+})
 
 const failureText = (error: unknown): string => {
   if (!(error instanceof Error)) return String(error)
@@ -36,7 +48,10 @@ const encodeFailure = (event: unknown): Error => {
 test("a valid domain event encodes through the union and decodes back", () => {
   const message = writeWireMessage(PublicEventSchema, guardrailAsked)
   expect(() => encodeStrict(PublicEventSchema, message)).not.toThrow()
-  expect(readWireMessage(PublicEventSchema, message)).toMatchObject({ type: "guardrail.asked", data: { id: "grq_1", ruleIDs: ["rule_1"] } })
+  expect(readWireMessage(PublicEventSchema, message)).toMatchObject({
+    type: "guardrail.asked",
+    data: { id: "grq_1", ruleIDs: ["rule_1"] },
+  })
 })
 
 test("a union rejection names the missing required field and the branch that was tried", () => {

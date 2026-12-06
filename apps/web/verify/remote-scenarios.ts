@@ -1,6 +1,6 @@
 import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
 
-type RemoteScenarioName = "conversation-workspace" | "conversation-landing" | "session-list" | "workspace-directory" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-hard-review-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
+type RemoteScenarioName = "conversation-workspace" | "conversation-landing" | "session-list" | "workspace-directory" | "session-list-waiting" | "conversation-tool-terminal-output" | "permission-guardrail-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas" | "coordination-projects"
 type RemoteScenarioViewport = 1440 | 768 | 390
 type RemoteScenarioView = "chat" | "sessions" | "projects" | "workspaces" | "usage" | "settings"
 
@@ -18,7 +18,7 @@ export type WireSession = {
 
 type WireMessage = Readonly<Record<string, unknown>>
 type WirePermission = Readonly<Record<string, unknown>> & { readonly id: string }
-type WireGuardrail = Readonly<Record<string, unknown>> & { readonly id: string; readonly hardReview: boolean }
+type WireGuardrail = Readonly<Record<string, unknown>> & { readonly id: string }
 type WireForm = {
   readonly id: string
   readonly sessionID: string
@@ -147,16 +147,14 @@ const permission = (id: string, action: string, resources: readonly string[] = [
   metadata: {},
 })
 
-const guardrail = (id: string, action: string, reason: string, hardReview: boolean, resources: readonly string[]): WireGuardrail => ({
+const guardrail = (id: string, action: string, reason: string, ruleID: string, resources: readonly string[]): WireGuardrail => ({
   id,
   sessionID,
   rootSessionID: sessionID,
   action,
   resources,
-  ruleIDs: [hardReview ? "hard-destructive-action" : "ordinary-review"],
+  ruleIDs: [ruleID],
   reason,
-  standard: true,
-  hardReview,
 })
 
 const form = (
@@ -219,7 +217,7 @@ function conversationToolTerminalOutputMessages(viewport: RemoteScenarioViewport
   ]
 }
 
-function permissionGuardrailHardReviewFormRequestsForms(viewport: RemoteScenarioViewport): readonly WireForm[] {
+function permissionGuardrailFormRequestsForms(viewport: RemoteScenarioViewport): readonly WireForm[] {
   if (viewport === 768) return [form("frm_endpoints", "Multi-Choice Question Prompt", [{
     key: "endpoints",
     type: "multiselect",
@@ -338,29 +336,29 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
         ? ["Add defensive timeout handling", "write_file_patch", "5000ms handshake deadline"]
         : ["Run sanity checks on worker threads.", "Checked worker threads."],
   }
-  if (name === "permission-guardrail-hard-review-form-requests") return {
+  if (name === "permission-guardrail-form-requests") return {
     ...common,
     view: "chat",
     messages: [user("msg_user", "Review the planned refactor and answer the pending questions.", 18)],
     permissions: viewport === 768 ? [] : [permission("per_socket", viewport === 390 ? "Network Socket Access" : "Write File Request", viewport === 390 ? ["bind 0.0.0.0:8080 (TCP / LISTEN)"] : ["/etc/systemd/system/ycoding-worker.service"])],
     guardrails: viewport === 1440
       ? [
-          guardrail("grq_context", "High Context Consumption", "Refactoring involves 48 modules in src/compiler/*.", false, ["src/compiler/*"]),
-          guardrail("grq_hard", "Destructive Database Alteration & Git Force Push", "A human decision is required regardless of Session flags.", true, ["ALTER TABLE sessions DROP COLUMN status", "git push -f"]),
+          guardrail("grq_context", "High Context Consumption", "Refactoring involves 48 modules in src/compiler/*.", "compiler-refactor", ["src/compiler/*"]),
+          guardrail("grq_force", "Destructive Database Alteration & Git Force Push", "Matches the destructive SQL and force push rules.", "force-push", ["ALTER TABLE sessions DROP COLUMN status", "git push -f"]),
         ]
-      : [guardrail("grq_hard", viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*", "A human decision is required regardless of Session flags.", true,
+      : [guardrail("grq_force", viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*", "Matches the destructive Git and deletion rules.", "destructive-git",
           [viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*"])],
-    forms: permissionGuardrailHardReviewFormRequestsForms(viewport),
+    forms: permissionGuardrailFormRequestsForms(viewport),
     expectedText: viewport === 390
-      ? ["Network Socket Access", "Guardrail review (hard review)", "Select Target Cluster"]
+      ? ["Permission · Network Socket Access · 1 of 3", "bind 0.0.0.0:8080 (TCP / LISTEN)"]
       : viewport === 768
-        ? ["human decision is required", "git reset --hard HEAD~12 && git push -f", "Multi-Choice Question Prompt", "syslog daemon bridge", "opentelemetry otlp-grpc", "prometheus metrics scrape"]
-        : ["Write File Request", "/etc/systemd/system/ycoding-worker.service", "High Context Consumption", "Destructive Database Alteration & Git Force Push", "Select Target Runtime Architecture", "Enable Optional Test Harnesses", "Clarify Disambiguation Query"],
+        ? ["Guardrail · destructive-git · 1 of 2", "Matches the destructive Git and deletion rules.", "git reset --hard HEAD~12 && git push -f"]
+        : ["Permission · Write File Request · 1 of 6", "/etc/systemd/system/ycoding-worker.service"],
   }
   if (name === "usage-quotas") return {
       ...common,
       view: "usage",
-      expectedText: ["Provider quotas", "OpenRouter\nPay as you go", "Balance", "$38.42", "GitHub Copilot", "AI credits", "Provider distribution", "Breakdown"],
+      expectedText: ["Provider quotas", "OpenRouter\nPay as you go", "Balance", "$38.42", "Claude", "Current session", "Provider distribution", "Breakdown"],
     }
   if (name === "empty-backend") return {
       ...common,
@@ -435,7 +433,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   }
 }
 
-const scenarioNames: readonly RemoteScenarioName[] = ["conversation-workspace", "session-list", "workspace-directory", "conversation-tool-terminal-output", "permission-guardrail-hard-review-form-requests", "devices-enrollment", "autonomy-goal-notification-settings", "usage-quotas", "coordination-projects"]
+const scenarioNames: readonly RemoteScenarioName[] = ["conversation-workspace", "session-list", "workspace-directory", "conversation-tool-terminal-output", "permission-guardrail-form-requests", "devices-enrollment", "autonomy-goal-notification-settings", "usage-quotas", "coordination-projects"]
 const viewports: readonly RemoteScenarioViewport[] = [1440, 768, 390]
 
 export const REMOTE_SCENARIOS = [

@@ -364,7 +364,7 @@ describe("remote responsive state behavior", () => {
   test("uses available desktop width for the session list without losing rows or targets", async () => {
     const page = await scenario("session-list", 1440, "Async Auth Token Revocation Migration")
     await selectSessionWorkspace(page, "db-pruner", "Postgres Partition Pruning Worker")
-    for (const width of [1280, 1440, 1599, 1600, 2048] as const) {
+    for (const width of [1280, 1440, 1599, 1600, 2048, 2560] as const) {
       await page.setViewport(width, 900)
       const state = await page.evaluate(`(() => {
         const table = document.querySelector('.sessions-results')
@@ -375,8 +375,10 @@ describe("remote responsive state behavior", () => {
         return {
           available: document.querySelector('.workspace__scroll').clientWidth,
           width: layout.width,
-          center: layout.left + layout.width / 2,
-          contentCenter: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth / 2 })(),
+          startGap: layout.left - document.querySelector('.workspace__scroll').getBoundingClientRect().left,
+          endGap: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth - layout.right })(),
+          gutter: parseFloat(getComputedStyle(document.querySelector('.workspace__scroll')).paddingInlineStart),
+          headerEndGap: layout.right - Math.max(...[...document.querySelectorAll('.app-header__end button')].filter(button => button.getClientRects().length).map(button => button.getBoundingClientRect().right)),
           tableWidth: table.getBoundingClientRect().width,
           contentWidth: document.querySelector('.sessions-page__content').getBoundingClientRect().width,
           viewport: innerWidth,
@@ -385,14 +387,14 @@ describe("remote responsive state behavior", () => {
           minTargetHeight: Math.min(...targets.map(target => target.getBoundingClientRect().height)),
           overflowing: document.documentElement.scrollWidth > innerWidth,
         }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, available: (decodeNumber)(record["available"]), width: (decodeNumber)(record["width"]), center: (decodeNumber)(record["center"]), contentCenter: (decodeNumber)(record["contentCenter"]), viewport: (decodeNumber)(record["viewport"]), rows: (decodeNumber)(record["rows"]), columns: (decodeNumber)(record["columns"]), minTargetHeight: (decodeNumber)(record["minTargetHeight"]), overflowing: (decodeBoolean)(record["overflowing"]), tableWidth: (decodeNumber)(record["tableWidth"]), contentWidth: (decodeNumber)(record["contentWidth"]) } })
-      const maximum = width >= 1600 ? 1600 : 1200
-      expect(state.width, JSON.stringify(state)).toBeLessThanOrEqual(maximum)
-      expect(state.width, JSON.stringify(state)).toBeGreaterThanOrEqual(Math.min(maximum, state.available - (width >= 1600 ? 96 : 80)))
-      expect(Math.abs(state.center - state.contentCenter)).toBeLessThanOrEqual(2)
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, available: (decodeNumber)(record["available"]), width: (decodeNumber)(record["width"]), startGap: (decodeNumber)(record["startGap"]), endGap: (decodeNumber)(record["endGap"]), gutter: (decodeNumber)(record["gutter"]), headerEndGap: (decodeNumber)(record["headerEndGap"]), viewport: (decodeNumber)(record["viewport"]), rows: (decodeNumber)(record["rows"]), columns: (decodeNumber)(record["columns"]), minTargetHeight: (decodeNumber)(record["minTargetHeight"]), overflowing: (decodeBoolean)(record["overflowing"]), tableWidth: (decodeNumber)(record["tableWidth"]), contentWidth: (decodeNumber)(record["contentWidth"]) } })
+      expect(Math.abs(state.width - (state.available - 2 * state.gutter)), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.startGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.endGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.headerEndGap), JSON.stringify(state)).toBeLessThanOrEqual(1)
       expect(state.tableWidth).toBeGreaterThanOrEqual(state.contentWidth - 2)
       expect(state.rows).toBe(1)
-      expect(state.columns).toBe(3)
+      expect(state.columns).toBe(4)
       expect(state.minTargetHeight).toBeGreaterThanOrEqual(44)
       expect(state.overflowing).toBe(false)
     }
@@ -421,7 +423,7 @@ describe("remote responsive state behavior", () => {
     }
   }, 30_000)
 
-  test("keeps session list compact Session status beside its title without losing metadata", async () => {
+  test("keeps session list compact Session status under its title and pin on the title row without losing metadata", async () => {
     for (const width of [390, 768] as const) {
       for (const theme of ["light", "dark"] as const) {
         const page = await scenario("session-list", width, "Async Auth Token Revocation Migration", theme)
@@ -441,8 +443,8 @@ describe("remote responsive state behavior", () => {
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), statusOffset: (decodeNumber)(record["statusOffset"]), title: (decodeString)(record["title"]), project: (decodeString)(record["project"]), updated: (decodeString)(record["updated"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
-        expect(state.statusOffset).toBeGreaterThanOrEqual(-2)
-        expect(state.statusOffset).toBeLessThanOrEqual(8)
+        expect(state.statusOffset).toBeGreaterThanOrEqual(44)
+        expect(state.statusOffset).toBeLessThanOrEqual(64)
         expect(state.rowHeight).toBeLessThanOrEqual(width === 390 ? 164 : 150)
         expect(state.title).toBe("Async Auth Token Revocation Migration")
         expect(state.project).toBe("auth-gate")
@@ -472,7 +474,7 @@ describe("remote responsive state behavior", () => {
   }, 30_000)
 
   test("aligns conversation decision cards with the transcript in one start-aligned column", async () => {
-    const page = await scenario("permission-guardrail-hard-review-form-requests", 1440, "Clarify Disambiguation Query")
+    const page = await scenario("permission-guardrail-form-requests", 1440, "Permission · Write File Request · 1 of 6")
     const layout = await page.evaluate(`(() => {
       const transcript = document.querySelector('.transcript')
       const requests = document.querySelector('.requests')
@@ -484,20 +486,28 @@ describe("remote responsive state behavior", () => {
         requestsFollowTranscript: Boolean(transcript.compareDocumentPosition(requests) & Node.DOCUMENT_POSITION_FOLLOWING),
       }
     })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transcript: ((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } })(record["transcript"]), cards: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]) } }))(record["cards"]), requestsFollowTranscript: (decodeBoolean)(record["requestsFollowTranscript"]) } })
-    expect(layout.cards).toHaveLength(6)
+    expect(layout.cards).toHaveLength(1)
     expect(layout.cards.every((card) => Math.abs(card.left - layout.transcript.left) <= 1 && Math.abs(card.right - layout.transcript.right) <= 1)).toBe(true)
     expect(layout.requestsFollowTranscript).toBe(true)
     await page.close()
   }, 30_000)
 
-  test("distinguishes owned question indicators without changing native answers or touch targets", async () => {
-    for (const [width, marker, optionCount, actionCount] of [
-      [390, "Select Target Cluster", 2, 6],
-      [768, "syslog daemon bridge", 3, 4],
-      [1440, "Clarify Disambiguation Query", 4, 6],
+  test("marks selected question options with highlight fill only without losing native answers or touch targets", async () => {
+    for (const [width, initialMarker, settleCount, optionCount] of [
+      [390, "Permission · Network Socket Access · 1 of 3", 2, 2],
+      [768, "Guardrail · destructive-git · 1 of 2", 1, 3],
+      [1440, "Permission · Write File Request · 1 of 6", 3, 2],
     ] as const) {
       for (const theme of ["light", "dark"] as const) {
-        const page = await scenario("permission-guardrail-hard-review-form-requests", width, marker, theme)
+        const page = await scenario("permission-guardrail-form-requests", width, initialMarker, theme)
+        for (let step = 0; step < settleCount; step += 1) {
+          await page.evaluate(`[...document.querySelectorAll('#pending-requests .request__actions button')].find(button => button.textContent.trim() === 'Allow once')?.click()`)
+          for (let attempt = 0; attempt < 30; attempt += 1) {
+            if (step === settleCount - 1 ? await page.evaluate(`document.querySelector('#pending-requests form .question__option') !== null`) : await page.evaluate(`document.querySelector('#pending-requests .request__header')?.textContent?.includes(${JSON.stringify(`1 of ${settleCount - step + (width === 1440 ? 2 : 0)}`)})`)) break
+            await Bun.sleep(50)
+          }
+        }
+        for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('#pending-requests form .question__option') !== null`); attempt += 1) await Bun.sleep(50)
         const state = await page.evaluate(`(() => {
           const options = [...document.querySelectorAll('.request .question__option')]
           const selected = options.find(option => option.querySelector('input:checked'))
@@ -506,29 +516,23 @@ describe("remote responsive state behavior", () => {
           return {
             options: options.length,
             minHeight: Math.min(...options.map(option => option.getBoundingClientRect().height)),
-            selectedBorder: getComputedStyle(selected.querySelector('input')).borderInlineStartColor,
-            otherBorder: getComputedStyle(other.querySelector('input')).borderInlineStartColor,
-            selectedMarkScale: Number(getComputedStyle(selected.querySelector('input'), '::after').scale),
-            otherMarkScale: Number(getComputedStyle(other.querySelector('input'), '::after').scale),
+            selectedClipPath: getComputedStyle(selected.querySelector('input')).clipPath,
+            otherClipPath: getComputedStyle(other.querySelector('input')).clipPath,
             selectedFill: getComputedStyle(selected).backgroundColor,
             otherFill: getComputedStyle(other).backgroundColor,
-            selectedFrame: getComputedStyle(selected).borderTopLeftRadius + getComputedStyle(selected).borderInlineStartWidth,
             checked: document.querySelectorAll('.request .question__option input:checked').length,
             actions: document.querySelectorAll('.request button').length,
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, options: (decodeNumber)(record["options"]), minHeight: (decodeNumber)(record["minHeight"]), selectedBorder: (decodeString)(record["selectedBorder"]), otherBorder: (decodeString)(record["otherBorder"]), selectedMarkScale: (decodeNumber)(record["selectedMarkScale"]), otherMarkScale: (decodeNumber)(record["otherMarkScale"]), selectedFill: (decodeString)(record["selectedFill"]), otherFill: (decodeString)(record["otherFill"]), selectedFrame: (decodeString)(record["selectedFrame"]), checked: (decodeNumber)(record["checked"]), actions: (decodeNumber)(record["actions"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, options: (decodeNumber)(record["options"]), minHeight: (decodeNumber)(record["minHeight"]), selectedClipPath: (decodeString)(record["selectedClipPath"]), otherClipPath: (decodeString)(record["otherClipPath"]), selectedFill: (decodeString)(record["selectedFill"]), otherFill: (decodeString)(record["otherFill"]), checked: (decodeNumber)(record["checked"]), actions: (decodeNumber)(record["actions"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.options).toBe(optionCount)
         expect(state.minHeight).toBeGreaterThanOrEqual(44)
-        expect(state.selectedBorder).not.toBe(state.otherBorder)
-        expect(state.selectedMarkScale).toBeGreaterThan(state.otherMarkScale)
-        expect(state.selectedMarkScale).toBe(1)
-        expect(state.otherMarkScale).toBe(0)
-        expect(state.selectedFill).toBe("rgba(0, 0, 0, 0)")
+        expect(state.selectedClipPath).toBe("inset(50%)")
+        expect(state.otherClipPath).toBe("inset(50%)")
+        expect(state.selectedFill).not.toBe(state.otherFill)
         expect(state.otherFill).toBe("rgba(0, 0, 0, 0)")
-        expect(state.selectedFrame).toBe("8px0px")
         expect(state.checked).toBeGreaterThan(0)
-        expect(state.actions).toBeGreaterThanOrEqual(actionCount)
+        expect(state.actions).toBeGreaterThanOrEqual(2)
         expect(state.overflowing).toBe(false)
         await page.close()
       }
@@ -536,7 +540,7 @@ describe("remote responsive state behavior", () => {
   }, 30_000)
 
   test("keeps compact decision and account actions at least 44px", async () => {
-    const tablet = await scenario("permission-guardrail-hard-review-form-requests", 768, "syslog daemon bridge")
+    const tablet = await scenario("permission-guardrail-form-requests", 768, "Guardrail · destructive-git · 1 of 2")
     const tabletHeights = await tablet.evaluate(`[...document.querySelectorAll('.requests button')].map(button=>button.getBoundingClientRect().height)`, decodeArray(decodeNumber))
     expect(tabletHeights.length).toBeGreaterThan(0)
     expect(tabletHeights.every((height) => height >= 44)).toBe(true)
@@ -751,39 +755,37 @@ describe("remote responsive state behavior", () => {
   }, 30_000)
 
   test("renders truthful permission and guardrail actions without unsupported controls", async () => {
-    const page = await scenario("permission-guardrail-hard-review-form-requests", 1440, "Clarify Disambiguation Query")
-    const actions = await page.evaluate(`(() => {
-      const text = selector => [...document.querySelectorAll(selector)].map(button=>button.textContent.trim());
-      return {
-        hard:text('.request--hard .request__actions button'),
-        ordinary:text('.request--guardrail:not(.request--hard) .request__actions button'),
-        permission:text('.request--permission .request__actions button'),
-        unsupported:['New Session','Retry','Permission Guardrail'].filter(label=>document.body.innerText.includes(label)),
-      };
-    })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, hard: (decodeArray(decodeString))(record["hard"]), ordinary: (decodeArray(decodeString))(record["ordinary"]), permission: (decodeArray(decodeString))(record["permission"]), unsupported: (decodeArray(decodeString))(record["unsupported"]) } })
-    expect(actions.hard).toEqual(["Approve once", "Reject"])
-    expect(actions.ordinary).toEqual(["Approve once", "Always this process", "Reject"])
-    expect(actions.permission).toEqual(["Approve once", "Deny"])
-    expect(actions.permission).not.toContain("Always this session")
-    expect(actions.unsupported).toEqual([])
+    const page = await scenario("permission-guardrail-form-requests", 1440, "Permission · Write File Request · 1 of 6")
+    const permission = await page.evaluate(`[...document.querySelectorAll('.request--permission .request__actions button')].map(button => button.textContent.trim())`, decodeArray(decodeString))
+    const unsupported = await page.evaluate(`['New Session','Retry','Permission Guardrail'].filter(label => document.body.innerText.includes(label))`, decodeArray(decodeString))
+    expect(permission).toEqual(["Deny", "Allow once"])
+    expect(permission).not.toContain("Allow for this Session")
+    expect(unsupported).toEqual([])
+    await page.evaluate(`[...document.querySelectorAll('.request--permission .request__actions button')].find(button => button.textContent.trim() === 'Allow once').click()`)
+    for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('.request--guardrail .request__header')?.textContent?.includes('Guardrail · compiler-refactor · 1 of 5')`); attempt += 1) await Bun.sleep(50)
+    const firstGuardrail = await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`, decodeArray(decodeString))
+    await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].find(button => button.textContent.trim() === 'Allow once').click()`)
+    for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('.request--guardrail .request__header')?.textContent?.includes('Guardrail · force-push · 1 of 4')`); attempt += 1) await Bun.sleep(50)
+    const secondGuardrail = await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`, decodeArray(decodeString))
+    expect([firstGuardrail, secondGuardrail]).toEqual([["Deny", "Allow once", "Allow for this Session"], ["Deny", "Allow once", "Allow for this Session"]])
     await page.close()
   }, 30_000)
 
-  test("sends each rendered hard-review decision once and removes its pending card", async () => {
-    for (const [label, reply] of [["Reject", "reject"], ["Approve once", "once"]] as const) {
-      const page = await scenario("permission-guardrail-hard-review-form-requests", 1440, "Clarify Disambiguation Query")
+  test("sends each rendered guardrail decision once and removes its pending card", async () => {
+    for (const [label, reply] of [["Deny", "reject"], ["Allow once", "once"], ["Allow for this Session", "always"]] as const) {
+      const page = await scenario("permission-guardrail-form-requests", 768, "Guardrail · destructive-git · 1 of 2")
       try {
-        expect(await page.evaluate(`[...document.querySelectorAll('.request--hard .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Approve once", "Reject"])
-        await page.evaluate(`[...document.querySelectorAll('.request--hard .request__actions button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})?.click()`)
+        expect(await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Deny", "Allow once", "Allow for this Session"])
+        await page.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})?.click()`)
         for (let attempt = 0; attempt < 30; attempt += 1) {
-          if (await page.evaluate(`document.querySelector('.request--hard') === null`)) break
+          if (await page.evaluate(`document.querySelector('.request--guardrail') === null`)) break
           await Bun.sleep(50)
         }
         expect(await page.evaluate(`({
           requests: window.remoteMutationReport().filter(request => request.operation === 'session.guardrail.reply'),
-          pending: document.querySelectorAll('.request--hard').length,
+          pending: document.querySelectorAll('.request--guardrail').length,
         })`)).toEqual({
-          requests: [{ operation: "session.guardrail.reply", input: { requestID: "grq_hard", reply } }],
+          requests: [{ operation: "session.guardrail.reply", input: { requestID: "grq_force", reply } }],
           pending: 0,
         })
       } finally {

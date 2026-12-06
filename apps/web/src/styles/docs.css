@@ -674,6 +674,9 @@
   inline-size: auto;
   border-radius: var(--yc-radius-pill);
   border-color: var(--yc-line-field);
+}
+
+.filters--inline .filters__option:not(.filters__option--active) {
   background: var(--yc-plane-raised);
 }
 

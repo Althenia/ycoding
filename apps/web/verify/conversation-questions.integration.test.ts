@@ -103,7 +103,7 @@ test("a native question answer reaches the owned Form reply once and remains rea
   } finally { await page.close() }
 }, 60_000)
 
-test("native question grades update without selecting, losing a focused draft, or hiding reply-source attribution at narrow widths", async () => {
+test("native question grades update without selecting or losing a focused draft, and a settled question shows only its answer at narrow widths", async () => {
   const page = await browser.openPage()
   try {
     for (const [width, theme] of [[390, "light"], [1440, "dark"]] as const) {
@@ -111,9 +111,9 @@ test("native question grades update without selecting, losing a focused draft, o
       await page.navigate(`${origin}/verify/remote.html?view=chat&questionFlow=1&questionGrades=1&theme=${theme}`)
       await wait(page, `!!document.querySelector('#pending-requests .question__option input') && document.querySelector('#pending-requests').innerText.includes('Assessing options')`)
       await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture=document.querySelector('.fixture'); fixture.style.height='100dvh'; fixture.style.minHeight='0'; fixture.style.overflow='hidden'; })()`)
-      expect(await page.evaluate(`document.querySelector('#pending-requests').innerText`)).toContain("Answers YOLO")
+      expect(await page.evaluate(`document.querySelector('#pending-requests').innerText`)).toContain("Answers Auto")
       await page.evaluate(`(() => {const field=document.querySelector('#pending-requests .question__custom input'); field.value='Keep my draft'; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus(); window.focusedQuestionDraft=field;})()`)
-      const assessment = { mode: "yolo", sourceSessionID: "ses_parent", fields: [{ key: "q0", status: "assessed", reason: "The narrower scope is supported.", recommendation: ["Active only"], grades: [
+      const assessment = { mode: "auto", sourceSessionID: "ses_parent", fields: [{ key: "q0", status: "assessed", reason: "The narrower scope is supported.", recommendation: ["Active only"], grades: [
         { choice: "Active only", confidence: 0.96, evidence: "Only the active Session requires an immediate refresh. ".repeat(6) },
         { choice: "All advertised", confidence: 0.82, evidence: "Broader refresh increases request volume." },
       ] }] }
@@ -125,7 +125,7 @@ test("native question grades update without selecting, losing a focused draft, o
       expect(await page.evaluate(`document.querySelector('#pending-requests').innerText`)).toContain("Recommended: Active only")
       expect(await page.evaluate(`document.documentElement.scrollWidth>innerWidth`)).toBe(false)
       expect(await page.evaluate(`getComputedStyle(document.querySelector('.question__grade')).color===getComputedStyle(document.querySelector('.question__assessment')).color`)).toBe(true)
-      for (const [mode, status, reason] of [["yolo", "unavailable", "The evaluator timed out; choose an answer."], ["manual", "not_assessed", "Manual answers require your decision."], ["auto", "not_assessed", "Auto uses only explicit defaults or a unique Recommended option."]] as const) {
+      for (const [mode, status, reason] of [["auto", "unavailable", "No valid answer could be chosen; choose an answer."], ["manual", "not_assessed", "Manual answers require your decision."], ["auto", "not_assessed", "Auto uses only explicit defaults or a unique Recommended option."]] as const) {
         await page.evaluate(`window.remoteQuestionAssessment(${JSON.stringify({ mode, sourceSessionID: "ses_parent", fields: [{ key: "q0", status, reason }] })})`)
         await wait(page, `document.querySelector('#pending-requests').innerText.includes(${JSON.stringify(reason)})`)
         expect(await page.evaluate(`document.activeElement===window.focusedQuestionDraft && window.focusedQuestionDraft.value==='Keep my draft'`)).toBe(true)
@@ -138,43 +138,34 @@ test("native question grades update without selecting, losing a focused draft, o
       expect(await page.evaluate(`document.activeElement===window.focusedQuestionDraft && window.focusedQuestionDraft.value==='Keep my draft'`)).toBe(true)
       await Bun.write(new URL(`../../../.cache/tmp/web-reading/question-grades-pending-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
       await page.evaluate(`(() => {const form=document.querySelector('#pending-requests form'); form.querySelectorAll('.question__option input')[1].click(); form.requestSubmit(); form.requestSubmit();})()`)
-      await wait(page, `!document.querySelector('#pending-requests form') && document.querySelector('[aria-label="Recorded question"]')?.innerText.includes('answered by client')`)
-      const text = await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').innerText`)
-      expect(text).toContain("All advertised")
-      expect(text).toContain("confidence 0.96")
-      expect(text).not.toContain("automatically answered")
+      await wait(page, `!document.querySelector('#pending-requests form') && document.querySelector('[aria-label="Recorded question"]')?.innerText.includes('All advertised')`)
+      const provenance = ["automatically answered", "answered by", "answered via", "answer source", "Dots delegation", "coordinator", "Answers Auto", "confidence 0.96", "anchor ses_anchor", "binding_1", "own_1", "dev_1", "cli_1", "grt_1", "epoch_1"]
+      const text = await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').innerText`, decodeString)
+      expect(text).toContain("Which sessions should the workspace reload after reconnect?")
+      for (const label of provenance) expect(text).not.toContain(label)
+      expect(await page.evaluate(`document.querySelector('[aria-label="Recorded question"] .question__assessment')`)).toBeNull()
       expect(await page.evaluate(`window.requestLog.filter(row=>row.operation==='session.form.reply').map(row=>row.input)`)).toEqual([{ formID: "frm_fixture", answer: { q0: "All advertised" } }])
       expect(await page.evaluate(`document.documentElement.scrollWidth>innerWidth`)).toBe(false)
       await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').scrollIntoView({block:'start'})`)
       await wait(page, `(() => {const box=document.querySelector('[aria-label="Recorded question"]').getBoundingClientRect(), root=document.querySelector('.workspace__scroll').getBoundingClientRect(); return box.top<root.bottom&&box.bottom>root.top&&box.top<innerHeight&&box.bottom>0})()`)
       await Bun.write(new URL(`../../../.cache/tmp/web-reading/question-grades-settled-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-      for (const via of ["coordination", "yolo"] as const) {
-        await page.evaluate(`window.responseSnapshot(${JSON.stringify([{ id: "msg_coordinator_question", type: "assistant", content: [{ type: "tool", id: "call_coordinator_question", name: "question", state: { status: "completed", input: { questions: [{ header: "Scope", question: "Which sessions should reload?", options: [] }] }, structured: { answers: [["Active only"]], ...(via === "yolo" ? { assessment } : {}), source: { kind: "coordinator", coordinatorSessionID: "ses_coordinator", via } }, content: [] } }], time: { created: 1, completed: 2 } }])}, [], false)`)
-        await wait(page, `document.querySelector('[aria-label="Recorded question"]')?.innerText.includes('answered by coordinator ses_coordinator')`)
-        const attributed = await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').innerText`, decodeString)
-        expect(attributed).not.toContain("answered by client")
-        expect(attributed.includes("via Answers YOLO")).toBe(via === "yolo")
+      const sources = [
+        { kind: "coordinator", coordinatorSessionID: "ses_coordinator", via: "coordination" },
+        { kind: "coordinator", coordinatorSessionID: "ses_coordinator", via: "auto-answer" },
+        { kind: "coordinator", coordinatorSessionID: "ses_coordinator", via: "approve-for-me" },
+        { kind: "coordinator", coordinatorSessionID: "ses_coordinator", via: "goal" },
+        { kind: "dots-native", profile: "profile_fixture", credentialID: "credential_fixture", accountID: "account_fixture", accountGeneration: 0, environmentID: "environment_fixture", connectionID: "connection_fixture", clientID: "client_fixture", streamID: "stream_fixture", rootSessionID: "ses_root", accessRevision: 0, requestID: "request_fixture" },
+        { kind: "dots-delegation", anchorSessionID: "ses_anchor", delegationID: "delegation_one", revision: 3, exchangeID: "exchange_one" },
+        { kind: "dots-client", anchorSessionID: "ses_anchor", bindingID: "binding_1", delegationID: "delegation_two", revision: 4, exchangeID: "exchange_two", principal: { ownerID: "own_1", deviceID: "dev_1", clientID: "cli_1", grantID: "grt_1", epoch: "epoch_1" } },
+      ]
+      for (const [index, source] of sources.entries()) for (const automatic of [true, false]) {
+        await page.evaluate(`window.responseSnapshot(${JSON.stringify([{ id: `msg_settled_question_${index}`, type: "assistant", content: [{ type: "tool", id: `call_settled_question_${index}_${automatic}`, name: "question", state: { status: "completed", input: { questions: [{ header: "Scope", question: "Which sessions should reload?", options: [] }] }, structured: { answers: [["Active only"]], automatic, assessment, source }, content: [] } }], time: { created: 1, completed: 2 } }])}, [], false)`)
+        await wait(page, `document.querySelector('[aria-label="Recorded question"]')?.innerText.includes('Which sessions should reload?')`)
+        const settled = await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').innerText`, decodeString)
+        expect(settled).toContain("Active only")
+        for (const label of [...provenance, "ses_coordinator", "delegation_one", "delegation_two", "ses_root"]) expect(settled).not.toContain(label)
+        expect(await page.evaluate(`document.documentElement.scrollWidth>innerWidth`)).toBe(false)
       }
-      await page.evaluate(`window.responseSnapshot(${JSON.stringify([{ id: "msg_delegated_question", type: "assistant", content: [{ type: "tool", id: "call_delegated_question", name: "question", state: { status: "completed", input: { questions: [{ header: "Scope", question: "Which sessions should reload?", options: [] }] }, structured: { answers: [["Active only"]], source: { kind: "dots-delegation", anchorSessionID: "ses_anchor", delegationID: "delegation_one", revision: 3, exchangeID: "exchange_one" } }, content: [] } }], time: { created: 1, completed: 2 } }])}, [], false)`)
-      await wait(page, `document.querySelector('[aria-label="Recorded question"]')?.innerText.includes('answered by external client via Dots delegation delegation_one · anchor ses_anchor')`)
-      const delegated = await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').innerText`)
-      expect(delegated).toContain("Active only")
-      expect(delegated).not.toContain("answered by client")
-      expect(delegated).not.toContain("answered by coordinator")
-      expect(await page.evaluate(`document.documentElement.scrollWidth>innerWidth`)).toBe(false)
-      await page.evaluate(`window.responseSnapshot(${JSON.stringify([{ id: "msg_dots_client_question", type: "assistant", content: [{ type: "tool", id: "call_dots_client_question", name: "question", state: { status: "completed", input: { questions: [{ header: "Scope", question: "Which sessions should reload?", options: [] }] }, structured: { answers: [["Active only"]], source: { kind: "dots-client", anchorSessionID: "ses_anchor", bindingID: "binding_1", delegationID: "delegation_two", revision: 4, exchangeID: "exchange_two", principal: { ownerID: "own_1", deviceID: "dev_1", clientID: "cli_1", grantID: "grt_1", epoch: "epoch_1" } } }, content: [] } }], time: { created: 1, completed: 2 } }])}, [], false)`)
-      await wait(page, `document.querySelector('[aria-label="Recorded question"]')?.innerText.includes('answered by external client via Dots delegation delegation_two · anchor ses_anchor')`)
-      const dotsClient = await page.evaluate(`document.querySelector('[aria-label="Recorded question"]').innerText`)
-      expect(dotsClient).toContain("Active only")
-      expect(dotsClient).not.toContain("binding_1")
-      expect(dotsClient).not.toContain("own_1")
-      expect(dotsClient).not.toContain("dev_1")
-      expect(dotsClient).not.toContain("cli_1")
-      expect(dotsClient).not.toContain("grt_1")
-      expect(dotsClient).not.toContain("epoch_1")
-      expect(dotsClient).not.toContain("answered by client")
-      expect(dotsClient).not.toContain("answered by coordinator")
-      expect(await page.evaluate(`document.documentElement.scrollWidth>innerWidth`)).toBe(false)
     }
   } finally { await page.close() }
 }, 60_000)

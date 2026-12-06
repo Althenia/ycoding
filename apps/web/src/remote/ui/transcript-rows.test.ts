@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { applySessionEvent, createSessionView, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
-import { foldRecallEvents } from "../../../../../packages/client/src/cue-recall"
+import { foldRecallEvents } from "../presentation/cue-recall"
 import { transcriptRows } from "./transcript-rows"
 
 const decision = (requestID: string, created: number, reply: GuardrailDecisionView["reply"] = "reject"): GuardrailDecisionView => ({ sessionID: "ses_a", requestID, created, reply })

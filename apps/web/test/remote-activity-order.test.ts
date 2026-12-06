@@ -3,7 +3,7 @@ import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { createRemoteStoreClock } from "./remote-store-clock"
-import { listPage, parseListQuery } from "../../../packages/cli/src/remote-operations"
+import { sessionPage } from "./session-pages"
 import { startRelayDouble, waitFor, type RelayRequestHandler } from "./relay-double"
 
 const workspace = { id: "wsp_fixture", projectID: "prj_fixture", directory: "/fixture/project" }
@@ -148,14 +148,14 @@ test("waiting-only changes refresh filtered pages and discover previously unload
   } finally { await h.close() }
 })
 
-test.each(["waiting", "running"] as const)("real connector pages remain complete through moving %s groups after store ID dedupe", async (group) => {
+test.each(["waiting", "running"] as const)("fixture pages remain complete through moving %s groups after store ID dedupe", async (group) => {
   const inventory = Array.from({ length: 100 }, (_, index) => row(`ses_move_${String(index).padStart(3, "0")}`, index === 80 ? 2_000 : 1_000 - index, 1_000 - index))
   let waiting = new Set(group === "waiting" ? inventory.slice(0, 25).map((row) => row.id) : [])
   let running = new Set(inventory.slice(0, group === "waiting" ? 50 : 25).map((row) => row.id))
   const relay = await startRelayDouble({ handler: (request) => {
     if (request.operation === "workspace.list") return { ok: true, value: { data: [workspace] } }
     if (request.operation === "session.status") return { ok: true, value: { running: [...running], attention: [...waiting] } }
-    if (request.operation === "session.list") return { ok: true, value: listPage(inventory, parseListQuery({ ...request.input, workspace: undefined }), running, waiting) }
+    if (request.operation === "session.list") return { ok: true, value: sessionPage(inventory, request.input, running, waiting) }
     return "default"
   } })
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (id, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers }) })
@@ -190,7 +190,7 @@ test("status refresh retains a loaded multi-page window instead of collapsing it
   const relay = await startRelayDouble({ handler: (request) => {
     if (request.operation === "workspace.list") return { ok: true, value: { data: [workspace] } }
     if (request.operation === "session.status") return { ok: true, value: { running: [], attention: [...waiting] } }
-    if (request.operation === "session.list") return { ok: true, value: listPage(inventory, parseListQuery({ ...request.input, workspace: undefined }), new Set(), waiting) }
+    if (request.operation === "session.list") return { ok: true, value: sessionPage(inventory, request.input, new Set(), waiting) }
     return "default"
   } })
   const clock = createRemoteStoreClock()
@@ -218,7 +218,7 @@ test("paged classification keeps waiting-first order when the global status read
   const relay = await startRelayDouble({ handler: (request) => {
     if (request.operation === "workspace.list") return { ok: true, value: { data: [workspace] } }
     if (request.operation === "session.status") return { ok: false, code: "message_too_large", message: "Status output exceeds its frame bound" }
-    if (request.operation === "session.list") return { ok: true, value: listPage(inventory, parseListQuery({ ...request.input, workspace: undefined }), new Set([inventory[1]!.id]), new Set([inventory[0]!.id])) }
+    if (request.operation === "session.list") return { ok: true, value: sessionPage(inventory, request.input, new Set([inventory[1]!.id]), new Set([inventory[0]!.id])) }
     return "default"
   } })
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (id, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers }) })
@@ -243,7 +243,7 @@ test.each([
     if (request.operation === "session.status") return { ok: true, value: { running: [], attention: [] } }
     if (request.operation !== "session.list") return "default"
     if (request.input?.around !== undefined) return { ok: false, code, message }
-    return { ok: true, value: listPage(inventory, parseListQuery({ ...request.input, workspace: undefined }), new Set(), new Set()) }
+    return { ok: true, value: sessionPage(inventory, request.input, new Set(), new Set()) }
   } })
   const store = createRemoteStore({ http: createRemoteHttp({ baseURL: relay.httpURL }), createTransport: (id, handlers, fence) => createRemoteTransport({ ...fence, url: relay.wsURL(id), handlers }) })
   try {

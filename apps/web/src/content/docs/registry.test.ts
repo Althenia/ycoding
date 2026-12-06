@@ -94,7 +94,7 @@ describe("documentation index", () => {
     const resource = findDocPage("configuration/tools")?.sections.find((section) => section.heading === "Resource limits")
     const rows = resource?.blocks.flatMap((block) => block.kind === "table" ? block.rows : []) ?? []
     expect(rows.find((row) => row[0] === "`shell_memory_limit_mb`")?.[3]).toContain("overrides it per call")
-    expect(rows.find((row) => row[0] === "`shell_sandbox`")?.[3]).toContain("isolation")
+    expect(rows.find((row) => row[0] === "`sandbox`")?.[3]).toContain("isolation")
     expect(JSON.stringify(DOC_PAGES)).not.toContain("shell_queue")
   })
 
@@ -194,7 +194,7 @@ describe("structured decision documentation", () => {
     expect(text).toContain("review box while deferred")
     expect(text).not.toContain("/guardrail-decision")
     expect(text).toContain("valid deterministic fallback")
-    expect(text).toContain("Answers Auto uses a valid explicit default")
+    expect(text).toContain("Answers Auto settles ordinary questions and Forms without a model: a valid explicit default, then the unique Recommended option")
     expect(text).not.toContain("auto_answer")
     expect(text).not.toContain("decide_reviews: true (default false)")
     expect(text).toContain("permission ceilings")
@@ -214,50 +214,35 @@ describe("structured decision documentation", () => {
       ],
     } })
     expect(JSON.stringify(findDocPage("configuration/goal")?.sections)).toContain("explicit goal")
-    expect(JSON.stringify(findDocPage("configuration/guardrails")?.sections)).toContain("Guardrails YOLO bypasses")
+    expect(JSON.stringify(findDocPage("configuration/guardrails")?.sections)).toContain("Guardrails Auto approves every review regardless of defer")
     const rejected = findDocPage("configuration")?.sections.flatMap((section) => section.blocks)
       .find((block) => block.kind === "code" && block.label === "Rejected keys")
     expect(rejected?.kind === "code" ? rejected.code : "").toContain("decisions")
   })
 
-  test("documents the current built-in guardrail tiers and outside-repository review", () => {
+  test("documents guardrails as configuration rules with the startup defaults and no built-in tiers", () => {
     const guardrails = JSON.stringify(findDocPage("configuration/guardrails")?.sections)
-    for (const rule of [
-      "standard.review.project-deletion",
-      "standard.review.home-child",
-      "standard.review.git-destructive",
-      "standard.review.force-push",
-      "standard.review.database-destructive",
-      "standard.review.outside-repo",
-    ]) expect(guardrails).toContain(rule)
-    expect(guardrails).not.toContain("standard.review.broad-deletion")
-    expect(guardrails).not.toContain("standard.review.publish")
-    expect(guardrails).toContain("while deferred")
-    expect(guardrails).not.toContain("guardrail-decision")
-    expect(guardrails).toContain("case-sensitive")
-    expect(guardrails).toContain("Guardrails Auto")
-    expect(guardrails).not.toMatch(/YOLO [0-9]/)
-    expect(guardrails).not.toContain("0.95")
-    expect(guardrails).toContain("catastrophic")
-    expect(guardrails).toContain("Guardrails YOLO bypasses")
+    for (const rule of ["destructive-git", "force-push", "destructive-sql", "home-root-deletion", "`allow` | `ask` | `deny`", "enabled: false", "~/.config/ycoding/guardrails/", "Allow for this Session", "while deferred", "case-sensitive", "Guardrails Auto"])
+      expect(guardrails).toContain(rule)
+    for (const removed of ["standard.review", "standard.catastrophic", "outside-repo", "outside the repository", "atastrophic", "hard_review", "Hard review", "hard review", "decide_reviews", "decide_hard_reviews", "hard_review_expiry_minutes", "profile", "guardrail-decision", "YOLO", "0.95"])
+      expect(guardrails).not.toContain(removed)
   })
 
-  test("guardrail documentation pins per-choice thresholds and the hard-review delegation setting", () => {
+  test("guardrail documentation lists the remaining settings, the default rules and the three replies", () => {
     const blocks = findDocPage("configuration/guardrails")?.sections.flatMap((section) => section.blocks) ?? []
-    const tiers = blocks.find((block) => block.kind === "table" && block.head[0] === "Tier")
-    const catastrophic = tiers?.kind === "table" ? tiers.rows.filter((row) => row[0] === "Catastrophic deny") : []
-    expect(catastrophic.length).toBeGreaterThan(0)
-    for (const row of catastrophic) expect(row[3]).toContain("unless Guardrails YOLO is enabled")
+    const defaults = blocks.find((block) => block.kind === "table" && block.head[0] === "File")
+    expect(defaults?.kind === "table" ? defaults.rows.map((row) => [row[1], row[2]]) : undefined).toEqual([
+      ["`destructive-git`", "`ask`"], ["`force-push`", "`ask`"], ["`destructive-sql`", "`ask`"], ["`home-root-deletion`", "`deny`"],
+    ])
     const escalation = blocks.find((block) => block.kind === "paragraph" && block.text.startsWith("An explicit decision-tool grade"))
     expect(escalation?.kind === "paragraph" ? escalation.text : "").toContain("does not grant permission or prove completion")
     expect(escalation?.kind === "paragraph" ? escalation.text : "").toContain("prompts and commands do not end it")
-    const settings = blocks.find((block) => block.kind === "table" && block.head[0] === "Field")
-    const hard = settings?.kind === "table" ? settings.rows.find((row) => row[0] === "`guardrails.decide_hard_reviews`") : undefined
-    expect(hard?.slice(0, 3)).toEqual(["`guardrails.decide_hard_reviews`", "boolean", "`true`"])
-    expect(hard?.[3]).toContain("Guardrails YOLO bypasses blockers")
-    const master = settings?.kind === "table" ? settings.rows.find((row) => row[0] === "`guardrails.decide_reviews`") : undefined
-    expect(master?.slice(0, 3)).toEqual(["`guardrails.decide_reviews`", "boolean", "`true` when omitted"])
-    expect(master?.[3]).toContain("Guardrails YOLO bypasses blockers")
+    const settings = blocks.find((block) => block.kind === "table" && block.head[0] === "Field" && block.head[1] === "Type")
+    expect(settings?.kind === "table" ? settings.rows.map((row) => row[0]) : undefined).toEqual([
+      "`guardrails.enabled`", "`guardrails.max_concurrent_shells`", "`guardrails.shell_wait_seconds`", "`guardrails.max_concurrent_subagents`", "`guardrails.max_pending_reviews`",
+    ])
+    const replies = blocks.find((block) => block.kind === "table" && block.head[0] === "Choice")
+    expect(replies?.kind === "table" ? replies.rows.map((row) => row[1]) : undefined).toEqual(["`reject`", "`once`", "`always`"])
     const options = findDocPage("configuration")?.sections.flatMap((section) => section.blocks) ?? []
     const answer = options.flatMap((block) => (block.kind === "table" ? block.rows : [])).find((row) => row[0] === "`auto_answer`")
     expect(answer).toBeUndefined()
@@ -268,18 +253,18 @@ describe("structured decision documentation", () => {
     expect(page?.title).toBe("Autonomous mode")
     expect(findDocPage("configuration/yolo")).toBeUndefined()
     const text = JSON.stringify(page?.sections)
-    for (const required of ["`permissions`", "`guardrails`", "`answers`", "Manual", "YOLO", "Auto", "Approval chip", "command palette", "`/always-ask`", "`/auto`", "`/yolo`", "`1`, `2`, `3`", "--permissions", "--guardrails", "--answers", "YOLO removes every blocker", "local Manual never cancels inherited authority"]) expect(text).toContain(required)
-    for (const removed of ["`/autonomous`", "/auto-permission", "/auto-guardrail", "/auto-answer", "--yolo", "--auto-", "autoPermission", "autoAnswer"]) expect(text).not.toContain(removed)
+    for (const required of ["`permissions`", "`guardrails`", "`answers`", "Manual", "Approve for me", "Auto", "approve_for_me", "Approval chip", "command palette", "`/always-ask`", "`/approve-for-me`", "`/auto`", "`/sandbox`", "Sandboxed", "Full Access", "session.autonomy.set", "`1`, `2`, `3`", "Permissions settle every `ask` request once", "the unique `Recommended` option", "local Manual never cancels inherited authority"]) expect(text).toContain(required)
+    for (const removed of ["`/autonomous`", "/auto-permission", "/auto-guardrail", "/auto-answer", "--yolo", "--auto-", "autoPermission", "autoAnswer", "YOLO", "yolo", "yolo_accepted_at", "risk acceptance"]) expect(text).not.toContain(removed)
     for (const slug of ["usage/tui", "usage/cli", "usage/remote", "usage/sessions", "configuration", "configuration/guardrails", "configuration/permissions", "configuration/tools", "getting-started"]) {
       const body = JSON.stringify(findDocPage(slug)?.sections)
-      for (const removed of ["`/autonomous`", "/auto-permission", "/auto-guardrail", "/auto-answer", "/sleep", "/wake", "--yolo", "--auto-permission", "autoPermission", "autoGuardrail", "autoAnswer"]) expect(body).not.toContain(removed)
+      for (const removed of ["`/autonomous`", "/auto-permission", "/auto-guardrail", "/auto-answer", "/sleep", "/wake", "--yolo", "--auto-permission", "autoPermission", "autoGuardrail", "autoAnswer", "YOLO", "yolo"]) expect(body).not.toContain(removed)
     }
   })
 
-  test("current usage docs name the Autonomous modes and keep hard-review approval human-only", () => {
+  test("current usage docs name the Autonomous modes and describe no hard-review tier", () => {
     const remote = findDocPage("usage/remote")
     const control = remote?.sections.flatMap((section) => section.blocks).find((block) => block.kind === "table" && block.head[0] === "Autonomy control")
-    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["Always Ask", "Auto", "YOLO", "Goal"])
+    expect(control?.kind === "table" ? control.rows.map((row) => row[0]) : undefined).toEqual(["Always Ask", "Approve for me", "Auto", "Sandboxed / Full Access", "Goal"])
     for (const slug of ["usage/tui", "usage/cli", "usage/remote", "configuration/autonomous", "configuration/guardrails", "configuration/tools"]) {
       const text = JSON.stringify(findDocPage(slug)?.sections)
       expect(text).not.toContain("unless /sleep delegates")
@@ -290,6 +275,7 @@ describe("structured decision documentation", () => {
       expect(text).not.toContain("Allow tools")
       expect(text).not.toContain("Tools + reviews")
       expect(text).not.toContain("auto_answer")
+      expect(text).not.toMatch(/hard review|hard-review|Hard guardrail|catastrophic/i)
     }
   })
 })

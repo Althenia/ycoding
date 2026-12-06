@@ -221,6 +221,11 @@ describe("remote team facts", () => {
       await waitFor(() => test.store.state().team?.tasks[0]?.cacheHitRatio === 0.75)
       expect(test.store.state().team?.tasks[0]).toMatchObject({ question: { id: "qst_1" }, tokens: 20, cost: 0.25, contextTotal: 800, cacheRead: 3 })
       expect(test.store.state().team).toMatchObject({ shellStatus: "ready", sideChatStatus: "ready", shells: [{ id: "sh_child", ownerID: "ses_child" }, { id: "sh_check", status: "running" }], sideChats: [{ id: "ses_btw" }] })
+      const original = test.store.state().view!
+      test.store.container.setState((current) => ({ ...current, view: { ...original, requests: [{ kind: "permission", id: "perm_first", action: "write", resources: [], askedAt: 1 }] } }))
+      expect(await test.store.answerSubagent("ses_child", "qst_1", "staging")).toMatchObject({ status: "failed", message: expect.stringContaining("pending requests") })
+      expect(test.relay.requests.filter((request) => request.operation === "session.subagent.answer")).toHaveLength(0)
+      test.store.container.setState((current) => ({ ...current, view: original }))
       expect(await test.store.answerSubagent("ses_child", "qst_1", "staging")).toMatchObject({ status: "ok" })
       expect(test.store.state().team?.tasks[0]?.state).toBe("running")
       expect(await test.store.cancelSubagent("ses_child")).toMatchObject({ status: "ok" })
@@ -285,23 +290,56 @@ describe("remote team facts", () => {
     } finally { held.resolve("default"); await test.stop() }
   })
 
-  test("a lost connection keeps the rows, shells and side chats on screen while they are read again", async () => {
-    const test = await setup(() => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }), undefined, (request) => {
+  test("a lost connection keeps the rows, shells, side chats and family activity ready on screen and re-fetches in place on reopen", async () => {
+    let subagentReads = 0
+    let shellReads = 0
+    let sideChatReads = 0
+    let familyReads = 0
+    const test = await setup(() => {
+      subagentReads += 1
+      return { ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }
+    }, undefined, (request) => {
       if (request.operation === "session.team.economics") return { ok: true, value: { data: [{ sessionID: "ses_child", cost: 0.25, tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }] } }
-      if (request.operation === "session.team.shell.list") return { ok: true, value: { data: [{ id: "sh_child", ownerID: "ses_child", command: "bun test", status: "running", startedAt: 1 }] } }
-      if (request.operation === "session.side-chat.list") return { ok: true, value: { data: [{ id: "ses_btw", title: "Side question", updatedAt: 3 }], cursor: {} } }
+      if (request.operation === "session.team.shell.list") {
+        shellReads += 1
+        return { ok: true, value: { data: [{ id: shellReads === 1 ? "sh_child" : "sh_fresh", ownerID: "ses_child", command: "bun test", status: "running", startedAt: 1 }] } }
+      }
+      if (request.operation === "session.side-chat.list") {
+        sideChatReads += 1
+        return { ok: true, value: { data: [{ id: sideChatReads === 1 ? "ses_btw" : "ses_btw_2", title: "Side question", updatedAt: 3 }], cursor: {} } }
+      }
+      if (request.operation === "session.family.activity") {
+        familyReads += 1
+        return { ok: true, value: { data: [{ sessionID: "ses_a", executing: false }, { sessionID: "ses_child", executing: true }] } }
+      }
       return "default"
     })
     try {
       test.store.watchTeam(true)
+      test.store.watchFamilyActivity(true)
       await test.store.selectSession("ses_a")
-      await waitFor(() => test.store.state().team?.status === "ready")
+      await waitFor(() => test.store.state().team?.status === "ready" && test.store.state().familyActivity?.status === "ready")
       await test.store.loadTeamControls()
       await waitFor(() => test.store.state().team?.sideChatStatus === "ready" && test.store.state().team?.tasks[0]?.tokens === 2)
-      test.relay.dropConnections(1006, "")
-      await waitFor(() => test.store.state().transport.kind !== "open")
-      expect(test.store.state().team).toMatchObject({ status: "loading", shellStatus: "loading", sideChatStatus: "loading",
-        tasks: [{ sessionID: "ses_child", tokens: 2 }], shells: [{ id: "sh_child" }], sideChats: [{ id: "ses_btw" }] })
+      const statuses: { readonly team?: string; readonly shell?: string; readonly sideChat?: string; readonly family?: string }[] = []
+      const unsubscribe = test.store.subscribe(() => statuses.push({
+        team: test.store.state().team?.status,
+        shell: test.store.state().team?.shellStatus,
+        sideChat: test.store.state().team?.sideChatStatus,
+        family: test.store.state().familyActivity?.status,
+      }))
+      try {
+        test.relay.dropConnections(1006, "")
+        await waitFor(() => test.store.state().transport.kind !== "open")
+        expect(test.store.state().team).toMatchObject({ status: "ready", shellStatus: "ready", sideChatStatus: "ready", pageLoading: false, refreshing: false,
+          tasks: [{ sessionID: "ses_child", tokens: 2 }], shells: [{ id: "sh_child" }], sideChats: [{ id: "ses_btw" }] })
+        expect(test.store.state().familyActivity?.status).toBe("ready")
+        await waitFor(() => test.store.state().transport.kind === "open" && subagentReads >= 2 && familyReads >= 2 &&
+          test.store.state().team?.shells[0]?.id === "sh_fresh" && test.store.state().team?.sideChats[0]?.id === "ses_btw_2")
+        expect(test.store.state().team).toMatchObject({ status: "ready", shellStatus: "ready", sideChatStatus: "ready",
+          shells: [{ id: "sh_fresh" }], sideChats: [{ id: "ses_btw_2" }] })
+      } finally { unsubscribe() }
+      expect(statuses.every((entry) => entry.team === "ready" && entry.shell === "ready" && entry.sideChat === "ready" && entry.family === "ready")).toBe(true)
     } finally { await test.stop() }
   }, pacedFlowTimeoutMs)
 

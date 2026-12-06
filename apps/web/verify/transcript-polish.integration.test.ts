@@ -41,23 +41,23 @@ async function open(theme: "light" | "dark", extra: string, viewport: (typeof vi
 }
 
 describe("transcript activity and queued input", () => {
-  test("shows activity in the transcript, never in the composer, and labels queued input once", async () => {
+  test("docks pending requests directly without a waiting activity banner, keeps composer status empty, and labels queued input once", async () => {
     const page = await open("light", "&requests=form&queued=1")
     try {
-      await until(page, `document.querySelector('.transcript-activity__status') !== null && document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"])') !== null`)
+      await until(page, `document.querySelector('#pending-requests form') !== null && document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"])') !== null`)
       const state = await page.evaluate(`(() => {
         const activity = document.querySelector('.transcript-activity')
         const queued = [...document.querySelectorAll('.transcript-message:has(.delivery-status[data-state="queued"])')]
         return {
           slots: document.querySelectorAll('.session-status__slot').length,
-          activityInScroll: !!activity?.closest('.workspace__scroll'),
+          dockedForm: document.querySelector('#pending-requests form') !== null,
           activity: activity?.textContent.trim() ?? '',
           composerStatus: document.querySelectorAll('.composer [role="status"]:not(.transcript-message__receipt):not(.session-status__announce)').length,
           queued: queued.length,
           queuedLabels: queued.reduce((count, row) => count + [...row.querySelectorAll('.transcript-message__receipt')].filter((element) => element.getAttribute('title')?.startsWith('Queued for processing')).length, 0),
         }
       })()`)
-      expect(state).toEqual({ slots: 0, activityInScroll: true, activity: "Waiting for your decision", composerStatus: 0, queued: 1, queuedLabels: 1 })
+      expect(state).toEqual({ slots: 0, dockedForm: true, activity: "", composerStatus: 0, queued: 1, queuedLabels: 1 })
     } finally { await page.close() }
   }, 30_000)
 })
@@ -153,7 +153,7 @@ for (const theme of ["light", "dark"] as const) {
               insetStart: Math.round(card.left - content),
               insetEnd: Math.round(content + scroller.clientWidth - card.right),
               scrollerBelowCard: box.bottom >= card.bottom - 1,
-              clear: [named('Send answer', button('Send answer')), named('Cancel', button('Cancel')), named('queued bubble', document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"]) .transcript-message__bubble')), named('activity row', document.querySelector('.transcript-activity'))],
+              clear: [named('Send answer', button('Send answer')), named('Cancel', button('Cancel')), named('queued bubble', document.querySelector('.transcript-message:has(.delivery-status[data-state="queued"]) .transcript-message__bubble'))],
               cardTop: Math.round(card.top),
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, placeholder: (decodeString)(record["placeholder"]), radius: (decodeNumber)(record["radius"]), shadow: (decodeString)(record["shadow"]), fieldBorder: (decodeString)(record["fieldBorder"]), insetStart: (decodeNumber)(record["insetStart"]), insetEnd: (decodeNumber)(record["insetEnd"]), scrollerBelowCard: (decodeBoolean)(record["scrollerBelowCard"]), clear: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, name: (decodeString)(record["name"]), bottom: (decodeNumber)(record["bottom"]) } }))(record["clear"]), cardTop: (decodeNumber)(record["cardTop"]) } })

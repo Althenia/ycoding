@@ -83,19 +83,25 @@ test("shows one prompt segment's file counts after its last assistant and expand
 
 test("holds captured changes until the selected Session stops running", async () => {
   const page = await browser!.openPage()
+  const openFixture = async (query: string) => {
+    await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?${query}`)
+    const ready = `typeof window.setFileChangeStatus === "function" && !!document.querySelector('[data-message-id="msg_latest"]')`
+    for (let attempt = 0; attempt < 100 && !await page.evaluate(ready, decodeBoolean); attempt++) await Bun.sleep(50)
+    expect(await page.evaluate(ready, decodeBoolean)).toBe(true)
+  }
   try {
-    await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?file-changes=captured&status=running`)
+    await openFixture("file-changes=captured&status=running")
     expect(await page.evaluate(`document.querySelectorAll('.file-change-card').length`)).toBe(0)
     await page.evaluate(`window.setFileChangeStatus("idle")`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[data-message-id="msg_latest"] .file-change-card')`); attempt++) await Bun.sleep(50)
     expect(await page.evaluate(`!!document.querySelector('[data-message-id="msg_latest"] .file-change-card')`)).toBe(true)
 
-    await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?file-changes=captured&status=interrupted`)
+    await openFixture("file-changes=captured&status=interrupted")
     expect(await page.evaluate(`!!document.querySelector('[data-message-id="msg_latest"] .file-change-card')`)).toBe(true)
 
-    await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?file-changes=segments&status=running`)
+    await openFixture("file-changes=segments&status=running")
     expect(await page.evaluate(`[...document.querySelectorAll('.file-change-card')].map(card => card.closest('[data-message-id]').getAttribute('data-message-id'))`)).toEqual(["msg_first_reply"])
-    await page.navigate(`http://127.0.0.1:${port}/verify/transcript.html?file-changes=segments&status=idle`)
+    await openFixture("file-changes=segments&status=idle")
     expect(await page.evaluate(`[...document.querySelectorAll('.file-change-card')].map(card => card.closest('[data-message-id]').getAttribute('data-message-id'))`)).toEqual(["msg_first_reply", "msg_latest"])
   } finally { await page.close() }
 }, 20_000)

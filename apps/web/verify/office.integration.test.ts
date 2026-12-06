@@ -394,7 +394,7 @@ describe("remote Office presentation", () => {
   }, 60_000)
 
   test("points to pending requests from the office and keeps replies on the existing cards", async () => {
-    const page = await openRemote("scenario=permission-guardrail-hard-review-form-requests-1440&presentation=office")
+    const page = await openRemote("scenario=permission-guardrail-form-requests-1440&presentation=office")
     try {
       expect(await until(page, `document.querySelector('.office-attention') !== null`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('.office-attention').textContent`)).toMatch(/need(s)? your reply/)
@@ -402,7 +402,7 @@ describe("remote Office presentation", () => {
       expect(await until(page, `document.activeElement?.id === 'pending-requests'`)).toBe(true)
 
       const before = await page.evaluate(`remoteOperationReport()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transports: (decodeNumber)(record["transports"]), operations: (decodeDictionary(decodeNumber))(record["operations"]) } })
-      await page.evaluate(`[...document.querySelectorAll('#pending-requests button')].find((button) => button.textContent.trim() === 'Approve once').click()`)
+      await page.evaluate(`[...document.querySelectorAll('#pending-requests button')].find((button) => button.textContent.trim() === 'Allow once').click()`)
       expect(await until(page, `(remoteOperationReport().operations['session.permission.reply'] ?? 0) === ${(before.operations["session.permission.reply"] ?? 0) + 1}`)).toBe(true)
       expect(await page.evaluate(`document.querySelector('#pending-requests')?.textContent.includes('human decision') ?? false`)).toBe(true)
     } finally {

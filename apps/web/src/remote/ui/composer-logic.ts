@@ -10,12 +10,13 @@ export type ComposerOption = { readonly label: string; readonly description?: st
 const unsupportedSlashActions = new Set(["cd", "editor", "skills", "btw", "btw-send", "daybreak", "move", "dots", "sleep", "wake"])
 const autonomyActions = {
   defer: { kind: "defer", description: "Toggle deferral of unresolved decisions" },
+  sandbox: { kind: "sandbox", description: "Toggle Sandboxed and Full Access execution mode" },
   "keep-awake": { kind: "keepAwake", description: "Toggle keeping this machine awake" },
 } as const
 export const approvalActions = {
   "always-ask": { mode: "manual", description: "Set approval mode to Always Ask" },
+  "approve-for-me": { mode: "approve_for_me", description: "Set approval mode to Approve for me" },
   auto: { mode: "auto", description: "Set approval mode to Auto" },
-  yolo: { mode: "yolo", description: "Set approval mode to YOLO" },
 } as const
 const localSessionActions = new Set(["goal", "suggest", ...Object.keys(autonomyActions), ...Object.keys(approvalActions)])
 
@@ -37,21 +38,16 @@ export function queuedDraftDelivery(draft: string, queued: string | undefined, s
   return queuedPromptIndicator(draft, queued) ? "queue" : selected
 }
 
-export function effortLabel(variant: string, model?: ModelOption): string {
+export function effortLabel(variant: string): string {
   const labels: Record<string, string> = { none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", "extra high": "Extra High", max: "Max", default: "Default" }
-  const prefix = model?.providerID === "cursor" ? [model.name, model.id,
-    model.name.replace(/(?:\s+(?:Fast|Ultrafast|\d+(?:\.\d+)?[km]))+$/i, ""),
-    model.id.replace(/(?:-(?:fast|ultrafast|\d+(?:\.\d+)?[km]))+$/i, ""),
-  ].find((prefix) => variant.toLowerCase().startsWith(`${prefix.toLowerCase()} `)) : undefined
-  const clean = prefix === undefined ? variant : variant.slice(prefix.length + 1).replace(/\s+(?:Fast|Ultrafast)[\u200b-\u200d\ufeff]*$/i, "")
-  return Object.hasOwn(labels, clean.toLowerCase()) ? labels[clean.toLowerCase()]! : variant
+  return Object.hasOwn(labels, variant.toLowerCase()) ? labels[variant.toLowerCase()]! : variant
 }
 
-export function orderedVariants(variants: readonly string[], model?: ModelOption): string[] {
+export function orderedVariants(variants: readonly string[]): string[] {
   const intensity = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
   return [...variants].sort((a, b) => {
-    const left = intensity.indexOf(effortLevel(a, model))
-    const right = intensity.indexOf(effortLevel(b, model))
+    const left = intensity.indexOf(effortLevel(a))
+    const right = intensity.indexOf(effortLevel(b))
     return (left < 0 ? intensity.length : left) - (right < 0 ? intensity.length : right)
   })
 }
@@ -158,8 +154,8 @@ export function profileForModel(models: readonly ModelOption[], current: ModelRe
   return current?.providerID === target.providerID ? current.profile : undefined
 }
 
-export function effortLevel(variant: string | undefined, model?: ModelOption) {
-  const label = variant === undefined ? undefined : effortLabel(variant, model).toLowerCase()
+export function effortLevel(variant: string | undefined) {
+  const label = variant === undefined ? undefined : effortLabel(variant).toLowerCase()
   const level = label === "extra high" ? "xhigh" : label
   return level === "none" || level === "minimal" || level === "low" || level === "medium" || level === "high" || level === "xhigh" || level === "max" ? level : "fallback"
 }

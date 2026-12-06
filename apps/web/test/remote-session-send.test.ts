@@ -11,12 +11,30 @@ function gate() {
 }
 
 async function harness(handler: RelayRequestHandler, now?: () => number, deterministicIDs = true) {
-  const relay = await startRelayDouble({ handler, advertisedSessions: ["ses_a", "ses_b"] })
+  let modelDeadline: (() => void) | undefined
+  const relay = await startRelayDouble({ handler: async (request) => {
+    const outcome = await handler(request)
+    if (request.operation === "session.switchModel" && typeof outcome === "object" && outcome !== null && "ok" in outcome && !outcome.ok && outcome.code === "outcome_unknown")
+      return { wire: () => {
+        if (!modelDeadline) throw new Error("Missing model-switch deadline")
+        modelDeadline()
+      } }
+    return outcome
+  }, advertisedSessions: ["ses_a", "ses_b"] })
   let ids = 0
   let transport: ReturnType<typeof createRemoteTransport> | undefined
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
-    createTransport: (deviceID, handlers) => (transport = createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20 })),
+    createTransport: (deviceID, handlers) => (transport = createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20,
+      schedule: (callback, ms) => {
+        if (ms === RemoteLimits.compactionTimeoutMs) {
+          modelDeadline = callback
+          return () => { if (modelDeadline === callback) modelDeadline = undefined }
+        }
+        const timer = setTimeout(callback, ms)
+        return () => clearTimeout(timer)
+      },
+    })),
     ...(deterministicIDs ? { createMessageID: () => `msg_send_${++ids}` } : {}),
     now,
     batchMs: 0,
@@ -30,6 +48,31 @@ async function harness(handler: RelayRequestHandler, now?: () => number, determi
 const source = { id: "ses_a", projectID: "prj_test", location: { directory: "/work" }, title: "Source" }
 
 describe("remote Session nonblocking sends", () => {
+  test("model switching preserves the browser connection through live selection and prompt admission", async () => {
+    const model = { id: "next", providerID: "synthetic", variant: "high", profile: "work" }
+    const selected = gate()
+    const context = await harness((request) => request.operation === "session.switchModel" ? selected.promise : "default")
+    try {
+      const transport = context.transport
+      expect(await context.store.sendPrompt({ text: "Use the selected model", delivery: "steer", model })).toBe(true)
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.switchModel"))
+      expect(context.store.state().transport.kind).toBe("open")
+      expect(context.store.state().connection.kind).toBe("connected")
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
+      context.relay.pushEvent("ses_a", { type: "session.model.selected", data: { sessionID: "ses_a", model },
+        durable: { aggregateID: "ses_a", seq: 1, version: 1 } })
+      await waitFor(() => context.store.state().view?.model?.id === model.id)
+      selected.resolve({ ok: true, value: { data: {} } })
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
+      expect(context.store.state().transport.kind).toBe("open")
+      expect(context.store.state().connection.kind).toBe("connected")
+      expect(context.transport).toBe(transport)
+      expect(context.relay.closeEvents).toEqual([])
+      expect(context.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+    } finally { selected.resolve("default"); await context.stop() }
+  })
+
   test("remote v5 omits local Session fork and refuses to dispatch it", async () => {
     const context = await harness(() => "default")
     try {
@@ -88,7 +131,9 @@ describe("remote Session nonblocking sends", () => {
         await context.store.selectSession("ses_deep")
         expect(context.store.state().transport.kind).toBe("open")
         expect(context.store.state().notice).toBe("The session snapshot was not readable, so the current history is kept.")
-        expect(await context.store.sendPrompt({ text: "Must not send", delivery: "queue" })).toBe(false)
+        expect(await context.store.sendPrompt({ text: "Must not send", delivery: "queue" })).toBe(true)
+        expect(context.store.state().mutations).toEqual([expect.objectContaining({ kind: "prompt", state: "sending" })])
+        expect(context.store.state().mutationToasts ?? []).toEqual([])
         expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep")).toHaveLength(0)
       } finally { await context.stop() }
     })
@@ -126,17 +171,15 @@ describe("remote Session nonblocking sends", () => {
       })
       await waitFor(() => context.store.state().view?.scope === "standalone")
       modelGate.resolve({ ok: true, value: { data: {} } })
-      await waitFor(() => {
-        const mutations = context.store.state().mutations
-        return mutations.length === 2 && mutations.every((mutation) => mutation.state === "failed")
-      })
+      await Bun.sleep(40)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       for (const mutation of context.store.state().mutations) await context.store.retryMutation(mutation.id)
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
     } finally { modelGate.resolve("default"); await context.stop() }
   })
 
   for (const outcome of ["standalone", "failed", "legacy"] as const)
-    test(`deep-linked placement ${outcome} gates sends until resolved`, async () => {
+    test(`deep-linked placement ${outcome} queues sends while loading and dispatches only once bound`, async () => {
       const detail = gate()
       const context = await harness((request) => request.sessionID === "ses_deep" && request.operation === "session.get" ? detail.promise
         : request.sessionID === "ses_deep" && request.operation === "session.snapshot" && outcome === "failed" ? { ok: false, code: "not_found", message: "Not found" } : "default")
@@ -144,14 +187,25 @@ describe("remote Session nonblocking sends", () => {
         const selection = context.store.selectSession("ses_deep")
         await waitFor(() => context.relay.requests.some((request) => request.operation === "session.get" && request.sessionID === "ses_deep"))
         expect(context.store.state().selectedSessionInfo?.scope).toBeUndefined()
-        expect(await context.store.sendPrompt({ text: "Pending", delivery: "queue" })).toBe(false)
+        expect(await context.store.sendPrompt({ text: "Pending", delivery: "queue" })).toBe(true)
+        const pendingID = context.store.state().mutations[0]!.id
+        expect(context.store.state().mutations[0]).toMatchObject({ id: pendingID, state: "sending" })
+        expect(context.store.state().view?.messages.find((message) => message.id === pendingID)).toMatchObject({ text: "Pending", state: "pending" })
+        expect(context.store.state().mutationToasts ?? []).toEqual([])
         expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep")).toHaveLength(0)
         detail.resolve(outcome === "failed" ? { ok: false, code: "not_found", message: "Not found" } : { ok: true, value: { data: { id: "ses_deep", ...(outcome === "standalone" ? { scope: "standalone" } : {}) } } })
         await selection
         expect(context.store.state().selectedSessionInfo?.scope).toBe(outcome === "failed" ? undefined : outcome === "legacy" ? "bound" : "standalone")
-        expect(await context.store.sendPrompt({ text: "Resolved", delivery: "steer" })).toBe(outcome === "legacy")
-        await waitFor(() => outcome !== "legacy" || context.relay.requests.some((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep"))
-        expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep")).toHaveLength(outcome === "legacy" ? 1 : 0)
+        if (outcome === "legacy") {
+          await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep" && request.input?.id === pendingID))
+          await waitFor(() => context.store.state().mutations.length === 0)
+        }
+        expect(await context.store.sendPrompt({ text: "Resolved", delivery: "steer" })).toBe(outcome !== "standalone")
+        if (outcome === "legacy") {
+          await waitFor(() => context.relay.requests.filter((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep").length === 2)
+        }
+        expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.sessionID === "ses_deep")).toHaveLength(outcome === "legacy" ? 2 : 0)
+        expect(context.store.state().mutationToasts ?? []).toEqual([])
       } finally { detail.resolve({ ok: false, code: "not_found", message: "Not found" }); await context.stop() }
     })
 
@@ -367,7 +421,7 @@ describe("remote Session nonblocking sends", () => {
     } finally { response.resolve("default"); await context.stop() }
   })
 
-  test("returning to the original device preserves unadmitted text and attachments for explicit same-ID recovery", async () => {
+  test("returning to the original device preserves unadmitted text and attachments and automatically sends with the same ID", async () => {
     const upload = gate()
     let delayed = true
     const context = await harness((request) => request.operation === "session.attachment.upload" ? delayed ? upload.promise
@@ -381,6 +435,7 @@ describe("remote Session nonblocking sends", () => {
       await waitFor(() => context.store.state().sessions.length > 0)
       await context.store.selectSession("ses_a")
       expect(context.store.state().mutations).toEqual([])
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.store.state().view?.messages.some((message) => message.id === id)).toBe(false)
       await context.store.retryMutation(id)
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toEqual([])
@@ -388,16 +443,14 @@ describe("remote Session nonblocking sends", () => {
         inputID: id, input: { type: "user", delivery: "steer", data: { text: "Other device's independent history" } },
       } })
       await waitFor(() => context.store.state().view?.messages.some((message) => message.kind === "user" && message.text === "Other device's independent history") === true)
+      delayed = false
       context.store.connect("dev_1")
       await waitFor(() => context.store.state().sessions.length > 0)
       await context.store.selectSession("ses_a")
-      expect(context.store.state().mutations.find((mutation) => mutation.id === id)).toMatchObject({ state: "failed", input: { text: "Accepted original", files } })
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.id === id))
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.store.state().view?.messages.find((message) => message.id === id)).toMatchObject({ text: "Accepted original", state: "pending" })
-      expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toEqual([])
-      delayed = false
-      await context.store.retryMutation(id)
-      expect(context.relay.requests.find((request) => request.operation === "session.prompt")?.input?.id).toBe(id)
-      expect(context.store.state().mutations).toEqual([])
     } finally { upload.resolve("default"); await context.stop() }
   })
 
@@ -452,25 +505,30 @@ describe("remote Session nonblocking sends", () => {
     } finally { upload.resolve("default"); model.resolve("default"); admission.resolve("default"); await context.stop() }
   })
 
-  test("retries a failed admission with stable IDs and selected skills while preserving a newer draft", async () => {
-    let fail = true
-    const context = await harness((request) => request.operation === "session.prompt" && fail
-      ? { ok: false, code: "invalid_message", message: "Admission failed" } : "default")
+  test("automatically retries a transient admission failure with stable IDs and selected skills without error toasts while preserving a newer draft", async () => {
+    let attempts = 0
+    const context = await harness((request) => {
+      if (request.operation === "session.prompt") {
+        attempts += 1
+        if (attempts === 1) return { ok: false, code: "internal_error", message: "Admission failed" }
+      }
+      return "default"
+    })
     try {
       expect(await context.store.sendPrompt({ text: "Try skills", delivery: "steer", skills: ["first", "second"] })).toBe(true)
-      await waitFor(() => context.store.state().mutations.some((mutation) => mutation.state === "failed"))
-      const root = context.store.state().mutations[0]
-      expect(root).toMatchObject({ kind: "prompt", phase: "admitting", detail: "Admission failed" })
+      const root = context.store.state().mutations[0]!
       context.store.setDraft("ses_a", "Newer draft")
-      fail = false
-      await context.store.retryMutation(root!.id)
+      await waitFor(() => attempts >= 1)
+      expect(context.store.state().mutations.every((mutation) => mutation.state === "sending")).toBe(true)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       await waitFor(() => context.store.state().mutations.length === 0)
       expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input?.metadata)).toEqual([
         { skills: [{ id: "first" }, { id: "second" }] }, { skills: [{ id: "first" }, { id: "second" }] },
       ])
-      expect(context.relay.requests.filter((request) => request.operation === "session.prompt").every((request) => request.input?.id === root?.id)).toBe(true)
+      expect(context.relay.requests.filter((request) => request.operation === "session.prompt").every((request) => request.input?.id === root.id)).toBe(true)
       expect(context.store.state().drafts.ses_a).toBe("Newer draft")
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
     } finally { await context.stop() }
   })
 
@@ -481,7 +539,7 @@ describe("remote Session nonblocking sends", () => {
       expect(await context.store.sendPrompt({ text: "Durable first", delivery: "steer" })).toBe(true)
       await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
       const id = context.store.state().mutations[0]!.id
-      context.relay.pushEvent("ses_a", { type: "session.input.admitted", aggregateID: "ses_a", seq: 1, data: {
+      context.relay.pushEvent("ses_a", { type: "session.input.admitted", durable: { aggregateID: "ses_a", seq: 1, version: 1 }, data: {
         inputID: id, input: { type: "user", delivery: "steer", data: { text: "Durable first" } },
       } })
       await waitFor(() => context.store.state().mutations.length === 0)
@@ -516,7 +574,7 @@ describe("remote Session nonblocking sends", () => {
     } finally { await context.stop() }
   })
 
-  test("unknown standalone skill activation retries only that skill with its original ID", async () => {
+  test("dropped standalone skill activation stays sending without error toasts and automatically retries with its original ID on reconnect", async () => {
     let close = true
     const context = await harness((request) => {
       if (request.operation === "session.skill" && close) { close = false; return "close" }
@@ -524,68 +582,84 @@ describe("remote Session nonblocking sends", () => {
     })
     try {
       expect(await context.store.activateSkill("review")).toBe(true)
-      await waitFor(() => context.store.state().mutations[0]?.state === "unknown")
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.skill"))
+      expect(context.store.state().mutations.every((mutation) => mutation.state === "sending")).toBe(true)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      await waitFor(() => context.relay.connections === 2 && context.store.state().transport.kind === "open")
-      const root = context.store.state().mutations[0]!
-      await context.store.retryMutation(root.id)
+      await waitFor(() => context.relay.connections === 2 && context.store.state().mutations.length === 0)
       const skills = context.relay.requests.filter((request) => request.operation === "session.skill")
       expect(skills).toHaveLength(2)
       expect(skills[0]?.input?.id).toBe(skills[1]?.input?.id)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt")).toEqual([])
     } finally { await context.stop() }
   })
 
-  test("accepts command and standalone skill immediately, with failure owned by their mutations", async () => {
+  test("accepts command and standalone skill immediately, keeps sending state with zero error toasts on transient failure, and auto-retries", async () => {
+    let fail = true
     const response = gate()
-    const context = await harness((request) => request.operation === "session.command" || request.operation === "session.skill" ? response.promise : "default")
+    const context = await harness((request) => {
+      if (request.operation === "session.command" || request.operation === "session.skill") {
+        return fail ? response.promise : "default"
+      }
+      return "default"
+    })
     try {
       expect(await context.store.runCommand({ command: "build", arguments: "--fast", delivery: "steer" })).toBe(true)
       expect(await context.store.activateSkill("review")).toBe(true)
       await waitFor(() => context.relay.requests.some((request) => request.operation === "session.skill"))
       expect(context.store.state().view?.messages.at(-1)).toMatchObject({ text: "/build --fast", state: "pending" })
       expect(context.store.state().mutations.map((mutation) => mutation.kind)).toEqual(["command", "skill"])
+      fail = false
       response.resolve({ ok: false, code: "internal_error", message: "Rejected" })
-      await waitFor(() => context.store.state().mutations.every((mutation) => mutation.state === "failed"))
-      expect(context.store.state().mutationToasts?.map((toast) => toast.detail)).toEqual(["Rejected", "Rejected"])
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
     } finally { response.resolve("default"); await context.stop() }
   })
 
-  test("retains failed upload files and a newer draft, and retries without losing either", async () => {
-    let fail = true
-    const context = await harness((request) => request.operation === "session.attachment.upload" ? fail
-      ? { ok: false, code: "invalid_message", message: "Upload failed" }
-      : { ok: true, value: { uri: `ycoding-upload://${String(request.input?.uploadID)}` } } : "default")
+  test("retains interrupted upload files and a newer draft in sending state without error toasts and auto-retries cleanly", async () => {
+    let attempts = 0
+    const context = await harness((request) => {
+      if (request.operation === "session.attachment.upload") {
+        attempts += 1
+        return attempts === 1
+          ? { ok: false, code: "internal_error", message: "Upload failed" }
+          : { ok: true, value: { uri: `ycoding-upload://${String(request.input?.uploadID)}` } }
+      }
+      return "default"
+    })
     try {
       const files = [{ uri: "data:text/plain;base64,SGk=", name: "note.txt" }]
       expect(await context.store.sendPrompt({ text: "Original", delivery: "steer", files })).toBe(true)
-      context.store.setDraft("ses_a", "Newer draft")
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
       const root = context.store.state().mutations[0]!
-      expect(root.input.files).toEqual(files)
+      context.store.setDraft("ses_a", "Newer draft")
+      await waitFor(() => attempts >= 1)
+      expect(context.store.state().mutations.every((mutation) => mutation.state === "sending")).toBe(true)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      await waitFor(() => context.store.state().mutations.length === 0)
       expect(context.store.state().drafts.ses_a).toBe("Newer draft")
-      expect(context.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      fail = false
-      await context.store.retryMutation(root.id)
-      expect(context.store.state().drafts.ses_a).toBe("Newer draft")
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.find((request) => request.operation === "session.prompt")?.input?.id).toBe(root.id)
     } finally { await context.stop() }
   })
 
-  test("stops after an old Session prerequisite acknowledges and cannot mutate the new Session", async () => {
+  test("stops after an old Session prerequisite acknowledges without error toasts and cannot mutate the new Session", async () => {
     const model = gate()
     const context = await harness((request) => request.operation === "session.switchModel" ? model.promise : "default")
     try {
       expect(await context.store.sendPrompt({ text: "Old", delivery: "steer", model: { id: "next", providerID: "openai" } })).toBe(true)
+      const id = context.store.state().mutations[0]!.id
       await waitFor(() => context.relay.requests.some((request) => request.operation === "session.switchModel"))
       await context.store.selectSession("ses_b")
       context.store.setDraft("ses_b", "New Session draft")
       model.resolve("default")
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
+      await Bun.sleep(40)
+      expect(context.store.state().mutations.find((mutation) => mutation.id === id)?.state).toBe("sending")
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      expect(context.store.state().view?.messages.some((message) => message.id === context.store.state().mutations[0]?.id)).toBe(false)
+      expect(context.store.state().view?.messages.some((message) => message.id === id)).toBe(false)
       expect(context.store.state().drafts.ses_b).toBe("New Session draft")
-      await context.store.retryMutation(context.store.state().mutations[0]!.id)
+      await context.store.retryMutation(id)
       expect(context.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(1)
       expect(context.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
     } finally { model.resolve("default"); await context.stop() }
@@ -607,29 +681,76 @@ describe("remote Session nonblocking sends", () => {
     } finally { model.resolve("default"); await context.stop() }
   })
 
-  test("rejects local invalid and offline sends without optimistic messages or mutations", async () => {
+  test("rejects local invalid sends while accepting offline sends and dispatching them on reconnect with stable IDs", async () => {
     const context = await harness(() => "default")
     try {
       expect(await context.store.sendPrompt({ text: "", delivery: "steer" })).toBe(false)
-      expect(await context.store.sendPrompt({ text: "x".repeat(32_768), delivery: "steer" })).toBe(false)
+      expect(await context.store.sendPrompt({ text: "x".repeat(RemoteLimits.maxAttachmentBytes + 1), delivery: "steer" })).toBe(false)
       expect(await context.store.sendPrompt({ text: "Invalid", delivery: "steer", skills: [" "] })).toBe(false)
       expect(await context.store.sendPrompt({ text: "Invalid", delivery: "steer", skills: Array.from({ length: 201 }, () => "audit") })).toBe(false)
       expect(await context.store.runCommand({ command: "", delivery: "steer" })).toBe(false)
       expect(await context.store.activateSkill(" ")).toBe(false)
-      context.relay.dropConnections(1012, "offline")
-      await waitFor(() => context.store.state().transport.kind !== "open")
-      expect(await context.store.sendPrompt({ text: "Offline", delivery: "steer" })).toBe(false)
-      expect(await context.store.runCommand({ command: "build", delivery: "steer" })).toBe(false)
-      expect(await context.store.activateSkill("review")).toBe(false)
       expect(context.store.state().mutations).toEqual([])
       expect(context.store.state().view?.messages).toEqual([])
+
+      context.relay.dropConnections(1012, "offline")
+      await waitFor(() => context.store.state().transport.kind !== "open")
+      expect(await context.store.sendPrompt({ text: "Offline prompt", delivery: "steer" })).toBe(true)
+      expect(await context.store.runCommand({ command: "build", delivery: "queue" })).toBe(true)
+      expect(await context.store.activateSkill("review")).toBe(true)
+      const queuedIDs = context.store.state().mutations.map((mutation) => mutation.id)
+      expect(queuedIDs).toHaveLength(3)
+      expect(context.store.state().mutations.every((mutation) => mutation.state === "sending")).toBe(true)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      expect(context.store.state().view?.messages.filter((message) => message.kind === "user")).toEqual([
+        expect.objectContaining({ id: queuedIDs[0], text: "Offline prompt", state: "pending" }),
+        expect.objectContaining({ id: queuedIDs[1], text: "/build", state: "pending" }),
+      ])
+
+      await waitFor(() => context.relay.connections >= 2 && context.store.state().transport.kind === "open")
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      expect(context.relay.requests.find((request) => request.operation === "session.prompt")?.input?.id).toBe(queuedIDs[0])
+      expect(context.relay.requests.find((request) => request.operation === "session.command")?.input?.id).toBe(queuedIDs[1])
+      expect(context.relay.requests.find((request) => request.operation === "session.skill")?.input?.id).toBe(queuedIDs[2])
+
+      context.relay.pushEvent("ses_a", { type: "session.input.consumed", durable: { aggregateID: "ses_a", seq: 1, version: 1 }, data: { inputIDs: [queuedIDs[0]] } })
+      await waitFor(() => context.store.state().view?.messages.find((message) => message.id === queuedIDs[0])?.kind === "user" &&
+        (context.store.state().view?.messages.find((message) => message.id === queuedIDs[0]) as { state?: string } | undefined)?.state === "consumed")
+    } finally { await context.stop() }
+  })
+
+  test("retains queued prompts across machine offline outage and automatically sends them when online again", async () => {
+    let agentOnline = true
+    const context = await harness((request) => {
+      if (!agentOnline) return { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
+      return "default"
+    })
+    try {
+      agentOnline = false
+      context.relay.pushNotices({ type: "notice.offline", at: 5_000 })
+      await waitFor(() => context.store.state().connection.kind === "offline")
+      expect(context.store.state().activeSessionID).toBe("ses_a")
+      expect(await context.store.sendPrompt({ text: "Queued while machine offline", delivery: "steer" })).toBe(true)
+      const id = context.store.state().mutations[0]!.id
+      expect(context.store.state().mutations[0]).toMatchObject({ id, state: "sending" })
+      expect(context.store.state().view?.messages.find((message) => message.id === id)).toMatchObject({ text: "Queued while machine offline", state: "pending" })
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+
+      agentOnline = true
+      context.store.connect("dev_1")
+      await waitFor(() => context.store.state().transport.kind === "open" && context.store.state().sessions.length > 0)
+      await context.store.selectSession("ses_a")
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      expect(context.relay.requests.find((request) => request.operation === "session.prompt")?.input).toMatchObject({ id, text: "Queued while machine offline" })
     } finally { await context.stop() }
   })
 
   test("serializes selection changes through admission acknowledgement and restores a later draft's chosen model", async () => {
     const admission = gate()
     const context = await harness((request) => {
-      if (request.operation === "session.snapshot") return { ok: true, value: { session: { model: { id: "original", providerID: "openai" } }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
+      if (request.operation === "session.snapshot") return { ok: true, value: { sourceEpoch: "epoch_1", session: { ...snapshotInfo, id: request.sessionID, model: { id: "original", providerID: "openai" } }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
       if (request.operation === "session.prompt" && request.input?.text === "First model") return admission.promise
       return "default"
     })
@@ -647,21 +768,21 @@ describe("remote Session nonblocking sends", () => {
     } finally { admission.resolve("default"); await context.stop() }
   })
 
-  test("a failed model remains the root retry prerequisite and a completed upload is not repeated", async () => {
-    let fail = true
+  test("transient model-switch failure keeps sending state without error toasts and auto-retries without repeating a completed upload", async () => {
+    let modelAttempts = 0
     const context = await harness((request) => {
       if (request.operation === "session.attachment.upload") return { ok: true, value: { uri: `ycoding-upload://${String(request.input?.uploadID)}` } }
-      if (request.operation === "session.switchModel" && fail) return { ok: false, code: "invalid_message", message: "Model failed" }
+      if (request.operation === "session.switchModel") {
+        modelAttempts += 1
+        if (modelAttempts <= 2) return { ok: false, code: "internal_error", message: "Model failed" }
+      }
       return "default"
     })
     try {
       expect(await context.store.sendPrompt({ text: "Retry model", delivery: "steer", files: [{ uri: "data:text/plain;base64,SGk=" }], model: { id: "next", providerID: "openai" } })).toBe(true)
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
       const root = context.store.state().mutations[0]!
-      await context.store.retryMutation(root.id)
-      expect(context.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      fail = false
-      await context.store.retryMutation(root.id)
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.attachment.upload")).toHaveLength(1)
       expect(context.relay.requests.filter((request) => request.operation === "session.switchModel")).toHaveLength(3)
       expect(context.relay.requests.find((request) => request.operation === "session.prompt")?.input?.id).toBe(root.id)
@@ -674,12 +795,17 @@ describe("remote Session nonblocking sends", () => {
       ? { ok: false, code: "internal_error", message: "Admission failed" } : "default")
     try {
       await context.store.sendPrompt({ text: "Original model", delivery: "steer", model: { id: "first", providerID: "openai" }, skills: ["first", "second"] })
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Original model"))
       const root = context.store.state().mutations[0]!
+      expect(root.state).toBe("sending")
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       await context.store.sendPrompt({ text: "Other model", delivery: "steer", model: { id: "other", providerID: "openai" } })
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Other model"))
       await waitFor(() => context.store.state().mutations.length === 1)
       fail = false
       await context.store.retryMutation(root.id)
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.switchModel").map((request) => request.input?.model)).toEqual([
         { id: "first", providerID: "openai" }, { id: "other", providerID: "openai" }, { id: "first", providerID: "openai" },
       ])
@@ -688,7 +814,7 @@ describe("remote Session nonblocking sends", () => {
     } finally { await context.stop() }
   })
 
-  test("retry after agent drift confirms restoration before re-admitting the same prompt and skills", async () => {
+  test("retry after agent drift and drop stays sending without error toasts and restores the agent on reconnect before re-admitting", async () => {
     let fail = true
     const restoredAgent = gate()
     let switches = 0
@@ -698,15 +824,16 @@ describe("remote Session nonblocking sends", () => {
         agent = String(request.input?.agent)
         if (++switches === 3) return restoredAgent.promise
       }
-      if (request.operation === "session.snapshot") return { ok: true, value: { session: { agent }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
+      if (request.operation === "session.snapshot") return { ok: true, value: { sourceEpoch: "epoch_1", session: { ...snapshotInfo, id: request.sessionID, agent }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 } } }
       if (request.operation === "session.prompt" && request.input?.text === "Original agent" && fail) return { ok: false, code: "internal_error", message: "Admission failed" }
       return "default"
     })
     try {
       await context.store.sendPrompt({ text: "Original agent", delivery: "steer", agent: "reviewer", skills: ["first", "second"] })
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Original agent"))
       const root = context.store.state().mutations[0]!
       await context.store.sendPrompt({ text: "Other agent", delivery: "steer", agent: "builder" })
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt" && request.input?.text === "Other agent"))
       await waitFor(() => context.store.state().mutations.length === 1)
       fail = false
       const retry = context.store.retryMutation(root.id)
@@ -715,9 +842,8 @@ describe("remote Session nonblocking sends", () => {
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.input?.text === "Original agent")).toHaveLength(1)
       restoredAgent.resolve("close")
       await retry
-      await waitFor(() => context.relay.connections === 2 && context.store.state().transport.kind === "open")
-      expect(context.store.state().mutations[0]?.state).toBe("unknown")
-      await context.store.retryMutation(root.id)
+      await waitFor(() => context.relay.connections === 2 && context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt" && request.input?.text === "Original agent").map((request) => request.input?.id)).toEqual([root.id, root.id])
     } finally { restoredAgent.resolve("default"); await context.stop() }
@@ -737,7 +863,7 @@ describe("remote Session nonblocking sends", () => {
     } finally { skill.resolve("default"); await context.stop() }
   })
 
-  test("retry restores attachment references lost with the connection while preserving selected skills", async () => {
+  test("reconnect automatically restores attachment references lost with the connection while preserving selected skills and zero error toasts", async () => {
     let close = true
     const uploads = new Set<string>()
     const context = await harness((request) => {
@@ -753,11 +879,9 @@ describe("remote Session nonblocking sends", () => {
     })
     try {
       await context.store.sendPrompt({ text: "Recover attachments", delivery: "steer", files: [{ uri: "data:text/plain;base64,SGk=" }], skills: ["review"] })
-      await waitFor(() => context.store.state().mutations[0]?.state === "unknown")
       const root = context.store.state().mutations[0]!
-      await waitFor(() => context.relay.connections === 2 && context.store.state().transport.kind === "open")
-      await context.store.retryMutation(root.id)
-      expect(context.store.state().mutations).toEqual([])
+      await waitFor(() => context.relay.connections === 2 && context.store.state().mutations.length === 0)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.attachment.upload")).toHaveLength(2)
       expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input?.id)).toEqual([root.id, root.id])
@@ -774,12 +898,15 @@ describe("remote Session nonblocking sends", () => {
     }, () => time)
     try {
       await context.store.sendPrompt({ text: "Expired attachments", delivery: "steer", files: [{ uri: "data:text/plain;base64,SGk=" }], skills: ["first", "second"] })
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.prompt"))
       const root = context.store.state().mutations[0]!
+      expect(root.state).toBe("sending")
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
       time += RemoteLimits.attachmentTtlMs
       fail = false
       await context.store.retryMutation(root.id)
-      expect(context.relay.requests.filter((request) => request.operation === "session.attachment.upload")).toHaveLength(2)
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.relay.requests.filter((request) => request.operation === "session.attachment.upload").length).toBeGreaterThanOrEqual(2)
       expect(context.relay.requests.filter((request) => request.operation === "session.skill")).toEqual([])
       expect(context.store.state().mutations).toEqual([])
     } finally { await context.stop() }
@@ -807,8 +934,9 @@ describe("remote Session nonblocking sends", () => {
       ? { ok: false, code: "invalid_message", message: "Upload failed" } : "default")
     try {
       await context.store.sendPrompt({ text: "Retained until discarded", delivery: "steer", files: [{ uri: "data:text/plain;base64,SGk=" }] })
-      await waitFor(() => context.store.state().mutations[0]?.state === "failed")
+      await waitFor(() => context.relay.requests.some((request) => request.operation === "session.attachment.upload"))
       const id = context.store.state().mutations[0]!.id
+      expect(context.store.state().mutations[0]?.state).toBe("sending")
       context.store.connect("dev_other")
       await waitFor(() => context.store.state().sessions.length > 0)
       await context.store.selectSession("ses_a")

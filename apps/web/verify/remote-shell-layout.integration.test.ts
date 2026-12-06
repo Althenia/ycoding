@@ -142,7 +142,7 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`document.querySelector('.telemetry-consent')?.innerText ?? ''`)).toContain("Nothing leaves your machine.")
       await page.evaluate(`document.querySelectorAll('.telemetry-consent button')[0].click()`)
       for (let attempt = 0; attempt < 30 && await page.evaluate(`document.querySelector('.telemetry-consent') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
-      expect(await page.evaluate(`window.requestLog.find(request => request.operation === 'machine.telemetry.consent.set')?.input`)).toEqual({ enabled: true, noticeVersion: 1 })
+      expect(await page.evaluate(`window.requestLog.find(request => request.operation === 'telemetry.consent.set')?.input`)).toEqual({ enabled: true, noticeVersion: 1 })
       expect(await page.evaluate(`document.querySelector('.telemetry-consent') === null`)).toBe(true)
     } finally { await page.close() }
 
@@ -150,7 +150,7 @@ describe("remote shell layout", () => {
     try {
       await second.evaluate(`document.querySelectorAll('.telemetry-consent button')[1].click()`)
       for (let attempt = 0; attempt < 30 && await second.evaluate(`document.querySelector('.telemetry-consent') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
-      expect(await second.evaluate(`window.requestLog.find(request => request.operation === 'machine.telemetry.consent.set')?.input`)).toEqual({ enabled: false, noticeVersion: 1 })
+      expect(await second.evaluate(`window.requestLog.find(request => request.operation === 'telemetry.consent.set')?.input`)).toEqual({ enabled: false, noticeVersion: 1 })
       expect(await second.evaluate(`document.querySelector('.telemetry-consent') === null`)).toBe(true)
     } finally { await second.close() }
   }, 20_000)
@@ -327,13 +327,11 @@ describe("remote shell layout", () => {
   test("records goal inputs and keeps the selected Autonomous modes through goal set and stop", async () => {
     const page = await fixture("view=chat", 1440, "Stream remote output safely")
     try {
-      await page.evaluate(`document.querySelector('.workspace__main .session-status__autonomous-trigger')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--autonomous[open]') !== null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('[aria-label="Set all to YOLO"]')?.click()`)
-      await page.evaluate(`[...document.querySelectorAll('dialog.overlay--autonomous button')].find(button => button.textContent === 'Accept risk & enable YOLO')?.click()`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.session-status__autonomous-trigger')?.textContent?.includes('YOLO') === true`); attempt += 1) await Bun.sleep(50)
-      await page.pressEscape()
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--autonomous') === null`); attempt += 1) await Bun.sleep(50)
+      const chip = `document.querySelector('.workspace__main .session-status__autonomous-trigger')`
+      for (const next of ["Always Ask", "Approve for me", "Auto"]) {
+        await page.evaluate(`${chip}?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`${chip}?.textContent?.trim() === ${JSON.stringify(next)}`); attempt += 1) await Bun.sleep(50)
+      }
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await page.evaluate(`(() => { const input = document.querySelector('.session-status__goal-popover input[aria-label="Goal"]'); input.value = 'Ship a reliable Session'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
       expect(await page.evaluate(`document.querySelector('.session-status__goal-popover button[type="submit"]')?.disabled`)).toBe(false)
@@ -341,14 +339,14 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set' && typeof item.input.goal === 'string')`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.autonomy.set' && typeof item.input.goal === 'string')`)).toEqual({ operation: "session.autonomy.set", input: { goal: "Ship a reliable Session" } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.session-status__goal-count')?.textContent === '0'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`({ goal: document.querySelector('.session-status__goal-count')?.textContent ?? '', yolo: document.querySelector('.session-status__autonomous-label')?.textContent ?? '' })`)).toEqual({ goal: "0", yolo: "YOLO" })
+      expect(await page.evaluate(`({ goal: document.querySelector('.session-status__goal-count')?.textContent ?? '', approval: document.querySelector('.session-status__autonomous-label')?.textContent ?? '' })`)).toEqual({ goal: "0", approval: "Auto" })
       await page.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       expect(await page.evaluate(`document.querySelector('.session-status__goal-popover')?.textContent ?? ''`)).toContain("Ship a reliable Session")
       await page.evaluate(`document.querySelector('.session-status__goal-popover button')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set' && item.input.goal === null)`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.autonomy.set' && item.input.goal === null)`)).toEqual({ operation: "session.autonomy.set", input: { goal: null } })
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') === 'Goal off'`); attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, count: document.querySelector('.session-status__goal-count') !== null, yolo: document.querySelector('.session-status__autonomous-label')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", count: false, yolo: "YOLO" })
+      expect(await page.evaluate(`({ goal: document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-label') ?? null, count: document.querySelector('.session-status__goal-count') !== null, approval: document.querySelector('.session-status__autonomous-label')?.textContent ?? '' })`)).toEqual({ goal: "Goal off", count: false, approval: "Auto" })
       expect(await page.evaluate(labelAsymmetry(".workspace__main .session-status__goal-trigger"))).toBeLessThanOrEqual(1)
     } finally { await page.close() }
   }, 15_000)
@@ -508,17 +506,18 @@ describe("remote shell layout", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("shows the loaded Session count beside the workspace title and gives search the full width", async () => {
+  test("shows the loaded Session count beside the workspace title and shares one row with the Workspace select from 1024px", async () => {
     for (const [width, height] of [[1440, 900], [820, 1180], [390, 844]] as const) {
       const page = await browser!.openPage()
       try {
         await page.setViewport(width, height)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`Boolean(document.querySelector('.sessions-page__title') && document.querySelector('.sessions-page__content input[type="search"]'))`); attempt += 1) await Bun.sleep(50)
-        const layout = await page.evaluate(`(() => { const title = document.querySelector('.sessions-page__title').getBoundingClientRect(), chip = document.querySelector('.sessions-page__toolbar .sessions-page__count'), count = chip?.getBoundingClientRect(); return { count: chip?.textContent?.trim() ?? '', beside: count !== undefined && count.left >= title.right && count.top < title.bottom && count.bottom > title.top, search: document.querySelector('.sessions-page__content input[type="search"]').getBoundingClientRect().width, content: document.querySelector('.sessions-page__content').getBoundingClientRect().width, overflow: document.documentElement.scrollWidth > innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, count: (decodeString)(record["count"]), beside: (decodeBoolean)(record["beside"]), search: (decodeNumber)(record["search"]), content: (decodeNumber)(record["content"]), overflow: (decodeBoolean)(record["overflow"]) } })
+        const layout = await page.evaluate(`(() => { const title = document.querySelector('.sessions-page__title').getBoundingClientRect(), chip = document.querySelector('.sessions-page__toolbar .sessions-page__count'), count = chip?.getBoundingClientRect(); return { count: chip?.textContent?.trim() ?? '', beside: count !== undefined && count.left >= title.right && count.top < title.bottom && count.bottom > title.top, search: document.querySelector('.sessions-page__content input[type="search"]').getBoundingClientRect().width, select: document.querySelector('.sessions-page__workspace-select').getBoundingClientRect().width, content: document.querySelector('.sessions-page__content').getBoundingClientRect().width, overflow: document.documentElement.scrollWidth > innerWidth } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, count: (decodeString)(record["count"]), beside: (decodeBoolean)(record["beside"]), search: (decodeNumber)(record["search"]), select: (decodeNumber)(record["select"]), content: (decodeNumber)(record["content"]), overflow: (decodeBoolean)(record["overflow"]) } })
         expect(layout.count).toMatch(/^\d+ sessions? loaded$/)
         expect(layout.beside).toBe(true)
-        expect(layout.content - layout.search).toBeLessThanOrEqual(1)
+        if (width >= 1024) expect(layout.content - layout.search - layout.select - 12).toBeLessThanOrEqual(1)
+        else expect(layout.content - layout.search).toBeLessThanOrEqual(1)
         expect(layout.overflow).toBe(false)
       } finally { await page.close() }
     }
@@ -899,14 +898,14 @@ describe("remote shell layout", () => {
           }
         }
         expect(await composerReads()).toEqual(reads)
-        expect(await page.evaluate(`document.querySelector('.conversation-metadata').innerText`)).toContain("Waiting for your decision")
+        expect(await page.evaluate(`document.querySelector('.conversation-metadata').innerText`)).not.toContain("Waiting for your decision")
         expect(await page.evaluate(`document.querySelector('.conversation-metadata').innerText`)).toContain("Permissions Auto")
         expect(await page.evaluate(`document.querySelector('.conversation-metadata').innerText`)).toContain("Guardrails Auto")
         expect(await page.evaluate(`document.querySelector('.conversation-metadata').innerText`)).toContain("Goal active")
         const scroll = await page.evaluate(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(); return { x:rect.left + rect.width / 2, y:rect.top + rect.height / 2 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, x: (decodeNumber)(record["x"]), y: (decodeNumber)(record["y"]) } })
         await page.wheel(scroll.x, scroll.y, 0, 1000)
         await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))`)
-        for (const selector of [".session-status__label", ".session-status__mode-full", ".session-status__active-goal"]) {
+        for (const selector of [".session-status__mode-full", ".session-status__active-goal"]) {
           expect(await page.evaluate(`(() => {
             const node = document.querySelector('.conversation-metadata ${selector}'); node.scrollIntoView({ block:'center' });
             const range = document.createRange(); range.selectNodeContents(node); const host = document.querySelector('.workspace__scroll'), frame = host.getBoundingClientRect();

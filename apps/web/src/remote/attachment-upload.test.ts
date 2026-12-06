@@ -33,6 +33,16 @@ test("uploads a large image in ordered bounded chunks before replacing its promp
   expect(progress.at(-1)).toBe(100)
 })
 
+test("stops uploading when a chunk acknowledgement has the wrong offset", async () => {
+  const data = Buffer.alloc(50_000, 42).toString("base64")
+  let calls = 0
+  await expect(uploadAttachments({ sessionID: "ses_1", files: [{ uri: `data:image/png;base64,${data}` }], request: async () => {
+    calls++
+    return { status: "ok" as const, value: { received: 1 } }
+  } })).rejects.toThrow("acknowledgement")
+  expect(calls).toBe(1)
+})
+
 test("uploads an 8 MiB image without rejecting valid base64 on JavaScriptCore", async () => {
   const data = Buffer.alloc(8 * 1024 * 1024, 42).toString("base64")
   let chunks = 0
@@ -40,7 +50,10 @@ test("uploads an 8 MiB image without rejecting valid base64 on JavaScriptCore", 
     chunks++
     const uploadID = request?.input?.uploadID
     if (typeof uploadID !== "string") throw new Error("Missing upload ID")
-    return { status: "ok" as const, value: request?.input?.last ? { uri: `ycoding-upload://${uploadID}` } : { received: 1 } }
+    const offset = request?.input?.offset
+    const chunk = request?.input?.data
+    if (typeof offset !== "number" || !(chunk instanceof Uint8Array)) throw new Error("Invalid upload chunk")
+    return { status: "ok" as const, value: request?.input?.last ? { uri: `ycoding-upload://${uploadID}` } : { received: offset + chunk.byteLength } }
   } })
   expect(chunks).toBeGreaterThan(300)
   expect(files[0]?.uri).toStartWith("ycoding-upload://")

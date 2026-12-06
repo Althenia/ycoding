@@ -45,8 +45,8 @@ describe("transcript activity", () => {
     expect(transcriptActivity({ ...base, status: "failed", messages: [prompt("consumed")] })).toEqual({ kind: "status", tone: "danger", label: "Provider error" })
     expect(transcriptActivity({ ...base, status: "failed", lastError: "Rate limit reached", messages: [prompt("consumed"), reply([], { error: "Rate limit reached", completed: 3 })] })).toBeUndefined()
   })
-  test("a pending decision shows an attention row", () => {
-    expect(transcriptActivity({ ...base, requests: 1, messages: [prompt("consumed")] })).toEqual({ kind: "status", tone: "attention", label: "Waiting for your decision" })
+  test("a pending decision docks directly without an awaiting-input cue", () => {
+    expect(transcriptActivity({ ...base, requests: 1, messages: [prompt("consumed")] })).toBeUndefined()
   })
 })
 

@@ -25,13 +25,14 @@ export type SubagentEconomicsView = {
 
 export function TeamAnswerForm(props: {
   readonly question: { readonly id: string; readonly text: string }
+  readonly blocked?: boolean
   readonly onAnswer?: (questionID: string, text: string) => Promise<TeamActionOutcome>
   readonly review?: { readonly busy: boolean; readonly submit: (text: string) => void; readonly dismiss: () => void }
 }): JSX.Element {
   const [text, setText] = createSignal("")
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string>()
-  const disabled = () => busy() || props.review?.busy === true
+  const disabled = () => busy() || props.review?.busy === true || props.blocked === true
   const submit = (event: SubmitEvent) => {
     event.preventDefault()
     if (disabled() || !text().trim()) return
@@ -46,9 +47,10 @@ export function TeamAnswerForm(props: {
   }
   return <form class="team-answer" onSubmit={submit}>
     <label><span>{props.question.text}</span><textarea aria-label="Answer subagent question" value={text()} onInput={(event) => setText(event.currentTarget.value)} disabled={disabled()} rows={2} /></label>
-    <Show when={props.review} fallback={<button type="submit" class="button button--primary button--small" disabled={disabled() || !text().trim()}>{busy() ? "Answering…" : "Answer"}</button>}>
-      <div class="request__actions"><button type="submit" class="button button--primary button--small" disabled={disabled() || !text().trim()}>Submit</button><button type="button" class="button button--secondary button--small" disabled={disabled()} onClick={() => { if (!disabled()) props.review?.dismiss() }}>Dismiss</button></div>
+    <Show when={props.review} fallback={<div class="request__footer"><div class="request__actions"><button type="submit" class="button button--ghost button--small" disabled={disabled() || !text().trim()}>{busy() ? "Answering…" : "Answer"}</button></div></div>}>
+      <div class="request__footer"><div class="request__actions"><button type="submit" class="button button--ghost button--small" disabled={disabled() || !text().trim()}>Submit</button><button type="button" class="button button--ghost button--small" disabled={disabled()} onClick={() => { if (!disabled()) props.review?.dismiss() }}>Dismiss</button></div></div>
     </Show>
+    <Show when={props.blocked}><p role="status">Resolve the current Session’s pending requests before answering a subagent.</p></Show>
     <Show when={error()}>{(message) => <p role="alert">{message()}</p>}</Show>
   </form>
 }
@@ -83,6 +85,7 @@ export function SubagentBar(props: {
   readonly previousID?: string
   readonly nextID?: string
   readonly question?: { readonly id: string; readonly text: string }
+  readonly answerBlocked?: boolean
   readonly onMain: () => void
   readonly onPrevious: () => void
   readonly onNext: () => void
@@ -109,7 +112,7 @@ export function SubagentBar(props: {
         <button ref={detailsTrigger} type="button" aria-label="Subagent details" data-tooltip="Subagent details" aria-haspopup="dialog" onClick={() => setDetailsOpen(true)}><Icon name="file" size={16} /></button>
       </nav>
     </div>
-    <Show when={props.question !== undefined && props.onAnswer !== undefined ? props.question.id : undefined} keyed><TeamAnswerForm question={props.question!} onAnswer={props.onAnswer!} /></Show>
+    <Show when={props.question !== undefined && props.onAnswer !== undefined ? props.question.id : undefined} keyed><TeamAnswerForm question={props.question!} blocked={props.answerBlocked} onAnswer={props.onAnswer!} /></Show>
     <Show when={detailsOpen()}>
       <Modal label="Subagent details" returnFocus={detailsTrigger!} onClose={() => setDetailsOpen(false)}>
         <div class="subagent-bar__details">

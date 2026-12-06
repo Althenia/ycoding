@@ -90,7 +90,7 @@ test("quota cards include snapshots with windows, an error message, or any unaut
 
 test("typed unsupported snapshots stay hidden even when response-observed, while reported windows remain visible", () => {
   const pending: UsageProvider = {
-    providerID: "opencode-go", label: "OpenCode Go", status: "unsupported", source: "response_stream", stability: "observed",
+    providerID: "anthropic", label: "Claude", status: "unsupported", source: "response_stream", stability: "observed",
     updatedAt: 1, windows: [], message: "Quota is reported after the next response",
   }
   expect(visibleProviders([pending])).toEqual([])
@@ -100,7 +100,7 @@ test("typed unsupported snapshots stay hidden even when response-observed, while
   expect(visibleProviders([{ ...pending, message: "   " }])).toEqual([])
   expect(visibleProviders([{ ...pending, providerID: "disconnected", status: "unauthorized", windows: [{ id: "window", label: "Window", unit: "percent", used: 10 }] }]).map((item) => item.providerID)).toEqual(["disconnected"])
   const observed: UsageProvider = { ...pending, status: "available", message: undefined, windows: [{ id: "window", label: "5-hour window", unit: "percent", used: 0 }] }
-  expect(visibleProviders([observed]).map((item) => item.providerID)).toEqual(["opencode-go"])
+  expect(visibleProviders([observed]).map((item) => item.providerID)).toEqual(["anthropic"])
   expect(quotaWindow(observed.windows[0]!, 1_000).used).toBe("0%")
 })
 
@@ -108,7 +108,7 @@ test("monthly model report groups encoded provider keys and puts only the unpage
   const metric = (input: number, cost?: number) => ({ ...row("unused", cost, cost === undefined ? undefined : "recorded"), tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })
   const report = { group: "model" as const, rows: [
     { ...metric(120, 2), key: "openai/gpt-6-sol" }, { ...metric(80, 3), key: "openai/gpt-5" },
-    { ...metric(300, 5), key: "open%2Frouter/deepseek-v4" }, { ...metric(100), key: "github-copilot/gpt-4o" },
+    { ...metric(300, 5), key: "open%2Frouter/deepseek-v4" }, { ...metric(100), key: "anthropic/claude-sonnet-4" },
   ], total: metric(700, 12), rowCount: 201, nextOffset: 200 }
   const providers = [{ providerID: "openai", label: "Codex" }, { providerID: "open/router", label: "OpenRouter" }]
   expect(providerDistribution(report, providers, "spend")).toMatchObject({ total: 12, segments: [
@@ -117,7 +117,7 @@ test("monthly model report groups encoded provider keys and puts only the unpage
   ] })
   expect(providerDistribution(report, providers, "tokens")).toMatchObject({ total: 700, segments: [
     { providerID: "openai", value: 200 }, { providerID: "open/router", value: 300 },
-    { providerID: "github-copilot", value: 100 }, { providerID: "other", value: 100 },
+    { providerID: "anthropic", value: 100 }, { providerID: "other", value: 100 },
   ] })
   expect(providerDistribution({ ...report, nextOffset: undefined, total: metric(600, 10) }, providers, "spend").segments.some((segment) => segment.label === "Other")).toBe(false)
 })
@@ -168,7 +168,7 @@ test("usage surface uses rounded tokens and disables entrance motion when reduce
 test("quota headers separate a reported plan and show truthful relative freshness", () => {
   expect(providerHeading({ label: "OpenRouter · Pay as you go" })).toEqual({ name: "OpenRouter", plan: "Pay as you go" })
   expect(providerHeading({ label: "Codex", profile: "Pro" })).toEqual({ name: "Codex", plan: "Pro" })
-  expect(providerHeading({ label: "GitHub Copilot" })).toEqual({ name: "GitHub Copilot", plan: undefined })
+  expect(providerHeading({ label: "Claude" })).toEqual({ name: "Claude", plan: undefined })
   const now = Date.UTC(2026, 8, 27, 12)
   expect(relativeFreshness(now - 35_000, now)).toBe("just now")
   expect(relativeFreshness(now - 2 * 60_000, now)).toBe("2m ago")

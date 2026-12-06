@@ -19,10 +19,10 @@ test("the composer has no bottom-left Working status or portalled activity repla
 
 test("the phone autonomy word is the shared effective mode word, or Mixed when categories differ", () => {
   expect(approvalModeWord({ permissions: "manual", guardrails: "manual", answers: "manual" })).toBe("Always Ask")
-  expect(approvalModeWord({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })).toBe("YOLO")
+  expect(approvalModeWord({ permissions: "approve_for_me", guardrails: "approve_for_me", answers: "approve_for_me" })).toBe("Approve for me")
   expect(approvalModeWord({ permissions: "auto", guardrails: "auto", answers: "auto" })).toBe("Auto")
   expect(approvalModeWord({ permissions: "auto", guardrails: "manual", answers: "manual" })).toBe("Mixed")
-  expect(approvalModeWord({ permissions: "manual", guardrails: "yolo", answers: "auto" })).toBe("Mixed")
+  expect(approvalModeWord({ permissions: "manual", guardrails: "approve_for_me", answers: "auto" })).toBe("Mixed")
 })
 
 test("no status control renders a category code or compact autonomy glyphs", () => {

@@ -26,7 +26,7 @@ type Fixture = {
   }
 }
 
-const fixture: Fixture = JSON.parse(readFileSync(new URL("../../../packages/protocol/test/fixtures/swarm-execution.json", import.meta.url), "utf8"))
+const fixture: Fixture = JSON.parse(readFileSync(new URL("./swarm-execution.json", import.meta.url), "utf8"))
 const { expected } = fixture
 const flatten = (node: ExpectedNode, depth = 0): readonly { readonly node: ExpectedNode; readonly depth: number }[] =>
   [{ node, depth }, ...(node.children ?? []).flatMap((child) => flatten(child, depth + 1))]
@@ -192,14 +192,16 @@ test("live follow moves focus to new pushed activity while following and holds i
   expect(render("board")).toContain("3 active · 2 waiting · 1 blocked")
 })
 
-test("reconnect discards the old event projection and invalidates the Project Board", () => {
+test("reconnect invalidates the event projection and Project Board without wiping cached data", () => {
   const scope = { deviceID: store.state().activeDeviceID!, generation: store.state().generation }
   const ledger = swarmLedgerKey(scope)
   const board = remoteKeys.swarmBoard(scope, expected.masterID, "cgrp_snapshot")
-  expect(store.queryClient.getQueryData(ledger)).toBeDefined()
+  const before = store.queryClient.getQueryData<SwarmLedger>(ledger)
+  expect(before).toBeDefined()
   expect(store.queryClient.getQueryData(board)).toBeDefined()
   handlers!.onReconnect!()
-  expect(store.queryClient.getQueryData(ledger)).toBeUndefined()
+  expect(store.queryClient.getQueryData<SwarmLedger>(ledger)).toBe(before)
+  expect(store.queryClient.getQueryState(ledger)?.isInvalidated).toBe(true)
   expect(store.queryClient.getQueryState(board)?.isInvalidated).toBe(true)
 })
 

@@ -29,11 +29,11 @@ const models = [
   { providerID: "openai", providerName: "OpenAI", id: "model-d", name: "Model D", variants: ["default", "none"] },
   { providerID: "openai", providerName: "OpenAI", id: "model-plain", name: "Model Plain", variants: [] },
 ]
-const cursorModels: ModelOption[] = ["", "-fast", "-500k", "-500k-fast"].map((suffix) => ({
-  providerID: "cursor", providerName: "Cursor", id: `grok-4.7${suffix}`,
-  name: `Grok 4.7${suffix.endsWith("-fast") ? " Fast" : ""}${suffix.includes("500k") ? " 500k" : ""}`,
-  variants: ["Low", "Medium", "High", "Extra High"].map((effort) => `Grok 4.7 ${effort}${suffix.endsWith("-fast") ? " Fast\u200b\u200b" : ""}`),
-  profiles: [{ name: "Research and development account", active: true, variants: ["Grok 4.7 Low", "Grok 4.7 High"] }],
+const speedModels: ModelOption[] = ["", "-fast", "-500k", "-500k-fast"].map((suffix) => ({
+  providerID: "openrouter", providerName: "OpenRouter", id: `router-pro${suffix}`,
+  name: `Router Pro${suffix.endsWith("-fast") ? " Fast" : ""}${suffix.includes("500k") ? " 500k" : ""}`,
+  variants: ["low", "medium", "high", "xhigh"],
+  profiles: [{ name: "Research and development account", active: true, variants: ["low", "high"] }],
 }))
 type Page = Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>
 async function wait(page: Page, expression: string) {
@@ -348,28 +348,28 @@ test("a long selected profile stays inside the composer model trigger without hi
   } finally { await h.close() }
 })
 
-test("catalog speeds and Cursor effort labels submit their exact original IDs", async () => {
-  const h = await harness({ providerID: "cursor", id: "grok-4.7", variant: "Grok 4.7 Low" })
+test("catalog speeds and effort labels submit their exact original IDs", async () => {
+  const h = await harness({ providerID: "openrouter", id: "router-pro", variant: "low" })
   try {
-    h.setCatalogModels([...models, ...["", "-fast", "-ultrafast"].map((suffix) => ({ providerID: "cursor", providerName: "Cursor", id: `grok-4.7${suffix}`, name: `Grok 4.7${suffix === "" ? "" : suffix === "-fast" ? " Fast" : " Ultrafast"}`, variants: suffix === "" ? ["Grok 4.7 Low", "medium", "high", "xhigh"] : ["low", "high", "xhigh"] }))])
+    h.setCatalogModels([...models, ...["", "-fast", "-ultrafast"].map((suffix) => ({ providerID: "openrouter", providerName: "OpenRouter", id: `router-pro${suffix}`, name: `Router Pro${suffix === "" ? "" : suffix === "-fast" ? " Fast" : " Ultrafast"}`, variants: suffix === "" ? ["low", "medium", "high", "xhigh"] : ["low", "high", "xhigh"] }))])
     await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true})`)
-    await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='grok-4.7-ultrafast')`)
+    await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='router-pro-ultrafast')`)
     await openModelSettings(h.page)
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__labels span')].map(node=>node.textContent)`)).toEqual(["Low", "Medium", "High", "Extra High"])
     expect(await h.page.evaluate(`document.querySelector('.model-control__switch strong').textContent`)).toBe("Low")
-    await send(h.page, "Retain prefixed ID")
+    await send(h.page, "Retain offered ID")
     await waitForOperation(h.relay, "session.prompt")
-    expect(h.current()?.variant).toBe("Grok 4.7 Low")
+    expect(h.current()?.variant).toBe("low")
     await h.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click()`)
     expect(await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].map(node=>node.textContent)`)).toEqual(["Standard", "Fast", "Ultrafast"])
     await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(node=>node.textContent==='Ultrafast').click()`)
-    expect(await h.page.evaluate(`document.querySelector('[role="slider"]').getAttribute('aria-valuetext')`)).toBe("No effort override")
+    expect(await h.page.evaluate(`document.querySelector('[role="slider"]').getAttribute('aria-valuetext')`)).toBe("Low")
     await h.page.evaluate(`document.querySelector('[role="slider"]').focus()`)
     await h.page.pressKey("End", "End", 35)
     expect(await h.page.evaluate(`document.querySelector('.model-control__switch strong').textContent`)).toBe("Extra High")
     await send(h.page, "Use ultrafast xhigh")
-    await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo?.model?.id === 'grok-4.7-ultrafast'`)
-    expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "cursor", id: "grok-4.7-ultrafast", variant: "xhigh" })
+    await wait(h.page, `window.modelReplayStore.state().selectedSessionInfo?.model?.id === 'router-pro-ultrafast'`)
+    expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "openrouter", id: "router-pro-ultrafast", variant: "xhigh" })
   } finally { await h.close() }
 })
 
@@ -384,13 +384,13 @@ test("effort particles actually move within the fill and every automatic animati
   } finally { await h.close() }
 })
 
-test("verified Cursor raw IDs render cleanly, retain cancellation and keyboard focus, and stay static under reduced motion in both themes and layouts", async () => {
+test("effort slider, profile, and speed controls retain cancellation and keyboard focus, and stay static under reduced motion in both themes and layouts", async () => {
   for (const width of [320, 390, 768, 1440]) for (const theme of ["light", "dark"]) {
-    const h = await harness({ providerID: "cursor", id: "grok-4.7-500k-fast", variant: "Grok 4.7 High Fast\u200b\u200b" }, undefined, undefined, [width, width < 768 ? 844 : 900])
+    const h = await harness({ providerID: "openrouter", id: "router-pro-500k-fast", variant: "high" }, undefined, undefined, [width, width < 768 ? 844 : 900])
     try {
-      h.setCatalogModels([...models, ...cursorModels])
+      h.setCatalogModels([...models, ...speedModels])
       await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true}); document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
-      await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='grok-4.7-500k-fast')`)
+      await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='router-pro-500k-fast')`)
       if (width < 480) {
         await h.page.evaluate(`document.querySelector('.composer__mobile-trigger').click()`)
         await wait(h.page, `document.querySelector('.composer__selection-sheet .model-control__trigger')?.disabled === false`)
@@ -440,19 +440,19 @@ test("verified Cursor raw IDs render cleanly, retain cancellation and keyboard f
   }
 }, 60_000)
 
-test("verified Cursor fast zero-width IDs survive an explicit effort choice and confirmed next-send switch", async () => {
-  const h = await harness({ providerID: "cursor", id: "grok-4.7-500k-fast" })
+test("explicit fast-model effort choice survives confirmed next-send switch with exact offered ID", async () => {
+  const h = await harness({ providerID: "openrouter", id: "router-pro-500k-fast" })
   try {
-    h.setCatalogModels([...models, ...cursorModels])
+    h.setCatalogModels([...models, ...speedModels])
     await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true})`)
-    await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='grok-4.7-500k-fast')`)
+    await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='router-pro-500k-fast')`)
     await openModelSettings(h.page)
     await h.page.evaluate(`document.querySelector('[role="slider"]').focus()`)
     await h.page.pressKey("End", "End", 35)
     await h.page.evaluate(`document.querySelector('[aria-label="Close model picker"]').click()`)
     await send(h.page, "Keep exact wire ID")
     await waitForOperation(h.relay, "session.prompt")
-    expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "cursor", id: "grok-4.7-500k-fast", variant: "Grok 4.7 Extra High Fast\u200b\u200b" })
+    expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "openrouter", id: "router-pro-500k-fast", variant: "xhigh" })
   } finally { await h.close() }
 })
 
@@ -512,7 +512,7 @@ test("an unavailable saved profile remains truthful and sends nothing until expl
 test("profile variants, effort choices, and remembered values stay profile-specific", async () => {
   const h = await harness({ providerID: "openai", id: "model-a" })
   try {
-    h.setCatalogModels([...models, { providerID: "cursor", providerName: "Cursor", id: "claude-profiles", name: "Profile variants", variants: ["low", "high"], profiles: [{ name: "Work", active: true, variants: ["high"] }, { name: "Personal", active: false, variants: ["low"] }] }])
+    h.setCatalogModels([...models, { providerID: "anthropic", providerName: "Anthropic", id: "claude-profiles", name: "Profile variants", variants: ["low", "high"], profiles: [{ name: "Work", active: true, variants: ["high"] }, { name: "Personal", active: false, variants: ["low"] }] }])
     await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true})`)
     await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='claude-profiles')`)
     await choose(h.page, "Profile variants")
@@ -536,7 +536,7 @@ test("profile variants, effort choices, and remembered values stay profile-speci
     expect(await h.page.evaluate(`document.querySelector('[role="slider"]').getAttribute('aria-valuetext')`)).toBe("High")
     await send(h.page, "Use remembered Work effort")
     await waitForOperation(h.relay, "session.prompt")
-    expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "cursor", id: "claude-profiles", variant: "high", profile: "Work" })
+    expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "anthropic", id: "claude-profiles", variant: "high", profile: "Work" })
   } finally { await h.close() }
 })
 
@@ -890,16 +890,16 @@ test("model choices persist as recent-first rows, keep provider groups stable, a
 test("recent models with matching names identify their providers", async () => {
   const h = await harness()
   try {
-    h.setCatalogModels([...models, { providerID: "cursor", providerName: "Cursor", id: "model-b", name: "Model B", variants: ["high"] }])
-    await h.page.evaluate(`localStorage.setItem('ycoding.remote.recent-models', JSON.stringify([{providerID:'cursor',id:'model-b'},{providerID:'openai',id:'model-b'}]))`)
+    h.setCatalogModels([...models, { providerID: "openrouter", providerName: "OpenRouter", id: "model-b", name: "Model B", variants: ["high"] }])
+    await h.page.evaluate(`localStorage.setItem('ycoding.remote.recent-models', JSON.stringify([{providerID:'openrouter',id:'model-b'},{providerID:'openai',id:'model-b'}]))`)
     await h.page.navigate(`http://127.0.0.1:${port}/verify/model-replay-fixture.html?relay=${encodeURIComponent(h.relay.wsURL("dev_1"))}`)
     await wait(h.page, `window.modelReplayStore?.state().transport.kind === 'open' && window.modelReplayStore.state().sessions.length > 0`)
     await h.page.evaluate(`window.modelReplayStore.selectSession('ses_a')`)
     await wait(h.page, `document.querySelector('.model-control__trigger')?.disabled === false`)
     await openModelList(h.page)
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].slice(0,2).map(row=>row.querySelector('small')?.textContent.trim())`))
-      .toEqual(["Cursor · model-b", "OpenAI · model-b"])
+      .toEqual(["OpenRouter · model-b", "OpenAI · model-b"])
     expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__model')].slice(0,2).map(row=>row.getAttribute('aria-label'))`))
-      .toEqual(["Model B · Cursor · model-b", "Model B · OpenAI · model-b"])
+      .toEqual(["Model B · OpenRouter · model-b", "Model B · OpenAI · model-b"])
   } finally { await h.close() }
 })

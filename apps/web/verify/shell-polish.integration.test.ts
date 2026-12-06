@@ -31,45 +31,41 @@ const chat = (theme: string, extra = "") => `http://127.0.0.1:${port}/verify/rem
 
 for (const theme of ["light", "dark"] as const) {
   describe(`request cards in ${theme}`, () => {
-    test("space option rows evenly, align each radio with its first line and indent the free-text field to the labels", async () => {
+    test("space option rows evenly, mark selection with highlight fill only and align the free-text field", async () => {
       const page = await requireBrowser().openPage()
       try {
         await page.setViewport(1440, 1400)
         await page.setColorScheme(theme)
-        await page.navigate(chat(theme))
+        await page.navigate(chat(theme, "&requests=form"))
         await until(page, `document.querySelector('#pending-requests .question__custom input') !== null`)
+        await page.evaluate(`document.querySelector('#pending-requests .question__option input').click()`)
         const card = await page.evaluate(`(() => {
           const card = document.querySelector('#pending-requests .question__custom input').closest('.request')
           const options = [...card.querySelectorAll('.question__option')]
           const box = (element) => element.getBoundingClientRect()
-          const firstLine = (option) => { const range = document.createRange(); range.selectNodeContents(option.querySelector('span')); return range.getClientRects()[0] }
           const input = card.querySelector('.question__custom input')
           const question = card.querySelector('.question')
           return {
+            header: card.querySelector('.request__header')?.textContent?.trim() ?? '',
             gaps: options.slice(1).map((option, index) => Math.round(box(option).top - box(options[index]).bottom)),
-            centers: options.map((option) => { const radio = box(option.querySelector('input')), line = firstLine(option); return Math.abs((radio.top + radio.height / 2) - (line.top + line.height / 2)) }),
-            appearance: options.map((option) => getComputedStyle(option.querySelector('input')).appearance),
-            inputLeft: box(input).left,
-            labelLeft: firstLine(options[0]).left,
+            clipPaths: options.map((option) => getComputedStyle(option.querySelector('input')).clipPath),
+            fills: options.map((option) => getComputedStyle(option).backgroundColor),
             inputHeight: box(input).height,
             controlHeight: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--yc-control-h')),
             headerToLegend: box(question.querySelector('legend')).top - box(card.querySelector('.request__header')).bottom,
             legendToDescription: box(question.querySelector(':scope > p')).top - box(question.querySelector('legend')).bottom,
-            fieldToActions: box(card.querySelector('.request__actions .button')).top - box(input).bottom,
+            fieldToActions: Math.round(box(card.querySelector('.request__actions .button')).top - box(input).bottom),
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, gaps: (decodeArray(decodeNumber))(record["gaps"]), centers: (decodeArray(decodeNumber))(record["centers"]), appearance: (decodeArray(decodeString))(record["appearance"]), inputLeft: (decodeNumber)(record["inputLeft"]), labelLeft: (decodeNumber)(record["labelLeft"]), inputHeight: (decodeNumber)(record["inputHeight"]), controlHeight: (decodeNumber)(record["controlHeight"]), headerToLegend: (decodeNumber)(record["headerToLegend"]), legendToDescription: (decodeNumber)(record["legendToDescription"]), fieldToActions: (decodeNumber)(record["fieldToActions"]) } })
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, header: (decodeString)(record["header"]), gaps: (decodeArray(decodeNumber))(record["gaps"]), clipPaths: (decodeArray(decodeString))(record["clipPaths"]), fills: (decodeArray(decodeString))(record["fills"]), inputHeight: (decodeNumber)(record["inputHeight"]), controlHeight: (decodeNumber)(record["controlHeight"]), headerToLegend: (decodeNumber)(record["headerToLegend"]), legendToDescription: (decodeNumber)(record["legendToDescription"]), fieldToActions: (decodeNumber)(record["fieldToActions"]) } })
+        expect(card.header).toBe("Question · choose one")
         expect(new Set(card.gaps).size).toBe(1)
-        expect(Math.max(...card.centers)).toBeLessThanOrEqual(1)
-        expect(card.appearance.every((value) => value === "none")).toBe(true)
-        expect(Math.abs(card.inputLeft - card.labelLeft)).toBeLessThanOrEqual(1)
+        expect(card.clipPaths.every((value) => value === "inset(50%)")).toBe(true)
+        expect(card.fills[0]).not.toBe(card.fills[1])
+        expect(card.fills[1]).toBe("rgba(0, 0, 0, 0)")
         expect(card.inputHeight).toBe(card.controlHeight)
-        expect(card.headerToLegend).toBeLessThanOrEqual(12)
+        expect(card.headerToLegend).toBeGreaterThanOrEqual(8)
         expect(card.legendToDescription).toBeLessThanOrEqual(4)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=permission-guardrail-hard-review-form-requests-1440&theme=${theme}`)
-        await until(page, `document.querySelectorAll('#pending-requests form .request__actions').length >= 3`)
-        const actionGaps = await page.evaluate(`[...document.querySelectorAll('#pending-requests form')].map((form) => { const fields = [...form.querySelectorAll('.question')].at(-1), last = [...fields.querySelectorAll('.question__option, .question__custom input, .question__custom textarea')].at(-1); return Math.round(form.querySelector('.request__actions .button').getBoundingClientRect().top - last.getBoundingClientRect().bottom) })`, decodeArray(decodeNumber))
-        expect(new Set(actionGaps).size).toBe(1)
-        expect(actionGaps[0]).toBe(card.fieldToActions)
+        expect(card.fieldToActions).toBeGreaterThanOrEqual(8)
       } finally { await page.close() }
     }, 30_000)
 
@@ -79,9 +75,9 @@ for (const theme of ["light", "dark"] as const) {
         await page.setViewport(1440, 1000)
         await page.setColorScheme(theme)
         await page.navigate(chat(theme))
-        await until(page, `document.querySelector('#pending-requests .request--permission .button--primary') !== null`)
+        await until(page, `document.querySelector('#pending-requests .request--permission .request__actions button') !== null`)
         expect(await page.evaluate(`document.querySelector('#pending-requests .request--permission').closest('.collapsible')?.hasAttribute('data-open') === true`)).toBe(true)
-        await page.evaluate(`window.__closing = false; new MutationObserver(() => { const host = [...document.querySelectorAll('#pending-requests .presence-item > .collapsible')].find((item) => !item.hasAttribute('data-open')); if (host) window.__closing = true }).observe(document.body, { subtree: true, attributes: true, childList: true }); document.querySelector('#pending-requests .request--permission .button--primary').click()`)
+        await page.evaluate(`window.__closing = false; new MutationObserver(() => { const host = [...document.querySelectorAll('#pending-requests .presence-item > .collapsible')].find((item) => !item.hasAttribute('data-open')); if (host) window.__closing = true }).observe(document.body, { subtree: true, attributes: true, childList: true }); [...document.querySelectorAll('#pending-requests .request--permission .request__actions button')].find((button) => button.textContent.trim() === 'Allow once').click()`)
         await until(page, `document.querySelector('#pending-requests .request--permission') === null`)
         expect(await page.evaluate(`window.__closing`)).toBe(true)
       } finally { await page.close() }

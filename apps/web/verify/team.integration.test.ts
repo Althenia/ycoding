@@ -25,7 +25,7 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-test("Session companion Activity exposes its stacked sections as named regions", async () => {
+test("Session companion Activity exposes Team sections as tabs", async () => {
   if (!browser) throw new Error("Browser not started")
   const page = await browser.openPage()
   try {
@@ -37,17 +37,46 @@ test("Session companion Activity exposes its stacked sections as named regions",
       const team = document.querySelector('#companion-activity .team-view')
       const sections = [...team.querySelectorAll(':scope > section[id^="team-panel-"]')]
       return {
-        nestedTabs: team.querySelectorAll('[role="tablist"], [role="tabpanel"]').length,
-        sections: sections.map((section) => ({ id: section.id, label: document.getElementById(section.getAttribute('aria-labelledby'))?.textContent, visible: section.getClientRects().length > 0 })),
+        tabs: [...team.querySelectorAll('[role="tab"]')].map((tab) => tab.dataset.tab),
+        sections: sections.map((section) => ({ id: section.id, label: section.getAttribute('aria-label'), visible: section.getClientRects().length > 0 })),
         summary: team.querySelector('.team-view__session-summary') !== null,
       }
-    })()`)).toEqual({ nestedTabs: 0, sections: [
-      { id: "team-panel-shell", label: "Shell processes", visible: true },
-      { id: "team-panel-subagents", label: "Subagent tasks", visible: true },
-      { id: "team-panel-side-chats", label: "Side chats", visible: true },
+    })()`)).toEqual({ tabs: ["subagents", "review", "shell", "side-chats"], sections: [
+      { id: "team-panel-subagents", label: "Subagents", visible: true },
+      { id: "team-panel-review", label: "Review", visible: false },
+      { id: "team-panel-shell", label: "Shell", visible: false },
+      { id: "team-panel-side-chats", label: "Side chats", visible: false },
     ], summary: false })
   } finally { await page.close() }
 }, 15_000)
+
+test("companion Team tabs navigate by keyboard on phone and desktop", async () => {
+  for (const width of [390, 1440]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&team=two`)
+      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Open Team"]') !== null`); attempt += 1) await Bun.sleep(25)
+      await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
+      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__task') !== null`); attempt += 1) await Bun.sleep(25)
+      await page.evaluate(`document.querySelector('.team-view [data-tab="review"]').click()`)
+      expect(await page.evaluate(`document.querySelector('.team-view [aria-selected="true"]')?.getAttribute('data-tab')`)).toBe("review")
+      await page.evaluate(`document.querySelector('.team-view [data-tab="subagents"]').click()`)
+      await page.evaluate(`document.querySelector('.team-view [data-tab="subagents"]').focus()`)
+      expect(await page.evaluate(`document.activeElement?.getAttribute('data-tab')`)).toBe("subagents")
+      await page.pressKey("ArrowRight", "ArrowRight", 39)
+      expect(await page.evaluate(`document.querySelector('.team-view [aria-selected="true"]')?.getAttribute('data-tab')`)).toBe("review")
+      expect(await page.evaluate(`document.activeElement?.getAttribute('data-tab')`)).toBe("review")
+      expect(await page.evaluate(`document.querySelector('#team-panel-review').hidden`)).toBe(false)
+      await page.pressKey("ArrowRight", "ArrowRight", 39)
+      expect(await page.evaluate(`document.activeElement?.getAttribute('data-tab')`)).toBe("shell")
+      await page.pressKey("End", "End", 35)
+      expect(await page.evaluate(`document.activeElement?.getAttribute('data-tab')`)).toBe("side-chats")
+      await page.pressKey("Home", "Home", 36)
+      expect(await page.evaluate(`document.activeElement?.getAttribute('data-tab')`)).toBe("subagents")
+    } finally { await page.close() }
+  }
+}, 30_000)
 
 test("a running Team shell disappears once killing succeeds", async () => {
   if (!browser) throw new Error("Browser not started")
@@ -56,6 +85,7 @@ test("a running Team shell disappears once killing succeeds", async () => {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&team=two`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-label="Open Team"]') !== null`); attempt += 1) await Bun.sleep(25)
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
+    await page.evaluate(`document.querySelector('.team-view [data-tab="shell"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('#team-panel-shell') !== null`); attempt += 1) await Bun.sleep(25)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('running') ?? false`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('running') ?? false`)).toBe(true)
@@ -193,11 +223,15 @@ test("real remote Team cancels, kills, creates and opens a BTW side chat; manage
     await page.evaluate(`window.remoteTeamControl.cancelled()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"]')?.textContent.includes('cancelled') ?? false`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.team-view__task[data-session-id="ses_child"]')?.textContent.includes('cancelled') ?? false`)).toBe(true)
+    await page.evaluate(`document.querySelector('.team-view [data-tab="shell"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]') !== null`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]').getClientRects().length > 0`)).toBe(true)
     await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]').click(); document.querySelector('dialog[aria-label="Kill shell"] [data-action="confirm"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell') === null`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.team-view__shell') === null`)).toBe(true)
+    await page.evaluate(`document.querySelector('.team-view [data-tab="side-chats"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view [data-action="new-side-chat"]') !== null`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`document.querySelector('.team-view [data-action="new-side-chat"]').getClientRects().length > 0`)).toBe(true)
     await page.evaluate(`document.querySelector('.team-view [data-action="new-side-chat"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.composer textarea') !== null`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.composer, .mini-composer__mount') !== null && document.querySelector('.subagent-bar') === null`)).toBe(true)

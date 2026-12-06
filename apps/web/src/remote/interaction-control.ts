@@ -1,16 +1,16 @@
-import type { Interaction } from "../../../../packages/schema/src/interaction"
+import type { NativeInteractionStatus, InteractionFrame, SessionInteractionRequestInput } from "./presentation/contracts"
 
 export type InteractionPauseReason = "foreground_required" | "file_chooser" | "dialog" | "captcha" | "sensitive" | "user_takeover"
-export type InteractionStatus = typeof Interaction.Status.Encoded | {
+export type InteractionStatus = NativeInteractionStatus | {
   readonly state: "paused"
   readonly platform: InteractionPlatform
   readonly generation: string
   readonly label: string
   readonly reason: InteractionPauseReason
 }
-export type InteractionPlatform = typeof Interaction.Platform.Encoded
-type Frame = Omit<typeof Interaction.Frame.Encoded, "base64"> & { readonly bytes: Uint8Array<ArrayBuffer> }
-type Request = typeof Interaction.Request.Encoded
+export type InteractionPlatform = "chrome" | "macos"
+type Frame = Omit<InteractionFrame, "base64"> & { readonly bytes: Uint8Array<ArrayBuffer> }
+type Request = SessionInteractionRequestInput["payload"]
 type ReadStatus = InteractionStatus | "unsupported" | "error"
 type Source = {
   status: (signal: AbortSignal) => Promise<ReadStatus>
@@ -204,7 +204,7 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     void loadPreview()
   }
 
-  const setSource = (source?: Source) => {
+  const setSource = (source?: Source, options?: { readonly preserve?: boolean }) => {
     owner?.signal.abort()
     previewFlight?.abort()
     statusFlight = undefined
@@ -212,6 +212,11 @@ export function createInteractionControl(publish: (view: InteractionView | undef
     statusAgain = false
     previewAgain = false
     owner = source ? { source, signal: new AbortController() } : undefined
+    if (options?.preserve) {
+      if (view.readingFrame || view.busy !== undefined) update({ readingFrame: false, busy: undefined })
+      if (owner) void refresh()
+      return
+    }
     view = idle
     publish(owner ? view : undefined)
     if (owner) void refresh()
