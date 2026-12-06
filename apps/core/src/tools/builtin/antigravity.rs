@@ -197,6 +197,10 @@ pub enum Error {
     AuthenticationRequired,
     #[error("The official Antigravity CLI execution boundary could not be verified.")]
     ConfinementUnavailable,
+    #[error(
+        "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+    )]
+    FullAccessRequired,
     #[error("Enter a nonempty Antigravity prompt of at most 16 KiB.")]
     InvalidPrompt,
     #[error("The official Antigravity CLI could not complete this run.")]

@@ -100,7 +100,7 @@ impl Local {
             .as_ref()
             .ok_or_else(|| model_error(antigravity::Error::MissingExecutable))?;
         if host.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
-            return Err(model_error(antigravity::Error::ConfinementUnavailable));
+            return Err(model_error(antigravity::Error::FullAccessRequired));
         }
         let linked = host
             .catalog
@@ -160,10 +160,11 @@ impl Local {
             .antigravity
             .as_ref()
             .ok_or_else(|| resolve_error(antigravity::Error::MissingExecutable))?;
-        if self.0.standalone.is_some()
-            || host.execution_mode(&context.session_id) == ExecutionMode::Sandboxed
-        {
+        if self.0.standalone.is_some() {
             return Err(resolve_error(antigravity::Error::ConfinementUnavailable));
+        }
+        if host.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
+            return Err(resolve_error(antigravity::Error::FullAccessRequired));
         }
         let linked = match host.catalog.selection(selection).await {
             Ok(linked) => linked,
@@ -305,7 +306,7 @@ impl AntigravityHost {
         context: &Context,
     ) -> Result<i64, antigravity::Error> {
         if self.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
-            return Err(antigravity::Error::ConfinementUnavailable);
+            return Err(antigravity::Error::FullAccessRequired);
         }
         if route == antigravity::Route::Headless
             && let Some(size) = catalog.capacity(choice_id).filter(|&size| size > 0)

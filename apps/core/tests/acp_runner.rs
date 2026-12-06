@@ -161,8 +161,10 @@ fn sandboxed_session_rejects_antigravity_until_full_access() {
         checkpoint::admit(&service, "ses_sandboxed_ag", "msg_ag_1", "hello", 4).await;
         let error = coordinator.run(&id).await.unwrap_err().to_string();
         assert!(
-            error.contains("execution boundary could not be verified"),
-            "expected confinement error while Sandboxed, got: {error}"
+            error.contains(
+                "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+            ),
+            "expected the Full Access requirement while Sandboxed, got: {error}"
         );
         coordinator.shutdown().await.unwrap();
     });

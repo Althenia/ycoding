@@ -67,6 +67,13 @@ pub(crate) fn belongs_to(session: &str, event: &Value) -> bool {
 }
 
 impl Transcript {
+    pub fn observed_execution(&self) -> Option<u64> {
+        match self.execution {
+            ExecutionObservation::Durable(seq) => Some(seq),
+            ExecutionObservation::Sample | ExecutionObservation::Idle => None,
+        }
+    }
+
     pub fn reset_execution_observation(&mut self) {
         self.execution = ExecutionObservation::Sample;
     }

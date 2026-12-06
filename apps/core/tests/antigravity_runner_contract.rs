@@ -1191,8 +1191,10 @@ done
         checkpoint::admit(&service, "ses_agy_headless", "msg_h0", "blocked", 3).await;
         let sandbox_err = coordinator.run(&id).await.unwrap_err().to_string();
         assert!(
-            sandbox_err.contains("execution boundary could not be verified"),
-            "expected confinement error while Sandboxed, got: {sandbox_err}"
+            sandbox_err.contains(
+                "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+            ),
+            "expected the Full Access requirement while Sandboxed, got: {sandbox_err}"
         );
 
         autonomy

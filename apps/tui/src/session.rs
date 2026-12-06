@@ -9878,6 +9878,7 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
     };
     let kind = wire::field(event, "type").unwrap_or_default();
     let was_running = app.transcript.running;
+    let observed = app.transcript.observed_execution();
     let result = app.transcript.event(id, &app.epoch, event);
     match result {
         Event::WrongEpoch => return false,
@@ -9911,6 +9912,18 @@ fn apply_event(app: &mut App, event: &Value, needs_sync: &mut bool) -> bool {
         && (result != Event::Ignored || was_running != app.transcript.running)
     {
         app.uncertain.remove(&Identity::Interrupt(id.to_owned()));
+    }
+    if kind == "session.execution.failed" && app.transcript.observed_execution() > observed {
+        let message = wire::field(&event["data"]["error"], "message")
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or("The Session stopped without a reported error message.");
+        crate::actions::toast(
+            app,
+            crate::actions::Variant::Error,
+            Some("Session failed"),
+            crate::terminal::safe_multiline(message),
+            5000,
+        );
     }
     if result != Event::Ignored || kind == "form.created" {
         app.recall.event(event);
@@ -18279,6 +18292,32 @@ mod tests {
             &mut needs_sync,
         ));
         app.fresh = true;
+
+        let toast = app.actions.toast.as_ref().expect("execution failure toast");
+        assert_eq!(toast.variant, crate::actions::Variant::Error);
+        assert_eq!(toast.title.as_deref(), Some("Session failed"));
+        assert_eq!(toast.message, "Selected model is unavailable");
+        let frame = crate::testing::encode(&view::frame(&app, (110, 30)), (0, 0, 110, 30));
+        assert!(
+            frame.contains("Session failed") && frame.contains("Selected model is unavailable"),
+            "{frame}"
+        );
+        app.actions.toast = None;
+        assert!(apply_event(
+            &mut app,
+            &json!({
+                "type": "session.execution.failed",
+                "sourceEpoch": "epoch",
+                "created": 110,
+                "durable": {"aggregateID": "ses_test", "seq": 7},
+                "data": {
+                    "sessionID": "ses_test",
+                    "error": {"type": "model.unavailable", "message": "Selected model is unavailable"}
+                }
+            }),
+            &mut needs_sync,
+        ));
+        assert!(app.actions.toast.is_none());
 
         assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Sent);
         let receipt = crate::message::receipt(
