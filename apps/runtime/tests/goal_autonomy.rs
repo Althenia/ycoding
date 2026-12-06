@@ -1068,21 +1068,35 @@ async fn flow(host: &production_owner::Host, settlement: bool) {
     let before = core.autonomy.snapshot(&id).unwrap();
     let history_before = core.sessions.context(&id).unwrap();
     let pending_before = core.sessions.pending_list(&id).unwrap();
-    for invalid in ["", " \n\t\u{feff}\u{a0}"] {
-        let error = support::rejected(
-            client
-                .call(
-                    "session.autonomy.set",
-                    support::session_scope("ses_goal"),
-                    change(invalid),
-                )
-                .await,
-        );
-        assert_eq!(error.type_name, v5::InvalidRequestError::full_name());
-        assert_eq!(core.autonomy.snapshot(&id).unwrap(), before);
-        assert_eq!(core.sessions.context(&id).unwrap(), history_before);
-        assert_eq!(core.sessions.pending_list(&id).unwrap(), pending_before);
-    }
+    let empty_error = client
+        .call_result(
+            "session.autonomy.set",
+            support::session_scope("ses_goal"),
+            change(""),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        empty_error,
+        ycoding_protocol::connection::ProtocolError::Malformed
+    );
+    assert_eq!(core.autonomy.snapshot(&id).unwrap(), before);
+    assert_eq!(core.sessions.context(&id).unwrap(), history_before);
+    assert_eq!(core.sessions.pending_list(&id).unwrap(), pending_before);
+
+    let error = support::rejected(
+        client
+            .call(
+                "session.autonomy.set",
+                support::session_scope("ses_goal"),
+                change(" \n\t\u{feff}\u{a0}"),
+            )
+            .await,
+    );
+    assert_eq!(error.type_name, v5::InvalidRequestError::full_name());
+    assert_eq!(core.autonomy.snapshot(&id).unwrap(), before);
+    assert_eq!(core.sessions.context(&id).unwrap(), history_before);
+    assert_eq!(core.sessions.pending_list(&id).unwrap(), pending_before);
     for responses in [
         vec![(500, "provider failure")],
         vec![(200, UNSETTLED)],
