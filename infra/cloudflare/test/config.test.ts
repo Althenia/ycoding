@@ -1,24 +1,31 @@
 import { expect, test } from "bun:test"
+import relay from "../cloudflare.config"
+import preview from "../preview/cloudflare.config"
 
-test("adopts the existing production Worker, only the requested Cloudflare resources, and Worker-first relay routes the SPA fallback cannot mask", async () => {
-  const config = await Bun.file(new URL("../wrangler.jsonc", import.meta.url)).json()
-  expect(config).toMatchObject({
+test("adopts the existing production Worker, only the requested Cloudflare resources, and Worker-first relay routes the SPA fallback cannot mask", () => {
+  const worker = relay.worker
+  expect(worker).toMatchObject({
     name: "ycoding-cloud",
-    compatibility_date: "2026-09-20",
-    workers_dev: true,
-    preview_urls: false,
-    routes: [{ pattern: "ycoding.althenia.app", custom_domain: true }],
-    d1_databases: [{ binding: "DB", database_name: "ycoding-prod-db" }],
-    durable_objects: { bindings: [{ name: "DEVICE_RELAY", class_name: "DeviceRelay" }, { name: "PREVIEW_DIRECTORY", class_name: "PreviewDirectory" }] },
-    exports: { DeviceRelay: { type: "durable-object", storage: "sqlite" }, PreviewDirectory: { type: "durable-object", storage: "sqlite" } },
-    vars: { PREVIEW_ORIGINS: "" },
+    compatibilityDate: "2026-09-20",
+    workersDev: true,
+    previewUrls: false,
+    domains: ["ycoding.althenia.app"],
+    triggers: [{ type: "scheduled", schedule: "17 * * * *" }],
   })
-  expect(config.migrations).toBeUndefined()
-  expect(config.assets).toEqual({
-    directory: "../../apps/web/dist",
-    binding: "ASSETS",
-    not_found_handling: "none",
-    run_worker_first: [
+  expect(worker.env).toEqual({
+    ASSETS: { type: "assets" },
+    DB: { type: "d1", name: "ycoding-prod-db", id: "3384fc56-42d6-40a1-af04-5a75bd391132" },
+    DEVICE_RELAY: { type: "durable-object", worker: "ycoding-cloud", exportName: "DeviceRelay" },
+    PREVIEW_DIRECTORY: { type: "durable-object", worker: "ycoding-cloud", exportName: "PreviewDirectory" },
+    PREVIEW_ORIGINS: { type: "text", value: "" },
+  })
+  expect(worker.exports).toEqual({
+    DeviceRelay: { type: "durable-object", storage: "sqlite" },
+    PreviewDirectory: { type: "durable-object", storage: "sqlite" },
+  })
+  expect(worker.assets).toEqual({
+    notFoundHandling: "none",
+    runWorkerFirst: [
       "/api",
       "/api/*",
       "/.well-known",
@@ -37,26 +44,23 @@ test("adopts the existing production Worker, only the requested Cloudflare resou
       "/",
     ],
   })
-  expect(JSON.stringify(config)).not.toContain("_redirects")
-  expect(JSON.stringify(config)).not.toContain("api.ycoding.althenia.app")
-  expect(JSON.stringify(config)).not.toContain("relay.ycoding.althenia.app")
+  expect(JSON.stringify(relay)).not.toContain("_redirects")
+  expect(JSON.stringify(relay)).not.toContain("api.ycoding.althenia.app")
+  expect(JSON.stringify(relay)).not.toContain("relay.ycoding.althenia.app")
 })
 
-test("the app preview Worker is disabled, has no route, logs nothing, and reaches only the relay's Durable Objects", async () => {
-  const config = await Bun.file(new URL("../wrangler.preview.jsonc", import.meta.url)).json()
-  expect(config).toEqual({
+test("the app preview Worker is disabled, has no route, logs nothing, and reaches only the relay's Durable Objects", () => {
+  expect(preview.worker).toEqual({
     name: "ycoding-preview",
-    main: "src/preview/index.ts",
-    compatibility_date: "2026-09-20",
-    workers_dev: true,
-    preview_urls: false,
+    entrypoint: "../src/preview/index.ts",
+    compatibilityDate: "2026-09-20",
+    workersDev: true,
+    previewUrls: false,
     observability: { enabled: false },
-    vars: { PREVIEW_ORIGINS: "" },
-    durable_objects: {
-      bindings: [
-        { name: "DEVICE_RELAY", class_name: "DeviceRelay", script_name: "ycoding-cloud" },
-        { name: "PREVIEW_DIRECTORY", class_name: "PreviewDirectory", script_name: "ycoding-cloud" },
-      ],
+    env: {
+      DEVICE_RELAY: { type: "durable-object", worker: "ycoding-cloud", exportName: "DeviceRelay" },
+      PREVIEW_DIRECTORY: { type: "durable-object", worker: "ycoding-cloud", exportName: "PreviewDirectory" },
+      PREVIEW_ORIGINS: { type: "text", value: "" },
     },
   })
 })

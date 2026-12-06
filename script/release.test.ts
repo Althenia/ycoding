@@ -503,7 +503,7 @@ test.each([
   }
 })
 
-test("Cloudflare deployment requires a scoped Actions token before Wrangler runs", () => {
+test("Cloudflare deployment requires a scoped Actions token before cf runs", () => {
   const deploy = workflow.split("\n  deploy-web:")[1]
   expect(deploy).toContain("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}")
   expect(deploy).toContain('test -n "$CLOUDFLARE_API_TOKEN"')

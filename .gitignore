@@ -51,3 +51,4 @@ output/
 __pycache__/
 *.pyc
 .artifacts/
+.cloudflare/

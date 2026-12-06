@@ -20,7 +20,7 @@ The wire types, lease directory, relay, and preview Worker do not establish an e
 
 ## Deployment prerequisites
 
-Both checked-in Wrangler configurations (`infra/cloudflare/wrangler.jsonc` and `infra/cloudflare/wrangler.preview.jsonc`) leave `PREVIEW_ORIGINS` empty. The preview Worker has no checked-in host routes, and the release workflow deploys it only when `YCODING_APP_PREVIEW_DEPLOY` is `true` (`.github/workflows/release.yml`). Infrastructure configuration requires approval of isolated owned HTTPS origins, DNS/TLS and exact host routing, and matching origin lists in the relay and preview Worker. Each origin serves at most one registration ever; sibling subdomains alone do not establish cookie isolation.
+Both checked-in Cloudflare configurations (`infra/cloudflare/cloudflare.config.ts` and `infra/cloudflare/preview/cloudflare.config.ts`) leave `PREVIEW_ORIGINS` empty. The preview Worker has no checked-in host routes, and the release workflow deploys it only when `YCODING_APP_PREVIEW_DEPLOY` is `true` (`.github/workflows/release.yml`). Infrastructure configuration requires approval of isolated owned HTTPS origins, DNS/TLS and exact host routing, and matching origin lists in the relay and preview Worker. Each origin serves at most one registration ever; sibling subdomains alone do not establish cookie isolation.
 
 An authenticated advertising agent must independently implement the frame contract before valid allocations, leases, bootstrap responses, or HTTP responses can exist. No replacement producer is defined here. See [Remote relay deployment](../docs/remote-deployment.md#app-preview-worker) for the retained infrastructure inputs and rejection-only checks.
 

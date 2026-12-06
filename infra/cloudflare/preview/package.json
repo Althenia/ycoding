@@ -1,0 +1,11 @@
+{
+  "name": "ycoding-preview",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "devDependencies": {
+    "@cloudflare/config": "1.0.0-rc.6",
+    "@cloudflare/vite-plugin": "2.0.0-rc.8",
+    "vite": "catalog:"
+  }
+}

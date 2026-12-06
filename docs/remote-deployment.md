@@ -8,20 +8,20 @@ Device account aliases require `0008_device_alias.sql` before deploying a Worker
 
 ## Deployment inputs
 
-`infra/cloudflare/wrangler.jsonc` is the committed deployment definition:
+`infra/cloudflare/cloudflare.config.ts` is the committed deployment definition (`cf` reads it through `@cloudflare/vite-plugin`):
 
 | Input          | Value                                                                                                                                  |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker         | `ycoding-cloud`                                                                                                                        |
+| Worker         | `ycoding-cloud` (`worker.name` in `cloudflare.config.ts`)                                                                              |
 | Custom domain  | `ycoding.althenia.app`                                                                                                                 |
 | Durable Object | `DEVICE_RELAY`, class `DeviceRelay`, SQLite storage, separate v4 `userId:deviceId` and v5 `v5:userId:deviceId` instances                 |
 | Durable Object | `PREVIEW_DIRECTORY`, class `PreviewDirectory`, SQLite storage, one instance named `global` (app preview origin bindings, ticket and cookie digests) |
 | Variable       | `PREVIEW_ORIGINS`, empty in the checked-in file, which keeps app preview off                                                           |
-| `workers.dev`  | `workers_dev: true` (the relay's `workers.dev` alias is live); `preview_urls: false`                                                   |
+| `workers.dev`  | `workersDev: true` (the relay's `workers.dev` alias is live); `previewUrls: false`                                                    |
 | D1 binding     | `DB` → database `ycoding-prod-db` (`database_id` `3384fc56-42d6-40a1-af04-5a75bd391132`)                                               |
-| Static assets  | `ASSETS` from `apps/web/dist`, `not_found_handling: none`, with `run_worker_first` for `/api`, `/.well-known`, `/ws`, `/moq`, `/health`, `/remote`, `/docs`, `/changelog` and `/`   |
+| Static assets  | `ASSETS` from `apps/web/dist` (`infra/cloudflare/vite.config.ts` `publicDir`), `notFoundHandling: "none"`, with `runWorkerFirst` for `/api`, `/.well-known`, `/ws`, `/moq`, `/health`, `/remote`, `/docs`, `/changelog` and `/`   |
 | Cron trigger   | `17 * * * *`, the bounded cleanup sweep                                                                                                |
-| Secrets        | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_ALLOWED_EMAILS`, `ADMIN_API_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, set with `wrangler secret put` and never stored in the repository |
+| Secrets        | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_ALLOWED_EMAILS`, `ADMIN_API_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, set with `cf workers secrets update` and never stored in the repository |
 
 `apps/web/public/_headers` serves every content-hashed file under `/assets/` with `Cache-Control: public, max-age=31536000, immutable`. HTML pages, the service worker, the manifest, and other unhashed files keep Cloudflare's default `public, max-age=0, must-revalidate`, so a deployment takes effect on the next load; API and relay responses are `no-store`. `_headers` rules apply only to responses the asset layer serves directly; `/`, `/docs`, `/changelog`, and `/remote` pass through the Worker's `run_worker_first` routes, which return the asset layer's default caching headers with the Worker's security headers. A browser revalidates HTML with `If-None-Match` only while the response keeps its `ETag`; Cloudflare removes the `ETag` from HTML when a feature that rewrites HTML, such as Email Obfuscation or Automatic HTTPS Rewrites, is enabled on the zone.
 
@@ -30,7 +30,7 @@ Device account aliases require `0008_device_alias.sql` before deploying a Worker
 Generate a separate operator key locally with `openssl rand -base64 48` and store it in `YCODING_ADMIN_API_KEY` outside the repository. Set `ADMIN_API_KEY` as a Worker secret; a missing value or one shorter than 32 characters makes every `/api/admin/*` route return `404`. Never place the key in a URL, source file, shell history, logs, or a public page. The admin API uses `Authorization: Bearer $YCODING_ADMIN_API_KEY` and never a browser cookie.
 
 ```sh
-printf '%s' "$YCODING_ADMIN_API_KEY" | bunx wrangler secret put ADMIN_API_KEY --config infra/cloudflare/wrangler.jsonc
+cf workers secrets update ADMIN_API_KEY --worker ycoding-cloud --type secret_text --text "$YCODING_ADMIN_API_KEY"
 ```
 
 After applying `0003_invite.sql` through the procedure below, create an invite with a label, inspect its non-secret metadata, and delete it by ID when access must end. Creation returns a one-use URL with the secret only in its fragment; hand it directly to the recipient and do not retain the response. Deletion closes the account's device sockets and removes the account.
@@ -61,7 +61,7 @@ printf 'header = "Authorization: Bearer %s"\n' "$YCODING_ADMIN_API_KEY" |
 
 HTTP `200` returns `{ "outcome": "accepted" | "rejected" | "expired" | "unreachable", "status"?: <push-service HTTP status> }`. `accepted` confirms push-service acceptance, not OS display. `expired` removes the expired stored subscription; `unreachable` omits the status. A subscription can be tested once per 60 seconds, including unsuccessful delivery attempts. Route errors are `400` for invalid input, `401` for missing or invalid Bearer authentication, `404` for a missing account/subscription pair or disabled admin configuration, `405` for the wrong method, `429` for a rate limit, and `503` for unavailable Web Push configuration. Responses are not cached.
 
-Commands below run from the repository root and target the committed configuration with `--config infra/cloudflare/wrangler.jsonc`. Wrangler is pinned to 4.133.0; `bunx wrangler` resolves that local version.
+Commands below run from the repository root with the pinned `cf` CLI (root devDependency, `1.0.0-rc.7`, which matches the Build Output `v1` that the Vite plugin writes). Run `cd infra/cloudflare` first for `cf deploy`, `cf workers types`, and D1 commands that default to `./migrations`. Use a `cf` binary of that version; the global `cf` 0.15 cannot read the Build Output.
 
 ### Relay upgrades and rollback
 
@@ -89,7 +89,7 @@ A Worker rollback alone neither restores cleared registrations nor makes an olde
 
 ### App preview Worker
 
-`infra/cloudflare/wrangler.preview.jsonc` defines `ycoding-preview`, the generic lease-bound preview Worker. Its routing and security contract is in [Preview wire boundary](../specs/local-http-apps.md). The frame types (`preview.state`, `preview.allocate`, `preview.lease`, `preview.revoke`) and the `preview.http` operation are defined in [`apps/shared/src/remote/preview.ts`](../apps/shared/src/remote/preview.ts). This boundary authenticates enrolled agent connections and directory credentials independently of incoming MCP. The runtime connector neither advertises preview capability nor produces registrations or leases. Deploying these Workers does not expose a local service.
+`infra/cloudflare/preview/cloudflare.config.ts` defines `ycoding-preview`, the generic lease-bound preview Worker. Its routing and security contract is in [Preview wire boundary](../specs/local-http-apps.md). The frame types (`preview.state`, `preview.allocate`, `preview.lease`, `preview.revoke`) and the `preview.http` operation are defined in [`apps/shared/src/remote/preview.ts`](../apps/shared/src/remote/preview.ts). This boundary authenticates enrolled agent connections and directory credentials independently of incoming MCP. The runtime connector neither advertises preview capability nor produces registrations or leases. Deploying these Workers does not expose a local service.
 
 | Input           | Value                                                                                                   |
 | --------------- | ------------------------------------------------------------------------------------------------------- |
@@ -104,7 +104,7 @@ The relay Worker exports `PreviewDirectory` and binds it as `PREVIEW_DIRECTORY`;
 Production app preview is not enabled, and its hosting is not approved. Each preview origin serves one registration ever and is never freed, so the origin list is the total number of previews the deployment can serve; a single `workers.dev` hostname serves at most one. Preview infrastructure configuration requires all of the following; it supplies no missing agent producer:
 
 1. Obtain the owner's approval of an owned isolated domain that meets the [deployment prerequisites](../specs/local-http-apps.md#deployment-prerequisites), with one provisioned exact HTTPS host per registration. Keep preview origins isolated from the authentication site and one another; sibling subdomains alone do not establish cookie isolation.
-2. Add a custom-domain route for each exact host to `infra/cloudflare/wrangler.preview.jsonc`, and set the same comma-separated host origins as `PREVIEW_ORIGINS` there and in `infra/cloudflare/wrangler.jsonc`. If any host is a `workers.dev` hostname of the relay's account, also set the relay's `"workers_dev": false`. Regenerate types with `bun run generate:cloudflare-types` and run `bun run check:cloudflare`.
+2. Add a custom-domain route for each exact host to `infra/cloudflare/preview/cloudflare.config.ts` (`worker.domains`), and set the same comma-separated host origins as `PREVIEW_ORIGINS` there and in `infra/cloudflare/cloudflare.config.ts`. If any host is a `workers.dev` hostname of the relay's account, also set the relay's `workersDev: false`. Regenerate types with `bun run generate:cloudflare-types` and run `bun run check:cloudflare`.
 3. Deploy the relay through the release workflow, then the preview Worker with `bun run deploy:cloudflare-preview` or by setting `YCODING_APP_PREVIEW_DEPLOY` to `true` before the release tag.
 4. Verify without credentials that `curl -sS -o /dev/null -w '%{http_code}\n' https://<preview host>/` prints `404` (no lease prefix) and that the same request with `-X POST` prints `405`. These checks prove route rejection only. End-to-end preview additionally requires an authenticated agent implementing the wire contract, allocation, lease issuance, bootstrap response, HTTP dispatch, and revocation; the native runtime provides none of those functions.
 
@@ -162,8 +162,8 @@ Current application capability:
 
 Platform log surfaces:
 
-- Real-time logs (`wrangler tail`, dashboard **Logs → Live**) stream invocation events, custom logs, errors, and uncaught exceptions without storing them. An event carries the request method, URL, and request/response headers. High traffic can force sampling, which drops messages.
-- Workers Logs persists invocation and custom logs when the Worker's `observability` setting is enabled. `wrangler.jsonc` does not set `observability`, so persistence follows the account default for this Worker. The provider caps retention at 7 days on Workers Paid and 3 days on Workers Free. Push sends log `web-push` outcomes with event category, push-service host, subscription count, and HTTP status or fixed error class; no endpoint path, keys, account, device, or Session identifier is logged.
+- Real-time logs (`cf observability tail`, dashboard **Logs → Live**) stream invocation events, custom logs, errors, and uncaught exceptions without storing them. An event carries the request method, URL, and request/response headers. High traffic can force sampling, which drops messages.
+- Workers Logs persists invocation and custom logs when the Worker's `observability` setting is enabled. `cloudflare.config.ts` does not set `observability`, so persistence follows the account default for this Worker. The provider caps retention at 7 days on Workers Paid and 3 days on Workers Free. Push sends log `web-push` outcomes with event category, push-service host, subscription count, and HTTP status or fixed error class; no endpoint path, keys, account, device, or Session identifier is logged.
 
 Verify the account's logging settings before relying on persistence or retention.
 
@@ -193,7 +193,7 @@ Read-only; request the liveness probe and retain only its outcome. The tail can 
 
 ```sh
 # Terminal 1: stream only successful GET invocations as JSON.
-bunx wrangler tail ycoding-cloud --config infra/cloudflare/wrangler.jsonc --format json --method GET --status ok
+cf observability tail --worker ycoding-cloud   # narrow with --filters to successful GET invocations; see cf observability tail --help
 
 # Terminal 2: request the liveness probe.
 curl -sS -o /dev/null -w '%{http_code}\n' https://ycoding.althenia.app/health
@@ -206,48 +206,47 @@ Expected: the curl prints `200` and the tail shows a `GET /health` event with `o
 Recovery mechanisms available for the metadata store:
 
 - D1 Time Travel is always on and requires no enablement. It restores a database to any minute in the last 30 days on Workers Paid, or 7 days on Workers Free; bookmarks outside that window are invalid. A restore overwrites the database in place, cancels in-flight queries, and returns the previous bookmark so the restore itself can be undone.
-- `wrangler d1 migrations apply` captures a backup after confirmation, and confirmation is skipped without losing the backup in a non-interactive run. If a migration fails, that migration is rolled back and the previously applied migration remains.
-- `wrangler d1 export` produces a SQL file from a remote database on demand. Exports are operator-managed, are not scheduled, and are not a repository artifact.
+- `cf d1 migrations apply` applies only migrations not yet recorded in the `d1_migrations` bookkeeping table and takes no backup; capture the Time Travel bookmark first (step 2 below). A migration that fails is not recorded as applied, and the previously applied migrations remain. Confirm with `cf d1 migrations list` after any failure.
+- `cf` 1.0.0-rc.7 has no D1 export command. The ordered procedure therefore uses Time Travel bookmarks as the only recovery point; an export is not part of it.
 
 No other retention or backup guarantee exists. The Time Travel window and the Workers Logs window are provider limits, not commitments of this repository.
 
 ### Ordered change procedure
 
-1. Confirm the operator session with `bunx wrangler whoami` and identify the production database binding in `infra/cloudflare/wrangler.jsonc`.
+1. Confirm the operator session with `cf auth whoami` and identify the production database binding (`DB`, `ycoding-prod-db`) in `infra/cloudflare/cloudflare.config.ts`.
 2. Record the pre-change recovery point:
 
    ```sh
-   bunx wrangler d1 info ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --json
-   bunx wrangler d1 time-travel info ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --json
+   cf d1 get 3384fc56-42d6-40a1-af04-5a75bd391132
+   cf d1 time-travel get-bookmark 3384fc56-42d6-40a1-af04-5a75bd391132
    ```
 
-   Confirm the returned database `uuid` and `name` match the production `DB` binding in `infra/cloudflare/wrangler.jsonc`. Use `--remote` for migration commands and save the returned Time Travel `bookmark`. The bookmark is a recovery coordinate, not a credential.
+   Confirm the returned database `uuid` and `name` match the production `DB` binding in `infra/cloudflare/cloudflare.config.ts`. Save the returned Time Travel bookmark. The bookmark is a recovery coordinate, not a credential.
 
 3. List unapplied migrations (read-only):
 
    ```sh
-   bunx wrangler d1 migrations list ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --remote
+   cd infra/cloudflare && cf d1 migrations list 3384fc56-42d6-40a1-af04-5a75bd391132
    ```
 
    Review every listed file under `infra/cloudflare/migrations/` and obtain explicit approval for the complete pending set. Stop if it differs from the reviewed set.
 
-4. Optional durable copy, only with explicit approval and only for a stated reason: `bunx wrangler d1 export ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --remote --output <path outside the repository>`. Use `--no-data` for a schema-only file. Never write an export inside the checkout: `.gitignore` covers `.wrangler/` and `.dev.vars*`, not export files. Never commit, log, or attach an export.
-5. Apply the migration to production, after approval:
+4. Apply the migration to production, after approval:
 
    ```sh
-   bunx wrangler d1 migrations apply ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --remote
+   cd infra/cloudflare && cf d1 migrations apply 3384fc56-42d6-40a1-af04-5a75bd391132
    ```
 
-6. Validate: `migrations list --remote` reports nothing unapplied, `GET /health` returns `200`, and the affected route's checks in the next section pass.
-7. Record the post-change bookmark (`time-travel info`) and a summary of the apply output: command, migration count, and outcome. Do not retain row contents.
+5. Validate: `cf d1 migrations list 3384fc56-42d6-40a1-af04-5a75bd391132` reports nothing unapplied, `GET /health` returns `200`, and the affected route's checks in the next section pass.
+6. Record the post-change bookmark (`cf d1 time-travel get-bookmark`) and a summary of the apply output: command, migration count, and outcome. Do not retain row contents.
 
 ### Failure recovery
 
-- A failed migration is rolled back by `migrations apply`; the previously applied migration remains. Re-run `migrations list --remote`, correct the migration file, and re-apply after review. Do not hand-edit production rows to force the expected state.
+- A failed migration is not recorded by `cf d1 migrations apply`; the previously applied migrations remain. Re-run `cf d1 migrations list`, correct the migration file, and re-apply after review. Do not hand-edit production rows to force the expected state.
 - For a wrong or destructive change, stop writes, obtain explicit approval, then restore to the pre-change bookmark:
 
   ```sh
-  bunx wrangler d1 time-travel restore ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --bookmark <pre-change bookmark>
+  cf d1 time-travel restore 3384fc56-42d6-40a1-af04-5a75bd391132 --bookmark <pre-change bookmark>
   ```
 
   Restore overwrites the database in place and cancels in-flight queries. Save the previous bookmark the command returns so the restore can itself be undone.
@@ -258,7 +257,6 @@ No other retention or backup guarantee exists. The Time Travel window and the Wo
 
 - Production schema change (`d1 migrations apply --remote`): explicit approval.
 - Time Travel restore or any point-in-time recovery: explicit approval; it is destructive and in place.
-- Production database export: explicit approval; keep the file outside Git and out of logs, issues, and CI.
 - Deployment, secret updates, settings changes, and deleting a database are separate operator actions and are not part of these procedures.
 
 ## Repository checks
@@ -266,9 +264,9 @@ No other retention or backup guarantee exists. The Time Travel window and the Wo
 These are non-destructive and do not touch the deployed relay:
 
 ```sh
-bun run build:cloudflare      # wrangler deploy --dry-run for the relay and preview Workers; builds and validates without uploading
+bun run build:cloudflare      # cf deploy --dry-run for the relay and preview Workers; builds and validates without uploading
 bun run test:cloudflare       # router, authentication, relay, and app preview unit tests
-bun run typecheck:cloudflare  # generated bindings are current plus a Worker typecheck
+bun run typecheck:cloudflare  # cf workers types regenerates the bindings, then a Worker typecheck
 bun infra/cloudflare/test/smoke.ts <origin>  # read-only, credential-free auth-boundary checks
 ```
 

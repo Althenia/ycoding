@@ -11,12 +11,12 @@
     "test:web": "bun run --cwd apps/web test",
     "test:integration:web": "bun run --cwd apps/web test:integration",
     "check:cloudflare": "bun run test:cloudflare && bun run typecheck:cloudflare && bun run build:cloudflare",
-    "generate:cloudflare-types": "wrangler types infra/cloudflare/worker-configuration.d.ts --config infra/cloudflare/wrangler.jsonc",
+    "generate:cloudflare-types": "cd infra/cloudflare && cf workers types",
     "test:cloudflare": "cd infra/cloudflare && bun test test/*.test.ts",
-    "typecheck:cloudflare": "wrangler types infra/cloudflare/worker-configuration.d.ts --config infra/cloudflare/wrangler.jsonc --check && bun check -p infra/cloudflare/tsconfig.json",
-    "build:cloudflare": "wrangler deploy --dry-run --config infra/cloudflare/wrangler.jsonc && wrangler deploy --dry-run --config infra/cloudflare/wrangler.preview.jsonc",
-    "deploy:cloudflare": "wrangler deploy --config infra/cloudflare/wrangler.jsonc",
-    "deploy:cloudflare-preview": "wrangler deploy --config infra/cloudflare/wrangler.preview.jsonc",
+    "typecheck:cloudflare": "bun run generate:cloudflare-types && bun check -p infra/cloudflare/tsconfig.json",
+    "build:cloudflare": "cd infra/cloudflare && cf deploy --dry-run && cd preview && cf deploy --dry-run",
+    "deploy:cloudflare": "cd infra/cloudflare && cf deploy",
+    "deploy:cloudflare-preview": "cd infra/cloudflare/preview && cf deploy",
     "lint": "oxlint apps/web apps/shared extensions/chrome extensions/interaction-chrome extensions/meeting/view infra/cloudflare",
     "typecheck": "turbo typecheck && bun run typecheck:cloudflare",
     "test": "echo 'Select a test file in its owning workspace' && exit 1",
@@ -27,7 +27,9 @@
   "workspaces": {
     "packages": [
       "apps/web",
-      "apps/shared"
+      "apps/shared",
+      "infra/cloudflare",
+      "infra/cloudflare/preview"
     ],
     "catalog": {
       "@tsconfig/bun": "1.0.9",
@@ -44,12 +46,12 @@
     "@modelcontextprotocol/client": "2.3.1",
     "@modelcontextprotocol/server": "2.3.1",
     "@tsconfig/bun": "catalog:",
+    "cf": "1.0.0-rc.7",
     "oxlint": "1.60.0",
     "oxlint-tsgolint": "0.21.0",
     "prettier": "3.6.2",
     "turbo": "2.10.2",
-    "typescript": "catalog:",
-    "wrangler": "4.133.0"
+    "typescript": "catalog:"
   },
   "license": "AGPL-3.0-only",
   "prettier": {
