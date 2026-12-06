@@ -128,12 +128,14 @@ fn the_advertised_definition_carries_the_typescript_contract() {
     let description = definition.description.as_str().unwrap();
     assert!(description.ends_with("Focus emulation keeps controlled pages visible and unthrottled while attached; it ends when the debugger detaches."));
     assert!(!description.contains("scripted"));
-    assert!(description.starts_with(
-        "Work inside web pages in the paired Chrome profile with the user's existing logins:"
-    ));
     assert!(
-        description.contains("mode:'isolated' uses the user-started temporary headless browser")
+        description.starts_with(
+            "Work inside web pages in the paired Chrome profile with existing logins:"
+        )
     );
+    assert!(description.contains(
+        "mode:'isolated' uses the temporary headless browser started through its native control"
+    ));
     let schema = ycoding_schema::stringify_json(&definition.input_schema);
     assert!(schema.starts_with("{\"anyOf\":["));
     for operation in [
@@ -200,12 +202,8 @@ async fn invalid_operations_and_unconfigured_isolated_mode_fail_without_side_eff
 }
 
 #[tokio::test]
-async fn skip_review_admits_ordinary_and_hard_reviews_but_a_deny_still_blocks() {
-    for (decision, admitted) in [
-        (RuleDecision::Ask, true),
-        (RuleDecision::HardReview, true),
-        (RuleDecision::Deny, false),
-    ] {
+async fn skip_review_admits_ask_reviews_but_a_deny_still_blocks() {
+    for (decision, admitted) in [(RuleDecision::Ask, true), (RuleDecision::Deny, false)] {
         let fixture = ToolFixture::new().with_guardrail_rule(decision, "browser_owned_open");
         let opens = Arc::new(AtomicUsize::new(0));
         let (registry, _registration) = register_counting(&fixture, vec![], opens.clone());

@@ -896,153 +896,6 @@ fn existing_directory(directory: &Path) -> Result<String, Problem> {
         })
 }
 
-#[cfg(test)]
-mod directory_tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    struct Directory(PathBuf);
-
-    impl Directory {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let path = std::env::temp_dir().join(format!(
-                "ycoding-direct-directory-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn native_directory_admission_accepts_existing_absolute_paths_without_relay_home_clamp() {
-        let root = Directory::new();
-        let home = root.0.join("home");
-        let below = home.join("project");
-        let outside = root.0.join("outside");
-        std::fs::create_dir(&home).unwrap();
-        std::fs::create_dir(&below).unwrap();
-        std::fs::create_dir(&outside).unwrap();
-        let file = root.0.join("file");
-        std::fs::write(&file, "fixture").unwrap();
-
-        for directory in [&home, &below, &outside] {
-            let Ok(admitted) = admitted_direct_directory(true, &home, directory) else {
-                panic!("native directory was rejected: {}", directory.display());
-            };
-            assert_eq!(admitted, directory.to_str().unwrap());
-        }
-        assert!(admitted_direct_directory(false, &home, &home).is_err());
-        assert!(admitted_direct_directory(false, &home, &outside).is_err());
-        assert!(admitted_direct_directory(true, &home, Path::new("relative")).is_err());
-        assert!(admitted_direct_directory(true, &home, &root.0.join("missing")).is_err());
-        assert!(admitted_direct_directory(true, &home, &file).is_err());
-    }
-
-    #[test]
-    fn validate_direct_reports_invalid_arguments_with_tool_and_constraint_context() {
-        let subagent_list =
-            catalog::direct_spec("session_subagent_list").expect("session_subagent_list spec");
-        for valid_limit in [1.0, 10.0] {
-            let input = object([
-                ("sessionID", string("ses_parent_1")),
-                (
-                    "input",
-                    object([("query", object([("limit", JsonValue::Number(valid_limit))]))]),
-                ),
-            ]);
-            assert!(
-                validate_direct(subagent_list, &input).is_ok(),
-                "limit {valid_limit} should be accepted"
-            );
-        }
-        for invalid_limit in [0.0, 20.0] {
-            let input = object([
-                ("sessionID", string("ses_parent_1")),
-                (
-                    "input",
-                    object([(
-                        "query",
-                        object([("limit", JsonValue::Number(invalid_limit))]),
-                    )]),
-                ),
-            ]);
-            let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
-                validate_direct(subagent_list, &input)
-            else {
-                panic!("out-of-range limit {invalid_limit} must fail validation");
-            };
-            let error = error.expect("validation failure must carry structured error");
-            assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
-            assert_eq!(error.message.as_str(), Some(message.as_str()));
-            assert!(
-                message.contains("session_subagent_list"),
-                "missing tool name in: {message}"
-            );
-            assert!(
-                message.contains("limit"),
-                "missing field name in: {message}"
-            );
-            assert!(
-                message.contains("1") && message.contains("10"),
-                "missing constraint bounds in: {message}"
-            );
-        }
-
-        let snapshot = catalog::direct_spec("session_snapshot").expect("session_snapshot spec");
-        let empty_before = object([
-            ("sessionID", string("ses_parent_1")),
-            (
-                "input",
-                object([("query", object([("before", string(""))]))]),
-            ),
-        ]);
-        let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
-            validate_direct(snapshot, &empty_before)
-        else {
-            panic!("empty before cursor must fail validation");
-        };
-        let error = error.expect("text constraint failure must carry structured error");
-        assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
-        assert!(
-            message.contains("session_snapshot") && message.contains("before"),
-            "missing tool or field in: {message}"
-        );
-
-        let prompt_costs =
-            catalog::direct_spec("session_prompt_costs").expect("session_prompt_costs spec");
-        let empty_ids = object([
-            ("sessionID", string("ses_parent_1")),
-            (
-                "input",
-                object([("query", object([("inputIDs", JsonValue::Array(vec![]))]))]),
-            ),
-        ]);
-        let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
-            validate_direct(prompt_costs, &empty_ids)
-        else {
-            panic!("empty inputIDs must fail validation");
-        };
-        let error = error.expect("count constraint failure must carry structured error");
-        assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
-        assert!(
-            message.contains("session_prompt_costs")
-                && message.contains("inputIDs")
-                && message.contains("1")
-                && message.contains("100"),
-            "missing tool, field, or bounds in: {message}"
-        );
-    }
-}
-
 pub(super) fn complete(value: JsonValue) -> Result<JsonValue, Problem> {
     let text = stringify_json(&value);
     let length = text.encode_utf16().count();
@@ -1397,5 +1250,152 @@ fn describe_bounds<T: std::fmt::Display>(min: Option<T>, max: Option<T>) -> Stri
         (Some(min), None) => format!("at least {min}"),
         (None, Some(max)) => format!("at most {max}"),
         (None, None) => "within allowed bounds".into(),
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let path = std::env::temp_dir().join(format!(
+                "ycoding-direct-directory-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn native_directory_admission_accepts_existing_absolute_paths_without_relay_home_clamp() {
+        let root = Directory::new();
+        let home = root.0.join("home");
+        let below = home.join("project");
+        let outside = root.0.join("outside");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&below).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let file = root.0.join("file");
+        std::fs::write(&file, "fixture").unwrap();
+
+        for directory in [&home, &below, &outside] {
+            let Ok(admitted) = admitted_direct_directory(true, &home, directory) else {
+                panic!("native directory was rejected: {}", directory.display());
+            };
+            assert_eq!(admitted, directory.to_str().unwrap());
+        }
+        assert!(admitted_direct_directory(false, &home, &home).is_err());
+        assert!(admitted_direct_directory(false, &home, &outside).is_err());
+        assert!(admitted_direct_directory(true, &home, Path::new("relative")).is_err());
+        assert!(admitted_direct_directory(true, &home, &root.0.join("missing")).is_err());
+        assert!(admitted_direct_directory(true, &home, &file).is_err());
+    }
+
+    #[test]
+    fn validate_direct_reports_invalid_arguments_with_tool_and_constraint_context() {
+        let subagent_list =
+            catalog::direct_spec("session_subagent_list").expect("session_subagent_list spec");
+        for valid_limit in [1.0, 10.0] {
+            let input = object([
+                ("sessionID", string("ses_parent_1")),
+                (
+                    "input",
+                    object([("query", object([("limit", JsonValue::Number(valid_limit))]))]),
+                ),
+            ]);
+            assert!(
+                validate_direct(subagent_list, &input).is_ok(),
+                "limit {valid_limit} should be accepted"
+            );
+        }
+        for invalid_limit in [0.0, 20.0] {
+            let input = object([
+                ("sessionID", string("ses_parent_1")),
+                (
+                    "input",
+                    object([(
+                        "query",
+                        object([("limit", JsonValue::Number(invalid_limit))]),
+                    )]),
+                ),
+            ]);
+            let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
+                validate_direct(subagent_list, &input)
+            else {
+                panic!("out-of-range limit {invalid_limit} must fail validation");
+            };
+            let error = error.expect("validation failure must carry structured error");
+            assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
+            assert_eq!(error.message.as_str(), Some(message.as_str()));
+            assert!(
+                message.contains("session_subagent_list"),
+                "missing tool name in: {message}"
+            );
+            assert!(
+                message.contains("limit"),
+                "missing field name in: {message}"
+            );
+            assert!(
+                message.contains("1") && message.contains("10"),
+                "missing constraint bounds in: {message}"
+            );
+        }
+
+        let snapshot = catalog::direct_spec("session_snapshot").expect("session_snapshot spec");
+        let empty_before = object([
+            ("sessionID", string("ses_parent_1")),
+            (
+                "input",
+                object([("query", object([("before", string(""))]))]),
+            ),
+        ]);
+        let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
+            validate_direct(snapshot, &empty_before)
+        else {
+            panic!("empty before cursor must fail validation");
+        };
+        let error = error.expect("text constraint failure must carry structured error");
+        assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
+        assert!(
+            message.contains("session_snapshot") && message.contains("before"),
+            "missing tool or field in: {message}"
+        );
+
+        let prompt_costs =
+            catalog::direct_spec("session_prompt_costs").expect("session_prompt_costs spec");
+        let empty_ids = object([
+            ("sessionID", string("ses_parent_1")),
+            (
+                "input",
+                object([("query", object([("inputIDs", JsonValue::Array(vec![]))]))]),
+            ),
+        ]);
+        let Err(ycoding_core::tools::registry::Failure::Tool { message, error }) =
+            validate_direct(prompt_costs, &empty_ids)
+        else {
+            panic!("empty inputIDs must fail validation");
+        };
+        let error = error.expect("count constraint failure must carry structured error");
+        assert_eq!(error.r#type.as_str(), Some("tool.invalid_arguments"));
+        assert!(
+            message.contains("session_prompt_costs")
+                && message.contains("inputIDs")
+                && message.contains("1")
+                && message.contains("100"),
+            "missing tool, field, or bounds in: {message}"
+        );
     }
 }

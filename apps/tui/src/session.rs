@@ -4089,13 +4089,15 @@ impl App {
             {
                 return self.compose(next);
             }
+            if matches!(&self.modal, Modal::ShellOutput { shell, .. } if shell.status() == "running")
+                && key == Key::Char('k')
+            {
+                return Action::VerifyKill;
+            }
             if let Some(action) = self.bound(&commands, true, dimensions) {
                 return action;
             }
             return match key {
-                Key::Char('k') if matches!(&self.modal, Modal::ShellOutput {shell,..} if shell.status()=="running") => {
-                    Action::VerifyKill
-                }
                 Key::Char('U') => {
                     let (usage, requests) = crate::usage::Usage::open();
                     self.modal = Modal::Usage(Box::new(usage));
@@ -12495,12 +12497,28 @@ mod tests {
                 "id":"evt_permission_fixture", "type":"permission.asked",
                 "data":{"id":"permission_fixture","sessionID":"ses_notice"}
             });
+            app.online = true;
             app.fresh = true;
             notification_event(&mut app, &permission);
+            assert_eq!(
+                decision::Kind::for_event("permission.asked"),
+                Some(decision::Kind::Permission)
+            );
+            app.apply_decision_event(&permission);
+            assert!(
+                app.decisions
+                    .iter()
+                    .any(|item| item.identity.id() == "permission_fixture")
+            );
+            assert!(matches!(app.modal, Modal::Decision));
+            assert_eq!(
+                app.transcript.event("ses_notice", &app.epoch, &permission),
+                crate::transcript::Event::RecheckDecisions
+            );
             let mut needs_sync = false;
             assert!(apply_event(&mut app, &permission, &mut needs_sync));
-            assert!(needs_sync);
-            assert!(!app.fresh);
+            assert!(!needs_sync);
+            assert!(app.fresh);
         }
     }
 
@@ -16717,6 +16735,7 @@ mod tests {
             app.draft.insert("third message");
             let action = app.edit(Key::Enter, (100, 30));
             assert!(matches!(action, Action::Create(Some(_)) | Action::Send(_)));
+            assert!(app.draft.text().is_empty());
             if app.id.is_some() {
                 app.transcript.info["model"] = selected.clone();
                 app.preferred_models.clear();
@@ -16724,8 +16743,10 @@ mod tests {
             app.models.clear();
             assert_eq!(crate::target::model(&app), Some(selected));
             assert!(!crate::target::ready(&mut app));
+            app.draft.insert("blocked message");
             assert!(matches!(app.edit(Key::Enter, (100, 30)), Action::None));
-            assert_eq!(app.draft.text(), "third message");
+            assert_eq!(app.draft.text(), "blocked message");
+            assert!(app.outbox.is_empty());
         }
     }
 
@@ -17349,7 +17370,7 @@ mod tests {
                 "status_view": "none",
                 "debug_view": "<leader>z",
                 "session_timeline": "<leader>i",
-                "session_export": "<leader>k",
+                "session_export": "<leader>h",
                 "session_copy": "<leader>O"
             }
         })));
@@ -17371,14 +17392,14 @@ mod tests {
         assert!(crate::history::engaged(&app));
         app.edit(Key::Escape, size);
         chord(&mut app, 'i');
-        chord(&mut app, 'k');
+        chord(&mut app, 'h');
         assert!(!crate::history::engaged(&app));
         app.id = Some("ses_fixture".into());
         assert!(matches!(chord(&mut app, 'O'), Action::History(_)));
         chord(&mut app, 'i');
         assert!(crate::history::engaged(&app));
         app.edit(Key::Escape, size);
-        chord(&mut app, 'k');
+        chord(&mut app, 'h');
         assert!(crate::history::engaged(&app));
         assert_eq!(app.draft.text(), "keep this draft");
     }
@@ -17861,13 +17882,28 @@ mod tests {
             .messages
             .push(json!({"id":"msg_1","type":"user","text":"visible"}));
         app.disconnected("Offline");
-        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::None));
         assert_eq!(app.draft.text(), "unfinished draft");
+        assert!(app.transcript.find("msg_1").is_some());
+        assert!(!app.can_write());
+        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::Send(_)));
+        assert!(app.draft.text().is_empty());
+        assert_eq!(
+            app.receipt.as_ref().map(|receipt| receipt.state),
+            Some(SendState::Queued)
+        );
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
         assert!(app.transcript.find("msg_1").is_some());
         assert!(matches!(app.edit(Key::Ctrl('q'), (80, 24)), Action::None));
         app.online = true;
         app.fresh = true;
-        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::Send(_)));
+        assert!(app.can_write());
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::AdmitHead(ref id) if id == "ses_a"
+        ));
     }
 
     #[test]

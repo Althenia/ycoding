@@ -1437,8 +1437,12 @@ impl Locations {
                 },
             );
         }
-        if let Some(composed) = &built.production {
-            composed.catalog_start.notify_one();
+        if let Some(catalog_start) = built
+            .production
+            .as_ref()
+            .and_then(|composed| composed.catalog_start.as_ref())
+        {
+            catalog_start.notify_one();
         }
         if let Some(factory) = &self.0.factory {
             factory.usage_changed(Some(&location::Ref {

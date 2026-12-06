@@ -502,7 +502,7 @@ async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_re
         let server = start(settings(fixture(catalog, refresh), None), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let mappings: v5::ProviderIntegrationsResult = ask(&mut client, "provider.integrations", location_scope("/project"), v5::ProviderIntegrationsRequest { query: query("/project", None) }).await;
-        assert_eq!(mappings.data.items.iter().map(|mapping| units(&mapping.provider_id)).collect::<Vec<_>>(), ["openai", "anthropic", "openrouter", "fixture", "unconnected"]);
+        assert_eq!(mappings.data.items.iter().map(|mapping| units(&mapping.provider_id)).collect::<Vec<_>>(), ["openai", "anthropic", "antigravity", "openrouter", "fixture", "unconnected"]);
         let _: v5::ProviderRefreshResult = ask(&mut client, "provider.refresh", location_scope("/project"), v5::ProviderRefreshRequest { query: query("/project", None) }).await;
         assert_eq!(refreshed.load(Ordering::SeqCst), 1);
         drop(client); server.shutdown().await.unwrap();
@@ -532,49 +532,27 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
             },
         )
         .await;
-        assert_eq!(agents.data.items.len(), 19);
+        assert_eq!(agents.data.items.len(), 16);
         let decision = agents
             .data
             .items
             .iter()
             .find(|agent| units(&agent.id) == "decision")
             .unwrap();
+        assert!(decision.hidden, "decision is hidden");
         let denied = decision.permissions.items.last().unwrap();
         assert_eq!(
             (units(&denied.action), units(&denied.resource)),
             ("*".to_owned(), "*".to_owned())
         );
-        for (id, name, purpose) in [
-            (
-                "yolo-permission",
-                "Yolo Permission",
-                "Purpose: permission review.",
-            ),
-            (
-                "yolo-guardrail",
-                "Yolo Guardrail",
-                "Purpose: guardrail review.",
-            ),
-            ("yolo-answer", "Yolo Answer", "Purpose: answer evaluation."),
-        ] {
-            let agent = agents
-                .data
-                .items
-                .iter()
-                .find(|agent| units(&agent.id) == id)
-                .unwrap_or_else(|| panic!("{id} is listed"));
-            assert_eq!(units(&agent.name), name);
-            assert!(agent.hidden, "{id} is hidden");
-            assert_eq!(agent.mode, decision.mode, "{id} is a primary helper");
-            let system = units(agent.system.as_ref().unwrap());
+        for retired in ["yolo-permission", "yolo-guardrail", "yolo-answer"] {
             assert!(
-                system.starts_with(&units(decision.system.as_ref().unwrap())),
-                "{id} extends the decision prompt"
-            );
-            assert!(system.contains(purpose), "{id}");
-            assert_eq!(
-                agent.permissions, decision.permissions,
-                "{id} denies every tool"
+                agents
+                    .data
+                    .items
+                    .iter()
+                    .all(|agent| units(&agent.id) != retired),
+                "{retired} is not listed"
             );
         }
         assert_eq!(units(&agents.data.items[0].id), "yangi");
@@ -587,15 +565,17 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
         assert_eq!(units(&god.name), "God");
         assert_eq!(god.mode, 2);
         assert!(units(god.system.as_ref().unwrap()).contains("Main-session controls:"));
-        assert_eq!(god.permissions.items.len(), 17);
-        let browser_script = god
-            .permissions
-            .items
-            .iter()
-            .find(|rule| units(&rule.action) == "browser_script")
-            .unwrap();
-        assert_eq!(units(&browser_script.resource), "*");
-        assert_eq!(browser_script.effect, v5::PermissionEffect::Ask as i32);
+        assert_eq!(god.permissions.items.len(), 18);
+        for action in ["browser_script", "sandbox_escalation"] {
+            let rule = god
+                .permissions
+                .items
+                .iter()
+                .find(|rule| units(&rule.action) == action)
+                .unwrap_or_else(|| panic!("{action} rule is present"));
+            assert_eq!(units(&rule.resource), "*");
+            assert_eq!(rule.effect, v5::PermissionEffect::Ask as i32);
+        }
         let commands: v5::CommandListResult = ask(
             &mut client,
             "command.list",

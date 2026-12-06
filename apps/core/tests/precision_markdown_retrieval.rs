@@ -531,7 +531,7 @@ fn stale_embeddings_are_evicted_on_modify_and_delete_without_affecting_other_ret
 
     sync(&first, &[]);
     assert!(
-        semantic.cache().len() < before_count && semantic.cache().len() >= 1,
+        semantic.cache().len() < before_count && !semantic.cache().is_empty(),
         "deleted document embeddings must be evicted while keeping other retriever's vectors, len={}",
         semantic.cache().len()
     );

@@ -89,7 +89,7 @@ pub struct Composed {
     pub plugins: Vec<ycoding_core::ycoding_schema::plugin::Info>,
     launch: ycoding_core::extension::Launch,
     pub(crate) generation: u64,
-    pub(crate) catalog_start: Arc<tokio::sync::Notify>,
+    pub(crate) catalog_start: Option<Arc<tokio::sync::Notify>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     watch_stop: watch::Sender<bool>,
     mcp_tools: tokio::sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
@@ -113,6 +113,7 @@ pub(crate) struct Prepared {
     refresh: reference::Refresh,
     models_updated: watch::Receiver<u64>,
     wellknown_updated: watch::Receiver<u64>,
+    pending_catalog_discovery: bool,
 }
 
 pub(crate) struct Factory {
@@ -1548,6 +1549,8 @@ impl Factory {
                     .insert("apiKey".into(), JsonValue::String(key.as_str().into()));
             }
         }
+        let pending_catalog_discovery =
+            local && needs_remote_catalog_discovery(&catalog, &disk, &self.credentials)?;
         let path = |text: &LosslessString| {
             text.to_utf8()
                 .map(std::path::PathBuf::from)
@@ -1589,6 +1592,7 @@ impl Factory {
             },
             models_updated,
             wellknown_updated,
+            pending_catalog_discovery,
         })
     }
 
@@ -2011,8 +2015,16 @@ impl Factory {
                 cancellation: Default::default(),
             };
             let (watch_stop, stopped) = watch::channel(false);
-            let catalog_start = Arc::new(tokio::sync::Notify::new());
-            let watcher = self.watch(&prepared, generation, services.info.clone(), stopped, catalog_start.clone())?;
+            let catalog_start = prepared
+                .pending_catalog_discovery
+                .then(|| Arc::new(tokio::sync::Notify::new()));
+            let watcher = self.watch(
+                &prepared,
+                generation,
+                services.info.clone(),
+                stopped,
+                catalog_start.clone(),
+            )?;
             let leaf = Arc::new(ycoding_core::tools::context::policy::LeafPolicy {
                 permissions: services.permissions.clone(),
                 guardrails: services.guardrails.clone(),
@@ -2701,6 +2713,57 @@ impl Factory {
     }
 }
 
+fn needs_remote_catalog_discovery(
+    catalog: &catalog::Catalog,
+    disk: &config::Configuration,
+    credentials: &credential::Service,
+) -> Result<bool, Failure> {
+    let mut sources = std::collections::BTreeMap::<LosslessString, Option<LosslessString>>::new();
+    for entry in &disk.entries {
+        let config::Entry::Document { info, .. } = entry else {
+            continue;
+        };
+        let JsonValue::Object(root) = info else {
+            continue;
+        };
+        let Some(JsonValue::Object(providers)) = root.get(&"providers".into()) else {
+            continue;
+        };
+        for (id, provider) in providers.iter() {
+            let JsonValue::Object(provider) = provider else {
+                continue;
+            };
+            let Some(JsonValue::Object(catalog_config)) = provider.get(&"catalog".into()) else {
+                continue;
+            };
+            if let Some(source) = catalog_config.get(&"source".into()) {
+                let value = match source {
+                    JsonValue::String(text) => Some(text.clone()),
+                    _ => None,
+                };
+                sources.insert(id.clone(), value);
+            }
+        }
+    }
+    if sources.into_iter().any(|(id, source)| {
+        source.as_ref().and_then(LosslessString::as_str) == Some("openai-models")
+            && catalog.provider_runnable(&ycoding_schema::provider::Id(id))
+    }) {
+        return Ok(true);
+    }
+    let saved = credentials
+        .all()
+        .map_err(|_| unavailable("configured account catalog"))?;
+    Ok(saved.iter().any(|selected| {
+        matches!(
+            selected.integration_id().as_str(),
+            Some("openai" | "anthropic")
+        ) && catalog.provider_permitted(&ycoding_schema::provider::Id(
+            selected.integration_id().clone(),
+        ))
+    }))
+}
+
 fn harness_versions(
     roots: &config::Roots,
     repository: Option<&git::Repository>,
@@ -2818,7 +2881,7 @@ impl Factory {
         generation: u64,
         info: location::Info,
         mut stopped: watch::Receiver<bool>,
-        catalog_start: Arc<tokio::sync::Notify>,
+        catalog_start: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<crate::dispatch::Boxed<()>, Failure> {
         use ycoding_core::platform::filesystem::watcher::{Input, Kind};
         let disk = &prepared.disk;
@@ -2910,7 +2973,12 @@ impl Factory {
             loop {
                 tokio::select! {
                     _ = stopped.changed() => break,
-                    _ = catalog_start.notified() => {},
+                    _ = async {
+                        match catalog_start.as_deref() {
+                            Some(notify) => notify.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {},
                     result = models.changed() => if result.is_err() { break; },
                     result = wellknown.changed() => if result.is_err() { break; },
                     _ = notify.notified() => {

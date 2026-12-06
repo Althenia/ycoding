@@ -1404,9 +1404,13 @@ mod tests {
             1
         );
 
-        let exchanges = EXCHANGES.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(!exchanges.pending.contains_key(&key));
-        drop(exchanges);
+        assert!(
+            !EXCHANGES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending
+                .contains_key(&key)
+        );
 
         credentials.shutdown().await.unwrap();
     }

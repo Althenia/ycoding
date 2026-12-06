@@ -3,17 +3,10 @@ include!("../policy_fixture.rs");
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use ycoding_core::{
-    resources::decision,
     session::{review, store},
     tools::policy::{Event, Publisher, Reviews},
 };
-use ycoding_schema::{JsonValue, session};
-
-pub fn response(answer: &str) -> Result<JsonValue, decision::Error> {
-    Ok(ycoding_schema::parse_json(&format!(
-        r#"{{"provider":"agent","response":{{"model":{{"providerID":"local","id":"judge"}},"semantics":"model-estimate","version":1,"answers":[{answer}]}}}}"#
-    )).unwrap())
-}
+use ycoding_schema::session;
 
 struct Delivery;
 

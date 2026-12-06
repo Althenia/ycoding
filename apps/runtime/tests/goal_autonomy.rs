@@ -351,21 +351,20 @@ async fn native_spending_turn(
     timeout(Duration::from_secs(12), async {
         loop {
             while let Some(item) = events.next().unwrap() {
-                if let Payload::Durable(entry) = &item.payload {
-                    if entry.type_.as_str() == Some("session.input.admitted.1") {
-                        let input = field(&entry.data, "input");
-                        let receipt =
-                            field(field(field(input, "data"), "metadata"), "goalDecision");
-                        assert_eq!(
-                            field(receipt, "outcome"),
-                            &JsonValue::String("waiting".into())
-                        );
-                        assert_eq!(
-                            field(field(receipt, "candidate"), "requestID"),
-                            &JsonValue::String(key.as_str().into())
-                        );
-                        return;
-                    }
+                if let Payload::Durable(entry) = &item.payload
+                    && entry.type_.as_str() == Some("session.input.admitted.1")
+                {
+                    let input = field(&entry.data, "input");
+                    let receipt = field(field(field(input, "data"), "metadata"), "goalDecision");
+                    assert_eq!(
+                        field(receipt, "outcome"),
+                        &JsonValue::String("waiting".into())
+                    );
+                    assert_eq!(
+                        field(field(receipt, "candidate"), "requestID"),
+                        &JsonValue::String(key.as_str().into())
+                    );
+                    return;
                 }
             }
             ready.notified().await;

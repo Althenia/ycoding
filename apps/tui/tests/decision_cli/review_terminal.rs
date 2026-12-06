@@ -55,9 +55,13 @@ impl Pty {
         )
     }
 
-    async fn until(&mut self, text: &str) {
+    async fn until_matching(
+        &mut self,
+        description: &str,
+        predicate: impl Fn(&vt100::Screen) -> bool,
+    ) {
         let result = timeout(Duration::from_secs(4), async {
-            while !self.screen.screen().contents().contains(text) {
+            while !predicate(self.screen.screen()) {
                 let mut ready = self.master.readable().await.unwrap();
                 let mut bytes = [0; 8192];
                 if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
@@ -70,9 +74,24 @@ impl Pty {
         .await;
         assert!(
             result.is_ok(),
-            "missing {text:?}\n{}",
+            "missing {description}\n{}",
             self.screen.screen().contents()
         );
+    }
+
+    async fn until(&mut self, text: &str) {
+        self.until_matching(&format!("{text:?}"), |screen| {
+            screen.contents().contains(text)
+        })
+        .await;
+    }
+
+    async fn until_action_selected(&mut self, selected: &str, unselected: &str) {
+        self.until_matching(
+            &format!("selected action {selected:?} (unselected {unselected:?})"),
+            |screen| action_selected(screen, selected, unselected),
+        )
+        .await;
     }
 
     fn key(&mut self, bytes: &[u8]) {
@@ -142,6 +161,48 @@ impl Pty {
     }
 }
 
+fn label_style(screen: &vt100::Screen, label: &str) -> Option<(bool, vt100::Color)> {
+    let (rows, cols) = screen.size();
+    let width = label.chars().count();
+    for row in 0..rows {
+        let mut line = String::with_capacity(cols as usize);
+        for col in 0..cols {
+            let cell = screen.cell(row, col)?;
+            let text = cell.contents();
+            line.push_str(if text.is_empty() { " " } else { text });
+        }
+        let Some(byte_col) = line.find(label) else {
+            continue;
+        };
+        let start = line[..byte_col].chars().count();
+        let first = screen.cell(row, start as u16)?;
+        let bold = first.bold();
+        let bg = first.bgcolor();
+        let uniform = (0..width).all(|offset| {
+            screen
+                .cell(row, (start + offset) as u16)
+                .is_some_and(|cell| cell.bold() == bold && cell.bgcolor() == bg)
+        });
+        if uniform {
+            return Some((bold, bg));
+        }
+    }
+    None
+}
+
+fn action_selected(screen: &vt100::Screen, selected: &str, unselected: &str) -> bool {
+    if screen.contents().contains('▸') {
+        return false;
+    }
+    let Some((sel_bold, sel_bg)) = label_style(screen, selected) else {
+        return false;
+    };
+    let Some((unsel_bold, unsel_bg)) = label_style(screen, unselected) else {
+        return false;
+    };
+    sel_bold && !unsel_bold && sel_bg != unsel_bg
+}
+
 pub(super) async fn interact(
     address: SocketAddr,
     pending_seen: &tokio::sync::Notify,
@@ -159,14 +220,15 @@ pub(super) async fn interact(
     pty.key(b"a");
     pty.until("   a   ").await;
     pty.key(b"\x1b[Z");
-    pty.until("▸ Cancel request").await;
+    pty.until_action_selected("Cancel request", "Reply").await;
     pty.resize(140, 40);
     pty.key(b"\t");
-    pty.until("▸ Reply").await;
+    pty.until_action_selected("Reply", "Cancel request").await;
     pty.key(b"\r\x1b[13;1:2u");
     pty.until("Submitting decision").await;
     pending_seen.notify_one();
-    pty.until("Pending decisions").await;
+    pty.until("What should we build?").await;
+    assert!(!pty.screen.screen().contents().contains("Choose a label"));
     pty.shutdown(child).await
 }
 
@@ -216,7 +278,10 @@ pub(super) async fn saved_session(
     if fail {
         pty.key(b"\x12");
         pty.until("  ready").await;
-        pty.until("✓").await;
+        pty.until_matching("two admitted receipts", |screen| {
+            screen.contents().matches('✓').count() >= 2
+        })
+        .await;
         assert!(!pty.screen.screen().contents().contains("Ctrl+R"));
         assert!(!pty.screen.screen().contents().contains("send error"));
     } else {

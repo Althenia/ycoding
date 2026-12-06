@@ -197,7 +197,6 @@ fn a_new_decision_cannot_name_human_or_an_unknown_decider() {
             request_id: guardrail::RequestId::decode(&JsonValue::String(s("grq_one"))).unwrap(),
             message_id: Some(session_message_id::Id::new("msg_assistant").unwrap()),
             rule_ids: vec![],
-            hard_review: false,
             time: 50,
         };
         let result = store

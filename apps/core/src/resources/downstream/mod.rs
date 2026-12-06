@@ -1359,7 +1359,7 @@ mod tests {
 
         let twice = compose_system_prompt(
             ProviderKind::ClaudeCode,
-            &[prompt.clone()],
+            std::slice::from_ref(&prompt),
             &["read"],
             false,
         );
@@ -1398,7 +1398,7 @@ mod tests {
 
         let antigravity_twice = compose_system_prompt(
             ProviderKind::Antigravity,
-            &[antigravity.clone()],
+            std::slice::from_ref(&antigravity),
             &["read"],
             false,
         );

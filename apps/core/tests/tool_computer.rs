@@ -205,13 +205,32 @@ async fn settled_without_a_human_reply(
 }
 
 #[tokio::test]
-async fn skip_review_admits_ordinary_and_hard_shell_reviews_but_a_deny_still_blocks() {
-    let ordinary = "touch /elsewhere/file";
-    let hard = "git reset --hard";
+async fn skip_review_admits_shell_reviews_but_a_deny_still_blocks() {
+    let allowed = "touch /elsewhere/file";
+    let review = "git reset --hard";
     let denied = ["rm", "-rf", "/"].join(" ");
-    for (command, admitted) in [(ordinary, true), (hard, true), (denied.as_str(), false)] {
-        let fixture = ToolFixture::new();
-        if command == hard {
+    let default_layers = std::sync::Arc::new(|| {
+        vec![ycoding_core::process::guardrails::CustomLayer {
+            rules: ycoding_core::process::guardrails::DEFAULT_RULES
+                .iter()
+                .map(|(_, content)| {
+                    ycoding_core::process::guardrails::parse_rule(content)
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect(),
+            invalid_files: vec![],
+        }]
+    });
+    for (command, admitted) in [(allowed, true), (review, true), (denied.as_str(), false)] {
+        let mut fixture = ToolFixture::new();
+        fixture.policy = policy(
+            &fixture.authority,
+            &fixture.root,
+            default_layers.clone(),
+            Default::default(),
+        );
+        if command == review {
             let evaluation = fixture
                 .policy
                 .guardrails
@@ -226,12 +245,7 @@ async fn skip_review_admits_ordinary_and_hard_shell_reviews_but_a_deny_still_blo
                 })
                 .unwrap();
             assert_eq!(evaluation.effect, ycoding_core::tools::policy::Effect::Ask);
-            assert!(evaluation.standard);
-            assert!(evaluation.hard_review);
-            assert_eq!(
-                evaluation.rule_ids,
-                vec!["standard.review.git-destructive".into()]
-            );
+            assert_eq!(evaluation.rule_ids, vec!["destructive-git".into()]);
         }
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (registry, _registration) = register(&fixture, &calls);
@@ -286,12 +300,8 @@ async fn skip_review_admits_ordinary_and_hard_shell_reviews_but_a_deny_still_blo
 }
 
 #[tokio::test]
-async fn skip_review_admits_ordinary_and_hard_computer_reviews_but_a_deny_still_blocks() {
-    for (decision, admitted) in [
-        (RuleDecision::Ask, true),
-        (RuleDecision::HardReview, true),
-        (RuleDecision::Deny, false),
-    ] {
+async fn skip_review_admits_computer_reviews_but_a_deny_still_blocks() {
+    for (decision, admitted) in [(RuleDecision::Ask, true), (RuleDecision::Deny, false)] {
         let fixture = ToolFixture::new().with_guardrail_rule(decision, "computer");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (registry, _registration) = register(&fixture, &calls);

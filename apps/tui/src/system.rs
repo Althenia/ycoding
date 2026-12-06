@@ -17,7 +17,10 @@ pub(crate) enum Op {
 
 pub(crate) enum Outcome {
     Refreshed(Result<(), String>),
-    Telemetry(Result<Value, String>),
+    Telemetry {
+        toggle: bool,
+        result: Result<Value, String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -189,7 +192,10 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             .await
             .map(drop),
         ),
-        Op::Telemetry(toggle) => Outcome::Telemetry(telemetry(client, toggle).await),
+        Op::Telemetry(toggle) => Outcome::Telemetry {
+            toggle,
+            result: telemetry(client, toggle).await,
+        },
     }
 }
 
@@ -231,11 +237,22 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             );
             true
         }
-        Outcome::Refreshed(Err(error)) | Outcome::Telemetry(Err(error)) => {
+        Outcome::Refreshed(Err(error))
+        | Outcome::Telemetry {
+            toggle: true,
+            result: Err(error),
+        } => {
             toast(app, Variant::Error, None, error, 5000);
             false
         }
-        Outcome::Telemetry(Ok(consent)) => {
+        Outcome::Telemetry {
+            toggle: false,
+            result: Err(_),
+        } => false,
+        Outcome::Telemetry {
+            result: Ok(consent),
+            ..
+        } => {
             app.services.telemetry = consent["enabled"] == true;
             false
         }
@@ -518,7 +535,10 @@ mod tests {
         assert_eq!(run(&mut app, Command::Suspend), Next::Suspend);
         assert!(!apply(
             &mut app,
-            Outcome::Telemetry(Ok(json!({"enabled": true})))
+            Outcome::Telemetry {
+                toggle: true,
+                result: Ok(json!({"enabled": true})),
+            }
         ));
         assert!(titles(&app).iter().any(|item| item == "Telemetry: on"));
         let size = (110, 50);
@@ -538,5 +558,32 @@ mod tests {
             Some("provider.refresh timed out")
         );
         assert_eq!(app.probe(crate::terminal::Key::Ctrl('z'), size), "suspend");
+    }
+
+    #[test]
+    fn startup_telemetry_failure_does_not_toast_while_explicit_toggle_does() {
+        let mut app = app();
+        assert!(!apply(
+            &mut app,
+            Outcome::Telemetry {
+                toggle: false,
+                result: Err("The request was sent but no settlement was received".into()),
+            }
+        ));
+        assert!(app.actions.toast.is_none());
+        assert!(!apply(
+            &mut app,
+            Outcome::Telemetry {
+                toggle: true,
+                result: Err("telemetry.consent.set failed".into()),
+            }
+        ));
+        assert_eq!(
+            app.actions
+                .toast
+                .as_ref()
+                .map(|toast| toast.message.as_str()),
+            Some("telemetry.consent.set failed")
+        );
     }
 }
