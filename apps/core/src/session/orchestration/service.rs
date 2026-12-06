@@ -2066,10 +2066,30 @@ impl Service {
     }
 
     pub async fn reconcile_stale(&self) -> Result<usize, Error> {
-        self.reconcile_stale_with_processes(ledger::processes).await
+        self.reconcile_stale_with_snapshot(None).await
+    }
+
+    pub async fn reconcile_stale_with_snapshot(
+        &self,
+        processes: Option<&ledger::ProcessSnapshot>,
+    ) -> Result<usize, Error> {
+        self.reconcile_stale_inner(processes, ledger::processes)
+            .await
     }
 
     pub async fn reconcile_stale_with_processes<P, F>(&self, processes: P) -> Result<usize, Error>
+    where
+        P: FnOnce() -> F,
+        F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
+    {
+        self.reconcile_stale_inner(None, processes).await
+    }
+
+    async fn reconcile_stale_inner<P, F>(
+        &self,
+        snapshot: Option<&ledger::ProcessSnapshot>,
+        processes: P,
+    ) -> Result<usize, Error>
     where
         P: FnOnce() -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
@@ -2078,25 +2098,40 @@ impl Service {
         if *reconciled {
             return Ok(0);
         }
-        let mut rows = self
-            .sessions
-            .client
-            .snapshot()?
-            .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
-            .into_iter()
-            .filter(|row| ACTIVE.contains(&state_of(row).as_str()))
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        let client = self.sessions.client.clone();
+        let rows = tokio::task::spawn_blocking(
+            move || -> Result<Vec<ycoding_store::session::Task>, ycoding_store::Error> {
+                let mut rows = client
+                    .snapshot()?
+                    .scan::<TaskTable>(Bound::Unbounded, Bound::Unbounded, usize::MAX)?
+                    .into_iter()
+                    .filter(|row| ACTIVE.contains(&state_of(row).as_str()))
+                    .collect::<Vec<_>>();
+                rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+                Ok(rows)
+            },
+        )
+        .await
+        .map_err(|_| ycoding_store::Error::Rejected("stale task scan failed"))??;
         if rows.is_empty() {
             *reconciled = true;
             return Ok(0);
         }
-        let snapshot = match processes().await {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                tracing::warn!("could not list processes; active child tasks were not reconciled");
-                return Ok(0);
-            }
+        let owned;
+        let snapshot: &[ledger::Process] = match snapshot {
+            Some(snapshot) => snapshot.as_slice(),
+            None => match processes().await {
+                Ok(snapshot) => {
+                    owned = snapshot;
+                    &owned
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "could not list processes; active child tasks were not reconciled"
+                    );
+                    return Ok(0);
+                }
+            },
         };
         let mut lost = 0;
         for row in &rows {
@@ -2104,7 +2139,7 @@ impl Service {
                 && row.question_id.is_some()
                 && row.question.is_some()
                 && row.question_time.is_some())
-                || ledger::alive(&snapshot, row.owner_pid, row.owner_started.as_ref())
+                || ledger::alive(snapshot, row.owner_pid, row.owner_started.as_ref())
             {
                 continue;
             }

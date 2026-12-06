@@ -124,14 +124,6 @@ pub async fn status(
                     requests.insert(owner);
                 }
             }
-            for form in services.forms.list(None) {
-                if let Some(owner) = session::Id::new(form.session_id.clone())
-                    .ok()
-                    .and_then(|id| root(&id))
-                {
-                    requests.insert(owner);
-                }
-            }
             let mut reviewed = BTreeSet::new();
             for info in inventory.values().filter(|info| {
                 info.location.directory == services.info.directory
@@ -149,6 +141,16 @@ pub async fn status(
                         requests.insert(owner);
                     }
                 }
+            }
+        }
+    }
+    for forms in core.locations.all_form_sets() {
+        for form in forms.list(None) {
+            if let Some(owner) = session::Id::new(form.session_id.clone())
+                .ok()
+                .and_then(|id| root(&id))
+            {
+                requests.insert(owner);
             }
         }
     }

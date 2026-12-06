@@ -48,7 +48,7 @@ struct Moq {
 }
 
 pub(crate) struct Shared {
-    interaction: Option<Arc<ycoding_core::platform::interaction::chrome::Transport>>,
+    interaction_origin: Option<String>,
     moq: Moq,
     pub dispatcher: Arc<Dispatcher>,
     pub environment: Arc<Environment>,
@@ -315,18 +315,28 @@ fn shared(
     shutdown: watch::Sender<bool>,
     drain: mpsc::Sender<()>,
 ) -> io::Result<Arc<Shared>> {
-    let interaction = if address.ip() == std::net::Ipv4Addr::LOCALHOST {
+    let interaction_origin =
+        (address.ip() == std::net::Ipv4Addr::LOCALHOST).then(|| format!("http://{address}"));
+    if let (Some(origin), Some(authority)) = (
+        interaction_origin.clone(),
         services
             .core
             .as_ref()
-            .and_then(|core| core.interaction.as_ref())
-            .map(|authority| authority.bind_chrome(&format!("http://{address}")))
-            .transpose()
-            .map_err(|error| io::Error::other(format!("Interaction transport: {}", error.0)))?
-            .flatten()
-    } else {
-        None
-    };
+            .and_then(|core| core.interaction.clone()),
+    ) {
+        let mut stopped = shutdown.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => {}
+                result = authority.bind_chrome_async(&origin) => {
+                    if let Err(error) = result {
+                        tracing::warn!(reason = error.0, "Interaction Chrome transport bind failed");
+                    }
+                }
+            }
+        });
+    }
     let dispatcher = Arc::new(dispatcher);
     let environment = Arc::new(Environment {
         services,
@@ -351,7 +361,7 @@ fn shared(
         let _ = core.local_mcp.set(local_mcp.clone());
     }
     Ok(Arc::new(Shared {
-        interaction,
+        interaction_origin,
         moq,
         dispatcher,
         environment,
@@ -654,8 +664,25 @@ async fn interaction_upgrade(
     headers: HeaderMap,
     socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let Some(transport) = shared.interaction.clone() else {
+    let Some(bind_origin) = shared.interaction_origin.as_deref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(authority) = shared
+        .environment
+        .services
+        .core
+        .as_ref()
+        .and_then(|core| core.interaction.as_ref())
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let transport = match authority.bind_chrome_async(bind_origin).await {
+        Ok(Some(transport)) => transport,
+        Ok(None) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error) => {
+            tracing::warn!(reason = error.0, "Interaction Chrome transport bind failed");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     let origin = headers
         .get("origin")

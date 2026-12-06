@@ -326,13 +326,12 @@ impl Handle {
         &self,
         client: Client,
         production: Production,
-        recover: bool,
-        ready: Option<tokio::sync::watch::Receiver<bool>>,
+        options: super::BootstrapOptions,
     ) -> Result<Request<Result<Core, Failure>>, Failure> {
         self.register_production(
             move |context| {
                 Box::pin(Core::production_registered(
-                    client, production, recover, ready, context,
+                    client, production, options, context,
                 ))
             },
             |result| {

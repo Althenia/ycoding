@@ -557,9 +557,8 @@ impl Store {
         if let Ok(mut guard) = self.0.cli_env.lock() {
             *guard = Some(environment.clone());
         }
-        let located = sdk::Sdk::locate(environment).map(CachedSdk::new);
         if let Ok(mut guard) = self.0.sdk.lock() {
-            *guard = located;
+            *guard = Err("Claude Agent ACP is not configured");
         }
         self
     }
@@ -1260,5 +1259,42 @@ impl Store {
                 }
             })),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_cli_environment_defers_sdk_locate_until_resolve_sdk() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-claude-lazy-sdk-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["claude-agent-acp", "claude"] {
+            let binary = root.join(name);
+            std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let env = BTreeMap::from([("PATH".to_owned(), root.to_string_lossy().into_owned())]);
+        let store = Store::new(
+            Source::new(root.clone(), None).unwrap(),
+            Client::new("https://example.invalid", "0.0.0-test").unwrap(),
+        )
+        .with_cli_environment(&env)
+        .await;
+        assert!(
+            store.0.sdk.lock().unwrap().is_err(),
+            "with_cli_environment must not eagerly locate the SDK"
+        );
+        assert!(store.resolve_sdk().is_ok());
+        assert!(store.0.sdk.lock().unwrap().is_ok());
+        store.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

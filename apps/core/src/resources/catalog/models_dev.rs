@@ -373,6 +373,7 @@ pub struct Options {
 pub struct Service {
     pub event_source: crate::event_feed::EventSource,
     options: Options,
+    bundled_raw: Option<&'static str>,
     client: reqwest::Client,
     snapshot: tokio::sync::Mutex<Option<Vec<Snapshot>>>,
     load: tokio::sync::Mutex<()>,
@@ -383,6 +384,7 @@ impl Service {
     pub fn new(options: Options) -> Result<Self, Error> {
         Ok(Self {
             options,
+            bundled_raw: None,
             event_source: Default::default(),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -395,6 +397,10 @@ impl Service {
             cleanup_error: tokio::sync::watch::channel(None).0,
         })
     }
+    pub fn with_bundled_raw(mut self, raw: &'static str) -> Self {
+        self.bundled_raw = Some(raw);
+        self
+    }
     pub async fn get(&self) -> Result<Vec<Snapshot>, Error> {
         let _load = self.load.lock().await;
         if let Some(snapshot) = self.snapshot.lock().await.as_ref() {
@@ -402,9 +408,13 @@ impl Service {
         }
         let path = self.options.file.as_ref().unwrap_or(&self.options.cache);
         let disk = match tokio::fs::read_to_string(path).await {
-            Ok(text) => ycoding_schema::parse_json(&text)
-                .ok()
-                .and_then(|v| normalize(&v).ok()),
+            Ok(text) => tokio::task::spawn_blocking(move || {
+                ycoding_schema::parse_json(&text)
+                    .ok()
+                    .and_then(|v| normalize(&v).ok())
+            })
+            .await
+            .map_err(|_| Error::Closed)?,
             Err(_) => None,
         };
         if disk.is_none() && self.options.file.is_none() {
@@ -417,8 +427,16 @@ impl Service {
         }
         let loaded = if let Some(disk) = disk {
             disk
-        } else if let Some(bundled) = &self.options.bundled {
-            normalize(bundled)?
+        } else if let Some(bundled) = self.options.bundled.clone() {
+            tokio::task::spawn_blocking(move || normalize(&bundled))
+                .await
+                .map_err(|_| Error::Closed)??
+        } else if let Some(raw) = self.bundled_raw {
+            tokio::task::spawn_blocking(move || {
+                normalize(&ycoding_schema::parse_json(raw).map_err(|_| Error::InvalidSource)?)
+            })
+            .await
+            .map_err(|_| Error::Closed)??
         } else if !self.options.fetch {
             vec![]
         } else {
@@ -434,12 +452,15 @@ impl Service {
             Ok(text) => {
                 normalize(&ycoding_schema::parse_json(&text).map_err(|_| Error::InvalidSource)?)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self
-                .options
-                .bundled
-                .as_ref()
-                .map(normalize)
-                .unwrap_or_else(|| Ok(Vec::new())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(bundled) = self.options.bundled.as_ref() {
+                    normalize(bundled)
+                } else if let Some(raw) = self.bundled_raw {
+                    normalize(&ycoding_schema::parse_json(raw).map_err(|_| Error::InvalidSource)?)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
             Err(_) => Err(Error::Storage),
         }
     }
@@ -533,12 +554,12 @@ impl Service {
         let text = tokio::time::timeout(Duration::from_secs(10), self.fetch_text())
             .await
             .map_err(|_| Error::Request)??;
-        let snapshots =
-            normalize(&ycoding_schema::parse_json(&text).map_err(|_| Error::InvalidSource)?)?;
         let cache = self.options.cache.clone();
         tokio::task::spawn_blocking(move || {
             use crate::resources::staging;
             use std::io::Write;
+            let snapshots =
+                normalize(&ycoding_schema::parse_json(&text).map_err(|_| Error::InvalidSource)?)?;
             let parent = cache.parent().ok_or(Error::Storage)?;
             std::fs::create_dir_all(parent).map_err(|_| Error::Storage)?;
             let mut stage =
@@ -550,11 +571,11 @@ impl Service {
             if result.is_err() {
                 let _ = std::fs::remove_file(&stage.path);
             }
-            result.map_err(|_| Error::Storage)
+            result.map_err(|_| Error::Storage)?;
+            Ok(snapshots)
         })
         .await
-        .map_err(|_| Error::Closed)??;
-        Ok(snapshots)
+        .map_err(|_| Error::Closed)?
     }
     async fn fetch_text(&self) -> Result<String, Error> {
         for attempt in 0..3 {
@@ -636,4 +657,77 @@ pub fn cache_path(root: &std::path::Path, source: &str) -> PathBuf {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_RAW: &str = r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","models":{"gpt-lazy":{"id":"gpt-lazy","name":"GPT Lazy","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#;
+
+    #[tokio::test]
+    async fn bundled_raw_is_parsed_lazily_only_on_disk_miss() {
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-models-dev-lazy-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let cache = directory.join("models.json");
+        std::fs::write(&cache, SAMPLE_RAW).unwrap();
+
+        let disk_hit = Service::new(Options {
+            source: "https://models.dev".into(),
+            cache: cache.clone(),
+            file: None,
+            bundled: None,
+            fetch: false,
+            user_agent: "ycoding/test".into(),
+        })
+        .unwrap()
+        .with_bundled_raw("{not valid json");
+        assert_eq!(
+            disk_hit.get().await.unwrap()[0].models[0].id,
+            "gpt-lazy".into()
+        );
+        assert_eq!(
+            disk_hit.read_only().unwrap()[0].models[0].id,
+            "gpt-lazy".into()
+        );
+
+        let missing = directory.join("missing.json");
+        let fallback = Service::new(Options {
+            source: "https://models.dev".into(),
+            cache: missing.clone(),
+            file: None,
+            bundled: None,
+            fetch: false,
+            user_agent: "ycoding/test".into(),
+        })
+        .unwrap()
+        .with_bundled_raw(SAMPLE_RAW);
+        assert_eq!(
+            fallback.get().await.unwrap()[0].models[0].id,
+            "gpt-lazy".into()
+        );
+        assert_eq!(
+            fallback.read_only().unwrap()[0].models[0].id,
+            "gpt-lazy".into()
+        );
+
+        let invalid = Service::new(Options {
+            source: "https://models.dev".into(),
+            cache: missing,
+            file: None,
+            bundled: None,
+            fetch: false,
+            user_agent: "ycoding/test".into(),
+        })
+        .unwrap()
+        .with_bundled_raw("{not valid json");
+        assert_eq!(invalid.get().await.unwrap_err(), Error::InvalidSource);
+        assert_eq!(invalid.read_only().unwrap_err(), Error::InvalidSource);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

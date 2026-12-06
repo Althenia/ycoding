@@ -310,6 +310,7 @@ async fn run(
             Request::Update(change, reply) => (change, reply),
         };
         let cancelable = matches!(change, Change::Manual(_));
+        let manual_enable = matches!(change, Change::Manual(true));
         if cancelable && reply.is_closed() {
             continue;
         }
@@ -353,14 +354,20 @@ async fn run(
             };
             Some(match spawned {
                 Ok(mut child) => {
-                    let next = tokio::select! {
-                        biased;
-                        _ = reply.closed(), if cancelable => {
-                            let _ = child.kill(process::KillOptions::default()).await;
-                            continue;
+                    let next = if manual_enable {
+                        tokio::select! {
+                            biased;
+                            _ = reply.closed() => {
+                                let _ = child.kill(process::KillOptions::default()).await;
+                                continue;
+                            }
+                            exit = child.wait() => exited(exit),
+                            _ = tokio::time::sleep(Duration::from_millis(300)) => inhibitor_status(State::On),
                         }
-                        exit = child.wait() => exited(exit),
-                        _ = tokio::time::sleep(Duration::from_millis(300)) => inhibitor_status(State::On),
+                    } else if !child.is_running() {
+                        exited(child.wait().await)
+                    } else {
+                        inhibitor_status(State::On)
                     };
                     if next.state == State::On {
                         staged = Some(child);
@@ -440,4 +447,72 @@ fn publish(
         };
     }
     status.send_replace(next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn sleep_command() -> Command {
+        let mut command = Command::new("/bin/sleep", ["3600"]);
+        command.stdin = Input::Ignore;
+        command.stdout = Output::Ignore;
+        command.stderr = Output::Ignore;
+        command
+    }
+
+    #[tokio::test]
+    async fn hold_and_recover_start_without_sleeping_and_report_unexpected_exit() {
+        let service = Service::with_command(true, Arc::new(sleep_command));
+        let started = Instant::now();
+        let held = service.hold("ses_fast").await;
+        assert_eq!(held.state, State::On);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        service.close().await;
+
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-keep-awake-fast-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let lid_file = directory.join("lid.json");
+        std::fs::write(directory.join(manual::FILE), "true").unwrap();
+
+        let recovered_service = Service::with_lid(
+            true,
+            Arc::new(|| {
+                let mut command = Command::new("/bin/sh", ["-c", "sleep 0.05; exit 3"]);
+                command.stdin = Input::Ignore;
+                command.stdout = Output::Ignore;
+                command.stderr = Output::Ignore;
+                command
+            }),
+            lid_file,
+            Box::new(|enabled| if enabled { LidState::On } else { LidState::Off }),
+            Duration::from_secs(30),
+        );
+        let recover_started = Instant::now();
+        let recovered = recovered_service.recover().await;
+        assert_eq!(recovered.state, State::On);
+        assert!(recover_started.elapsed() < Duration::from_millis(200));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while recovered_service.get().state != State::Error {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failed = recovered_service.get();
+        assert_eq!(failed.state, State::Error);
+        assert_eq!(failed.lid, Some(LidState::Off));
+        assert_eq!(
+            failed.message.unwrap().as_str(),
+            Some("The sleep inhibitor stopped unexpectedly (exit code 3).")
+        );
+        recovered_service.close().await;
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

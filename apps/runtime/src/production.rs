@@ -147,6 +147,14 @@ struct Bootstrap {
 type ShutdownCompletion = Shared<crate::dispatch::Boxed<Result<(), Failure>>>;
 
 #[derive(Default)]
+pub(crate) struct BootstrapOptions {
+    pub recover: bool,
+    pub ready: Option<watch::Receiver<bool>>,
+    pub bundled_models_raw: Option<&'static str>,
+    pub roots_initialized: bool,
+}
+
+#[derive(Default)]
 struct Started {
     recover: bool,
     execution: Option<&'static execution::Execution>,
@@ -285,33 +293,33 @@ impl Core {
         client: Client,
         production: Production,
     ) -> Result<Self, Failure> {
-        Self::production_with_recovery(owner, client, production, false, None).await
+        Self::production_with_recovery(owner, client, production, BootstrapOptions::default()).await
     }
 
     pub(crate) async fn production_with_recovery(
         owner: &owner::Handle,
         client: Client,
         production: Production,
-        recover: bool,
-        ready: Option<watch::Receiver<bool>>,
+        options: BootstrapOptions,
     ) -> Result<Self, Failure> {
         owner
-            .register_bootstrap(client, production, recover, ready)?
+            .register_bootstrap(client, production, options)?
             .await?
     }
 
     pub(crate) async fn production_registered(
         client: Client,
         production: Production,
-        recover: bool,
-        ready: Option<watch::Receiver<bool>>,
+        options: BootstrapOptions,
         context: owner::Context,
     ) -> Result<Core, Failure> {
-        production
-            .configuration
-            .roots
-            .initialize()
-            .map_err(|_| unavailable("runtime directories"))?;
+        if !options.roots_initialized {
+            production
+                .configuration
+                .roots
+                .initialize()
+                .map_err(|_| unavailable("runtime directories"))?;
+        }
         let credentials = credential::Service::new(client.clone());
         let events = Feed::attach(&client);
         let git = Arc::new(git::Service::new(16 * 1024 * 1024));
@@ -323,9 +331,9 @@ impl Core {
             let composition = composition::Composition::start_reports(
                 client.clone(),
                 production.analytics.clone(),
-                ready.clone(),
+                options.ready.clone(),
             )?;
-            globals::Globals::start(
+            globals::Globals::start_with_bundled_models(
                 client.clone(),
                 &production,
                 credentials.clone(),
@@ -333,6 +341,7 @@ impl Core {
                 git.clone(),
                 composition,
                 accounts,
+                options.bundled_models_raw,
             )
         }
         .await
@@ -356,8 +365,8 @@ impl Core {
         };
         crate::launch::startup_stage("global_services", globals_started);
         let mut started = Started {
-            recover,
-            ready,
+            recover: options.recover,
+            ready: options.ready,
             ..Default::default()
         };
         match Core::bootstrap(
@@ -411,16 +420,127 @@ impl Core {
             git,
             globals,
         } = input;
-        let catalog_started = Instant::now();
-        globals.catalog.get().await.map_err(|error| {
-            eprintln!("production composition diagnostic: stage=model catalog; category={error:?}");
-            Failure::Unavailable("model catalog unavailable".into())
-        })?;
-        crate::launch::startup_stage("model_catalog", catalog_started);
+        let sessions = Service::new(client.clone());
+        let config_options = production.configuration.clone();
+        let lid_path = production
+            .configuration
+            .roots
+            .state
+            .join("keep-awake-lid.json");
+        let remote_state_dir = production.configuration.roots.state.clone();
+        let catalog_fut = async {
+            let catalog_started = Instant::now();
+            globals.catalog.get().await.map_err(|error| {
+                eprintln!(
+                    "production composition diagnostic: stage=model catalog; category={error:?}"
+                );
+                Failure::Unavailable("model catalog unavailable".into())
+            })?;
+            globals.start_catalog_refresh()?;
+            crate::launch::startup_stage("model_catalog", catalog_started);
+            Ok::<(), Failure>(())
+        };
+        let config_fut = async move {
+            tokio::task::spawn_blocking(move || {
+                let global = load_global_configuration(&config_options)?;
+                let settings = retention_settings_with_initial(&config_options, &global);
+                Ok::<_, Failure>((global, settings))
+            })
+            .await
+            .map_err(|_| unavailable("global configuration"))?
+        };
+        let backfill_fut = async {
+            sessions
+                .backfill_admissions()
+                .await
+                .map_err(|_| unavailable("Session admission projection"))
+        };
+        let interrupted_fut = async {
+            let started = Instant::now();
+            sessions
+                .reconcile_interrupted(crate::ids::now_millis())
+                .await
+                .map_err(|_| unavailable("interrupted steps"))?;
+            crate::launch::startup_stage("interrupted_steps", started);
+            Ok::<(), Failure>(())
+        };
+        let shell_fut = async {
+            let started = Instant::now();
+            let (reconciled, processes) =
+                ycoding_core::platform::shell::ledger::Ledger::new(client.clone())
+                    .reconcile_and_snapshot(ycoding_core::platform::shell::ledger::TERMINATE_GRACE)
+                    .await
+                    .map_err(|_| unavailable("shell ledger"))?;
+            if reconciled.process_list_unavailable || !reconciled.signal_failures.is_empty() {
+                return Err(unavailable("shell process reconciliation"));
+            }
+            crate::launch::startup_stage("shell_ledger", started);
+            Ok::<_, Failure>(processes)
+        };
+        let sleep_fut = async {
+            let keep_awake = ycoding_core::platform::keep_awake::Service::open(lid_path).await;
+            let autonomy = sleep_holds(&client, keep_awake.clone()).await?;
+            Ok::<_, Failure>((keep_awake, autonomy))
+        };
+        let remote_fut = async {
+            let remote_started = Instant::now();
+            let remote = crate::connector::Control::open(&remote_state_dir)
+                .await
+                .map_err(|_| unavailable("remote control"))?;
+            crate::launch::startup_stage("remote_state", remote_started);
+            Ok::<_, Failure>(remote)
+        };
+        let (
+            catalog_res,
+            config_res,
+            backfill_res,
+            interrupted_res,
+            shell_res,
+            sleep_res,
+            remote_res,
+        ) = tokio::join!(
+            catalog_fut,
+            config_fut,
+            backfill_fut,
+            interrupted_fut,
+            shell_fut,
+            sleep_fut,
+            remote_fut
+        );
+        let keep_awake_cleanup = sleep_res
+            .as_ref()
+            .ok()
+            .map(|(keep_awake, _)| keep_awake.clone());
+        let phase1 = (|| -> Result<_, Failure> {
+            catalog_res?;
+            let (global, settings) = config_res?;
+            backfill_res?;
+            interrupted_res?;
+            let process_snapshot = shell_res?;
+            let (keep_awake, autonomy) = sleep_res?;
+            let remote = remote_res?;
+            Ok((
+                global,
+                settings,
+                process_snapshot,
+                keep_awake,
+                autonomy,
+                remote,
+            ))
+        })();
+        let (global, settings, process_snapshot, keep_awake, autonomy, remote) = match phase1 {
+            Ok(values) => values,
+            Err(error) => {
+                if let Some(keep_awake) = keep_awake_cleanup {
+                    keep_awake.close().await;
+                }
+                return Err(error);
+            }
+        };
         let feed = events.clone();
         let factory = Arc::new(Factory {
             parent_plugins: context.parent_plugins(),
-            settings: retention_settings(&production.configuration)?,
+            settings,
             options: production.configuration,
             catalog_refresh: production.catalog.fetch,
             client: client.clone(),
@@ -445,13 +565,6 @@ impl Core {
             orchestration: Default::default(),
             generations: Default::default(),
         });
-        let mut global = factory.options.clone();
-        if global.content.is_none() {
-            global.directory = global.roots.config.clone();
-        }
-        global.project = false;
-        let global =
-            Arc::new(config::Configuration::load(global).map_err(global_configuration_error)?);
         let global_writer = Arc::new((*global).clone().with_mutation_policy(
             config::MutationPolicy(Arc::new(|mutation| {
                 matches!(
@@ -463,17 +576,6 @@ impl Core {
         ));
         // Location composition resolves prompts with the repository layer available.
         let configuration = factory.configuration_with_agents(&global, Vec::new())?;
-        let sessions = Service::new(client.clone());
-        sessions
-            .backfill_admissions()
-            .await
-            .map_err(|_| unavailable("Session admission projection"))?;
-        reconcile(&sessions, &client).await?;
-        let keep_awake = ycoding_core::platform::keep_awake::Service::open(
-            factory.options.roots.state.join("keep-awake-lid.json"),
-        )
-        .await;
-        let autonomy = sleep_holds(&client, keep_awake.clone()).await?;
         let (reviews, delivery) = crate::session_review::service(sessions.clone());
         let review_limit = configuration.guardrails.limits.reviews as usize;
         let locations = Locations::new(
@@ -536,30 +638,6 @@ impl Core {
             .coordination_runtime
             .set(coordination_runtime.clone())
             .map_err(|_| unavailable("Project runtime"))?;
-        let tasks_started = Instant::now();
-        if started.recover {
-            orchestration.recover_restart().await.map_err(|error| {
-                tracing::error!(?error, "managed task recovery failed");
-                unavailable("managed task recovery")
-            })?;
-        } else {
-            orchestration.reconcile_stale().await.map_err(|error| {
-                tracing::error!(?error, "stale task reconciliation failed");
-                unavailable("stale tasks")
-            })?;
-        }
-        orchestration
-            .dispatch_notifications()
-            .await
-            .map_err(|error| {
-                tracing::error!(?error, "notification outbox startup dispatch failed");
-                unavailable("notification outbox")
-            })?;
-        reviews
-            .reconcile(crate::ids::now_millis())
-            .await
-            .map_err(|_| unavailable("review reconciliation"))?;
-        crate::launch::startup_stage("managed_tasks", tasks_started);
         let publisher = factory.publisher.clone();
         let credentials = factory.credentials.clone();
         let resolver_locations = locations.clone();
@@ -757,11 +835,6 @@ impl Core {
             })
         });
         let browser = factory.globals.browser.clone();
-        let remote_started = Instant::now();
-        let remote = crate::connector::Control::open(&factory.options.roots.state)
-            .await
-            .map_err(|_| unavailable("remote control"))?;
-        crate::launch::startup_stage("remote_state", remote_started);
         let maintenance = Maintenance::new(&factory);
         let events_key = factory.options.roots.data.join("mcp-events-native.key");
         started.maintenance = Some(maintenance.clone());
@@ -845,49 +918,96 @@ impl Core {
             locations: locations.downgrade(),
             settings: crate::coordination::configured_settings(global.clone()),
         });
-        let dots_started = Instant::now();
-        let dots = Arc::new(
-            crate::dots::Services::start(crate::dots::Settings {
-                owner: context.handle(),
-                client: client.clone(),
-                global,
-                credentials: credentials.clone(),
-                sessions: sessions.clone(),
-                execution,
-                locations: locations.clone(),
-                git: factory.git.clone(),
-                orchestration: orchestration.clone(),
-                coordination_runtime: Some(coordination_runtime.clone()),
-                reviews: reviews.clone(),
-                events: events.clone(),
-                catalogs: native_catalogs,
-                auth: factory.globals.auth.clone(),
-                preparation: factory.globals.preparation.clone(),
-                env: factory.options.env.clone(),
-                state: factory.options.roots.state.clone(),
-                home: factory.options.roots.os_home.clone(),
-                data: factory.options.roots.data.clone(),
-                mcp_events: event_service.clone(),
-                mcp_event_authorization: event_authorization.native(),
-                codex_home: factory
-                    .options
-                    .env
-                    .get("CODEX_HOME")
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        factory
-                            .options
-                            .roots
-                            .home
-                            .join(".codex")
-                            .to_string_lossy()
-                            .into_owned()
-                    }),
-            })
-            .await?,
-        );
-        crate::launch::startup_stage("dots_services", dots_started);
-        started.dots = Some(dots.clone());
+        let dots_settings = crate::dots::Settings {
+            owner: context.handle(),
+            client: client.clone(),
+            global,
+            credentials: credentials.clone(),
+            sessions: sessions.clone(),
+            execution,
+            locations: locations.clone(),
+            git: factory.git.clone(),
+            orchestration: orchestration.clone(),
+            coordination_runtime: Some(coordination_runtime.clone()),
+            reviews: reviews.clone(),
+            events: events.clone(),
+            catalogs: native_catalogs,
+            auth: factory.globals.auth.clone(),
+            preparation: factory.globals.preparation.clone(),
+            env: factory.options.env.clone(),
+            state: factory.options.roots.state.clone(),
+            home: factory.options.roots.os_home.clone(),
+            data: factory.options.roots.data.clone(),
+            mcp_events: event_service.clone(),
+            mcp_event_authorization: event_authorization.native(),
+            codex_home: factory
+                .options
+                .env
+                .get("CODEX_HOME")
+                .cloned()
+                .unwrap_or_else(|| {
+                    factory
+                        .options
+                        .roots
+                        .home
+                        .join(".codex")
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+        };
+        let recover = started.recover;
+        let tasks_fut = async {
+            let tasks_started = Instant::now();
+            if recover {
+                orchestration
+                    .recover_restart_with_snapshot(process_snapshot.as_ref())
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(?error, "managed task recovery failed");
+                        unavailable("managed task recovery")
+                    })?;
+            } else {
+                orchestration
+                    .reconcile_stale_with_snapshot(process_snapshot.as_ref())
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(?error, "stale task reconciliation failed");
+                        unavailable("stale tasks")
+                    })?;
+            }
+            orchestration
+                .dispatch_notifications()
+                .await
+                .map_err(|error| {
+                    tracing::error!(?error, "notification outbox startup dispatch failed");
+                    unavailable("notification outbox")
+                })?;
+            reviews
+                .reconcile(crate::ids::now_millis())
+                .await
+                .map_err(|_| unavailable("review reconciliation"))?;
+            crate::launch::startup_stage("managed_tasks", tasks_started);
+            Ok::<(), Failure>(())
+        };
+        let dots_fut = async {
+            let dots_started = Instant::now();
+            let dots = Arc::new(crate::dots::Services::start(dots_settings).await?);
+            crate::launch::startup_stage("dots_services", dots_started);
+            Ok::<_, Failure>(dots)
+        };
+        let forms_fut = async {
+            let forms_started = Instant::now();
+            locations.restore_forms().await?;
+            crate::launch::startup_stage("pending_forms", forms_started);
+            Ok::<(), Failure>(())
+        };
+        let (tasks_res, dots_res, forms_res) = tokio::join!(tasks_fut, dots_fut, forms_fut);
+        if let Ok(dots) = &dots_res {
+            started.dots = Some(dots.clone());
+        }
+        tasks_res?;
+        let dots = dots_res?;
+        forms_res?;
         maintenance
             .attach_coordination(coordination_runtime.clone(), events.clone())
             .await?;
@@ -996,9 +1116,6 @@ impl Core {
             lifetime: None,
         };
         let mut core = snapshot.clone();
-        let forms_started = Instant::now();
-        core.locations.restore_forms().await?;
-        crate::launch::startup_stage("pending_forms", forms_started);
         snapshot.shutdown = Arc::new(Shutdown::with_parent(context.parent_owner()));
         core.lifetime = Some(context.retain(
             context.production_retirement(),
@@ -2986,9 +3103,23 @@ impl execution::Runner for LocationRunner {
     }
 }
 
-fn retention_settings(
+fn load_global_configuration(
     options: &config::LoadOptions,
-) -> Result<Arc<dyn Fn() -> retention::Settings + Send + Sync>, Failure> {
+) -> Result<Arc<config::Configuration>, Failure> {
+    let mut global = options.clone();
+    if global.content.is_none() {
+        global.directory = global.roots.config.clone();
+    }
+    global.project = false;
+    config::Configuration::load(global)
+        .map(Arc::new)
+        .map_err(global_configuration_error)
+}
+
+fn retention_settings_with_initial(
+    options: &config::LoadOptions,
+    initial: &config::Configuration,
+) -> Arc<dyn Fn() -> retention::Settings + Send + Sync> {
     let options = options.clone();
     let load = move || {
         let mut options = options.clone();
@@ -2999,8 +3130,8 @@ fn retention_settings(
         config::Configuration::load(options)
             .map(|configuration| retention::settings(&configuration))
     };
-    let last = Arc::new(Mutex::new(load().map_err(global_configuration_error)?));
-    Ok(Arc::new(move || {
+    let last = Arc::new(Mutex::new(retention::settings(initial)));
+    Arc::new(move || {
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
         match load() {
             Ok(settings) => *last = settings,
@@ -3009,7 +3140,15 @@ fn retention_settings(
             ),
         }
         *last
-    }))
+    })
+}
+
+#[cfg(test)]
+fn retention_settings(
+    options: &config::LoadOptions,
+) -> Result<Arc<dyn Fn() -> retention::Settings + Send + Sync>, Failure> {
+    let initial = load_global_configuration(options)?;
+    Ok(retention_settings_with_initial(options, &initial))
 }
 
 fn reconcile_retention_analytics(
@@ -3852,25 +3991,6 @@ struct SkillResolver(
     Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>,
     Arc<ycoding_core::resources::recall::semantic::Semantic>,
 );
-
-async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
-    let started = Instant::now();
-    sessions
-        .reconcile_interrupted(crate::ids::now_millis())
-        .await
-        .map_err(|_| unavailable("interrupted steps"))?;
-    crate::launch::startup_stage("interrupted_steps", started);
-    let started = Instant::now();
-    let reconciled = ycoding_core::platform::shell::ledger::Ledger::new(client.clone())
-        .reconcile(ycoding_core::platform::shell::ledger::TERMINATE_GRACE)
-        .await
-        .map_err(|_| unavailable("shell ledger"))?;
-    if reconciled.process_list_unavailable || !reconciled.signal_failures.is_empty() {
-        return Err(unavailable("shell process reconciliation"));
-    }
-    crate::launch::startup_stage("shell_ledger", started);
-    Ok(())
-}
 
 impl ycoding_core::session::skill::Resolver for SkillResolver {
     fn semantic(&self) -> Option<Arc<ycoding_core::resources::recall::semantic::Semantic>> {

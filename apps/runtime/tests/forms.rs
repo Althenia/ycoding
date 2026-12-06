@@ -187,6 +187,170 @@ async fn clean_restart_restores_pending_session_forms_without_reviving_settled_f
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_restart_restores_pending_forms_without_booting_location() {
+    bounded(async {
+        let fixture = launcher::Directory::new();
+        let project = fixture.0.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let directory = project.to_str().unwrap();
+        let password = "fixture-form-noboot-password";
+        let database = fixture.0.join("fixture.redb");
+        let log_path = fixture.0.join("data/ycoding/log/ycoding.log");
+        let launch = || {
+            let mut command = fixture.command("0.1.0", "dev");
+            command
+                .current_dir(&project)
+                .env("YCODING_PASSWORD", password)
+                .env("YCODING_DB", &database);
+            launcher::Runtime::spawn(command, &["serve", "--stdio", "--port", "0"])
+        };
+        let connect = |runtime: &launcher::Runtime| {
+            let value = ycoding_core::ycoding_schema::parse_json(&runtime.ready()).unwrap();
+            let url = launcher::string(&value, "url");
+            let address = url.strip_prefix("http://").unwrap().parse().unwrap();
+            let auth = basic(password);
+            async move {
+                Client::open(address, &[("Authorization", auth)])
+                    .await
+                    .unwrap()
+            }
+        };
+        let log_lines = || {
+            std::fs::read_to_string(&log_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        let mut runtime = launch();
+        let mut client = connect(&runtime).await;
+        let created: v5::SessionCreateResult = ask(
+            &mut client,
+            "session.create",
+            location_scope(directory),
+            v5::SessionCreateRequest {
+                payload: v5::SessionCreateRequestPayload {
+                    location: Some(v5::LocationRef {
+                        directory: text(directory),
+                        workspace_id: None,
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        let session = units(&created.data.id);
+        let scope = form_scope(&session);
+        let pending: v5::SessionFormCreateResult = ask(
+            &mut client,
+            "session.form.create",
+            scope.clone(),
+            create(&session, payload(None, vec![fields().remove(0)])),
+        )
+        .await;
+        let id = units(&pending.data.id);
+        drop(client);
+        drop(runtime.child.stdin.take());
+        assert!(runtime.wait().success());
+
+        let before_second = log_lines().len();
+        let mut runtime = launch();
+        let mut client = connect(&runtime).await;
+        let listed: v5::FormRequestListResult = ask(
+            &mut client,
+            "form.request.list",
+            location_scope(directory),
+            v5::FormRequestListRequest {
+                query: query(directory, None),
+            },
+        )
+        .await;
+        assert_eq!(listed.data.items, vec![pending.data.clone()]);
+        drop(client);
+        drop(runtime.child.stdin.take());
+        assert!(runtime.wait().success());
+
+        let second_lines = log_lines();
+        let second_run = &second_lines[before_second..];
+        assert!(
+            second_run.iter().any(|line| {
+                line.split_ascii_whitespace()
+                    .any(|field| field == "stage=ready")
+            }),
+            "missing stage=ready in second run log"
+        );
+        assert!(
+            !second_run
+                .iter()
+                .any(|line| line.contains("location services booted")),
+            "restart with pending form and form.request.list must not boot Location:\n{}",
+            second_run.join("\n")
+        );
+
+        let before_third = second_lines.len();
+        let mut runtime = launch();
+        let mut client = connect(&runtime).await;
+        let listed_again: v5::FormRequestListResult = ask(
+            &mut client,
+            "form.request.list",
+            location_scope(directory),
+            v5::FormRequestListRequest {
+                query: query(directory, None),
+            },
+        )
+        .await;
+        assert_eq!(listed_again.data.items, vec![pending.data]);
+        let _: v5::SessionFormReplyResult = ask(
+            &mut client,
+            "session.form.reply",
+            scope.clone(),
+            v5::SessionFormReplyRequest {
+                params: reply_target(&session, &id),
+                payload: v5::FormReply {
+                    answer: answer(vec![(
+                        "name",
+                        v5::form_value::Kind::Value1(text("ada@example.test")),
+                    )]),
+                },
+            },
+        )
+        .await;
+        let answered: v5::SessionFormStateResult = ask(
+            &mut client,
+            "session.form.state",
+            scope,
+            v5::SessionFormStateRequest {
+                params: state_target(&session, &id),
+            },
+        )
+        .await;
+        assert_eq!(status(&answered.data), "answered");
+        drop(client);
+        drop(runtime.child.stdin.take());
+        assert!(runtime.wait().success());
+
+        let third_lines = log_lines();
+        let third_run = &third_lines[before_third..];
+        let ready = third_run
+            .iter()
+            .position(|line| {
+                line.split_ascii_whitespace()
+                    .any(|field| field == "stage=ready")
+            })
+            .expect("missing stage=ready in third run log");
+        assert!(
+            !third_run[..ready]
+                .iter()
+                .any(|line| line.contains("location services booted")),
+            "third run must not boot Location before ready:\n{}",
+            third_run.join("\n")
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owned_malformed_form_checkpoint_does_not_block_other_sessions() {
     restart_session_forms(Some(CheckpointDamage::Definition)).await;
 }

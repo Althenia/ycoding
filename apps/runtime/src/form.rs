@@ -53,9 +53,9 @@ pub async fn create(
     if invocation
         .core()?
         .locations
-        .policy_sets(&services.info)
+        .form_sets(&services.info)
         .iter()
-        .any(|services| services.forms.get(&info.id).is_ok())
+        .any(|forms| forms.get(&info.id).is_ok())
     {
         return Err(Failure::Conflict("Form already exists".into()));
     }
@@ -79,9 +79,9 @@ pub async fn list(
             items: invocation
                 .core()?
                 .locations
-                .policy_sets(&services.info)
+                .form_sets(&services.info)
                 .iter()
-                .flat_map(|services| services.forms.list(Some(&session)))
+                .flat_map(|forms| forms.list(Some(&session)))
                 .map(|info| info_wire(&info))
                 .collect::<Result<_, _>>()?,
         },
@@ -101,9 +101,9 @@ pub async fn request_list(
             items: invocation
                 .core()?
                 .locations
-                .policy_sets(&info)
+                .form_sets(&info)
                 .iter()
-                .flat_map(|services| services.forms.list(None))
+                .flat_map(|forms| forms.list(None))
                 .map(|info| info_wire(&info))
                 .collect::<Result<_, _>>()?,
         },
@@ -210,15 +210,14 @@ fn owned(
     invocation
         .core()?
         .locations
-        .policy_sets(&services.info)
+        .form_sets(&services.info)
         .into_iter()
-        .find_map(|services| {
-            services
-                .forms
+        .find_map(|forms| {
+            forms
                 .get(&id)
                 .ok()
                 .filter(|info| &info.session_id == session)
-                .map(|info| (services.forms.clone(), id.clone(), info))
+                .map(|info| (forms, id.clone(), info))
         })
         .ok_or_else(|| missing(requested))
 }

@@ -58,6 +58,7 @@ impl Globals {
         ))
     }
 
+    #[cfg(test)]
     pub fn start(
         client: Client,
         production: &Production,
@@ -67,10 +68,35 @@ impl Globals {
         composition: Composition,
         accounts: auth::claude::Store,
     ) -> Result<Arc<Self>, Failure> {
-        let catalog = Arc::new(
-            catalog::models_dev::Service::new(production.catalog.clone())
-                .map_err(|_| unavailable("model catalog"))?,
-        );
+        Self::start_with_bundled_models(
+            client,
+            production,
+            credentials,
+            events,
+            git,
+            composition,
+            accounts,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_bundled_models(
+        client: Client,
+        production: &Production,
+        credentials: credential::Service,
+        events: Feed,
+        git: Arc<git::Service>,
+        composition: Composition,
+        accounts: auth::claude::Store,
+        bundled_models_raw: Option<&'static str>,
+    ) -> Result<Arc<Self>, Failure> {
+        let mut catalog = catalog::models_dev::Service::new(production.catalog.clone())
+            .map_err(|_| unavailable("model catalog"))?;
+        if let Some(raw) = bundled_models_raw {
+            catalog = catalog.with_bundled_raw(raw);
+        }
+        let catalog = Arc::new(catalog);
         catalog
             .event_source
             .bind(events.clone(), None)
@@ -182,27 +208,9 @@ impl Globals {
         let models_dir = roots.data.join("models");
         let vectors_path = roots.data.join("recall").join("vectors.bin");
         let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
-            ycoding_core::resources::recall::semantic::Config::new(
-                models_dir.clone(),
-                Some(vectors_path),
-            ),
+            ycoding_core::resources::recall::semantic::Config::new(models_dir, Some(vectors_path)),
         );
-        if ycoding_core::resources::recall::provision::is_provisioned(
-            &ycoding_core::resources::recall::provision::directory(
-                &models_dir,
-                &ycoding_core::resources::recall::provision::BGE_SMALL,
-            ),
-            &ycoding_core::resources::recall::provision::BGE_SMALL,
-        ) {
-            semantic.warm();
-        }
-        let worker = composition.run(async {
-            catalog
-                .get()
-                .await
-                .map_err(|_| unavailable("model catalog"))?;
-            Ok(catalog.start())
-        })?;
+        semantic.warm_if_provisioned();
         let clock: Arc<dyn ycoding_core::session::runner::Clock> =
             Arc::new(ycoding_core::session::runner::WallClock);
         let generation =
@@ -223,13 +231,11 @@ impl Globals {
             })),
         );
         let meter_clock = clock.clone();
-        let usage_dashboard = composition.run(async {
-            Ok(ycoding_core::usage_dashboard::Service::new(
-                views.clone(),
-                generation.clone(),
-                Arc::new(move || (meter_clock.now(), meter_clock.nanos())),
-            ))
-        })?;
+        let usage_dashboard = ycoding_core::usage_dashboard::Service::new(
+            views.clone(),
+            generation.clone(),
+            Arc::new(move || (meter_clock.now(), meter_clock.nanos())),
+        );
         let globals = Arc::new(Self {
             composition,
             clock,
@@ -263,7 +269,7 @@ impl Globals {
             locations,
             computer_client,
             controls: tokio::sync::Mutex::new(None),
-            worker: Mutex::new(worker),
+            worker: Mutex::new(None),
         });
         globals.composition.bind_reports(
             &client,
@@ -276,6 +282,16 @@ impl Globals {
             Ok(())
         })?;
         Ok(globals)
+    }
+
+    pub fn start_catalog_refresh(&self) -> Result<(), Failure> {
+        let mut guard = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some() {
+            return Ok(());
+        }
+        let catalog = self.catalog.clone();
+        *guard = self.composition.run(async move { Ok(catalog.start()) })?;
+        Ok(())
     }
 
     pub fn usage_changed(&self, location: Option<&location::Ref>) {

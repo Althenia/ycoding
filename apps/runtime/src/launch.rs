@@ -613,9 +613,7 @@ async fn build_services(
                     .environment
                     .get("YCODING_MODELS_PATH")
                     .map(PathBuf::from),
-                bundled: Some(parse_json(BUNDLED_MODELS).map_err(|_| {
-                    LaunchError::Message("bundled model catalog is invalid".into())
-                })?),
+                bundled: None,
                 fetch: !truthy(config.environment.get("YCODING_DISABLE_MODELS_FETCH")),
                 user_agent: format!("ycoding/{}", config.version),
             },
@@ -624,8 +622,12 @@ async fn build_services(
             meeting: config.meeting,
             analytics: config.storage.analytics().to_path_buf(),
         },
-        config.mode == Mode::Service,
-        ready,
+        crate::production::BootstrapOptions {
+            recover: config.mode == Mode::Service,
+            ready,
+            bundled_models_raw: Some(BUNDLED_MODELS),
+            roots_initialized: true,
+        },
     )
     .await
     .map_err(LaunchError::Production)?;

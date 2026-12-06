@@ -379,9 +379,6 @@ fn classify(
             for request in services.questions.list() {
                 waiting.extend(root(&text(request.session_id.as_lossless()), sessions));
             }
-            for form in services.forms.list(None) {
-                waiting.extend(root(&text(&form.session_id), sessions));
-            }
             let mut reviewed = BTreeSet::new();
             for info in sessions.values().filter(|info| {
                 info.location.directory == services.info.directory
@@ -400,6 +397,11 @@ fn classify(
                     waiting.extend(root(&text(request.session_id.as_lossless()), sessions));
                 }
             }
+        }
+    }
+    for forms in core.locations.all_form_sets() {
+        for form in forms.list(None) {
+            waiting.extend(root(&text(&form.session_id), sessions));
         }
     }
     for info in sessions.values().filter(|info| info.parent_id.is_none()) {
