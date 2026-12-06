@@ -9,7 +9,6 @@ import {
   decodeLossless,
   ScopeSchema,
   PeerRole,
-  LedgerClass,
   EmptySchema,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
@@ -171,8 +170,7 @@ async function events(client: MoqPeer, count: number, sourceEpoch: string, subsc
       "Event identity or canonical epoch changed",
     )
     values.push(...entry.batch.events.map((event) => decodeStrict(PublicEventSchema, event.event!.payload)))
-    client.connection.consume(LedgerClass.EVENT, entry.ordinal!, performance.now())
-    client.flush()
+    client.consumeEvents(entry)
   }
   expect(values.length === count, "Unexpected extra events")
   return values
@@ -562,8 +560,7 @@ try {
     const synchronized = batch.batch.events.some(
       (record) => decodeStrict(SessionLogItemSchema, record.event!.payload).kind.case === "value52",
     )
-    peers[0]!.connection.consume(LedgerClass.EVENT, batch.ordinal!, performance.now())
-    peers[0]!.flush()
+    peers[0]!.consumeEvents(batch, true)
     if (synchronized) break
   }
   for (let read = 0; read < 2; read++) {

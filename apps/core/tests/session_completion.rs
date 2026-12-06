@@ -8,10 +8,13 @@ use ycoding_core::{
     job,
     session::{
         completion::{Active, Completion, Page, Receipt},
+        pending,
         store::Service,
     },
 };
-use ycoding_schema::{JsonValue, model, parse_json, session};
+use ycoding_schema::{
+    DomainDecode, JsonValue, event, model, parse_json, session, session_message, session_pending,
+};
 use ycoding_store::{
     Client, Store,
     session::{
@@ -85,23 +88,39 @@ fn record(store: &Client, id: &str, session: &str, type_: &str, data: serde_json
 }
 
 fn admit(store: &Client, session: &str, input: &str) {
-    record(
-        store,
-        "admitted",
-        session,
-        "session.input.admitted.1",
-        json!({"sessionID": session, "inputID": input, "input": {"type": "user", "data": {"text": "Do and verify this work"}, "delivery": "steer"}}),
-    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                Service::new(store.clone()).admit_input(pending::Request {
+                    id: session_message::Id::new(input).unwrap(),
+                    session_id: session::Id::new(session).unwrap(),
+                    input: session_pending::Message::decode(&value(json!({"type": "user", "data": {"text": "Do and verify this work"}, "delivery": "steer"}))).unwrap(),
+                    event_id: event::Id::new(format!("evt_admitted_{}", EVENTS.fetch_add(1, Ordering::SeqCst))).unwrap(),
+                    created: 10,
+                }).await.unwrap();
+            });
+        }).join().unwrap();
+    });
 }
 
 fn promote(store: &Client, session: &str, input: &str) {
-    record(
-        store,
-        "promoted",
-        session,
-        "session.input.promoted.1",
-        json!({"sessionID": session, "inputID": input}),
-    );
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        Service::new(store.clone())
+                            .promote_input(&session::Id::new(session).unwrap(), &input.into(), 10)
+                            .await
+                            .unwrap();
+                    });
+            })
+            .join()
+            .unwrap();
+    });
 }
 
 fn started(store: &Client, session: &str) {
@@ -198,9 +217,14 @@ fn exchange(store: &Client, session: &str, options: &Exchange<'_>) {
 }
 
 fn settled(store: &Client, session: &str, options: &Exchange<'_>) {
-    admit(store, session, "msg_work_input");
+    let input = if session == "ses_one" {
+        "msg_work_input".to_owned()
+    } else {
+        format!("msg_work_input_{session}")
+    };
+    admit(store, session, &input);
     started(store, session);
-    promote(store, session, "msg_work_input");
+    promote(store, session, &input);
     exchange(store, session, options);
 }
 
@@ -373,6 +397,31 @@ async fn replies_without_an_explicit_final_declaration_are_not_verified_work() {
 #[tokio::test]
 async fn work_admitted_during_or_before_the_declaring_step_requires_a_fresh_declaration() {
     let admitted_after: &dyn Fn(&Client) = &|store| admit(store, "ses_one", "msg_new_work");
+    let removed_after: &dyn Fn(&Client) = &|store| {
+        admit(store, "ses_one", "msg_removed_work");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            Service::new(store.clone())
+                                .control_pending(
+                                    &session::Id::new("ses_one").unwrap(),
+                                    &session_message::Id::new("msg_removed_work").unwrap(),
+                                    pending::Control::Remove,
+                                    10,
+                                )
+                                .await
+                                .unwrap();
+                        });
+                })
+                .join()
+                .unwrap();
+        });
+    };
     let promoted_after: &dyn Fn(&Client) = &|store| {
         admit(store, "ses_one", "msg_new_work");
         promote(store, "ses_one", "msg_new_work");
@@ -386,6 +435,13 @@ async fn work_admitted_during_or_before_the_declaring_step_requires_a_fresh_decl
             "queue during the declaring step",
             Exchange {
                 after_declaration: admitted_after,
+                ..Exchange::default()
+            },
+        ),
+        (
+            "removed input during the declaring step",
+            Exchange {
+                after_declaration: removed_after,
                 ..Exchange::default()
             },
         ),

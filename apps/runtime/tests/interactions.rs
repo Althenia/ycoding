@@ -1,3 +1,4 @@
+mod connector_status_support;
 mod support;
 
 use std::time::Duration;
@@ -646,9 +647,12 @@ fn review(session: &str, command: &str) -> Input {
 async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_location() {
     bounded(async {
         insert_session("ses_g_root", "/loc/guard", None).await;
-        let (server, mut client) = open().await;
-        let (_, services) = world()
-            .core
+        let core = connector_status_support::with_guardrail(&world().core, &world().store);
+        let mut server_services = services(ycoding_runtime::LocalAuth::disabled(), true);
+        server_services.core = Some(core.clone());
+        let server = start(server_services, ycoding_runtime::standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let (_, services) = core
             .locations
             .session(&SessionId::new("ses_g_root").unwrap())
             .unwrap();
@@ -698,7 +702,10 @@ async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_lo
             ["touch /other/file"]
         );
         assert!(!units(&item.reason).is_empty());
-        assert_ne!(item.hard_review, Some(true));
+        assert_eq!(
+            item.rule_i_ds.items.iter().map(units).collect::<Vec<_>>(),
+            ["test.touch"]
+        );
 
         let counted: v5::SessionGuardrailStatusResult = ask(
             &mut client,
@@ -708,7 +715,8 @@ async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_lo
         )
         .await;
         assert_eq!(units(&counted.data.root_session_id), "ses_g_root");
-        assert_eq!(units(&counted.data.profile), "standard");
+        assert_eq!(counted.data.custom_rules, 2);
+        assert!(counted.data.invalid_files.items.is_empty());
         let reviews = counted
             .data
             .counters
@@ -757,7 +765,17 @@ async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_lo
             list("ses_g_root"),
         )
         .await;
-        assert_eq!(hard_listed.data.items[0].hard_review, Some(true));
+        assert_eq!(hard_listed.data.items.len(), 1);
+        assert_eq!(units(&hard_listed.data.items[0].id), hard_name);
+        assert_eq!(
+            hard_listed.data.items[0]
+                .rule_i_ds
+                .items
+                .iter()
+                .map(units)
+                .collect::<Vec<_>>(),
+            ["test.review"]
+        );
         let _: v5::SessionGuardrailRequestReplyResult = ask(
             &mut client,
             "session.guardrail.request.reply",
@@ -765,10 +783,7 @@ async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_lo
             reply(&hard_name, v5::GuardrailReply::Always),
         )
         .await;
-        assert!(
-            hard.wait.unwrap().await.unwrap().is_err(),
-            "a hard review never accepts Always"
-        );
+        hard.wait.unwrap().await.unwrap().unwrap().release();
 
         let rejected = services
             .guardrails

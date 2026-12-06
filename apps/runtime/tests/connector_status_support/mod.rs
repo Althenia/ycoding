@@ -2,10 +2,38 @@
 
 use std::sync::Arc;
 use ycoding_core::{
-    session::completion,
-    ycoding_schema::{JsonValue, parse_json, session},
+    session::{completion, pending},
+    ycoding_schema::{
+        DomainDecode, JsonValue, event, parse_json, session, session_message, session_pending,
+    },
     ycoding_store::session::{NewEvent, append},
 };
+
+pub fn with_guardrail(
+    core: &ycoding_runtime::Core,
+    store: &ycoding_core::ycoding_store::Client,
+) -> ycoding_runtime::Core {
+    let mut configuration = super::support::configuration();
+    configuration.guardrails.custom = Arc::new(|| {
+        vec![ycoding_core::process::guardrails::CustomLayer {
+            rules: [
+                r#"{"id":"test.review","source":"custom","decision":"ask","actions":["shell"],"resources":["rm -rf /project","rm -rf ~/notes"],"reason":"Synthetic review","priority":0}"#,
+                r#"{"id":"test.touch","source":"custom","decision":"ask","actions":["shell"],"resources":["touch /other/*"],"reason":"Synthetic review","priority":0}"#,
+            ].into_iter().map(|rule| ycoding_core::ycoding_schema::guardrail::Rule::decode(&parse_json(rule).unwrap()).unwrap()).collect(),
+            invalid_files: vec![],
+        }]
+    });
+    let mut core = core.clone();
+    core.locations = ycoding_runtime::Locations::new(
+        store.clone(),
+        core.sessions.clone(),
+        configuration,
+        core.events.clone(),
+        core.autonomy.clone(),
+        core.reviews.clone(),
+    );
+    core
+}
 
 pub async fn fail(store: &ycoding_core::ycoding_store::Client, id: &session::Id) {
     let JsonValue::Object(mut data) = parse_json(r#"{}"#).unwrap() else {
@@ -41,15 +69,33 @@ pub async fn complete(
     core: &ycoding_runtime::Core,
     id: &session::Id,
 ) {
+    let input = format!("msg_connector_work_{}", id.as_lossless().to_utf8().unwrap());
+    let message_id = session_message::Id::new(input.as_str()).unwrap();
+    core.sessions
+        .admit_input(pending::Request {
+            id: message_id.clone(),
+            session_id: id.clone(),
+            input: session_pending::Message::decode(
+                &parse_json(
+                    r#"{"type":"user","data":{"text":"Verify the work"},"delivery":"steer"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: event::Id::new(format!(
+                "evt_connector_admit_{}",
+                id.as_lossless().to_utf8().unwrap()
+            ))
+            .unwrap(),
+            created: 10,
+        })
+        .await
+        .unwrap();
+    core.sessions
+        .promote_input(id, message_id.as_lossless(), 10)
+        .await
+        .unwrap();
     let steps = [
-        (
-            "session.input.admitted.1",
-            r#"{"inputID":"msg_connector_work","input":{"type":"user","data":{"text":"Verify the work"},"delivery":"steer"}}"#,
-        ),
-        (
-            "session.input.promoted.1",
-            r#"{"inputID":"msg_connector_work"}"#,
-        ),
         ("session.execution.started.1", r#"{}"#),
         (
             "session.step.started.1",

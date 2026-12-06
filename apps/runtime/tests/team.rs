@@ -101,6 +101,7 @@ async fn autonomy_get_and_set_round_trip_the_durable_state() {
 
         let mode = |mode: DecisionMode| match mode {
             DecisionMode::Manual => 1,
+            DecisionMode::ApproveForMe => 4,
             DecisionMode::Auto => 3,
         };
         for (kind, check) in [
