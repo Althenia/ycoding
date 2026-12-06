@@ -99,7 +99,7 @@ impl Draft {
             {
                 continue;
             }
-            if catalog.antigravity_route() == crate::tools::builtin::antigravity::Route::Acp
+            if catalog.antigravity_route().uses_cli()
                 && record.provider.id.0.as_str()
                     == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
             {

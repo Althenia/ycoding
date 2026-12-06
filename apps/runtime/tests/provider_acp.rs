@@ -231,8 +231,10 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     let directory = launcher::Directory::new();
     let oauth = directory.0.join("oauth");
     let acp = directory.0.join("acp");
+    let headless = directory.0.join("headless");
     std::fs::create_dir(&oauth).unwrap();
     std::fs::create_dir(&acp).unwrap();
+    std::fs::create_dir(&headless).unwrap();
     std::fs::write(
         oauth.join("ycoding.json"),
         r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
@@ -241,6 +243,11 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     std::fs::write(
         acp.join("ycoding.json"),
         r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        headless.join("ycoding.json"),
+        r#"{"providers":{"antigravity":{"route":"headless"}}}"#,
     )
     .unwrap();
     let (mut runtime, _, client, default_scope) = spawn_server(&directory, None, true).await;
@@ -252,21 +259,30 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
         directory: acp.to_str().unwrap().into(),
         workspace_id: None,
     });
+    let headless_scope = Scope::Location(Location {
+        directory: headless.to_str().unwrap().into(),
+        workspace_id: None,
+    });
     let query = r#"{"query":{}}"#;
     call(&client, "provider.refresh", oauth_scope.clone(), query).await;
     let oauth_providers = call(&client, "provider.list", oauth_scope.clone(), query).await;
     assert!(
         array(field(&oauth_providers, "data"))
             .iter()
-            .all(|provider| optional(provider, "package").and_then(string)
-                != Some("antigravity-acp"))
+            .all(|provider| {
+                !matches!(
+                    optional(provider, "package").and_then(string),
+                    Some("antigravity-acp" | "antigravity-headless")
+                )
+            })
     );
     let oauth_models = call(&client, "model.list", oauth_scope.clone(), query).await;
-    assert!(
-        array(field(&oauth_models, "data"))
-            .iter()
-            .all(|model| optional(model, "package").and_then(string) != Some("antigravity-acp"))
-    );
+    assert!(array(field(&oauth_models, "data")).iter().all(|model| {
+        !matches!(
+            optional(model, "package").and_then(string),
+            Some("antigravity-acp" | "antigravity-headless")
+        )
+    }));
     let oauth_provider = call(
         &client,
         "provider.get",
@@ -278,10 +294,10 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
         optional(field(&oauth_provider, "data"), "id").and_then(string),
         Some("antigravity")
     );
-    assert_ne!(
+    assert!(!matches!(
         optional(field(&oauth_provider, "data"), "package").and_then(string),
-        Some("antigravity-acp")
-    );
+        Some("antigravity-acp" | "antigravity-headless")
+    ));
     let oauth_integrations = call(&client, "integration.list", oauth_scope.clone(), query).await;
     assert!(
         array(field(&oauth_integrations, "data"))
@@ -290,7 +306,11 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     );
     assert!(!directory.0.join("bin/agy-model-listings").exists());
 
-    for scope in [default_scope, acp_scope.clone()] {
+    for (scope, expected_package) in [
+        (default_scope, "antigravity-acp"),
+        (acp_scope.clone(), "antigravity-acp"),
+        (headless_scope.clone(), "antigravity-headless"),
+    ] {
         let integrations = call(&client, "integration.list", scope.clone(), query).await;
         assert!(
             array(field(&integrations, "data"))
@@ -300,13 +320,13 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
         let providers = call(&client, "provider.list", scope.clone(), query).await;
         assert!(array(field(&providers, "data")).iter().any(|provider| {
             optional(provider, "id").and_then(string) == Some("antigravity")
-                && optional(provider, "package").and_then(string) == Some("antigravity-acp")
+                && optional(provider, "package").and_then(string) == Some(expected_package)
         }));
         let models = call(&client, "model.list", scope, query).await;
         assert!(array(field(&models, "data")).iter().any(|model| {
             optional(model, "providerID").and_then(string) == Some("antigravity")
                 && optional(model, "id").and_then(string) == Some("gemini-4-neon")
-                && optional(model, "package").and_then(string) == Some("antigravity-acp")
+                && optional(model, "package").and_then(string) == Some(expected_package)
         }));
     }
     assert_eq!(
@@ -326,19 +346,36 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
         Some("antigravity-acp")
     );
 
+    let headless_provider = call(
+        &client,
+        "provider.get",
+        headless_scope,
+        r#"{"query":{},"params":{"providerID":"antigravity"}}"#,
+    )
+    .await;
+    assert_eq!(
+        optional(field(&headless_provider, "data"), "package").and_then(string),
+        Some("antigravity-headless")
+    );
+
     let oauth_providers = call(&client, "provider.list", oauth_scope.clone(), query).await;
     assert!(
         array(field(&oauth_providers, "data"))
             .iter()
-            .all(|provider| optional(provider, "package").and_then(string)
-                != Some("antigravity-acp"))
+            .all(|provider| {
+                !matches!(
+                    optional(provider, "package").and_then(string),
+                    Some("antigravity-acp" | "antigravity-headless")
+                )
+            })
     );
     let oauth_models = call(&client, "model.list", oauth_scope, query).await;
-    assert!(
-        array(field(&oauth_models, "data"))
-            .iter()
-            .all(|model| optional(model, "package").and_then(string) != Some("antigravity-acp"))
-    );
+    assert!(array(field(&oauth_models, "data")).iter().all(|model| {
+        !matches!(
+            optional(model, "package").and_then(string),
+            Some("antigravity-acp" | "antigravity-headless")
+        )
+    }));
 
     client.shutdown().await.unwrap();
     drop(runtime.child.stdin.take());

@@ -401,7 +401,8 @@ fn prompt(request: &Request) -> Result<Vec<JsonValue>, Error> {
                             "output",
                             tool_output(
                                 &result.result,
-                                request.model.route.is_antigravity_acp(request),
+                                request.model.route.is_antigravity_acp(request)
+                                    || request.model.route.is_antigravity_headless(request),
                             ),
                         ),
                     ]),

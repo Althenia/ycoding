@@ -121,7 +121,7 @@ async fn discover_antigravity(
     source: Option<&antigravity::CatalogSource>,
     catalog: &ycoding_core::resources::catalog::Catalog,
 ) -> Option<std::sync::Arc<antigravity::LinkedCatalog>> {
-    if catalog.antigravity_route() != antigravity::Route::Acp {
+    if !catalog.antigravity_route().uses_cli() {
         return None;
     }
     let source = source?;
@@ -148,9 +148,8 @@ async fn provider_get(
     let (location, services) = services(&invocation, &request.query).await?;
     let id: provider::Id = convert::identifier(&request.params.provider_id)?;
     let catalog = services.models.catalog();
-    if id.0.as_str() == Some(antigravity::PROVIDER_ID)
-        && catalog.antigravity_route() == antigravity::Route::Acp
-    {
+    let route = catalog.antigravity_route();
+    if id.0.as_str() == Some(antigravity::PROVIDER_ID) && route.uses_cli() {
         if !catalog.provider_permitted(&id) {
             return Err(Failure::ProviderNotFound(id.0.clone()));
         }
@@ -162,7 +161,7 @@ async fn provider_get(
         let linked = source.connect().await.map_err(antigravity_failure)?;
         return Ok(v5::ProviderGetResult {
             location: convert::location_info(&location),
-            data: catalog_convert::provider(&linked.provider())?,
+            data: catalog_convert::provider(&linked.provider_for(route))?,
         });
     }
     let provider = catalog
@@ -220,7 +219,9 @@ async fn provider_list(
         .map(catalog_convert::provider)
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await {
-        items.push(catalog_convert::provider(&linked.provider())?);
+        items.push(catalog_convert::provider(
+            &linked.provider_for(catalog.antigravity_route()),
+        )?);
     }
     Ok(v5::ProviderListResult {
         location: convert::location_info(&location),
@@ -240,7 +241,7 @@ async fn provider_refresh(
             message: "Catalog refresh failed".into(),
         })?;
     let catalog = services.models.catalog();
-    if catalog.antigravity_route() == antigravity::Route::Acp
+    if catalog.antigravity_route().uses_cli()
         && let Some(source) = invocation.core()?.antigravity.as_ref()
         && source.permitted(&catalog)
     {
@@ -262,7 +263,7 @@ async fn model_list(
     let catalog = services.models.catalog();
     let mut models = catalog.available(&saved);
     if let Some(linked) = discover_antigravity(core.antigravity.as_ref(), &catalog).await
-        && let Ok(mut discovered) = linked.models()
+        && let Ok(mut discovered) = linked.models_for(catalog.antigravity_route())
     {
         for model in &mut discovered {
             catalog.cap_model_context_window(model);
@@ -330,10 +331,12 @@ async fn model_default(
         .map_err(|_| Failure::Unavailable("Catalog credentials unavailable".into()))?;
     let catalog = catalogs.models.catalog();
     let selected = if let Some(selection) = catalog.configured_default()
-        && catalog.uses_antigravity_acp(selection)
+        && catalog.uses_antigravity_cli(selection)
     {
         let mut models = match discover_antigravity(core.antigravity.as_ref(), &catalog).await {
-            Some(linked) => linked.models().unwrap_or_default(),
+            Some(linked) => linked
+                .models_for(catalog.antigravity_route())
+                .unwrap_or_default(),
             None => Vec::new(),
         };
         for model in &mut models {

@@ -19,13 +19,17 @@ use ycoding_schema::{model, provider, session_event::ProfileBinding};
 use crate::resources::credential;
 
 pub(crate) mod acp;
+pub(crate) mod headless;
 pub const PROVIDER_ID: &str = "antigravity";
 pub const PACKAGE: &str = "antigravity-acp";
+pub const HEADLESS_PACKAGE: &str = "antigravity-headless";
+pub const HEADLESS_ROUTE_ID: &str = "antigravity-headless";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
     Acp,
+    Headless,
     OAuth,
 }
 
@@ -33,6 +37,7 @@ impl Route {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "acp" => Some(Self::Acp),
+            "headless" => Some(Self::Headless),
             "oauth" => Some(Self::OAuth),
             _ => None,
         }
@@ -41,8 +46,61 @@ impl Route {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Acp => "acp",
+            Self::Headless => "headless",
             Self::OAuth => "oauth",
         }
+    }
+
+    pub fn uses_cli(self) -> bool {
+        matches!(self, Self::Acp | Self::Headless)
+    }
+
+    pub fn package(self) -> Option<&'static str> {
+        match self {
+            Self::Acp => Some(PACKAGE),
+            Self::Headless => Some(HEADLESS_PACKAGE),
+            Self::OAuth => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) enum Run {
+    #[default]
+    Empty,
+    Acp(acp::Run),
+    Headless(headless::Run),
+}
+
+impl Run {
+    pub(crate) async fn cancel(&mut self) {
+        match std::mem::take(self) {
+            Self::Empty => {}
+            Self::Acp(mut run) => run.cancel().await,
+            Self::Headless(mut run) => run.cancel().await,
+        }
+    }
+
+    pub(crate) async fn acp(&mut self) -> &mut acp::Run {
+        if !matches!(self, Self::Acp(_)) {
+            self.cancel().await;
+            *self = Self::Acp(acp::Run::default());
+        }
+        let Self::Acp(run) = self else {
+            unreachable!("Run::Acp initialized")
+        };
+        run
+    }
+
+    pub(crate) async fn headless(&mut self) -> &mut headless::Run {
+        if !matches!(self, Self::Headless(_)) {
+            self.cancel().await;
+            *self = Self::Headless(headless::Run::default());
+        }
+        let Self::Headless(run) = self else {
+            unreachable!("Run::Headless initialized")
+        };
+        run
     }
 }
 
@@ -324,7 +382,7 @@ impl AmbientModelCatalog {
 }
 
 pub fn selected_for(selection: &model::Ref, route: Route) -> bool {
-    route == Route::Acp
+    route.uses_cli()
         && matches!(selection.provider_id.0.as_str(), Some(PROVIDER_ID | "agy"))
         && selection.id.as_str() != Some("headless")
 }
@@ -599,10 +657,14 @@ impl CatalogSource {
 
 impl LinkedCatalog {
     pub fn provider(&self) -> provider::Info {
+        self.provider_for(Route::Acp)
+    }
+
+    pub fn provider_for(&self, route: Route) -> provider::Info {
         provider::Info {
             id: provider::Id(PROVIDER_ID.into()),
             name: "Antigravity".into(),
-            package: PACKAGE.into(),
+            package: route.package().unwrap_or(PACKAGE).into(),
             integration_id: None,
             disabled: None,
             overlays: provider::Overlays {
@@ -614,6 +676,11 @@ impl LinkedCatalog {
     }
 
     pub fn models(&self) -> Result<Vec<model::Info>, Error> {
+        self.models_for(Route::Acp)
+    }
+
+    pub fn models_for(&self, route: Route) -> Result<Vec<model::Info>, Error> {
+        let package = route.package().unwrap_or(PACKAGE);
         let mut models = BTreeMap::new();
         for choice in self.catalog.choices() {
             if choice.id == "headless" {
@@ -628,7 +695,7 @@ impl LinkedCatalog {
                     )
                     .map_err(|_| Error::InvalidCatalog)?;
                     model.name = choice.name.into();
-                    model.package = Some(PACKAGE.into());
+                    model.package = Some(package.into());
                     model.enabled = false;
                     if let Some(&capacity) = self.capacities.get(choice.id)
                         && let Ok(context) = ycoding_schema::schema::Int::new(capacity)
@@ -665,6 +732,10 @@ impl LinkedCatalog {
                 });
         }
         Ok(models.into_values().collect())
+    }
+
+    pub(crate) fn capacity(&self, id: &str) -> Option<i64> {
+        self.capacities.get(id).copied()
     }
 
     pub(crate) fn resolve(&self, selection: &model::Ref) -> Result<CatalogChoice<'_>, Error> {
@@ -947,27 +1018,38 @@ mod tests {
     }
 
     #[test]
-    fn route_selection_switches_between_acp_and_oauth() {
+    fn route_selection_switches_between_acp_headless_and_oauth() {
         assert_eq!(Route::default(), Route::Acp);
         assert_eq!(Route::parse("acp"), Some(Route::Acp));
+        assert_eq!(Route::parse("headless"), Some(Route::Headless));
         assert_eq!(Route::parse("oauth"), Some(Route::OAuth));
         assert_eq!(Route::parse("other"), None);
         assert_eq!(Route::Acp.as_str(), "acp");
+        assert_eq!(Route::Headless.as_str(), "headless");
         assert_eq!(Route::OAuth.as_str(), "oauth");
+        assert!(Route::Acp.uses_cli());
+        assert!(Route::Headless.uses_cli());
+        assert!(!Route::OAuth.uses_cli());
+        assert_eq!(Route::Acp.package(), Some(PACKAGE));
+        assert_eq!(Route::Headless.package(), Some(HEADLESS_PACKAGE));
+        assert_eq!(Route::OAuth.package(), None);
 
         let model = model_ref("gemini-4-neon", Some("high"));
         assert!(selected_for(&model, Route::Acp));
+        assert!(selected_for(&model, Route::Headless));
         assert!(!selected_for(&model, Route::OAuth));
         assert!(selected(&model));
 
         let headless = model_ref("headless", None);
         assert!(!selected_for(&headless, Route::Acp));
+        assert!(!selected_for(&headless, Route::Headless));
         assert!(!selected_for(&headless, Route::OAuth));
         assert!(!selected(&headless));
 
         let mut legacy = model_ref("gemini-4-neon", Some("high"));
         legacy.provider_id = provider::Id("agy".into());
         assert!(selected_for(&legacy, Route::Acp));
+        assert!(selected_for(&legacy, Route::Headless));
         assert!(!selected_for(&legacy, Route::OAuth));
         assert!(selected(&legacy));
     }

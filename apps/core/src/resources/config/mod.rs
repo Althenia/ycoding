@@ -564,24 +564,48 @@ mod tests {
         assert!(empty.diagnostics.is_empty());
         assert_eq!(empty.antigravity_route(), Route::Acp);
 
+        let headless = fixture.load(&[r#"{"providers":{"antigravity":{"route":"headless"}}}"#]);
+        assert!(headless.diagnostics.is_empty());
+        assert_eq!(headless.antigravity_route(), Route::Headless);
+
         let oauth = fixture.load(&[r#"{"providers":{"antigravity":{"route":"oauth"}}}"#]);
         assert!(oauth.diagnostics.is_empty());
         assert_eq!(oauth.antigravity_route(), Route::OAuth);
 
-        let acp_overrides_oauth = fixture.load(&[
+        let headless_overrides_oauth = fixture.load(&[
             r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
+            r#"{"providers":{"antigravity":{"route":"headless"}}}"#,
+        ]);
+        assert!(headless_overrides_oauth.diagnostics.is_empty());
+        assert_eq!(
+            headless_overrides_oauth.antigravity_route(),
+            Route::Headless
+        );
+
+        let acp_overrides_headless = fixture.load(&[
+            r#"{"providers":{"antigravity":{"route":"headless"}}}"#,
             r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
         ]);
-        assert!(acp_overrides_oauth.diagnostics.is_empty());
-        assert_eq!(acp_overrides_oauth.antigravity_route(), Route::Acp);
+        assert!(acp_overrides_headless.diagnostics.is_empty());
+        assert_eq!(acp_overrides_headless.antigravity_route(), Route::Acp);
 
-        let layered = fixture.load(&[
+        let layered_oauth = fixture.load(&[
             r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
+            r#"{"providers":{"antigravity":{"route":"headless"}}}"#,
             r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
             r#"{"providers":{"antigravity":{"name":"Antigravity"}}}"#,
         ]);
-        assert!(layered.diagnostics.is_empty());
-        assert_eq!(layered.antigravity_route(), Route::OAuth);
+        assert!(layered_oauth.diagnostics.is_empty());
+        assert_eq!(layered_oauth.antigravity_route(), Route::OAuth);
+
+        let layered_headless = fixture.load(&[
+            r#"{"providers":{"antigravity":{"route":"oauth"}}}"#,
+            r#"{"providers":{"antigravity":{"route":"acp"}}}"#,
+            r#"{"providers":{"antigravity":{"route":"headless"}}}"#,
+            r#"{"providers":{"antigravity":{"name":"Antigravity"}}}"#,
+        ]);
+        assert!(layered_headless.diagnostics.is_empty());
+        assert_eq!(layered_headless.antigravity_route(), Route::Headless);
     }
 
     #[test]

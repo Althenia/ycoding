@@ -29,7 +29,7 @@ Not here: turning a model into a route (`../model/`), saving and refreshing cred
 - Provider policy (`denied`, `disabled`, allow lists) filters what is runnable and available, and a retired provider ID is not returned by `provider()` and its routes are dropped when snapshots are loaded. See [provider policy](../../../../../specs/provider-policy.md).
 - Account models are scoped by credential ID and account generation. A new generation replaces the old account's models; clearing an account removes them. Never key them by email or token.
 - Configuration merges are field-wise through `merge_json` and `merge_headers`; a user definition overrides, never silently drops, a catalog field.
-- Antigravity route (`acp` or `oauth`, default `acp`) is carried on the catalog for `uses_antigravity_acp`; it only reports the route, and the runner acts on it.
+- Antigravity route (`acp`, `headless`, or `oauth`, default `acp`) is carried on the catalog (reporting the `antigravity-acp` or `antigravity-headless` package for local `agy` routes); it only reports the route, and the runner acts on it.
 - Anthropic route (`oauth` or `acp`, default `oauth`) is carried on the catalog for `uses_anthropic_acp`; `AccountCatalog` partitions cached Anthropic account inventories by route, discovers `@ycoding-ai/ai/providers/claude-agent` account models for managed Claude Code profiles under `acp` without overwriting `providers["anthropic"].models`, and keeps Anthropic API keys on direct native models under both routes.
 - Dependencies: `../auth`, `../credential`, `../config`, `../staging`, `crate::tools::builtin` (built-in provider data), `crate::extension::plugin` (plugin disablement), `crate::event_feed`.
 

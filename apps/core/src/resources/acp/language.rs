@@ -1021,13 +1021,17 @@ fn resume_state(
     }
     let mut index = before;
     let mut current = Vec::new();
+    let mut matched_inputs = 0;
     for message in tail {
         match message["role"].as_str() {
             Some("assistant") if current.is_empty() => {}
-            Some("user") if current_user_inputs.contains(&index) => {
+            Some("user") => {
                 let Some(text) = user_text(message) else {
                     return Ok(Resume::Fresh("the conversation changed"));
                 };
+                if current_user_inputs.contains(&index) {
+                    matched_inputs += 1;
+                }
                 current.push(text);
                 index += 1;
             }
@@ -1035,7 +1039,10 @@ fn resume_state(
         }
     }
     let text = current.join("\n\n");
-    if current.len() != current_user_inputs.len() || text.trim().is_empty() {
+    if matched_inputs != current_user_inputs.len()
+        || current_user_inputs.is_empty()
+        || text.trim().is_empty()
+    {
         return Ok(Resume::Fresh("the conversation changed"));
     }
     Ok(Resume::Turn(text))

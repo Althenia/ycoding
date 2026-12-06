@@ -30,7 +30,10 @@ pub fn provider_cache(route_id: &str, provider_id: &str, usage: Option<&llm::Usa
 }
 
 pub(super) fn subscription_context(route_id: &str) -> bool {
-    matches!(route_id, "claude-agent" | "antigravity-acp")
+    matches!(
+        route_id,
+        "claude-agent" | "antigravity-acp" | "antigravity-headless"
+    )
 }
 
 pub(super) fn requires_context_sample(provider_id: &str, mechanism: Option<&str>) -> bool {
@@ -53,7 +56,7 @@ pub(super) fn mechanism(route_id: &str, provider_id: &str, reported: bool) -> &'
         | "openai-compatible-responses"
         | "ai-sdk:@ai-sdk/openai" => "openai-prefix-cache",
         "gemini" | "ai-sdk:@ai-sdk/google" => "gemini-prefix-cache",
-        "claude-agent" | "antigravity-acp" => "provider-reported",
+        "claude-agent" | "antigravity-acp" | "antigravity-headless" => "provider-reported",
         "unknown" => match provider_id {
             "openai" | "ycoding" => "openai-prefix-cache",
             "openrouter" => "openrouter-cache-control",

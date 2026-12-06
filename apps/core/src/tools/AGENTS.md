@@ -17,7 +17,7 @@ It does not own shell, filesystem, PTY or browser effects (`../platform`), guard
 | `registry/` | `Tool` trait (`definition`, `permission`, `settle`, `external_support`), `Registry`, dynamic tools. |
 | `context/` | `Context` for a call and `LeafPolicy` (`assert`, `reserve`, `admit`). |
 | `builtin/*.rs`, `*.tool.json` | One module per tool; a `.tool.json` file is the model-visible definition loaded with `include_str!`. `websearch.rs` builds its definition in Rust. |
-| `builtin/antigravity*` | Antigravity ACP catalog, subscription checks, launch settings. |
+| `builtin/antigravity*` | Antigravity CLI (`acp` and `headless`) catalog, subscription checks, launch settings, and streaming-JSON headless host. |
 | `code_mode/` | Parser, evaluator, standard library, OpenAPI tools, RegExp bridge. |
 | `materialization/`, `external.rs` | Before and after hooks, oversized output storage, external invocations. |
 

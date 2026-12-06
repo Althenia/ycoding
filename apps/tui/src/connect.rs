@@ -1047,6 +1047,14 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
     }
 }
 
+pub(crate) fn is_antigravity_cli_provider(provider: &Value) -> bool {
+    provider["id"] == "antigravity"
+        && matches!(
+            provider["package"].as_str(),
+            Some("antigravity-acp" | "antigravity-headless")
+        )
+}
+
 pub(crate) fn settle(app: &mut App, response: Response) {
     match response {
         Response::Antigravity(request, result) => {
@@ -1105,9 +1113,8 @@ pub(crate) fn settle(app: &mut App, response: Response) {
             if unlinked {
                 app.models
                     .retain(|model| !crate::model::is_antigravity(model));
-                app.providers.retain(|provider| {
-                    provider["id"] != "antigravity" || provider["package"] != "antigravity-acp"
-                });
+                app.providers
+                    .retain(|provider| !is_antigravity_cli_provider(provider));
             }
             if let Some(connect) = current(app) {
                 connect.cli_connected &= !unlinked;

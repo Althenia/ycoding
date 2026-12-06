@@ -213,8 +213,8 @@ impl Route {
             supports_temperature: true,
         }
     }
-    pub(crate) fn is_antigravity_acp(&self, request: &Request) -> bool {
-        self.id == "antigravity-acp"
+    fn is_antigravity_language(&self, request: &Request, id: &str) -> bool {
+        self.id == id
             && self.provider.0.as_str() == Some("antigravity")
             && request.model.provider.0.as_str() == Some("antigravity")
             && matches!(self.transport, Transport::Language(_))
@@ -225,6 +225,12 @@ impl Route {
             && self.endpoint.path == "/chat/completions"
             && self.endpoint.dynamic_path.is_none()
             && self.endpoint.query.is_empty()
+    }
+    pub(crate) fn is_antigravity_acp(&self, request: &Request) -> bool {
+        self.is_antigravity_language(request, "antigravity-acp")
+    }
+    pub(crate) fn is_antigravity_headless(&self, request: &Request) -> bool {
+        self.is_antigravity_language(request, "antigravity-headless")
     }
     fn is_antigravity_interactions(&self, request: &Request) -> bool {
         self.id == "antigravity-interactions"
@@ -238,6 +244,7 @@ impl Route {
             || request.model.provider.0.as_str() == Some("antigravity");
         if (antigravity
             && !self.is_antigravity_acp(request)
+            && !self.is_antigravity_headless(request)
             && !self.is_antigravity_interactions(request))
             || self.provider.is_retired_route()
             || request.model.provider.is_retired_route()
@@ -1138,6 +1145,115 @@ mod transport_source_tests {
             )));
             assert_eq!(source_transport_kind(&error), Err(reason));
         }
+    }
+
+    #[test]
+    fn antigravity_headless_route_prepares_valid_shape_and_rejects_invalid_shapes() {
+        use crate::{
+            auth::Credential,
+            llm::{Message, Part, Role, ToolResult, ToolResultValue},
+        };
+
+        struct Headless;
+        impl LanguageAttempt for Headless {
+            fn attempt(&self, _: ProcessInput) -> LanguageFuture<'_> {
+                Box::pin(async { Err(Error::invalid("not invoked")) })
+            }
+        }
+
+        let mut route = Route::openai_chat();
+        route.id = "antigravity-headless".into();
+        route.provider = provider::Id("antigravity".into());
+        route.protocol = Arc::new(crate::ai_sdk::Protocol);
+        route.transport = Transport::Language(Arc::new(Headless));
+
+        let mut request = Request::new(route.model("fixture-model"));
+        request.messages.push(Message::new(
+            Role::Tool,
+            vec![
+                Part::ToolResult(ToolResult {
+                    id: "a".into(),
+                    name: "t".into(),
+                    result: ToolResultValue::Error(parse_json(r#""denied""#).unwrap()),
+                    cache: None,
+                    provider_executed: None,
+                    provider_metadata: None,
+                    output: None,
+                }),
+                Part::ToolResult(ToolResult {
+                    id: "b".into(),
+                    name: "t".into(),
+                    result: ToolResultValue::Error(parse_json(r#"{"code":7}"#).unwrap()),
+                    cache: None,
+                    provider_executed: None,
+                    provider_metadata: None,
+                    output: None,
+                }),
+            ],
+        ));
+
+        let prepared = request.model.route.prepare(&request).unwrap();
+        let prompt = json::get(&prepared.body, "prompt").unwrap();
+        let JsonValue::Array(messages) = prompt else {
+            panic!("expected prompt array");
+        };
+        let JsonValue::Array(content) = json::get(&messages[0], "content").unwrap() else {
+            panic!("expected tool message content");
+        };
+        assert_eq!(
+            json::get(&content[0], "output"),
+            Some(&parse_json(r#"{"type":"error-text","value":"denied"}"#).unwrap())
+        );
+        assert_eq!(
+            json::get(&content[1], "output"),
+            Some(&parse_json(r#"{"type":"error-json","value":{"code":7}}"#).unwrap())
+        );
+
+        let mut wrong_transport = request.clone();
+        Arc::make_mut(&mut wrong_transport.model.route).transport = Transport::Http(Framing::Sse);
+        assert!(
+            wrong_transport
+                .model
+                .route
+                .prepare(&wrong_transport)
+                .is_err()
+        );
+
+        let mut wrong_protocol = request.clone();
+        Arc::make_mut(&mut wrong_protocol.model.route).protocol =
+            Arc::new(crate::openai_chat::OpenAIChat);
+        assert!(wrong_protocol.model.route.prepare(&wrong_protocol).is_err());
+
+        let mut with_headers = request.clone();
+        Arc::make_mut(&mut with_headers.model.route)
+            .headers
+            .insert("x-test".into(), "1".into());
+        assert!(with_headers.model.route.prepare(&with_headers).is_err());
+
+        let mut wrong_endpoint = request.clone();
+        Arc::make_mut(&mut wrong_endpoint.model.route)
+            .endpoint
+            .base_url = "https://fixture.example".into();
+        assert!(wrong_endpoint.model.route.prepare(&wrong_endpoint).is_err());
+
+        let mut wrong_path = request.clone();
+        Arc::make_mut(&mut wrong_path.model.route).endpoint.path = "/responses".into();
+        assert!(wrong_path.model.route.prepare(&wrong_path).is_err());
+
+        let mut with_query = request.clone();
+        Arc::make_mut(&mut with_query.model.route)
+            .endpoint
+            .query
+            .insert("k".into(), "v".into());
+        assert!(with_query.model.route.prepare(&with_query).is_err());
+
+        let mut with_auth = request.clone();
+        Arc::make_mut(&mut with_auth.model.route).auth = Auth::bearer(Credential::value("fixture"));
+        assert!(with_auth.model.route.prepare(&with_auth).is_err());
+
+        let mut wrong_provider = request.clone();
+        wrong_provider.model.provider = provider::Id("openai".into());
+        assert!(wrong_provider.model.route.prepare(&wrong_provider).is_err());
     }
 }
 fn response_secrets(headers: &HeaderMap) -> Vec<String> {

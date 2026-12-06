@@ -1022,4 +1022,354 @@ mod runner {
             serde_json::json!([{"type":"text","text":"Follow-up after checkpoint"}])
         );
     }
+
+    #[tokio::test]
+    async fn antigravity_headless_streams_tools_and_reuses_session_across_turns_and_restarts() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+            },
+            tools::policy::{Authority, permissions::Permissions},
+            tools::{
+                builtin::antigravity::{CatalogSource, Route},
+                context::policy::LeafPolicy,
+            },
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let acp_script = include_str!("fixtures/antigravity/acp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$3" = models ] || [ "$3" = acp ]; then
+{acp_script}
+  exit $?
+fi
+marker_dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$marker_dir/headless-argv"
+printf '%s\n' launched >> "$marker_dir/headless-launches"
+conv="cid-headless-1"
+prev_conv=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--conversation" ]; then
+    prev_conv="$arg"
+  fi
+  prev="$arg"
+done
+if [ -n "$prev_conv" ]; then
+  conv="$prev_conv"
+fi
+printf '{{"event":"init","conversation_id":"%s","init":{{"cwd":"%s","tools":["run_command"],"permission_mode":"always-proceed"}}}}\n' "$conv" "$PWD"
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  printf '%s\n' "$line" >> "$marker_dir/headless-prompts"
+  case "$line" in
+  *'First headless question'*)
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"echo ok"}},"output":"ok\\n"}}}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Headless "}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"reply one.","usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
+    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply one.","duration_seconds":1.2,"num_turns":1,"usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
+    ;;
+  *'Follow-up headless question'*)
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Headless reply two.","usage":{{"input_tokens":150,"output_tokens":10,"thinking_tokens":2,"cache_read_tokens":1100,"total_tokens":160}}}}}}\n' "$conv"
+    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply two.","duration_seconds":2.0,"num_turns":2,"usage":{{"input_tokens":1150,"output_tokens":30,"thinking_tokens":7,"cache_read_tokens":1300,"total_tokens":1180}}}}}}\n' "$conv"
+    ;;
+  *'After restart headless question'*)
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Resumed after restart.","usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
+    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Resumed after restart.","duration_seconds":0.9,"num_turns":3,"usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
+    ;;
+  *) exit 9 ;;
+  esac
+done
+"#
+        );
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_headless");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .await
+            .unwrap();
+
+        let make_services = |guardrails: &Guardrails| {
+            let mut services = recovery_services(
+                &store,
+                "http://127.0.0.1:1",
+                &fixture.0,
+                Vec::new(),
+                false,
+                registry(),
+            );
+            let mut catalog = (*services.models.catalog()).clone();
+            catalog.set_antigravity_route(Route::Headless);
+            services.models.replace(catalog).unwrap();
+            services.guardrails = guardrails.clone();
+            services
+        };
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "headless-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        let autonomy = AutonomyService::new(store.client());
+        let catalog_source = CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone()));
+        let make_host = || {
+            AntigravityHost::new(
+                catalog_source.clone(),
+                Some(executable.clone()),
+                LeafPolicy {
+                    permissions: permissions.clone(),
+                    guardrails: guardrails.clone(),
+                },
+                autonomy.clone(),
+            )
+        };
+
+        let runner = Arc::new(Local::new(make_services(&guardrails)).with_antigravity(make_host()));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_headless").unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+
+        let service = ycoding_core::session::store::Service::new(store.client());
+
+        // Sandboxed execution must fail closed.
+        checkpoint::admit(&service, "ses_agy_headless", "msg_h0", "blocked", 3).await;
+        let sandbox_err = coordinator.run(&id).await.unwrap_err().to_string();
+        assert!(
+            sandbox_err.contains("execution boundary could not be verified"),
+            "expected confinement error while Sandboxed, got: {sandbox_err}"
+        );
+
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+
+        // Turn 1: fresh headless process + provider-executed tool + launch approval once.
+        checkpoint::admit(
+            &service,
+            "ses_agy_headless",
+            "msg_h1",
+            "First headless question",
+            4,
+        )
+        .await;
+        let done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        let pending = permissions.list();
+        assert_eq!(pending.len(), 1);
+        permissions
+            .reply(&pending[0].id, permission::Reply("once".into()), None)
+            .unwrap();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "guardrail.asked");
+        let pending = guardrails.list_ordered();
+        assert_eq!(pending.len(), 1);
+        guardrails
+            .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
+            .unwrap();
+        done.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("headless-launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Turn 2: reuses the exact warm headless process without re-launching or re-asking.
+        checkpoint::admit(
+            &service,
+            "ses_agy_headless",
+            "msg_h2",
+            "Follow-up headless question",
+            5,
+        )
+        .await;
+        let done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                event = events.recv() => panic!("turn 2 triggered unexpected launch review: {:?}", event.map(|e| e.type_)),
+                done = done => done,
+            }
+        })
+        .await
+        .unwrap();
+        settled.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("headless-launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "turn 2 must reuse the live headless process"
+        );
+
+        // Turn 3 after runtime restart: resumes persisted conversation via --conversation cid-headless-1.
+        coordinator.shutdown().await.unwrap();
+        let restarted = Coordinator::new(Arc::new(
+            Local::new(make_services(&guardrails)).with_antigravity(make_host()),
+        ));
+        checkpoint::admit(
+            &service,
+            "ses_agy_headless",
+            "msg_h3",
+            "After restart headless question",
+            6,
+        )
+        .await;
+        let done = tokio::spawn({
+            let coordinator = restarted.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        permissions
+            .reply(
+                &permissions.list()[0].id,
+                permission::Reply("once".into()),
+                None,
+            )
+            .unwrap();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "guardrail.asked");
+        guardrails
+            .reply(
+                &id,
+                &guardrails.list_ordered()[0].1.id,
+                guardrail::Reply::Once,
+            )
+            .unwrap();
+        done.await.unwrap().unwrap();
+
+        let argv_lines: Vec<String> = std::fs::read_to_string(fixture.0.join("headless-argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(argv_lines.len(), 2);
+        assert!(argv_lines[0].contains("--input-format stream-json"));
+        assert!(argv_lines[0].contains("--output-format stream-json"));
+        assert!(argv_lines[0].contains("--model gemini-4-neon-low"));
+        assert!(!argv_lines[0].contains("--conversation"));
+        assert!(argv_lines[1].contains("--conversation cid-headless-1"));
+
+        let prompt_lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(fixture.0.join("headless-prompts"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(prompt_lines.len(), 3);
+        assert_eq!(
+            prompt_lines[1]["message"]["content"].as_str(),
+            Some("Follow-up headless question")
+        );
+        assert_eq!(
+            prompt_lines[2]["message"]["content"].as_str(),
+            Some("After restart headless question")
+        );
+
+        let requests = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(),
+            id.as_lossless(),
+            ycoding_store::IndexOrder::Ascending,
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 3);
+        let usage = |index: usize| {
+            let row = &requests[index].record;
+            let tokens = row.tokens.domain().unwrap();
+            (
+                tokens.input.get(),
+                tokens.output.get(),
+                tokens.reasoning.get(),
+                tokens.cache.read.get(),
+            )
+        };
+        assert_eq!(usage(0), (1000.0, 15.0, 5.0, 200.0));
+        assert_eq!(usage(1), (150.0, 8.0, 2.0, 1100.0));
+        assert_eq!(usage(2), (200.0, 9.0, 3.0, 1250.0));
+
+        restarted.shutdown().await.unwrap();
+    }
 }

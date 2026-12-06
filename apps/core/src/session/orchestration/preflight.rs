@@ -140,7 +140,7 @@ impl Preflight {
                 ))
             })?;
         let catalog = self.models.catalog();
-        if catalog.uses_antigravity_acp(&selection) {
+        if catalog.uses_antigravity_cli(&selection) {
             if selection.provider_id.0.as_str() == Some("agy") {
                 return Err(invalid(antigravity::Error::ReselectionRequired.to_string()));
             }
@@ -336,8 +336,8 @@ impl ModelSwitch {
         }
     }
 
-    pub(super) fn uses_antigravity_acp(&self, target: &ycoding_schema::model::Ref) -> bool {
-        self.models.catalog().uses_antigravity_acp(target)
+    pub(super) fn uses_antigravity_cli(&self, target: &ycoding_schema::model::Ref) -> bool {
+        self.models.catalog().uses_antigravity_cli(target)
     }
 
     pub(super) async fn resolve_antigravity(
@@ -352,7 +352,8 @@ impl ModelSwitch {
             ));
         }
         let catalog = self.models.catalog();
-        if !catalog.uses_antigravity_acp(target)
+        let route = catalog.antigravity_route();
+        if !catalog.uses_antigravity_cli(target)
             || !catalog.provider_policy_allows(&target.provider_id)
         {
             return Err(Error::ModelResolution(
@@ -364,12 +365,12 @@ impl ModelSwitch {
             .antigravity
             .as_ref()
             .ok_or_else(|| unavailable(antigravity::Error::MissingExecutable))?;
-        let catalog = host
+        let linked = host
             .catalog()
             .selection(target)
             .await
             .map_err(unavailable)?;
-        let choice = catalog.resolve(target).map_err(unavailable)?;
+        let choice = linked.resolve(target).map_err(unavailable)?;
         let digest = sha256(&canonical_json(
             &ObjectEncoder::new()
                 .field("selection", target)
@@ -390,7 +391,7 @@ impl ModelSwitch {
             );
             let context = antigravity_launch_context(&child.id, agent, message);
             let capacity = host
-                .capacity(&catalog, target, choice.slug, &context)
+                .capacity_for(route, &linked, target, choice.id, choice.slug, &context)
                 .await
                 .map_err(unavailable)?;
             self.models.catalog().effective_context_window(

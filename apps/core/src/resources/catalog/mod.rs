@@ -231,8 +231,16 @@ impl Catalog {
     pub fn antigravity_route(&self) -> crate::tools::builtin::antigravity::Route {
         self.antigravity_route
     }
-    pub fn uses_antigravity_acp(&self, selection: &model::Ref) -> bool {
+    pub fn uses_antigravity_cli(&self, selection: &model::Ref) -> bool {
         crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
+    }
+    pub fn uses_antigravity_acp(&self, selection: &model::Ref) -> bool {
+        self.antigravity_route == crate::tools::builtin::antigravity::Route::Acp
+            && crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
+    }
+    pub fn uses_antigravity_headless(&self, selection: &model::Ref) -> bool {
+        self.antigravity_route == crate::tools::builtin::antigravity::Route::Headless
+            && crate::tools::builtin::antigravity::selected_for(selection, self.antigravity_route)
     }
     pub fn anthropic_route(&self) -> auth::claude::Route {
         self.anthropic_route
@@ -290,7 +298,7 @@ impl Catalog {
         self.updated();
     }
     fn hides_antigravity_oauth(&self, id: &provider::Id) -> bool {
-        self.antigravity_route == crate::tools::builtin::antigravity::Route::Acp
+        self.antigravity_route.uses_cli()
             && id.0.as_str() == Some(crate::tools::builtin::antigravity::PROVIDER_ID)
     }
     pub fn provider(&self, id: &provider::Id) -> Option<&provider::Info> {
@@ -1447,6 +1455,25 @@ mod tests {
         );
         assert_eq!(catalog.available_providers(&[]).len(), 1);
         assert!(!catalog.available(&[]).is_empty());
+
+        catalog.set_antigravity_route(Route::Headless);
+        assert_eq!(catalog.antigravity_route(), Route::Headless);
+        assert!(catalog.uses_antigravity_cli(&antigravity_ref("gemini-4-neon")));
+        assert!(catalog.uses_antigravity_headless(&antigravity_ref("gemini-4-neon")));
+        assert!(!catalog.uses_antigravity_acp(&antigravity_ref("gemini-4-neon")));
+        assert!(!catalog.uses_antigravity_cli(&antigravity_ref("headless")));
+        assert!(catalog.provider(&antigravity).is_none());
+        assert!(!catalog.provider_runnable(&antigravity));
+        assert!(catalog.available_providers(&[]).is_empty());
+        assert!(catalog.available(&[]).is_empty());
+
+        catalog
+            .configure(&[
+                parse_json(r#"{"providers":{"antigravity":{"route":"headless"}}}"#).unwrap(),
+            ])
+            .unwrap();
+        assert_eq!(catalog.antigravity_route(), Route::Headless);
+        assert!(catalog.provider(&antigravity).is_none());
 
         catalog.set_antigravity_route(Route::Acp);
         assert_eq!(catalog.antigravity_route(), Route::Acp);

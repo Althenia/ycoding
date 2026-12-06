@@ -114,7 +114,10 @@ pub(super) fn context(
         .filter(|value| value.get() > 0);
     if cache_diagnostics::subscription_context(&request.model.route.id) {
         use crate::resources::catalog::field;
-        let antigravity = request.model.route.id == "antigravity-acp";
+        let antigravity = matches!(
+            request.model.route.id.as_str(),
+            "antigravity-acp" | "antigravity-headless"
+        );
         let key = if antigravity { "antigravity" } else { "claude" };
         let sample = settlement
             .provider_metadata

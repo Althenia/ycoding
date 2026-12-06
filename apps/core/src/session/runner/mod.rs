@@ -882,7 +882,7 @@ impl Local {
         context: Option<&Context>,
         antigravity_run: &mut antigravity::Run,
     ) -> Result<Resolution, Unresolved> {
-        if self.uses_antigravity_acp(selection) {
+        if self.uses_antigravity_cli(selection) {
             let context = context.ok_or_else(|| {
                 Unresolved::other(error(
                     "model.antigravity",
@@ -1741,17 +1741,17 @@ impl Local {
             }
             let primary = route.primary.clone().unwrap_or_else(|| selection.clone());
             let selection = route.current.clone().unwrap_or(selection);
-            let uses_acp = local.uses_antigravity_acp(&selection);
-            if uses_acp && active_acp.is_none() {
+            let uses_antigravity_cli = local.uses_antigravity_cli(&selection);
+            if uses_antigravity_cli && active_acp.is_none() {
                 active_acp = Some(self.claim_acp_run(&session.id));
             }
             let mut bound_acp = match &active_acp {
                 Some(run) => Some(run.lock().await),
                 None => None,
             };
-            // A new user turn reuses the live ACP session; the run itself rebinds when the
-            // selection changes, and is closed only when the Session leaves ACP.
-            if !uses_acp {
+            // A new user turn reuses the live Antigravity CLI session; the run itself rebinds
+            // when the selection changes, and is closed only when the Session leaves CLI routes.
+            if !uses_antigravity_cli {
                 if let Some(run) = bound_acp.as_mut() {
                     run.cancel().await;
                 } else if let Some(run) = self.release_acp_run(&session.id, true) {
@@ -1823,13 +1823,13 @@ impl Local {
                 || tool_recovery_attempts > 0
                 || model_override.is_some()
                 || is_claude_cli
-                || uses_acp
+                || uses_antigravity_cli
             {
                 None
             } else {
                 local.next_fallback(&primary, &selection, &route.tried)
             };
-            let provider_context = if uses_acp || is_claude_cli {
+            let provider_context = if uses_antigravity_cli || is_claude_cli {
                 let message_id = match &restart {
                     Some(restart) => restart.assistant.clone(),
                     None => session_message::Id::from_event(&projector::random_event_id()?),
@@ -5731,7 +5731,11 @@ mod tests {
             r#"{"claude":{"context":{"used":0}},"antigravity":{"context":{"used":15,"size":80}}}"#,
         )
         .unwrap();
-        for (id, used, limit) in [("claude-agent", 0, 100), ("antigravity-acp", 15, 80)] {
+        for (id, used, limit) in [
+            ("claude-agent", 0, 100),
+            ("antigravity-acp", 15, 80),
+            ("antigravity-headless", 15, 80),
+        ] {
             let mut route = Route::openai_responses();
             route.id = id.into();
             let mut model = route.model("fixture");

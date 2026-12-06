@@ -20,7 +20,7 @@ pub struct AntigravityHost {
     autonomy: autonomy::Service,
 }
 
-pub(super) use antigravity::acp::Run;
+pub(super) use antigravity::Run;
 
 impl Local {
     pub fn with_antigravity(mut self, host: Option<Arc<AntigravityHost>>) -> Self {
@@ -34,12 +34,12 @@ impl Local {
         self.0.antigravity.clone()
     }
 
-    pub(super) fn uses_antigravity_acp(&self, selection: &schema::Ref) -> bool {
+    pub(super) fn uses_antigravity_cli(&self, selection: &schema::Ref) -> bool {
         self.0
             .services
             .models
             .catalog()
-            .uses_antigravity_acp(selection)
+            .uses_antigravity_cli(selection)
     }
 
     pub(super) async fn validate_antigravity(&self, selection: &schema::Ref) -> Result<(), Error> {
@@ -47,7 +47,7 @@ impl Local {
             return Err(model_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        if !catalog.uses_antigravity_acp(selection)
+        if !catalog.uses_antigravity_cli(selection)
             || !catalog.provider_policy_allows(&selection.provider_id)
         {
             return Err(model_error(antigravity::Error::ModelUnavailable));
@@ -88,7 +88,8 @@ impl Local {
             return Err(model_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        if !catalog.uses_antigravity_acp(selection)
+        let route = catalog.antigravity_route();
+        if !catalog.uses_antigravity_cli(selection)
             || !catalog.provider_policy_allows(&selection.provider_id)
         {
             return Err(model_error(antigravity::Error::ModelUnavailable));
@@ -101,13 +102,13 @@ impl Local {
         if host.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
             return Err(model_error(antigravity::Error::ConfinementUnavailable));
         }
-        let catalog = host
+        let linked = host
             .catalog
             .selection(selection)
             .await
             .map_err(model_error)?;
-        let choice = catalog.resolve(selection).map_err(model_error)?;
-        host.capacity(&catalog, selection, choice.slug, context)
+        let choice = linked.resolve(selection).map_err(model_error)?;
+        host.capacity_for(route, &linked, selection, choice.id, choice.slug, context)
             .await
             .map(|reported| {
                 self.0.services.models.catalog().effective_context_window(
@@ -148,7 +149,8 @@ impl Local {
             return Err(resolve_error(antigravity::Error::ReselectionRequired));
         }
         let catalog = self.0.services.models.catalog();
-        if !catalog.uses_antigravity_acp(selection)
+        let route = catalog.antigravity_route();
+        if !catalog.uses_antigravity_cli(selection)
             || !catalog.provider_policy_allows(&selection.provider_id)
         {
             return Err(resolve_error(antigravity::Error::ModelUnavailable));
@@ -163,14 +165,14 @@ impl Local {
         {
             return Err(resolve_error(antigravity::Error::ConfinementUnavailable));
         }
-        let catalog = match host.catalog.selection(selection).await {
-            Ok(catalog) => catalog,
+        let linked = match host.catalog.selection(selection).await {
+            Ok(linked) => linked,
             Err(error) => {
                 run.cancel().await;
                 return Err(resolve_error(error));
             }
         };
-        let choice = match catalog.resolve(selection) {
+        let choice = match linked.resolve(selection) {
             Ok(choice) => choice,
             Err(error) => {
                 run.cancel().await;
@@ -178,22 +180,61 @@ impl Local {
             }
         };
         let cwd = self.session_cwd(context);
-        let (mut model, reported_context_window) = match host
-            .agent(&catalog)
-            .model(
-                selection,
-                choice.slug,
-                &catalog.link,
-                cwd.as_deref(),
-                context,
-                run,
-            )
-            .await
-        {
-            Ok(model) => model,
-            Err(error) => {
-                host.catalog.invalidate(&catalog, &error);
-                return Err(resolve_error(error));
+        let (mut model, reported_context_window) = match route {
+            antigravity::Route::Acp => {
+                let acp_run = run.acp().await;
+                match host
+                    .agent(&linked)
+                    .model(
+                        selection,
+                        choice.slug,
+                        &linked.link,
+                        cwd.as_deref(),
+                        context,
+                        acp_run,
+                    )
+                    .await
+                {
+                    Ok(model) => model,
+                    Err(error) => {
+                        host.catalog.invalidate(&linked, &error);
+                        return Err(resolve_error(error));
+                    }
+                }
+            }
+            antigravity::Route::Headless => {
+                let reported_capacity = linked
+                    .capacity(choice.id)
+                    .filter(|&size| size > 0)
+                    .unwrap_or(crate::resources::config::DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS);
+                let effective_capacity = self.0.services.models.catalog().effective_context_window(
+                    &selection.provider_id,
+                    &selection.id,
+                    reported_capacity,
+                );
+                let headless_run = run.headless().await;
+                match host
+                    .headless(&linked, self.0.services.store.clone())
+                    .model(
+                        selection,
+                        choice.slug,
+                        effective_capacity,
+                        &linked.link,
+                        cwd.as_deref(),
+                        context,
+                        headless_run,
+                    )
+                    .await
+                {
+                    Ok(model) => model,
+                    Err(error) => {
+                        host.catalog.invalidate(&linked, &error);
+                        return Err(resolve_error(error));
+                    }
+                }
+            }
+            antigravity::Route::OAuth => {
+                return Err(resolve_error(antigravity::Error::ModelUnavailable));
             }
         };
         let context_window = self.0.services.models.catalog().effective_context_window(
@@ -254,15 +295,22 @@ impl AntigravityHost {
         &self.catalog
     }
 
-    pub(crate) async fn capacity(
+    pub(crate) async fn capacity_for(
         &self,
+        route: antigravity::Route,
         catalog: &antigravity::LinkedCatalog,
         selection: &schema::Ref,
+        choice_id: &str,
         slug: &str,
         context: &Context,
     ) -> Result<i64, antigravity::Error> {
         if self.execution_mode(&context.session_id) == ExecutionMode::Sandboxed {
             return Err(antigravity::Error::ConfinementUnavailable);
+        }
+        if route == antigravity::Route::Headless
+            && let Some(size) = catalog.capacity(choice_id).filter(|&size| size > 0)
+        {
+            return Ok(size);
         }
         self.agent(catalog)
             .capacity(selection, slug, None, context)
@@ -276,6 +324,14 @@ impl AntigravityHost {
             self.runtime.clone(),
             self.policy.clone(),
         )
+    }
+
+    fn headless(
+        &self,
+        catalog: &antigravity::LinkedCatalog,
+        store: crate::session::store::Service,
+    ) -> antigravity::headless::Host {
+        antigravity::headless::Host::new(catalog.executable.clone(), self.policy.clone(), store)
     }
 }
 

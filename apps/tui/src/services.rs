@@ -896,9 +896,10 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
         Command::Pair => (Dialog::Pair(Pair::Loading), vec![Request::Server]),
         Command::Connect => (
             Dialog::Connect(Box::new(crate::connect::Connect {
-                cli_connected: app.providers.iter().any(|provider| {
-                    provider["id"] == "antigravity" && provider["package"] == "antigravity-acp"
-                }),
+                cli_connected: app
+                    .providers
+                    .iter()
+                    .any(crate::connect::is_antigravity_cli_provider),
                 ..Default::default()
             })),
             vec![Request::Connect(crate::connect::Request::Load)],
@@ -4325,6 +4326,80 @@ mod tests {
             key(&mut app, Key::Escape, SIZE);
             assert_eq!(render(&app, SIZE).contains("Linked · agy"), linked);
         }
+    }
+
+    #[test]
+    fn antigravity_headless_package_marks_cli_connected_and_clears_on_unlinked_error() {
+        use crate::connect::{Response::Antigravity, catalog::failure};
+
+        let headless_catalog = crate::connect::catalog::Result::Ready(
+            crate::model::ProviderCatalog {
+                models: vec![
+                    json!({"providerID":"antigravity","id":"fixture","name":"Fixture","enabled":true,"variants":[{"id":"low"},{"id":"high"}]}),
+                ],
+                providers: vec![
+                    json!({"id":"antigravity","name":"Antigravity","package":"antigravity-headless"}),
+                ],
+            },
+        );
+
+        let mut app = opened(Command::Connect, SIZE);
+        settle(&mut app, integrations());
+        keys(
+            &mut app,
+            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        key(&mut app, Key::Enter, SIZE);
+        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+            panic!("missing lookup")
+        };
+        let [Request::Connect(crate::connect::Request::Antigravity(first))] = &requests[..] else {
+            panic!("missing request")
+        };
+        settle(
+            &mut app,
+            Response::Connect(Antigravity(first.clone(), headless_catalog)),
+        );
+        assert!(matches!(app.modal, Modal::None));
+
+        crate::services::open(&mut app, Command::Connect);
+        settle(&mut app, integrations());
+        let reopened = render(&app, SIZE);
+        assert!(
+            reopened.contains("Linked · agy") && reopened.contains("✓"),
+            "{reopened}"
+        );
+
+        keys(
+            &mut app,
+            &"agy".chars().map(Key::Char).collect::<Vec<_>>(),
+            SIZE,
+        );
+        key(&mut app, Key::Enter, SIZE);
+        let Next::Requests(requests) = key(&mut app, Key::Enter, SIZE) else {
+            panic!("missing retry")
+        };
+        let [Request::Connect(crate::connect::Request::Antigravity(retry))] = &requests[..] else {
+            panic!("missing retry request")
+        };
+        settle(
+            &mut app,
+            Response::Connect(Antigravity(
+                retry.clone(),
+                failure(Some("antigravity.authentication_required")),
+            )),
+        );
+        assert!(!app.models.iter().any(crate::model::is_antigravity));
+        assert!(
+            !app.providers
+                .iter()
+                .any(|provider| provider["id"] == "antigravity"
+                    && provider["package"] == "antigravity-headless")
+        );
+        key(&mut app, Key::Escape, SIZE);
+        key(&mut app, Key::Escape, SIZE);
+        assert!(!render(&app, SIZE).contains("Linked · agy"));
     }
 
     #[test]

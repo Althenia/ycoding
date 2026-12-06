@@ -41,7 +41,7 @@ async fn hides_antigravity_oauth(invocation: &Invocation, query: &v5::LocationQu
     let Ok(catalogs) = resolver(&location.info) else {
         return false;
     };
-    catalogs.models.catalog().antigravity_route() == antigravity::Route::Acp
+    catalogs.models.catalog().antigravity_route().uses_cli()
 }
 
 pub async fn list(
