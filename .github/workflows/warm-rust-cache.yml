@@ -44,7 +44,7 @@ jobs:
             os: ubuntu-24.04
             cache_profile: dev
             components: ""
-            timeout: 25
+            timeout: 35
           - name: macos-desktop
             os: macos-26
             cache_profile: desktop-macos-1.100.0

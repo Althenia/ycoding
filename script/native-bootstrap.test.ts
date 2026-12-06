@@ -66,22 +66,33 @@ test("workspace artifact purge keeps third-party artifacts whose names match wor
       `deps/liblog-${hash}.rmeta`,
       `deps/log-${hash}.d`,
       `.fingerprint/log-${hash}/lib-log`,
+      `build/log/${hash}/out/liblog-${hash}.rlib`,
     ]
     const workspace = [
       `deps/libycoding_core-${hash}.rlib`,
       `.fingerprint/ycoding-core-${hash}/lib-ycoding_core`,
+      `build/ycoding-core/${hash}/out/libycoding_core-${hash}.rlib`,
+      "libycoding_core.rlib",
       "ycoding-runtime",
     ]
     for (const file of [...thirdParty, ...workspace]) {
       mkdirSync(path.dirname(path.join(release, file)), { recursive: true })
       writeFileSync(path.join(release, file), "")
     }
-    mkdirSync(path.join(release, "build"), { recursive: true })
+    const buildDirOnly = path.join(work, "target/debug")
+    const modernThirdParty = `build/serde/${hash}/out/libserde-${hash}.rlib`
+    const modernWorkspace = `build/ycoding-runtime/${hash}/out/ycoding-runtime`
+    for (const file of [modernThirdParty, modernWorkspace]) {
+      mkdirSync(path.dirname(path.join(buildDirOnly, file)), { recursive: true })
+      writeFileSync(path.join(buildDirOnly, file), "")
+    }
     const result = Bun.spawnSync(["bash", "-c", script], { cwd: work, stdout: "pipe", stderr: "pipe" })
     expect(result.stderr.toString()).toBe("")
     expect(result.exitCode).toBe(0)
     expect(thirdParty.filter((file) => !existsSync(path.join(release, file)))).toEqual([])
     expect(workspace.filter((file) => existsSync(path.join(release, file)))).toEqual([])
+    expect(existsSync(path.join(buildDirOnly, modernThirdParty))).toBe(true)
+    expect(existsSync(path.join(buildDirOnly, modernWorkspace))).toBe(false)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }

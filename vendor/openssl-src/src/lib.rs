@@ -765,9 +765,9 @@ fn cp_r_depth(src: &Path, dst: &Path, root: bool) -> Result<(), String> {
             .file_name()
             .ok_or_else(|| format!("bad dir {}", src.display()))?;
 
-        // Skip git metadata and unused test/doc/demo/fuzz trees.
+        // Skip git metadata and disabled test/demo trees; Configure still reads fuzz/doc build.info.
         if name.to_str() == Some(".git")
-            || (root && matches!(name.to_str(), Some("test" | "doc" | "demos" | "fuzz")))
+            || (root && matches!(name.to_str(), Some("test" | "demos")))
         {
             continue;
         }
