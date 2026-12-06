@@ -54,6 +54,7 @@ Install JavaScript dependencies with `bun install` in each new worktree before r
 | You want to change | Look in | Then read |
 | --- | --- | --- |
 | A public shape or durable event payload | `apps/schema` | [Architecture: ownership](./docs/architecture.md#ownership) |
+| Bounded native crash records | `apps/crash` | [Runtime: crash records](./docs/runtime.md#crash-records) |
 | An operation, its roles, or a wire message | `protocol/ycoding/v5`, `apps/protocol` | [Architecture: transport](./docs/architecture.md#transport) |
 | Session admission, execution, tools, permissions, guardrails | `apps/core/src/session`, `apps/core/src/tools`, `apps/core/src/process` | [Runtime](./docs/runtime.md) |
 | Provider request and response formats | `apps/ai` | [Provider efficiency](./docs/provider-efficiency.md) |
@@ -70,7 +71,7 @@ Install JavaScript dependencies with `bun install` in each new worktree before r
 
 Every crate, and each folder with its own rules, carries an `AGENTS.md` that says what the folder owns, its layout, the rules specific to it, how to change it and which checks to run. Read the nearest one before you edit: for example [`apps/core/AGENTS.md`](./apps/core/AGENTS.md), [`apps/runtime/AGENTS.md`](./apps/runtime/AGENTS.md), [`apps/tui/AGENTS.md`](./apps/tui/AGENTS.md), [`protocol/AGENTS.md`](./protocol/AGENTS.md), [`infra/cloudflare/AGENTS.md`](./infra/cloudflare/AGENTS.md), [`script/AGENTS.md`](./script/AGENTS.md) and [`docs/AGENTS.md`](./docs/AGENTS.md). A folder guide adds to this file and the root [`AGENTS.md`](./AGENTS.md) and never replaces them.
 
-Dependencies point one way: Schema, then Store, AI and JSONC, then Core, then Runtime. Clients depend on Protocol, MoQ and Schema, never on Core or Runtime. `python3 script/rust-workspace-check.py` fails when Schema, Protocol, Store, AI, Core or Runtime gains or loses a workspace dependency.
+Dependencies point one way: Schema, then Store, AI and JSONC, then Core, then Runtime; Crash depends on no workspace crate. Clients depend on Protocol, MoQ, Crash and Schema, never on Core or Runtime. `python3 script/rust-workspace-check.py` fails when Schema, Protocol, Crash, Store, AI, Core or Runtime gains or loses a workspace dependency.
 
 ## Making a change
 
@@ -89,7 +90,7 @@ Rust:
 ```sh
 cargo test --locked -p ycoding-tui --bin ycoding-tui message::tests::completed_skill_uses_recorded_output_name -- --exact
 cargo fmt --all -- --check
-cargo clippy --locked -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
+cargo clippy --locked -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
 python3 script/rust-workspace-check.py
 ```
 

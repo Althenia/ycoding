@@ -168,6 +168,8 @@ Platform log surfaces:
 
 Verify the account's logging settings before relying on persistence or retention.
 
+Crash coverage: the Worker keeps no crash record of its own. A request error the router catches logs `Relay request failed` and returns `500`; an uncaught exception or an isolate the platform terminates appears only in the platform surfaces above, where Cloudflare owns retention. See [Crash records](./runtime.md#crash-records).
+
 The local connector diagnostic records the relay close code and reason. A `1008`
 with `Agent message rate exceeded` means more than 500 agent frames arrived in
 ten seconds; after upgrading the connector, verify a busy Session runs and stops

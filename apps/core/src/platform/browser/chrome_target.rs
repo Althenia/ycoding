@@ -59,15 +59,18 @@ impl Safety {
     pub(super) fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
     }
-    fn fail(&self, message: &str, fatal: bool) {
-        self.failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| message.to_owned());
+    fn fail(&self, message: &str, fatal: bool) -> bool {
+        let first = {
+            let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+            let first = failure.is_none();
+            failure.get_or_insert_with(|| message.to_owned());
+            first
+        };
         self.set_paused(true);
         if fatal {
             self.fatal.send_replace(true);
         }
+        first
     }
 }
 
@@ -591,7 +594,7 @@ impl Shared {
                         Some(frame.session.as_str()) == event.session_id.as_deref()
                     }) =>
             {
-                self.safety.fail("File selection is unsupported", false)
+                self.safety.fail("File selection is unsupported", false);
             }
             "Browser.downloadWillBegin" => {
                 self.safety.downloads.fetch_add(1, Ordering::AcqRel);
@@ -611,8 +614,16 @@ impl Shared {
             .await;
     }
     fn crashed(&self) {
-        self.safety
-            .fail("The controllable browser target crashed", true);
+        if self
+            .safety
+            .fail("The controllable browser target crashed", true)
+        {
+            tracing::warn!(
+                component = "managed_browser",
+                cause = "target_crashed",
+                "managed browser target failed"
+            );
+        }
     }
     async fn request_paused(&self, event: &cdp::Event, params: &Value) -> Result<(), ()> {
         if let Some(session) = &event.session_id

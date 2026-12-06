@@ -58,7 +58,7 @@ function withHistory(entries: string, verify: (run: (event: string, options?: Re
 const added = (file: string) => `M 100644 inline "${file}"\ndata 1\nx\n`
 
 test("selects the locked Rust audit for relevant inputs and uncertain comparisons", () => {
-  for (const file of ["Cargo.lock", "apps/core/src/lib.rs", "apps/core/tests/example.rs", "NOTICE", "script/rust-notices/sources.json", "script/rust-notices.ts", "script/rust-notices.test.ts", "script/rust-workspace-check.py", "script/rust_test_layout.py", "script/ci-build-inputs.test.ts", ".github/workflows/release.yml"]) {
+  for (const file of ["Cargo.lock", "apps/core/src/lib.rs", "apps/crash/src/lib.rs", "apps/core/tests/example.rs", "NOTICE", "script/rust-notices/sources.json", "script/rust-notices.ts", "script/rust-notices.test.ts", "script/rust-workspace-check.py", "script/rust_test_layout.py", "script/ci-build-inputs.test.ts", ".github/workflows/release.yml"]) {
     withHistory(added(file), (run) => expect(run("pull_request", {}, true)).toContain("rust-audit=true\n"))
   }
   withHistory(added("docs/architecture.md"), (run) => {
@@ -66,7 +66,7 @@ test("selects the locked Rust audit for relevant inputs and uncertain comparison
     expect(run("pull_request", { CI_PR_BASE: "0".repeat(40) }, true)).toContain("rust-audit=true\n")
     expect(run("workflow_dispatch", {}, true)).toContain("rust-audit=true\n")
   })
-})
+}, 15_000)
 
 test("fetches locked dependencies before the offline Rust audits", () => {
   const jobs = workflowJobs("test")
@@ -100,6 +100,7 @@ test.each([
   ["a release-only workflow", ".github/workflows/release.yml", nothing],
   ["a Web test", "apps/web/src/theme/schemes.test.ts", nothing],
   ["a Rust crate source", "apps/core/src/lib.rs", nativeOnly],
+  ["the shared crash crate source", "apps/crash/src/lib.rs", nativeClients],
   ["the Rust lockfile", "Cargo.lock", nativeClients],
   ["the Rust release profile", "Cargo.toml", nativeClients],
   ["a Protocol definition", "protocol/ycoding/v5/service.proto", all],
@@ -193,7 +194,7 @@ test("keeps the normal source and native checks successful on a skip and exposes
     ["source", "web", ["bun run build:web", "bun run build:cloudflare"]],
     ["build", "native", ["cargo build --locked --release --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui"]],
     ["native-windows", "native", ["cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime -p ycoding-tui --bin ycoding-runtime --bin ycoding-tui"]],
-    ["native-clients", "clients", ["cargo fmt --manifest-path Cargo.toml --check -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop"]],
+    ["native-clients", "clients", ["cargo fmt --manifest-path Cargo.toml --check -p ycoding-crash -p ycoding-jsonc -p ycoding-client -p ycoding-tui -p ycoding-desktop"]],
     ["native-desktop-macos", "appkit", ["cargo test --locked --manifest-path Cargo.toml -p ycoding-desktop --no-fail-fast"]],
   ] as const) {
     const check = jobs[job]!

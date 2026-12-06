@@ -231,6 +231,7 @@ fn collector_emits_only_aggregate_metrics_into_existing_tracing() {
         sender: Mutex::new(Some(sent)),
         minimum: tracing::Level::DEBUG,
         redactor: format::Redactor::new(&BTreeMap::new()),
+        run: "fixture".into(),
     });
     let subscriber = tracing_subscriber::registry().with(layer::Diagnostics { shared });
     tracing::subscriber::with_default(subscriber, || {
@@ -377,6 +378,7 @@ fn periodic_summaries_keep_info_thresholds_activity_counts_and_read_failure_reco
         sender: Mutex::new(Some(sent)),
         minimum: tracing::Level::DEBUG,
         redactor: format::Redactor::new(&BTreeMap::new()),
+        run: "fixture".into(),
     });
     let subscriber = tracing_subscriber::registry().with(layer::Diagnostics { shared });
     let mib = 1024 * 1024;

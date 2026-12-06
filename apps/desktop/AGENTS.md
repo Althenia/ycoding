@@ -38,6 +38,7 @@
 - `tests/keyboard_shortcuts.rs` and `tests/slash_commands.rs` compile `src/keyboard.rs` and `src/slash.rs` with `#[path]`, and `src/application.rs` and `src/connection.rs` include `tests/workspace_support/mod.rs` and `tests/lifecycle_support/mod.rs`. Keep `slash.rs` free of `crate::` imports and `keyboard.rs` dependent only on `crate::slash`.
 - The `local-bundle` feature selects the `app.ycoding.desktop.local` preference directory and disables the update installer. The `visual-fixture` feature exists only for `examples/visual_scene.rs`.
 - Remove unused and dead code in the same change; keep `ycoding-desktop` clean under Clippy and `-D dead_code -D unused`.
+- `main` installs the `ycoding-crash` panic hook first (component `desktop`). It records only a fatal main-thread panic, once, and keeps the original panic report and exit behavior; never add panic text, paths or payloads to it ([crash records](../../docs/runtime.md#crash-records)).
 
 ## Changing it
 

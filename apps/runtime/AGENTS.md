@@ -48,6 +48,7 @@ It does not own Session behavior, tools, permissions, guardrails, recall or pers
 - `connection/event_streams.rs::event_record` and `log::record` return `Unrepresentable` for an item with no wire shape. The driver ends only that stream with `StreamEnd` and logs `event stream ended because an event has no wire shape`; it never closes the connection for it. `ProtocolError` closes are for the peer's frames and for state the whole connection shares ([Connections and streams](../../AGENTS.md#connections-and-streams)).
 - A new or changed durable event payload in Core gets its `log.rs` mapping in the same change, tested with an event produced by the canonical domain encoder.
 - Do not log or return credentials, passwords, raw provider payloads or headers.
+- The `Parsed::Run` arm of `src/bin/ycoding-runtime.rs` installs the `ycoding-crash` panic hook (component `runtime`), and `launch.rs` passes the diagnostic run ID to `ycoding_crash::correlate` once the logger is installed. `tests/crash_records.rs` keeps `crash.log` beside `ycoding.log` for every channel ([crash records](../../docs/runtime.md#crash-records)).
 
 ## Changing it
 

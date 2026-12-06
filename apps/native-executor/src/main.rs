@@ -9,6 +9,13 @@ const USAGE: &str = "native-executor [app-server] --registration PATH --workspac
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    ycoding_crash::install(
+        "native-executor",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("YCODING_CHANNEL")
+            .filter(|channel| !channel.is_empty())
+            .unwrap_or("local"),
+    );
     let mut args = env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|s| s == "--help" || s == "-h") {
         println!("{USAGE}");

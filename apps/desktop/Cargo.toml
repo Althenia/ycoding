@@ -12,6 +12,7 @@ visual-fixture = ["dep:gpui_macos", "gpui_macos/test-support"]
 
 [dependencies]
 ycoding-client = { path = "../client" }
+ycoding-crash = { path = "../crash" }
 ycoding-jsonc = { path = "../jsonc" }
 ycoding-protocol = { path = "../protocol" }
 ycoding-schema = { path = "../schema" }

@@ -10,6 +10,13 @@ use ycoding_desktop::{DesktopApplication, client::NativeClientFactory, gpui_host
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    ycoding_crash::install(
+        "desktop",
+        ycoding_desktop::application::APP_VERSION,
+        option_env!("YCODING_CHANNEL")
+            .filter(|channel| !channel.is_empty())
+            .unwrap_or("local"),
+    );
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

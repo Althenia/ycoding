@@ -39,6 +39,7 @@ The crate is one binary (`src/main.rs`) with no library target. Almost every mod
 - Unit tests live in `#[cfg(test)]` modules inside `src/` and run with `--bin ycoding-tui`. Panel fixtures in `tests/fixtures/*.panel` and `*.tsv` are expected output: change one only when the displayed result is meant to change, and review the diff cell by cell.
 - `assets/cli-surface.json` maps `ycoding api` names to operations; `api.rs` resolves each against `OPERATIONS` and accepts only operations whose roles include `LocalClient`.
 - Do not add a keybinding without an entry in `keymap.rs`; `docs/configuration.md` names that file as the authority for `keybinds`.
+- `main` installs the `ycoding-crash` panic hook first (component `tui`). It records only a fatal main-thread panic, once, and keeps the original panic report and exit behavior; never add panic text, paths or payloads to it ([crash records](../../docs/runtime.md#crash-records)).
 
 ## Changing it
 

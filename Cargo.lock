@@ -5389,6 +5389,7 @@ dependencies = [
  "tracing-subscriber",
  "ycoding-client",
  "ycoding-core",
+ "ycoding-crash",
  "ycoding-moq",
  "ycoding-protocol",
  "ycoding-runtime",
@@ -11724,10 +11725,19 @@ dependencies = [
  "x509-cert",
  "yaml-rust2",
  "ycoding-ai",
+ "ycoding-crash",
  "ycoding-jsonc",
  "ycoding-schema",
  "ycoding-store",
  "zip",
+]
+
+[[package]]
+name = "ycoding-crash"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]
@@ -11753,6 +11763,7 @@ dependencies = [
  "url",
  "vt100",
  "ycoding-client",
+ "ycoding-crash",
  "ycoding-jsonc",
  "ycoding-moq",
  "ycoding-protocol",
@@ -11868,6 +11879,7 @@ dependencies = [
  "url",
  "vt100",
  "ycoding-client",
+ "ycoding-crash",
  "ycoding-jsonc",
  "ycoding-moq",
  "ycoding-protocol",

@@ -32,3 +32,7 @@ Run `bun test test/remote-image.test.ts src/remote/image-cache.test.ts` and the 
 Prompt, command and skill submissions stay accepted while offline, reconnecting or loading placement: the composer releases its draft immediately into an optimistic user bubble with the animated `.delivery-status__dots` receipt, queues the send under its stable idempotent `messageID`, reconciles against reloaded snapshot and pending state on reconnect, and retries automatically with bounded backoff without rendering red send-error strips or error toasts.
 
 Reopen, close, offline hold/wake and same-device reconnect transitions batch state updates atomically and retain last-confirmed rail, carousel, catalog, team, todo, workspace, MCP App, interaction and captured-change state while revalidating in the background.
+
+## Fatal records
+
+`src/boot.tsx` and `src/lib/crash.ts` record a failed start (`boot`) or an unhandled root render failure (`root_render`) as a bounded, fixed-field entry under `localStorage["ycoding.crash"]`, once per page load, and rethrow the original error. Never store an error message, stack, URL, route or payload there, and never record an error an inner boundary handled. Run `bun test src/boot.test.tsx`; the record's contract is in [Crash records](../../docs/runtime.md#crash-records).

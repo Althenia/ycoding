@@ -588,6 +588,37 @@ mod tests {
             "requestId": id, "request": {"url": url}, "resourceType": kind, "frameId": frame,
         }})
     }
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Captured {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_target(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+        }
+        fn lines(&self) -> Vec<String> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|line| line.trim().to_owned())
+                .collect()
+        }
+    }
     async fn bounded(test: impl std::future::Future<Output = ()>) {
         tokio::time::timeout(Duration::from_secs(20), test)
             .await
@@ -1196,17 +1227,28 @@ mod tests {
     #[tokio::test]
     async fn a_crashed_controllable_target_is_fatal_and_cleaned_up() {
         bounded(async {
+            let logs = Captured::default();
+            let _logs = logs.install();
             let fixture = Fixture::new("normal");
             let owner = Owned::launch(fixture.options()).await.unwrap();
             emit(
                 &owner,
-                json!([{"method": "Inspector.targetCrashed", "sessionId": "session-main", "params": {}}]),
+                json!([
+                    {"method": "Inspector.targetCrashed", "sessionId": "session-main", "params": {}},
+                    {"method": "Target.targetCrashed", "params": {"targetId": "target-main"}},
+                ]),
             )
             .await;
             settles(&owner).await;
             assert_eq!(
                 owner.safety.failure().as_deref(),
                 Some("The controllable browser target crashed")
+            );
+            assert_eq!(
+                logs.lines(),
+                [
+                    "WARN managed browser target failed component=\"managed_browser\" cause=\"target_crashed\""
+                ]
             );
             owner.shutdown().await.unwrap();
             fixture.assert_cleanup();
@@ -1573,6 +1615,8 @@ mod tests {
     #[tokio::test]
     async fn a_destroyed_controllable_target_is_fatal() {
         bounded(async {
+            let logs = Captured::default();
+            let _logs = logs.install();
             let fixture = Fixture::new("normal");
             let owner = Owned::launch(fixture.options()).await.unwrap();
             emit(
@@ -1585,6 +1629,7 @@ mod tests {
                 owner.safety.failure().as_deref(),
                 Some("The controllable browser target was destroyed")
             );
+            assert!(logs.lines().is_empty());
             owner.shutdown().await.unwrap();
             fixture.assert_cleanup();
         })

@@ -140,6 +140,14 @@ use std::{io, process::ExitCode};
 
 fn main() -> ExitCode {
     use launch::{Arguments, Invocation, USAGE, VERSION};
+    ycoding_crash::install(
+        "tui",
+        VERSION,
+        match option_env!("YCODING_CHANNEL") {
+            Some(channel) if !channel.is_empty() => channel,
+            _ => "latest",
+        },
+    );
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "service") {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -206,7 +214,7 @@ fn main() -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
                 Ok(api::Invocation::Request(request)) => {
-                    if let Err(error) = api::run(request) {
+                    if let Err(error) = api::run(*request) {
                         eprintln!("ycoding: API request failed: {error}");
                         return ExitCode::FAILURE;
                     }

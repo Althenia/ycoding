@@ -63,7 +63,7 @@ pub(crate) struct Request {
 }
 pub(crate) enum Invocation {
     Help,
-    Request(Request),
+    Request(Box<Request>),
 }
 
 fn error(message: impl Into<String>) -> io::Error {
@@ -392,7 +392,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
         )
         .map_err(|e| error(format!("Invalid request: {}", e.0)))?;
     }
-    Ok(Invocation::Request(Request {
+    Ok(Invocation::Request(Box::new(Request {
         server: matches.get_one::<String>("server").cloned(),
         standalone: matches.get_flag("standalone"),
         operation: canonical.to_owned(),
@@ -401,7 +401,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
         path: coverage.map(|entry| entry.path.clone()).unwrap_or_default(),
         empty: coverage.is_some_and(|entry| entry.empty),
         stream: descriptor.streaming == Streaming::Events as i32,
-    }))
+    })))
 }
 
 #[cfg(unix)]
@@ -493,7 +493,7 @@ mod tests {
 
     fn request(args: &[&str]) -> Request {
         match parse(args.iter().map(OsString::from).collect()).unwrap() {
-            Invocation::Request(request) => request,
+            Invocation::Request(request) => *request,
             Invocation::Help => panic!("unexpected help"),
         }
     }

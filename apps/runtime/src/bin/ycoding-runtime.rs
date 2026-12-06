@@ -64,6 +64,7 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Parsed::Run(config) => {
+            ycoding_core::ycoding_crash::install("runtime", &config.version, &config.channel);
             if config.mode == Mode::Stdio {
                 unsafe {
                     std::env::remove_var("YCODING_PASSWORD");

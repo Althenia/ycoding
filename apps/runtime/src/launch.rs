@@ -869,6 +869,7 @@ fn run_bootstrap(
             ));
         }
     };
+    ycoding_core::ycoding_crash::correlate(diagnostics.run());
     let mut memory = match ycoding_core::observability::memory::start(diagnostics.debug_enabled()) {
         Ok(memory) => memory,
         Err(error) => {

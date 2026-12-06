@@ -58,6 +58,49 @@ The Remote connector logs each connection attempt at INFO: `remote connection es
 
 The memory records contain no prompts, messages, credentials, payloads or raw exception text. Other entries in the shared log are outside this aggregate capture. Growth between timestamped samples is observable, but the records alone do not identify a leak, allocate memory to a native subsystem, or explain a prior stall.
 
+## Crash records
+
+A crash record is one bounded line that says which YCoding component ended through a fatal failure. It never says why. Each record stays on the machine or browser that produced it, and nothing uploads it.
+
+### Native processes
+
+`ycoding-runtime` (server runs), `ycoding-tui`, `ycoding-desktop` and `native-executor` install a panic hook at the start of `main` (`apps/crash`). The hook runs before the previous hook and before unwinding. When the panic starts on the process's main thread, it appends one record and then calls the previous hook, so the original report, exit code `101` and abort behavior are unchanged. The main thread is the only thread whose panic ends the process through unwinding. Panics in Tokio tasks and worker threads are contained by Tokio or the join that observes them and write no record. A failure that crosses layers writes one record: a worker panic that the main thread re-raises through `join().unwrap()`, and a panic during unwinding that aborts, each leave a single line. Handled errors and ordinary failure exits write none.
+
+The record is a line in `crash.log` in the log directory, beside `ycoding.log`:
+
+```text
+${XDG_DATA_HOME:-$HOME/.local/share}/ycoding/log/crash.log
+${XDG_DATA_HOME:-$HOME/.local/share}/ycoding-beta/log/crash.log   # beta channel
+```
+
+Every native process of one user and channel shares the file. Its directory follows the log-directory rules in [Global directories](./configuration.md#global-directories): owner-only `0700` on POSIX, and the file is `0600`. If the directory is missing it is created. If it is unsafe, unwritable or the file is a symlink, the process writes nothing and prints nothing extra. The write is synchronous, so a record exists before the process exits or aborts. The file keeps at most 16 KiB; when a new record would exceed that, the oldest lines go.
+
+```text
+timestamp=2026-12-06T12:11:12.045Z level=ERROR run=0a1b2c3d message="fatal panic" component=tui category=panic channel=latest build=0.14.1 pid=4242
+```
+
+`component` is `runtime`, `tui`, `desktop` or `native-executor`. `build` and `channel` are the compiled values, replaced by `unknown` when they hold anything but letters, digits and `._+-`. `run` correlates records: for `runtime` it is the `run=` value on that server's `ycoding.log` lines, and every other process uses a random per-process value. The record omits the panic message, source location, backtrace, thread name, payloads, URLs, paths, workspaces, credentials, prompts and memory contents. The previous hook still prints the original panic to stderr as before.
+
+A failure the process handles before it serves, such as a launch error, keeps its existing exit message and, for a managed service, its startup-error file; it is not a crash record.
+
+The installed executables gain this record only after a build and installation of this source. The tests prove the behavior with synthetic panics in child processes; no installed instance was crashed to compare genuine behavior.
+
+### Not recorded
+
+These end or damage a process without a Rust panic on its main thread, so no record exists: an OS kill (`SIGKILL`, out-of-memory kill, logout, power loss), a native fault such as `SIGSEGV` or a stack overflow, a panic inside a Tokio task or worker thread, a panic in an internal helper process (`--ycoding-internal-*`), and a Chrome browser-process crash. A managed relay Worker is also outside these files.
+
+### Managed browser target
+
+When the browser target of a managed Chrome Session crashes (`Inspector.targetCrashed` on the page session, or `Target.targetCrashed` for the controlled target), Core fails the browser Session as fatal and logs one WARN record in `ycoding.log`: `managed browser target failed component=managed_browser cause=target_crashed`. A repeated crash event for the same failure adds no second line. A destroyed target, a download or a safety refusal uses its own failure text and logs nothing here. The isolated interaction browser reports a crash as `target_lost`, together with other target losses, and writes no distinct record. A Chrome process that exits or crashes outside the page target appears only as the browser having exited.
+
+### Web
+
+`apps/web` records a fatal failure to start (`boot`: missing application root or a start that throws) or a render failure that no inner boundary handled (`root_render`). Route-level error handling and other caught errors write nothing. The record is a JSON array of at most 20 entries under the `localStorage` key `ycoding.crash` in the page's origin, with the fields `timestamp`, `component` (`web`), `category`, `build` (the emitted entry bundle name, such as `index-<hash>`) and `run` (random per page load). Each page load records once. The original error still propagates. Blocked or full storage makes the write fail silently. No message, stack, URL, route or payload is stored, and the page sends nothing.
+
+### Relay
+
+The relay Worker adds no crash record. A request handler error that the router catches logs `Relay request failed` through `console.error` and returns `500`; Cloudflare's real-time logs and, when enabled for the account, Workers Logs hold that line and any uncaught exception or platform-level isolate failure ([Remote deployment: observability](./remote-deployment.md#observability-and-logging)). A relay connection loss and a runtime-side disconnect are connection events recorded by the connector log lines described above, not crashes.
+
 ## Location service retention
 
 Each loaded Location retains only its requested service closure. Message history, captured-change inputs, open family reviews, direct-child task pages, and pending-input reads use global storage services after validating the Session ID, recorded placement, and supported Session scope. Todo and bound Session instruction-entry reads request only their storage services; standalone instruction-entry reads are rejected. Location metadata reads resolve the Location identity and global backend paths; configuration diagnostics additionally resolve configuration. These reads do not start execution, plugins or MCP clients. Usage and cost reads can resolve Location catalog pricing; effective autonomy reads require the Location guardrail policy. Mutations retain their full Location service boundary.
