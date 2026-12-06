@@ -79,8 +79,10 @@ fn walk(
         if metadata.is_file() && kind != Kind::Skill && path.extension().is_some_and(|e| e == "md")
         {
             use crate::resources::agent::prompts;
-            if kind == Kind::Agent && prompts::is_role_file(&path) {
-                let legacy = ancestors.len() == 2 && directory.ends_with("agents/builtin");
+            if kind == Kind::Agent {
+                let legacy = ancestors.len() == 2
+                    && directory.ends_with("agents/builtin")
+                    && prompts::is_role_file(&path);
                 let canonical = ancestors.len() == 1
                     && directory.ends_with("agents")
                     && read_text(&path)?

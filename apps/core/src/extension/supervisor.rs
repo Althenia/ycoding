@@ -241,6 +241,11 @@ impl Configuration {
         if configuration.diagnostics.iter().any(|diagnostic| {
             diagnostic.fail_closed == Some(true)
                 && diagnostic.reason.0.as_str() == Some("removed-keys")
+                && diagnostic
+                    .json_path
+                    .as_ref()
+                    .and_then(|path| path.as_str())
+                    .is_some_and(is_obsolete_diagnostic_path)
         }) {
             return Err(Error::ObsoleteConfiguration);
         }
@@ -380,6 +385,11 @@ fn config_strings(value: Option<&JsonValue>) -> Result<Vec<String>, Error> {
         return Err(Error::InvalidConfiguration);
     };
     items.iter().map(|item| config_text(Some(item))).collect()
+}
+fn is_obsolete_diagnostic_path(path: &str) -> bool {
+    matches!(path, "$.plugin" | "$.npm" | "$.provider")
+        || path.starts_with("$.providers.")
+        || path.starts_with("$.providers[")
 }
 fn obsolete_provider(value: &JsonValue) -> bool {
     obsolete_provider_value(value, &ycoding_schema::JsonPath::default().key("providers"))

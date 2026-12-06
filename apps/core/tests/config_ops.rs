@@ -523,6 +523,22 @@ fn both_guards_accept_explicit_packages_and_reject_obsolete_provider_forms() {
             "supervisor accepted {declaration}"
         );
     }
+    for declaration in [
+        r#"{"guardrails":{"enabled":true,"decide_reviews":true,"decide_hard_reviews":true}}"#,
+        r#"{"permissions":[{"action":"read","resource":"*","effect":"allow","unknown_key":true}]}"#,
+    ] {
+        let mut options = fixture.options.clone();
+        options.content = Some(declaration.into());
+        let configuration = Configuration::load(options).unwrap();
+        assert!(
+            configuration.diagnostics.iter().any(|item| {
+                item.reason.0.as_str() == Some("removed-keys") && item.fail_closed == Some(true)
+            }),
+            "expected fail-closed removed-keys diagnostic for {declaration}"
+        );
+        ycoding_core::extension::Configuration::reject_obsolete(&configuration)
+            .expect("non-plugin fail-closed removed-keys must not fail extension obsolete check");
+    }
 }
 
 #[test]

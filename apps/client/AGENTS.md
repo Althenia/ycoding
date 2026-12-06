@@ -34,7 +34,8 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 - Trust the runtime only through the health identity and the pinned certificate digests. Do not follow redirects, send credentials through a proxy or accept an unpinned certificate.
 - A gap, a changed source epoch or an interrupted stream is an error, never an empty success. The cursor advances only on durable items or the synchronization watermark ([gaps](../../docs/architecture.md#snapshots-watermarks-and-gaps)).
 - A `StreamEnd` or transient `ResyncRequired` ends one stream, not the connection: callers resubscribe on the same connection. Terminal track endings are distinct: `PublishDoneCode::TrackEnded` drains buffered durable events and returns `Ok(None)`, while `PublishDoneCode::Unauthorized` and `TrackEvent::Rejected` return an `Error` where `Error::track_terminal()` is `true`. Only transport loss, a peer close or a changed source retires the connection ([Connections and streams](../../AGENTS.md#connections-and-streams)).
-- Report the observed cause through `Error` (close category, settlement, refusal type or stream end). Callers display it; never collapse it into a generic failure.
+- Report the observed cause through `Error` (close category, settlement, refusal type and typed `message`, or stream end). `Error::Server`'s `Display` appends a nonempty payload `message` alongside `type_name` while `Debug` omits the payload so callers see the concrete failure without leaking raw payloads to debug logs. Callers display it; never collapse it into a generic failure.
+- Remove dead and unused code in the same change; keep `ycoding-client` clean under Clippy and `-D dead_code -D unused`.
 - The recall and lifecycle folds render what events carry. They never retrieve, rank or persist.
 - Keep the connection generation rules: clones share one connection and `Client::shutdown` retires it for every clone.
 

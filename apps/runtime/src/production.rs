@@ -2562,6 +2562,12 @@ impl Factory {
         match result {
             Ok(composed) => Ok(composed),
             Err(error) => {
+                let stage = match &error {
+                    Failure::Unavailable(message) => message.as_str(),
+                    Failure::ServiceUnavailable { service, .. } => *service,
+                    _ => "location composition",
+                };
+                tracing::error!(stage, "location composition failed");
                 if let Some(activation) = staged_activation {
                     activation.close().await;
                 }

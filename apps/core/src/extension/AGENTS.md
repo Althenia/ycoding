@@ -23,6 +23,7 @@ It does not own the application Protocol (`protocol/ycoding/v5`), tool permissio
 ## Rules
 
 - Extensions are trusted executables with ambient operating-system authority and are not sandboxed. `Configuration::validate` rejects JS and TS executables and Node, Bun, npm and npx launchers.
+- `Configuration::reject_obsolete` rejects only obsolete JS/TS/npm plugin and provider declarations (`$.plugin`, `$.npm`, `$.provider`, `$.providers.*`). Never reject unrelated fail-closed `removed-keys` diagnostics (such as `$.guardrails` or `$.permissions`), or upgraded user configs will fail Location boot.
 - A launch needs a matching `extension.launch` or family-grant rule; `deny` and `ask` fail closed. Revision 6 and process generations fence registrations and calls. Replacement stops intake, drains or cancels calls, revokes registrations, then closes the child; uncertain effects never replay.
 - Diagnostics keep enum categories only: no stderr and no request payloads.
 - `build.rs` generates the extension bindings without importing the application Protocol or changing its digest. Edit the `.proto` and the host together; never hand-edit generated output.

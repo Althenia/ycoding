@@ -221,7 +221,7 @@ pub async fn effective_prompt(world: &PromptWorld, session: &str, agent_id: &str
 }
 
 pub fn assert_swarm(text: &str) {
-    let rule = "Project coordination:\n- As Master or supervisor, assign disjoint outcomes in parallel, keep coupled work together, give each file one writer, settle cross-member decisions, and review member evidence before authorized integration while leaving execution and verification with the assigned owner.\n- As a member, act only inside your assignment and delegate within it only if your Session permits delegation.\n- Sequence shared files, refs, and build outputs. Dispatch independent work while dependencies are pending, and resume dependent work through its owner once prerequisites settle. When only background work remains, yield for its notification—never poll, sleep, or call `ycoding api session.wait`.\n- Follow configured routes, concurrency limits, Project boundaries, and approval gates.";
+    let rule = "Project coordination and momentum:\n- As Master or supervisor, split disjoint outcomes into parallel lanes with one writer per file, keep coupled work with one owner, settle cross-member decisions quickly from evidence, and review live member results before authorized integration.\n- As a member, execute fast inside your assignment and delegate only if permitted.\n- Never stall the run on one pending dependency: dispatch and complete every independent lane while waiting, and resume dependent work immediately on notification. When only background work remains, yield for its notification—never poll, sleep, or call `ycoding api session.wait`.";
     assert_eq!(
         text.matches(rule).count(),
         1,

@@ -94,9 +94,14 @@ Every crate and each folder with its own rules has an `AGENTS.md` beside its sou
 - A track or stream that ends on a fault never advances past the item it could not deliver. The client resubscribes on the same connection and resynchronizes from a snapshot ([reconnect](./docs/architecture.md#trace-a-reconnect)).
 - Every durable event Core writes has a v5 wire shape. A change to an event payload in `apps/schema` or `apps/core` updates `apps/runtime/src/log.rs` in the same change, with a test that converts an event built by the canonical domain encoder, not only a hand-written legacy fixture.
 - Senders stay within the peer's advertised budgets for requests, per-track and connection credits, windows, and sliding `MAX_REQUEST_ID` / QMux `MAX_STREAMS`, queuing the rest. A receiver's `limit` close is a last defense, not flow control. Reconnect and resynchronization reads must fit the request budget.
-- A client shows the failure it observed (connection closed with its code and reason, request refused with its type, track ended with `PUBLISH_DONE` code/reason or stream ended), never only that something "was not available".
-- Every connection close and track or stream end logs its initiator, its close code or fixed cause label and its uptime, without payloads, credentials or Session content.
+- A client shows the failure it observed (connection closed with its code and reason, request refused with its type and server message, track ended with `PUBLISH_DONE` code/reason or stream ended), never only that something "was not available". Keep raw payloads out of `Debug` logs while displaying the typed error `message`.
+- Every connection close, track or stream end, and Location composition failure logs its initiator or stage and fixed cause label (and uptime for connections/streams), without payloads, credentials or Session content.
 - Prove a change to this layer under repeated use, not one reconnect: a regression test shows the faulty track or stream ends alone while a sibling track or stream on the same connection keeps delivering, and a reconnect or resubscribe burst stays connected.
+
+### Configuration and upgrades
+
+- Removing or renaming a configuration key, built-in role, or provider must keep existing user config directories bootable: trace every consumer of `config.diagnostics` (`reason`, `fail_closed`, `json_path`) and seeded `builtin_role: true` agent files, and prove a full Location (`Factory::compose`) still boots against an upgraded config containing the removed keys or role files.
+- Never match `config.diagnostics` on `reason` and `fail_closed` alone without scoping to the owning `json_path` or diagnostic category (for example, `extension::Configuration::reject_obsolete` checks obsolete plugin/provider paths only, never unrelated fail-closed guardrail or permission diagnostics).
 
 ### Clients
 
@@ -110,7 +115,8 @@ Run named test files or cases for the changed behavior and the contracts it touc
 
 | Change | Check |
 | --- | --- |
-| Any Rust code | The named `cargo test --locked -p <crate> ...` cases, `cargo fmt --all -- --check`, `cargo clippy --locked -p <crate> --all-targets -- -D warnings` |
+| Any Rust code | The named `cargo test --locked -p <crate> ...` cases, `cargo fmt --all -- --check`, `cargo clippy --locked -p <crate> --all-targets -- -D warnings`, and zero `dead_code`/`unused` warnings |
+| Config schema, removed keys, or built-in roles | `cargo test --locked -p ycoding-core --test config_validation --test config_ops --test builtin_agents` plus a Location boot test in `ycoding-runtime` with an upgraded config containing the removed keys or role files |
 | Crate dependencies or test layout | `python3 script/rust-workspace-check.py` |
 | Rust dependencies or bundled licenses | `bun run check:rust-notices` |
 | `apps/web`, `apps/shared` | The named `bun test --cwd apps/web <file>` files, `bun run lint`, `bun run typecheck` |
@@ -157,6 +163,7 @@ Update documentation in the same change, in the page that owns the behavior, and
 ## Style
 
 - Solve the verified requirement or root cause with the smallest complete change. Inline single-use logic; extract a helper only when it is reused or names a real concept.
+- Remove unused and dead code in the same change: delete unreachable functions, types, modules, fixtures, feature flags, and unused dependencies instead of leaving them behind or masking them with `#[allow(dead_code)]`. Keep changed crates clean under `-D dead_code -D unused`.
 - Do not add complexity for a speculative race or security edge case without naming the concrete failure, its likelihood and the cost.
 - Add comments only for non-obvious constraints and surprising behavior.
 - Rust: keep `cargo fmt` clean and Clippy free of warnings. Handle cancellation, ordering and shared mutable state explicitly.

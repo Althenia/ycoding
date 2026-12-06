@@ -3924,3 +3924,52 @@ fn startup_preserves_project_member_whose_location_is_missing() {
     result.body.unwrap();
     result.cleanup.result().unwrap();
 }
+
+#[tokio::test]
+async fn repro_location_compose_with_removed_guardrail_and_provider_keys() {
+    let config = r#"{
+        "default_agent": "God",
+        "skills": ["~/.agents/skills"],
+        "compaction": {"context_safety_margin_tokens": 4096, "timeout_seconds": 120, "advisory": {"consider_percent": 80, "strongly_advised_percent": 95}},
+        "memory": {"enabled": true, "max_concept_bytes": 65536, "max_bundle_bytes": 8388608, "max_concepts": 1000},
+        "harness": {"mode": "adaptive"},
+        "efficiency": {
+            "openai_responses_continuation": "auto",
+            "openai_responses_state": "stored",
+            "prompt_cache": {"openai_mode": "auto"},
+            "title": "model",
+            "helper_models": {
+                "title": "openai/gpt-6-luna#none",
+                "decision": "openai/gpt-6-luna#medium"
+            }
+        },
+        "image_analyzer": {"enabled": true, "model": "openai/gpt-6-luna#high"},
+        "guardrails": {"enabled": true, "decide_reviews": true, "decide_hard_reviews": true, "max_concurrent_shells": 16},
+        "plugins": [],
+        "providers": {
+            "openai": {"models": {"gpt-6-luna": {"limit": {"context": 128000, "output": 8192}}}},
+            "anthropic": {"name": "Anthropic", "settings": {"baseURL": "https://example.test"}, "models": {"claude-sonnet-5-5": {"limit": {"context": 200000, "output": 8192}}}},
+            "muse": {"models": {"muse-wonder-full-1.0-contributor": {"name": "Muse", "limit": {"context": 128000, "output": 8192}}}}
+        },
+        "autonomy": {"defaults": {"permissions": "auto", "guardrails": "auto", "answers": "auto"}}
+    }"#;
+    let f = fixture(config, "{}");
+    std::fs::create_dir_all(f.roots.config.join("agents")).unwrap();
+    std::fs::write(
+        f.roots.config.join("agents/yolo-permission.md"),
+        "---\nbuiltin_role: true\nid: yolo-permission\n---\nJudge the supplied state.\n",
+    )
+    .unwrap();
+    let locations = f.locations();
+    let directory: LosslessString = f.directory().to_str().unwrap().into();
+    let services = locations.location(&directory, None).unwrap();
+    assert!(services.production.is_some());
+    assert!(
+        services
+            .agents
+            .snapshot()
+            .get(&"yolo-permission".into())
+            .is_none(),
+        "removed builtin_role agent file must not leak into active agents"
+    );
+}

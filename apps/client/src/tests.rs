@@ -686,6 +686,10 @@ async fn request_outcomes_distinguish_unsent_rejected_admitted_and_unknown() {
     },);
     let rejection = reply.unwrap_err();
     assert!(!format!("{rejection:?}").contains("fixture rejection"));
+    assert_eq!(
+        rejection.to_string(),
+        "The runtime rejected the operation with ycoding.v5.InvalidRequestError: fixture rejection"
+    );
     assert!(matches!(rejection, Error::Server { type_name, payload }
         if type_name == "ycoding.v5.InvalidRequestError" && wire::field(&payload, "message") == Some(&wire::text("fixture rejection"))));
     let answer = value(

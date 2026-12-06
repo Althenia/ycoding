@@ -27,7 +27,8 @@ Not here: seeding and migration of the user's prompt directory (`../config/roots
 ## Rules
 
 - Assets are embedded with `include_str!` and seeded into the user's config directory on first run. A seeded file gets `builtin_role: true` added by `config/roots.rs`; that marker keeps the built-in composition, and an unmarked file with the same name is an ordinary agent. Do not add the marker to the asset files themselves.
-- Adding or renaming a role means changing four places together: the asset, `prompts.rs` (`ROLE_SEEDS` or the constant), `builtin.rs` (the catalog table), and the expected set in `tests/builtin_agents.rs`.
+- Removing a built-in role leaves seeded `builtin_role: true` files in existing user config directories; `resources/discovery/files.rs` skips any `agents/*.md` file marked `builtin_role: true` so retired roles never leak into the active agent catalog.
+- Adding, renaming, or removing a role means changing four places together: the asset, `prompts.rs` (`ROLE_SEEDS` or the constant), `builtin.rs` (the catalog table), and the expected set in `tests/builtin_agents.rs`.
 - The selectable primaries are `GSD`, `architech`, `god`, `yangi`; the default is `god`. The four subagent roles use the `general` subagent permission defaults. All eight allow `shell:*`; that is policy text for the role, not a sandbox ([guardrails page](../../../../../docs/guardrails-and-provider-usage.md#agent-and-subagent-permissions)). The hidden helper and evaluator agents are listed by `is_utility` and are not selectable.
 - Prompt assembly order is fixed (primary: `project.md`, role body, `notice.md`, `main.md`; subagent: `project.md`, role body, `child.md`; standalone adds `standalone.md`). Prompt-cache stability depends on stable prefixes, so avoid volatile text (dates, paths, counters) in these assets.
 - A canonical file's optional `id` must equal its filename stem and `description` must be nonempty; `validated_prompt` enforces it.

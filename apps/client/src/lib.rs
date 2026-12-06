@@ -77,7 +77,7 @@ pub enum Error {
     Unsent,
     #[error("The request was sent but no settlement was received")]
     Unknown,
-    #[error("The runtime rejected the operation with {type_name}")]
+    #[error("{}", format_server_error(type_name, payload))]
     Server { type_name: String, payload: Domain },
     #[error("The event stream requires reconciliation: {0}")]
     ResyncRequired(&'static str),
@@ -108,6 +108,20 @@ impl Error {
                         | TRACK_REJECTED
                 )
         )
+    }
+}
+
+fn format_server_error(type_name: &str, payload: &Domain) -> String {
+    let message = wire::field(payload, "message")
+        .and_then(|value| match value {
+            Domain::Text(units) => String::from_utf16(units).ok(),
+            _ => None,
+        })
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match message {
+        Some(message) => format!("The runtime rejected the operation with {type_name}: {message}"),
+        None => format!("The runtime rejected the operation with {type_name}"),
     }
 }
 
