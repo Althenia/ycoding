@@ -281,6 +281,7 @@ fn builtin_permission_rules_match_ts_tool_policy_in_order() {
         ("chatgpt_*", "*", "ask"),
         ("claude_*", "*", "ask"),
         ("browser_script", "*", "ask"),
+        ("sandbox_escalation", "*", "ask"),
         ("external_directory", "*", "ask"),
         (
             "external_directory",

@@ -1766,6 +1766,7 @@ Confirm the account, cluster, namespace, and change plan.`,
             kind: "list",
             items: [
               "The `shell` tool runs in the background by default. Once the command starts, it returns a shell ID and delivers completion to the owning Session. Set `background: false` to wait in the foreground.",
+              "When the sandbox blocks a command, the model reruns it with `escalate: true`. That asks the `sandbox_escalation` permission with the same POSIX prefix grants as `shell` (for example `bun *`) and runs the one approved command unconfined.",
               "The shell tool's `timeout` input accepts up to 3,600,000 ms (one hour); omission or `0` selects the 600,000 ms default. A foreground command still running after 300,000 ms moves to the background with its selected timeout preserved.",
               "A finite memory limit sets `GOMEMLIMIT=<limit>MiB`, appends `--max-old-space-size=<limit>` to `NODE_OPTIONS`, and samples the command's process group every 250 ms on macOS and Linux, ending it with status `memory-limit`. It is resource control, not a security boundary.",
               "Windows rejects a finite shell memory limit.",

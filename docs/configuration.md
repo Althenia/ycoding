@@ -540,6 +540,8 @@ Every root Session family starts in `sandboxed` execution mode by default and ca
 
 The former `shell_sandbox` key is removed and rejected by configuration validation.
 
+When the sandbox blocks a command, the model reruns it with `escalate: true` on the `shell` tool. The call asks the `sandbox_escalation` permission (built-in agents default to `ask`) with the same POSIX segment resources and `<token> *` prefix grants as `shell`, runs that one command unconfined after approval, and leaves the Session in Sandboxed mode. Every sandboxed process starts through `shell`, so network commands and shell calls made from `execute` code mode escalate the same way. An `always` reply records a durable root-family grant that applies while Sandboxed. Explicit denies, ceilings and guardrails still apply, and Full Access ignores `escalate`.
+
 The model-facing shell `timeout` input is not a configuration field. It accepts whole milliseconds up to 3,600,000 (one hour); omission or `0` selects the finite 600,000 ms default. Values above one hour are rejected. A foreground command that remains active after 300,000 ms is moved to the background without being terminated; its selected timeout still applies.
 
 `shell_memory_limit_mb` sets the Location-wide default for non-interactive shell commands. The shell tool's `memory_limit_mb` input overrides it for one command; zero explicitly selects unlimited memory. Omission uses the configured default, and omission with no default remains unlimited.

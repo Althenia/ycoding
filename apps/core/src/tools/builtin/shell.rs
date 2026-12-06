@@ -6,6 +6,7 @@ use crate::{
     job,
     platform::{self, filesystem},
     resources::config::Configuration,
+    session::autonomy::ExecutionMode,
     tools::{
         context::{Context, Progress, policy::LeafPolicy},
         registry::{Failure, Tool, ToolFuture},
@@ -276,6 +277,7 @@ struct Input {
     timeout: Option<u64>,
     memory_limit_mb: Option<u64>,
     background: bool,
+    escalate: bool,
 }
 
 struct Outcome {
@@ -324,7 +326,13 @@ impl ShellTool {
             None | Some(0) => DEFAULT_TIMEOUT_MS,
             Some(timeout) => timeout,
         };
-        let execution = self.shell.execution_mode(&context.session_id);
+        let escalate = input.escalate
+            && self.shell.execution_mode(&context.session_id) == ExecutionMode::Sandboxed;
+        let execution = if escalate {
+            ExecutionMode::FullAccess
+        } else {
+            self.shell.execution_mode(&context.session_id)
+        };
         let mut prepared = self
             .shell
             .prepare_with_execution(
@@ -346,9 +354,15 @@ impl ShellTool {
         }));
         let (resources, save) = crate::tools::policy::shell_targets(&command);
         self.policy
-            .assert(&context, "shell", resources, save, None)
+            .assert(&context, "shell", resources.clone(), save.clone(), None)
             .await
             .map_err(&unable)?;
+        if escalate {
+            self.policy
+                .assert(&context, "sandbox_escalation", resources, save, None)
+                .await
+                .map_err(&unable)?;
+        }
         if !std::fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(generic());
         }
@@ -643,6 +657,11 @@ fn parse(input: &JsonValue) -> Result<Input, Failure> {
             None => true,
             Some(JsonValue::Bool(value)) => *value,
             Some(_) => return Err(Failure::message("Invalid tool input: Invalid background")),
+        },
+        escalate: match object.get(&"escalate".into()) {
+            None => false,
+            Some(JsonValue::Bool(value)) => *value,
+            Some(_) => return Err(Failure::message("Invalid tool input: Invalid escalate")),
         },
     })
 }

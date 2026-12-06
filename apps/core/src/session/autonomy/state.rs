@@ -244,7 +244,7 @@ impl ExecutionMode {
     pub fn notice(self) -> &'static str {
         match self {
             Self::Sandboxed => {
-                "Execution mode: Sandboxed. Shell commands run confined to the workspace, Git common directory, temporary directories, YCoding directories, and configured writable paths, with network denied except loopback unless allowed by config."
+                "Execution mode: Sandboxed. Shell commands run confined to the workspace, Git common directory, temporary directories, YCoding directories, and configured writable paths, with network denied except loopback unless allowed by config. When the sandbox blocks a command, rerun it with the shell escalate option to ask for permission instead of stopping."
             }
             Self::FullAccess => {
                 "Execution mode: Full Access. Shell commands run unconfined with host-user filesystem, process, and network authority."

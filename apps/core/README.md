@@ -3597,11 +3597,11 @@ schemas; register it with `Options::direct()`). Its fields are the Location `She
 the loaded `Configuration`, `Paths`, the shared `LeafPolicy`, a `Jobs`
 implementation, and the foreground auto-background duration (`AUTO_BACKGROUND`,
 five minutes). Input fields are `command`, `workdir`, `timeout`, `memory_limit_mb`,
-and `background`. One call resolves `workdir` through `Paths::resolve`, prepares the
+`background` and `escalate`. One call resolves `workdir` through `Paths::resolve`, prepares the
 process (a required sandbox fails closed with no permission request or spawn), asks
 `external_directory` for an external workdir, records advisory warnings for absolute
 command-argument paths outside the workdir, asks the `shell` permission with the
-command as resource and save pattern, requires a directory workdir, and reserves
+command as resource and save pattern, asks `sandbox_escalation` with the same POSIX prefix resources and save patterns when `escalate` is true in Sandboxed mode (an approved call runs that one command unconfined; Full Access ignores `escalate`), requires a directory workdir, and reserves
 the `shell` guardrail (ordinary and hard reviews) before creating the process.
 Failures other than invalid input, sandbox/memory-limit unavailability, and guardrail
 rejection settle as `Unable to execute command: <command>`. Settlement reads at most

@@ -273,6 +273,7 @@ async fn definition_input_bounds_and_registry_visibility() {
     assert_eq!(input["properties"]["timeout"]["maximum"], 3_600_000);
     assert_eq!(input["properties"]["memory_limit_mb"]["maximum"], 1_048_576);
     assert_eq!(input["properties"]["background"]["type"], "boolean");
+    assert_eq!(input["properties"]["escalate"]["type"], "boolean");
     assert!(input["properties"].get("channel").is_none());
     assert!(!description.contains("shell queue"));
     let output = serde_json::from_str::<serde_json::Value>(&stringify_json(
@@ -603,6 +604,94 @@ async fn execution_mode_confines_sandboxed_writes_allows_full_access_and_preserv
     assert_ne!(bg_done.exit.map(|code| code.get()), Some(0.0));
     assert!(!running_file.exists());
 
+    harness.finish().await;
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[tokio::test]
+async fn escalate_asks_sandbox_escalation_with_a_posix_prefix_and_runs_unconfined_only_when_approved()
+ {
+    let outside = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!(
+        ".ycoding-tool-shell-escalate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside = std::fs::canonicalize(outside).unwrap();
+    let harness = Harness::plain().await;
+    rule(&harness.fixture, "sandbox_escalation", "*", "ask");
+
+    let plain = outside.join("plain.txt");
+    let output = harness
+        .call(serde_json::json!({
+            "background": false,
+            "command": format!("printf x > '{}'", plain.display())
+        }))
+        .await
+        .unwrap();
+    assert_ne!(structured(&output)["exit"], 0.0);
+    assert!(!plain.exists());
+    assert!(
+        harness
+            .fixture
+            .authority
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| event.type_ != "permission.asked")
+    );
+
+    let target = outside.join("escalated.txt");
+    let command = format!("touch '{}'", target.display());
+    let tool = harness.tool.clone();
+    let context = harness.fixture.context();
+    let input = parse_json(
+        &serde_json::json!({"background": false, "command": command, "escalate": true}).to_string(),
+    )
+    .unwrap();
+    let call = tokio::spawn(async move { tool.settle(input, context).await });
+    let request =
+        permission::Request::decode(&asked(&harness.fixture, "permission.asked", 0).await.data)
+            .unwrap();
+    assert_eq!(request.action.as_str(), Some("sandbox_escalation"));
+    assert_eq!(request.save, Some(vec!["touch *".into()]));
+    assert!(!target.exists());
+    harness
+        .fixture
+        .policy
+        .permissions
+        .reply(&request.id, permission::Reply("once".into()), None)
+        .unwrap();
+    let output = call.await.unwrap().unwrap();
+    assert_eq!(structured(&output)["exit"], 0.0);
+    assert!(target.exists());
+
+    rule(&harness.fixture, "sandbox_escalation", "*", "deny");
+    let denied = outside.join("denied.txt");
+    let command = format!("printf no > '{}'", denied.display());
+    assert_eq!(
+        failure(
+            harness
+                .call(
+                    serde_json::json!({"background": false, "command": command, "escalate": true})
+                )
+                .await
+        ),
+        format!("Unable to execute command: {command}")
+    );
+    assert!(!denied.exists());
+    assert_eq!(
+        failure(
+            harness
+                .call(serde_json::json!({"command": "true", "escalate": "yes"}))
+                .await
+        ),
+        "Invalid tool input: Invalid escalate"
+    );
     harness.finish().await;
     let _ = std::fs::remove_dir_all(&outside);
 }
