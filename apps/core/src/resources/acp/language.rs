@@ -529,22 +529,51 @@ async fn run(
                 previous.deferred_context |= deferred_context;
                 Some(previous)
             }
-            Ok(Resume::Turn(text)) => {
+            Ok(Resume::Turn { text, images }) => {
                 if host.ensure_not_denied(&context).is_err() {
                     previous.cancel().await;
                     return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
                 }
+                if !images.is_empty() && !previous.provider.connection.client.accepts_images() {
+                    if let Some(rejection) =
+                        prompt_rejection(&history, &input.current_user_inputs, false)
+                    {
+                        tracing::warn!(%rejection, "ACP prompt rejected locally");
+                    } else {
+                        tracing::warn!(
+                            method = "session/prompt",
+                            protocol = "v1",
+                            branch = PromptRejectionBranch::ImagesNotNegotiated.as_str(),
+                            images_negotiated = false,
+                            "ACP prompt rejected locally"
+                        );
+                    }
+                    *slot = Some(SessionSlot::Live(previous));
+                    return Err(PromptRejectionBranch::ImagesNotNegotiated.error());
+                }
                 previous.context = None;
-                previous.prompt = Some(prompt_text(
+                previous.prompt = Some(prompt_blocks(
                     &previous.provider.connection.client,
                     &previous.session,
-                    text,
+                    prompt_content_blocks(text, images),
                 ));
                 Some(previous)
             }
             Ok(Resume::Fresh(reason)) => {
-                tracing::info!(reason, "ACP conversation opens a new provider session");
                 let had_pending = !previous.pending.is_empty();
+                if !had_pending
+                    && let Some(rejection) =
+                        prompt_rejection(&history, &input.current_user_inputs, true)
+                {
+                    if host.ensure_not_denied(&context).is_err() {
+                        previous.cancel().await;
+                        return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
+                    }
+                    tracing::warn!(%rejection, "ACP prompt rejected locally");
+                    *slot = Some(SessionSlot::Live(previous));
+                    return Err(rejection.branch.error());
+                }
+                tracing::info!(reason, "ACP conversation opens a new provider session");
                 if had_pending {
                     previous.pending.cancel_all(reason);
                 }
@@ -573,6 +602,13 @@ async fn run(
     let mut live = if let Some(live) = reused {
         live
     } else {
+        if let Some(rejection) = prompt_rejection(&history, &input.current_user_inputs, true) {
+            if let Some(provider) = recycled {
+                *slot = Some(SessionSlot::Idle(provider));
+            }
+            tracing::warn!(%rejection, "ACP prompt rejected locally");
+            return Err(rejection.branch.error());
+        }
         let logical_names = tools
             .iter()
             .map(|tool| {
@@ -686,6 +722,15 @@ async fn run(
                 "provider does not support appending system instructions",
             ));
         }
+        if let Some(rejection) = prompt_rejection(
+            &history,
+            &input.current_user_inputs,
+            provider.connection.client.accepts_images(),
+        ) {
+            *slot = Some(SessionSlot::Idle(provider));
+            tracing::warn!(%rejection, "ACP prompt rejected locally");
+            return Err(rejection.branch.error());
+        }
         let request = build_session_request(&host.spawn.cwd, mcp, &system, &system_updates)?;
         let session = async {
             let opened = provider
@@ -734,12 +779,19 @@ async fn run(
                     .map_err(|_| failed("could not finish provider session setup"))?;
             }
         }
-        let pending = send_prompt(
+        let pending = match send_prompt(
             &provider.connection.client,
             &session,
             &history,
             &input.current_user_inputs,
-        )?;
+        ) {
+            Ok(pending) => pending,
+            Err(error) => {
+                let _ = provider.connection.close_session(&session).await;
+                let _ = provider.connection.shutdown().await;
+                return Err(error);
+            }
+        };
         Live {
             provider,
             bridge,
@@ -896,16 +948,190 @@ fn send_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
 ) -> Result<Prompt, ycoding_ai::Error> {
-    let invalid =
-        || ycoding_ai::Error::output("ACP provider session failed: invalid user message format");
-    let text = current_user_prompt(history, current_user_inputs, user_text).ok_or_else(invalid)?;
-    Ok(prompt_text(client, session, text))
+    if let Some(rejection) = prompt_rejection(history, current_user_inputs, client.accepts_images())
+    {
+        tracing::warn!(%rejection, "ACP prompt rejected locally");
+        return Err(rejection.branch.error());
+    }
+    let text =
+        current_user_prompt(history, current_user_inputs, user_prompt_text).ok_or_else(|| {
+            ycoding_ai::Error::output("ACP provider session failed: invalid user message format")
+        })?;
+    let images = current_user_images(history, current_user_inputs);
+    Ok(prompt_blocks(
+        client,
+        session,
+        prompt_content_blocks(text, images),
+    ))
 }
 
 #[cfg(unix)]
-fn prompt_text(client: &Client, session: &schema::SessionId, text: String) -> Prompt {
-    let request =
-        schema::PromptRequest::new(session.clone(), vec![schema::ContentBlock::from(text)]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRejectionBranch {
+    NoHistory,
+    NoCurrentInput,
+    LastRole,
+    UnreadablePart,
+    SelectionUnmatched,
+    EmptyText,
+    ImagesNotNegotiated,
+}
+
+#[cfg(unix)]
+impl PromptRejectionBranch {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoHistory => "no_history",
+            Self::NoCurrentInput => "no_current_input",
+            Self::LastRole => "last_role",
+            Self::UnreadablePart => "unreadable_part",
+            Self::SelectionUnmatched => "selection_unmatched",
+            Self::EmptyText => "empty_text",
+            Self::ImagesNotNegotiated => "images_not_negotiated",
+        }
+    }
+
+    fn error(self) -> ycoding_ai::Error {
+        let detail = match self {
+            Self::NoHistory => "conversation history is empty",
+            Self::NoCurrentInput => "missing current user input",
+            Self::LastRole => "conversation does not end with user input or tool results",
+            Self::UnreadablePart => "user message contains unsupported content",
+            Self::SelectionUnmatched => "current user input selection is invalid",
+            Self::EmptyText => "user message is empty",
+            Self::ImagesNotNegotiated => "the provider did not negotiate image prompts",
+        };
+        ycoding_ai::Error::output(format!("ACP provider session failed: {detail}"))
+    }
+}
+
+#[cfg(unix)]
+fn part_order_code(part: &Value) -> char {
+    if part["type"] == "text" && part["text"].is_string() {
+        't'
+    } else if image_part(part).is_some() {
+        'i'
+    } else {
+        'o'
+    }
+}
+
+#[cfg(unix)]
+fn prompt_rejection(
+    history: &[Value],
+    current_user_inputs: &[usize],
+    images_negotiated: bool,
+) -> Option<PromptRejection> {
+    let last_role = history.last().map(|entry| entry["role"].as_str());
+    let last = match last_role {
+        None => "none",
+        Some(Some("user")) => "user",
+        Some(Some("assistant")) => "assistant",
+        Some(Some("tool")) => "tool",
+        Some(_) => "other",
+    };
+    let mut users = 0usize;
+    let mut order = String::new();
+    let mut selected = current_user_inputs.iter().copied().peekable();
+    let mut unreadable = false;
+    let mut has_images = false;
+    let mut current = Vec::new();
+    for message in history {
+        if message["role"] == "user" {
+            let index = users;
+            users += 1;
+            if selected.next_if_eq(&index).is_some() {
+                match message["content"].as_array() {
+                    Some(parts) => {
+                        for part in parts {
+                            let code = part_order_code(part);
+                            order.push(code);
+                            if code == 'i' {
+                                has_images = true;
+                            }
+                        }
+                    }
+                    None => order.push('o'),
+                }
+                match user_prompt_text(message) {
+                    Some(text) => current.push(text),
+                    None => unreadable = true,
+                }
+            }
+        }
+    }
+    let unmatched = selected.peek().is_some();
+    let branch = if history.is_empty() {
+        PromptRejectionBranch::NoHistory
+    } else if current_user_inputs.is_empty() {
+        PromptRejectionBranch::NoCurrentInput
+    } else if !matches!(last_role, Some(Some("user" | "tool"))) {
+        PromptRejectionBranch::LastRole
+    } else if unreadable {
+        PromptRejectionBranch::UnreadablePart
+    } else if unmatched {
+        PromptRejectionBranch::SelectionUnmatched
+    } else if current.join("\n\n").trim().is_empty() {
+        PromptRejectionBranch::EmptyText
+    } else if has_images && !images_negotiated {
+        PromptRejectionBranch::ImagesNotNegotiated
+    } else {
+        return None;
+    };
+    Some(PromptRejection {
+        branch,
+        last,
+        selected: current_user_inputs.len(),
+        users,
+        order,
+        images_negotiated,
+    })
+}
+
+#[cfg(unix)]
+struct PromptRejection {
+    branch: PromptRejectionBranch,
+    last: &'static str,
+    selected: usize,
+    users: usize,
+    order: String,
+    images_negotiated: bool,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for PromptRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "method=session/prompt protocol=v1 branch={} last={} selected={} users={} order={} images_negotiated={}",
+            self.branch.as_str(),
+            self.last,
+            self.selected,
+            self.users,
+            self.order,
+            self.images_negotiated,
+        )
+    }
+}
+
+#[cfg(unix)]
+fn prompt_content_blocks(text: String, images: Vec<(String, String)>) -> Vec<schema::ContentBlock> {
+    let mut blocks = vec![schema::ContentBlock::from(text)];
+    blocks.extend(
+        images
+            .into_iter()
+            .map(|(mime, data)| schema::ContentBlock::Image(schema::ImageContent::new(data, mime))),
+    );
+    blocks
+}
+
+#[cfg(unix)]
+fn prompt_blocks(
+    client: &Client,
+    session: &schema::SessionId,
+    blocks: Vec<schema::ContentBlock>,
+) -> Prompt {
+    let request = schema::PromptRequest::new(session.clone(), blocks);
     let request = match request.to_untyped_message() {
         Ok(request) => request,
         Err(error) => return Box::pin(std::future::ready(Err(error))),
@@ -946,8 +1172,11 @@ enum Resume {
         results: Vec<(String, String, downstream::ToolResultPayload)>,
         deferred_context: bool,
     },
-    /// Start the next prompt on the same session with only the new user text.
-    Turn(String),
+    /// Start the next prompt on the same session with only the new user prompt content.
+    Turn {
+        text: String,
+        images: Vec<(String, String)>,
+    },
     /// The conversation diverged from the session (edit, revert, compaction, changed
     /// instructions or tools) or the agent exited: open a new session with history.
     Fresh(&'static str),
@@ -1062,14 +1291,23 @@ fn resume_state(
     }
     let mut index = before;
     let mut current = Vec::new();
+    let mut images = Vec::new();
     let mut matched_inputs = 0;
     for message in tail {
         match message["role"].as_str() {
             Some("assistant") if current.is_empty() => {}
             Some("user") => {
-                let Some(text) = user_text(message) else {
+                let Some(text) = user_prompt_text(message) else {
                     return Ok(Resume::Fresh("the conversation changed"));
                 };
+                if let Some(parts) = message["content"].as_array() {
+                    images.extend(
+                        parts
+                            .iter()
+                            .filter_map(image_part)
+                            .map(|(mime, data)| (mime.to_owned(), data.to_owned())),
+                    );
+                }
                 if current_user_inputs.contains(&index) {
                     matched_inputs += 1;
                 }
@@ -1086,21 +1324,45 @@ fn resume_state(
     {
         return Ok(Resume::Fresh("the conversation changed"));
     }
-    Ok(Resume::Turn(text))
+    Ok(Resume::Turn { text, images })
 }
 
 #[cfg(unix)]
-fn user_text(message: &Value) -> Option<String> {
+fn image_part(part: &Value) -> Option<(&str, &str)> {
+    let mime = part["mediaType"]
+        .as_str()
+        .filter(|mime| mime.starts_with("image/"))?;
+    (part["type"] == "file").then_some(())?;
+    let data = part["data"].as_str().filter(|data| !data.is_empty())?;
+    Some((mime, data))
+}
+
+#[cfg(unix)]
+fn user_prompt_text(message: &Value) -> Option<String> {
     let parts = message["content"]
         .as_array()?
         .iter()
-        .map(|part| {
-            (part["type"] == "text")
-                .then(|| part["text"].as_str())
-                .flatten()
+        .map(|part| match image_part(part) {
+            Some((mime, _)) => Some(format!("[image: {mime}]")),
+            None => (part["type"] == "text")
+                .then(|| part["text"].as_str().map(str::to_owned))
+                .flatten(),
         })
         .collect::<Option<Vec<_>>>()?;
     Some(parts.join("\n"))
+}
+
+#[cfg(unix)]
+fn current_user_images(history: &[Value], current_user_inputs: &[usize]) -> Vec<(String, String)> {
+    history
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .enumerate()
+        .filter(|(index, _)| current_user_inputs.contains(index))
+        .flat_map(|(_, message)| message["content"].as_array().into_iter().flatten())
+        .filter_map(image_part)
+        .map(|(mime, data)| (mime.to_owned(), data.to_owned()))
+        .collect()
 }
 
 #[cfg(unix)]

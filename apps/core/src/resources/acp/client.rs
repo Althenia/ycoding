@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -123,6 +123,7 @@ pub(crate) struct Client {
     pub incoming: Inbox,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<agent_client_protocol::Result<()>>>,
+    images: AtomicBool,
 }
 
 #[cfg(unix)]
@@ -195,6 +196,7 @@ impl Client {
             incoming,
             stop: Some(stop),
             task: Some(task),
+            images: AtomicBool::new(false),
         })
     }
 
@@ -220,7 +222,17 @@ impl Client {
         if response.protocol_version != agent_client_protocol::schema::ProtocolVersion::V1 {
             return Err(agent_client_protocol::Error::invalid_params());
         }
+        self.accept_images(response.agent_capabilities.prompt_capabilities.image);
         Ok(response)
+    }
+
+    pub fn accept_images(&self, accepted: bool) {
+        self.images.store(accepted, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    pub fn accepts_images(&self) -> bool {
+        self.images.load(Ordering::Relaxed)
     }
 
     pub async fn new_session(

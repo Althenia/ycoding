@@ -1042,6 +1042,344 @@ mod runner {
     }
 
     #[tokio::test]
+    async fn antigravity_compaction_with_active_skills_preserves_acp_prompt_format_across_turns_and_resume()
+     {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            resources::domain_state::DomainState,
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+                skill::{InstructionsFuture, Resolver, SkillsFuture},
+            },
+            tools::{
+                builtin::antigravity::CatalogSource,
+                context::policy::LeafPolicy,
+                policy::{
+                    Authority, Event,
+                    helper::{CompactionScope, ModelSelection},
+                    permissions::Permissions,
+                },
+            },
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId, skill};
+        use ycoding_store::session::ContextStateTable;
+
+        struct SkillFixture(skill::Info);
+        impl Resolver for SkillFixture {
+            fn list(&self) -> SkillsFuture<'_> {
+                let skill = self.0.clone();
+                Box::pin(async move { Ok(vec![skill]) })
+            }
+
+            fn instructions<'a>(&'a self, info: &'a skill::Info) -> InstructionsFuture<'a> {
+                Box::pin(async move {
+                    Ok(format!(
+                        "<skill_content name=\"{}\">\n{}\n</skill_content>",
+                        info.name.as_str().unwrap(),
+                        info.content.as_str().unwrap()
+                    )
+                    .into())
+                })
+            }
+        }
+
+        async fn approve_launch(
+            events: &mut mpsc::UnboundedReceiver<Event>,
+            permissions: &Permissions,
+            guardrails: &Guardrails,
+            id: &session::Id,
+        ) {
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.type_, "permission.asked");
+            let pending = permissions.list();
+            assert_eq!(pending.len(), 1);
+            permissions
+                .reply(&pending[0].id, permission::Reply("once".into()), None)
+                .unwrap();
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.type_, "guardrail.asked");
+            let pending = guardrails.list_ordered();
+            assert_eq!(pending.len(), 1);
+            guardrails
+                .reply(id, &pending[0].1.id, guardrail::Reply::Once)
+                .unwrap();
+        }
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    count=0
+    if [ -f "$marker_dir/sessions" ]; then count=$(wc -l < "$marker_dir/sessions" | tr -d ' '); fi
+    count=$((count + 1))
+    session_id="fixture-session-$count"
+    printf '%s\n' "$session_id" >> "$marker_dir/sessions"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" "$session_id" ;;"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;"#,
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$session_id" "$options"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}\n' "$session_id" ;;"#,
+            )
+            .replace(
+                r#"  *'"method":"session/prompt"'*)
+    case "$line" in *'"text":"."'*|*'Current user request:\n."'*|*'\"text\":\".\"'*) ;; *) exit 9 ;; esac
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/prompt"'*)
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' "$session_id" >> "$marker_dir/prompt-sessions"
+    printf '%s\n' "$line" >> "$marker_dir/prompts"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}\n' "$session_id"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}\n' "$session_id"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+            );
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_compact_skills");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| {
+                ycoding_store::session::SessionTable::insert(tx, &record)?;
+                ycoding_store::session::RevisionTable::insert(
+                    tx,
+                    &ycoding_store::session::Revision {
+                        session_id: "ses_agy_compact_skills".into(),
+                        revision: 0,
+                        parent_revision: None,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activation_event_id: None,
+                        activation_sequence: None,
+                        time_created: 0,
+                    },
+                )?;
+                ContextStateTable::insert(
+                    tx,
+                    &ycoding_store::session::ContextState {
+                        session_id: "ses_agy_compact_skills".into(),
+                        status: "active".into(),
+                        revision: 0,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activated_event_id: None,
+                        time_activated: None,
+                        error_code: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let skill_path = fixture.write("skills/audit/SKILL.md", "Audit guidance");
+        let skill = skill::Info::decode(
+            &parse_json(
+                &serde_json::json!({
+                    "id": "audit",
+                    "name": "Audit",
+                    "location": skill_path.to_str().unwrap(),
+                    "content": "Audit guidance"
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut services = recovery_services(
+            &store,
+            "http://127.0.0.1:1",
+            &fixture.0,
+            Vec::new(),
+            false,
+            registry(),
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(skill)));
+        services.compaction.keep_recent_messages = 0;
+        services
+            .helpers
+            .compaction_scopes
+            .insert(CompactionScope::Main, ModelSelection::Session);
+        let mut build_agent = agent::empty("build".into());
+        build_agent.permissions = permission::Ruleset::decode(
+            &parse_json(r#"[{"action":"skill","resource":"*","effect":"allow"}]"#).unwrap(),
+        )
+        .unwrap();
+        let mut compaction_agent = agent::empty("compaction".into());
+        compaction_agent.model = Some(
+            Ref::decode(&parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap())
+                .unwrap(),
+        );
+        services.agents =
+            DomainState::new(agent::Service::new(vec![build_agent, compaction_agent]));
+        services
+            .instructions
+            .push(ycoding_core::instructions::constant(
+                "fixture/antigravity",
+                "Normal runner fixture instruction",
+            ));
+        let service = services.store.clone();
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "acp-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        services.guardrails = guardrails.clone();
+        let autonomy = AutonomyService::new(store.client());
+        let runner = Arc::new(Local::new(services).with_antigravity(AntigravityHost::new(
+            CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+            Some(executable.clone()),
+            LeafPolicy {
+                permissions: permissions.clone(),
+                guardrails: guardrails.clone(),
+            },
+            autonomy.clone(),
+        )));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_compact_skills").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+
+        let prompts = || {
+            std::fs::read_to_string(fixture.0.join("prompts"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(runner.load_skill(&id, None, &"audit".into()).await.unwrap());
+        let turn_one = format!(
+            "Objective: verify ACP prompt assembly with skills and compaction. {}",
+            "Synthetic context filler for compaction boundary reduction. ".repeat(120)
+        );
+        checkpoint::admit(&service, "ses_agy_compact_skills", "msg_1", &turn_one, 4).await;
+        let run_one = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        run_one.await.unwrap().unwrap();
+
+        let compaction = tokio::spawn({
+            let runner = runner.clone();
+            let id = id.clone();
+            async move { runner.compact(&id, None).await }
+        });
+        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        let job = compaction.await.unwrap().unwrap();
+        assert_eq!(job.status.as_str(), Some("ended"));
+
+        // Forced resume right after compaction (with restored skill and no remaining User message)
+        // anchors on the compaction checkpoint rather than failing with invalid user message format.
+        coordinator.run(&id).await.unwrap();
+        let after_resume = prompts();
+        assert_eq!(after_resume.len(), 2);
+        let resume_text = after_resume[1]["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            resume_text.contains(r#"<skill_content name=\"Audit\">"#),
+            "{resume_text}"
+        );
+        assert!(resume_text.contains("Audit guidance"), "{resume_text}");
+        assert!(
+            resume_text.contains("Current user request:\n<conversation-checkpoint>"),
+            "{resume_text}"
+        );
+
+        // Next user turn after compaction + restored skill succeeds and preserves all content.
+        checkpoint::admit(
+            &service,
+            "ses_agy_compact_skills",
+            "msg_2",
+            "Continue with audit skill",
+            6,
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let after_turn_two = prompts();
+        assert_eq!(after_turn_two.len(), 3);
+        assert_eq!(
+            after_turn_two[2]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Continue with audit skill"}])
+        );
+        coordinator.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn antigravity_headless_streams_tools_and_reuses_session_across_turns_and_restarts() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{

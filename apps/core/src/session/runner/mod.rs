@@ -3421,9 +3421,12 @@ impl Local {
                 current_input_ids = std::mem::take(&mut promoted_input_ids);
             }
             if provider_context.is_some() {
-                if current_input_ids.is_empty() {
-                    current_input_ids.extend(inputs.iter().map(|id| id.as_lossless().clone()));
-                }
+                current_input_ids = resolve_provider_current_input_ids(
+                    &current_input_ids,
+                    &inputs,
+                    &loaded,
+                    &prepared.messages,
+                );
                 prepared.current_input_ids = current_input_ids.clone();
             }
             let tracked = Tracked {
@@ -6089,6 +6092,60 @@ fn without_continuation(request: &llm::Request) -> llm::Request {
     request
 }
 
+fn resolve_provider_current_input_ids(
+    current_input_ids: &[ycoding_schema::LosslessString],
+    unconsumed_user_ids: &[session_message::Id],
+    loaded: &[session_message::Info],
+    messages: &[llm::Message],
+) -> Vec<ycoding_schema::LosslessString> {
+    let visible_users: std::collections::BTreeSet<&ycoding_schema::LosslessString> = messages
+        .iter()
+        .filter(|message| message.role == llm::Role::User)
+        .filter_map(|message| message.id.as_ref())
+        .collect();
+    let retained: Vec<_> = current_input_ids
+        .iter()
+        .filter(|id| visible_users.contains(id))
+        .cloned()
+        .collect();
+    if !retained.is_empty() {
+        return retained;
+    }
+    let unconsumed: Vec<_> = unconsumed_user_ids
+        .iter()
+        .map(session_message::Id::as_lossless)
+        .filter(|id| visible_users.contains(id))
+        .cloned()
+        .collect();
+    if !unconsumed.is_empty() {
+        return unconsumed;
+    }
+    if let Some(id) = loaded.iter().rev().find_map(|message| match message {
+        session_message::Info::User(user) if visible_users.contains(user.id.as_lossless()) => {
+            Some(user.id.as_lossless().clone())
+        }
+        _ => None,
+    }) {
+        return vec![id];
+    }
+    if let Some(id) = loaded.iter().rev().find_map(|message| {
+        if matches!(message, session_message::Info::Skill(_)) {
+            return None;
+        }
+        let id = message_id(message)?;
+        visible_users.contains(&id).then_some(id)
+    }) {
+        return vec![id];
+    }
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == llm::Role::User)
+        .find_map(|message| message.id.clone())
+        .into_iter()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ai_error, retains_disabled_tool_definitions};
@@ -6302,6 +6359,101 @@ mod tests {
         assert_eq!(
             super::continuation::options_digest(&base),
             super::continuation::options_digest(&with_ws)
+        );
+    }
+
+    #[test]
+    fn provider_current_input_ids_survive_consumed_resumes_and_compaction_with_skills() {
+        use super::resolve_provider_current_input_ids;
+        use ycoding_ai::llm;
+        use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+        let user_msg = |id: &str, consumed: Option<u64>| {
+            let time = match consumed {
+                Some(consumed) => format!(r#"{{"created":1,"consumed":{consumed}}}"#),
+                None => r#"{"created":1}"#.to_owned(),
+            };
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"user","id":"{id}","text":"hello","time":{time}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let skill_msg = |id: &str| {
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"skill","id":"{id}","skill":"rust-developer","name":"Rust Developer","text":"skill body","time":{{"created":2}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let checkpoint_msg = |id: &str| {
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"synthetic","id":"{id}","text":"<conversation-checkpoint>summary</conversation-checkpoint>","time":{{"created":1}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let llm_user = |id: &str| {
+            let mut message = llm::Message::user("body");
+            message.id = Some(id.into());
+            message
+        };
+
+        let resumed_loaded = vec![
+            user_msg("msg_old", Some(2)),
+            user_msg("msg_active", Some(3)),
+        ];
+        let resumed_messages = vec![llm_user("msg_old"), llm_user("msg_active")];
+        assert_eq!(
+            resolve_provider_current_input_ids(&[], &[], &resumed_loaded, &resumed_messages),
+            vec!["msg_active".into()]
+        );
+
+        let compacted_loaded = vec![
+            checkpoint_msg("msg_compaction_abc"),
+            skill_msg("msg_skill_1"),
+        ];
+        let compacted_messages = vec![
+            llm_user("msg_compaction_abc"),
+            llm_user("msg_skill_1"),
+            llm::Message::new(llm::Role::Tool, vec![]),
+        ];
+        assert_eq!(
+            resolve_provider_current_input_ids(
+                &["msg_compacted_away".into()],
+                &[],
+                &compacted_loaded,
+                &compacted_messages,
+            ),
+            vec!["msg_compaction_abc".into()]
+        );
+
+        let follow_up_loaded = vec![
+            checkpoint_msg("msg_compaction_abc"),
+            skill_msg("msg_skill_1"),
+            user_msg("msg_new", None),
+            skill_msg("msg_skill_2"),
+        ];
+        let follow_up_messages = vec![
+            llm_user("msg_compaction_abc"),
+            llm_user("msg_skill_1"),
+            llm_user("msg_new"),
+            llm_user("msg_skill_2"),
+        ];
+        assert_eq!(
+            resolve_provider_current_input_ids(
+                &["msg_new".into()],
+                &[],
+                &follow_up_loaded,
+                &follow_up_messages,
+            ),
+            vec!["msg_new".into()]
         );
     }
 }
