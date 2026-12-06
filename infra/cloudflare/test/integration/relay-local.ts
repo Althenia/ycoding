@@ -17,7 +17,7 @@ import { readdirSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { RemoteCloseCode, deviceSignaturePayload } from "../../../../packages/remote/src/index"
+import { RemoteCloseCode, deviceSignaturePayload } from "../../../../apps/shared/src/remote/index"
 import { base64UrlEncode, sha256Hex } from "../../src/auth/crypto"
 import { isolatedEnvironment } from "./versioned-relay-worker"
 

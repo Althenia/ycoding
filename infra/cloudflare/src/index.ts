@@ -4,8 +4,8 @@
  * Surface:
  * - `GET /health` liveness probe.
  * - `/api/auth/*`, `/api/me`, `/api/devices/*` authentication and device metadata.
- * - `/ws/v4/agent` and `/ws/v5/agent` bearer-authenticated local agent sockets.
- * - `/ws/v4/client` and `/ws/v5/client` same-origin browser session sockets.
+ * - `/ws/v4/agent` (JSON) and `/moq/v5/agent` (MoQ draft-16 over QMux WebSocket) bearer-authenticated local agent sockets.
+ * - `/ws/v4/client` (JSON) and `/moq/v5/client` (MoQ draft-16 over QMux WebSocket) same-origin browser session sockets.
  * - `/api/remote/devices/*` authenticated Session content streams.
  * - everything else is served from the asset binding (landing, docs, changelog,
  *   and the `/remote/*` SPA owned by the web lane).

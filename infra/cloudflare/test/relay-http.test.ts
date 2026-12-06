@@ -14,8 +14,8 @@ import {
   BulkEndSchema,
   ContentKind,
   LedgerClass,
-} from "../../../packages/protocol/src/v5"
-import { frameReservation, readHttpBulk, remoteDescriptors } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import { frameReservation, readHttpBulk, remoteDescriptors } from "../../../apps/shared/src/remote/index"
 
 async function fixture(length = 65537, options: Parameters<typeof harness>[0] = {}) {
   const h = await harness(options)

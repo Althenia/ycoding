@@ -9,10 +9,10 @@ import {
   operations,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
-} from "../../../packages/protocol/src/v5"
-import type { Frame } from "../../../packages/protocol/src/v5"
-import type { Connection } from "../../../packages/protocol/src/v5/connection"
-import { frameReservation } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import type { Frame } from "../../../apps/shared/src/protocol/v5"
+import type { Connection } from "../../../apps/shared/src/protocol/v5/connection"
+import { frameReservation } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
 test.each(["status", "inventoryInvalidated", "resyncRequired", "streamEnd"] as const)(

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
-import { RemoteLimits } from "../../../packages/remote/src/index"
+import { RemoteLimits } from "../../../apps/shared/src/remote/index"
 import { createPreviewDirectoryStore } from "../src/preview/directory-store"
 import { createPreviewRelay, type PreviewRelayDeps } from "../src/relay/preview"
 

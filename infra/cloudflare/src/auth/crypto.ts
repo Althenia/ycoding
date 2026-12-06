@@ -1,4 +1,4 @@
-import type { RemotePublicKey } from "../../../../packages/remote/src/index"
+import type { RemotePublicKey } from "../../../../apps/shared/src/remote/index"
 
 /** Unpadded base64url, matching the wire contract in `packages/remote`. */
 export function base64UrlEncode(bytes: Uint8Array): string {

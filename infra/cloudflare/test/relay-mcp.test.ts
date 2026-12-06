@@ -12,9 +12,9 @@ import {
   encodeStrict,
   mcp_request_RequestSchema,
   operations,
-} from "../../../packages/protocol/src/v5"
-import { retiredOperations } from "../../../packages/protocol/src/v5/retired-operations"
-import { frameReservation } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import { retiredOperations } from "../../../apps/shared/src/protocol/v5/retired-operations"
+import { frameReservation } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
 test("the binary relay rejects the retired MCP request without closing the browser or dispatching to the agent", async () => {

@@ -13,6 +13,150 @@ const interactionFiles = ["icons/active-16.png", "icons/active-32.png", "icons/i
 const desktop = "YCoding Desktop.app"
 const desktopArchive = `YCoding-Desktop-v${version}-darwin-arm64.zip`
 const windowsArchive = `ycoding-${version}-windows-x64.zip`
+const splitVersion = "0.14.0-rc.1"
+const runtimeBytes = "synthetic signed Rust runtime\n"
+const runtimePath = "backend/ycoding-runtime"
+const sha256 = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex")
+
+async function nativeDesktopFixture(root: string, release: string, runtime = runtimeBytes) {
+  const source = path.join(root, "desktop", desktop)
+  const contents = path.join(source, "Contents")
+  await Bun.write(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>app.ycoding.desktop</string>
+<key>CFBundleExecutable</key><string>ycoding-desktop</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
+<key>CFBundleShortVersionString</key><string>${release.split(/[-+]/)[0]}</string>
+<key>CFBundleVersion</key><string>${release.split(/[-+]/)[0]}</string>
+<key>YCodingReleaseVersion</key><string>${release}</string>
+</dict></plist>\n`)
+  await Bun.write(path.join(contents, "MacOS/ycoding-desktop"), "synthetic native Desktop executable\n")
+  await fs.chmod(path.join(contents, "MacOS/ycoding-desktop"), 0o755)
+  await Bun.write(path.join(contents, "Resources/AppIcon.icns"), "synthetic icon\n")
+  await Bun.write(path.join(contents, "Resources", runtimePath), runtime)
+  await fs.chmod(path.join(contents, "Resources", runtimePath), 0o755)
+  await Bun.write(path.join(contents, "Resources/backend-manifest.json"), JSON.stringify({ version: release, files: { [runtimePath]: sha256(runtime) } }))
+  await Bun.write(path.join(contents, "_CodeSignature/CodeResources"), "synthetic signature\n")
+  return source
+}
+
+function zipDesktop(source: string, archive: string) {
+  expect(Bun.spawnSync(["zip", "-qry", archive, desktop], { cwd: path.dirname(source) }).exitCode).toBe(0)
+}
+
+test("0.14 archives preserve the standalone TUI and checksum only a matching native app and sidecar", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-split-archive-"))
+  try {
+    const source = await fixture(root, "darwin-arm64", version)
+    await Bun.write(path.join(source, "ycoding-runtime"), runtimeBytes)
+    await fs.chmod(path.join(source, "ycoding-runtime"), 0o755)
+    const cli = execute(root, ["create", "darwin-arm64", splitVersion, source, "prepared"])
+    expect(cli.exitCode, cli.stderr.toString()).toBe(0)
+    const dir = path.join(root, "prepared")
+    const cliArchive = path.join(dir, `ycoding-${splitVersion}-darwin-arm64.tar.gz`)
+    for (const [name, expected] of [["ycoding-native", "synthetic executable\n"], ["ycoding-runtime", runtimeBytes]] as const) {
+      const entry = Bun.spawnSync(["tar", "-xOzf", cliArchive, name])
+      expect(entry.exitCode).toBe(0)
+      expect(entry.stdout.toString()).toBe(expected)
+    }
+    const app = await nativeDesktopFixture(root, splitVersion, "a different signed runtime\n")
+    const zip = path.join(dir, `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`)
+    if (process.platform === "darwin") {
+      const archived = execute(root, ["create-desktop", splitVersion, app, dir])
+      expect(archived.exitCode, archived.stderr.toString()).toBe(0)
+    } else zipDesktop(app, zip)
+    const mismatching = execute(root, ["finalize", splitVersion, dir, "release"])
+    expect(mismatching.exitCode).not.toBe(0)
+    expect(mismatching.stderr.toString()).toContain("CLI and Desktop runtime digests do not match")
+    expect(await fs.readdir(path.join(root, "release"))).toEqual([])
+    await fs.unlink(zip)
+    await nativeDesktopFixture(root, splitVersion)
+    zipDesktop(app, zip)
+    const final = execute(root, ["finalize", splitVersion, dir, "release"])
+    expect(final.exitCode, final.stderr.toString()).toBe(0)
+    const release = path.join(root, "release")
+    const checksums = `ycoding-${splitVersion}-checksums.txt`
+    const assets = ["LICENSE", "NOTICE", path.basename(zip), path.basename(cliArchive)]
+    expect((await fs.readdir(release)).sort()).toEqual([...assets, checksums].sort())
+    const records = (await Bun.file(path.join(release, checksums)).text()).trim().split("\n")
+    expect(records.map((line) => line.slice(66)).sort()).toEqual(assets.sort())
+    for (const record of records) {
+      const hash = new Bun.CryptoHasher("sha256").update(await Bun.file(path.join(release, record.slice(66))).arrayBuffer()).digest("hex")
+      expect(record.slice(0, 64)).toBe(hash)
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each([
+  ["missing", "entries"], ["duplicate", "entries"], ["unsafe", "entries"], ["symlink", "entry type"],
+  ["empty", "empty runtime"], ["nonexecutable", "executable mode"], ["writable", "executable mode"],
+])("0.14 finalization rejects %s CLI runtime", async (kind, error) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-split-runtime-"))
+  try {
+    const source = await fixture(root, "darwin-arm64", version)
+    const runtime = path.join(source, "ycoding-runtime")
+    await fs.rename(path.join(source, "ycoding"), path.join(source, "ycoding-native"))
+    if (kind === "symlink") await fs.symlink("ycoding-native", runtime)
+    else await fs.writeFile(runtime, kind === "empty" ? "" : runtimeBytes, { mode: kind === "nonexecutable" ? 0o644 : 0o755 })
+    if (kind === "writable") await fs.chmod(runtime, 0o777)
+    const output = path.join(root, "prepared")
+    await fs.mkdir(output)
+    const runtimeEntries = kind === "missing" ? [] : kind === "duplicate" ? ["ycoding-runtime", "ycoding-runtime"] : kind === "unsafe" ? ["./ycoding-runtime"] : ["ycoding-runtime"]
+    expect(Bun.spawnSync(["tar", "-czf", path.join(output, `ycoding-${splitVersion}-darwin-arm64.tar.gz`), "ycoding-native", ...runtimeEntries, "YCoding Interaction.app", "ycoding-chrome-extension"], { cwd: source, env: { ...process.env, COPYFILE_DISABLE: "1" } }).exitCode).toBe(0)
+    zipDesktop(await nativeDesktopFixture(root, splitVersion), path.join(output, `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`))
+    const final = execute(root, ["finalize", splitVersion, output, "release"])
+    expect(final.exitCode).not.toBe(0)
+    expect(final.stderr.toString()).toContain(error)
+    expect(await fs.readdir(path.join(root, "release"))).toEqual([])
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
+
+test.each(["valid", "wrong version", "wrong identifier", "wrong executable", "manifest digest", "manifest extra field", "manifest duplicate path", "manifest escape", "symlink runtime", "nonexecutable runtime", "missing seal", "extra asset"])("0.14 Desktop-only finalization validates %s app layout and metadata", async (kind) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ycoding-native-desktop-archive-"))
+  try {
+    const source = await nativeDesktopFixture(root, kind === "wrong version" ? "0.14.0" : splitVersion)
+    const plist = path.join(source, "Contents/Info.plist")
+    const resources = path.join(source, "Contents/Resources")
+    const manifest = path.join(resources, "backend-manifest.json")
+    if (kind === "wrong identifier") await Bun.write(plist, (await Bun.file(plist).text()).replace("app.ycoding.desktop", "app.other.desktop"))
+    if (kind === "wrong executable") await Bun.write(plist, (await Bun.file(plist).text()).replace(">ycoding-desktop<", ">launcher<"))
+    if (kind.startsWith("manifest")) {
+      const json = await Bun.file(manifest).text()
+      const digest = sha256(runtimeBytes)
+      await Bun.write(manifest, kind === "manifest digest" ? json.replace(digest, "0".repeat(64))
+        : kind === "manifest extra field" ? json.replace("{", '{"unexpected":true,')
+        : kind === "manifest escape" ? json.replace(runtimePath, `../${runtimePath}`)
+        : json.replace(`"${runtimePath}":`, `"${runtimePath}":"${digest}","${runtimePath}":`))
+    }
+    if (kind === "symlink runtime") {
+      await fs.unlink(path.join(resources, runtimePath))
+      await fs.symlink("../AppIcon.icns", path.join(resources, runtimePath))
+    }
+    if (kind === "nonexecutable runtime") await fs.chmod(path.join(resources, runtimePath), 0o644)
+    if (kind === "missing seal") await fs.unlink(path.join(source, "Contents/_CodeSignature/CodeResources"))
+    if (kind === "extra asset") await Bun.write(path.join(resources, "legacy.js"), "unexpected\n")
+    const dir = path.join(root, "prepared")
+    await fs.mkdir(dir)
+    zipDesktop(source, path.join(dir, `YCoding-Desktop-v${splitVersion}-darwin-arm64.zip`))
+    const final = execute(root, ["finalize-desktop", splitVersion, dir, "release"])
+    const manifestPath = path.join(root, "release", `ycoding-desktop-${splitVersion}-checksums.txt`)
+    if (kind === "valid") {
+      expect(final.exitCode, final.stderr.toString()).toBe(0)
+      expect((await Bun.file(manifestPath).text()).trim().split("\n")).toHaveLength(3)
+    } else {
+      expect(final.exitCode).not.toBe(0)
+      expect(final.stderr.toString()).toMatch(/Invalid desktop release (?:archive|payload)/)
+      expect(await Bun.file(manifestPath).exists()).toBe(false)
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})
 
 async function windowsFixture(root: string) {
   const source = path.join(root, "windows-x64")
@@ -355,7 +499,7 @@ test("native archive finalize needs no installed dependencies and publishes only
   try {
     const input = await archives(root)
     const checkout = path.join(root, "checkout")
-    for (const file of ["script/release-archive.ts", "packages/core/src/browser/extension.ts", "packages/cli/src/update/interaction-layout.ts", "LICENSE", "NOTICE"])
+    for (const file of ["script/release-archive.ts", "script/release-layout.ts", "LICENSE", "NOTICE"])
       await Bun.write(path.join(checkout, file), Bun.file(path.join(import.meta.dir, "..", file)))
     const result = Bun.spawnSync([process.execPath, path.join(checkout, "script/release-archive.ts"), "finalize", version, input, "release"], { cwd: root, stdout: "pipe", stderr: "pipe" })
     expect(result.exitCode, result.stderr.toString()).toBe(0)

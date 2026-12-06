@@ -21,6 +21,8 @@
       "/.well-known/*",
       "/ws",
       "/ws/*",
+      "/moq",
+      "/moq/*",
       "/health",
       "/remote",
       "/remote/*",

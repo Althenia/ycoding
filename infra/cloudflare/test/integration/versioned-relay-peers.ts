@@ -3,8 +3,9 @@ import { mkdir } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import type { WebSocketOptions } from "bun"
 import { enroll, generateDeviceKey, signChallenge } from "../../../../packages/cli/src/remote-credentials"
-import { FrameSchema, PeerRole, decodeStrict, type Frame } from "../../../../packages/remote/src/index"
-import { TestPeer } from "../../../../packages/remote/test/peer"
+import { MOQ_SUBPROTOCOL, MoqCarrier } from "../../../../apps/shared/src/protocol/v5/moq"
+import { FrameSchema, PeerRole, WireLimit, decodeStrict, type Frame } from "../../../../apps/shared/src/remote/index"
+import { MoqPeer } from "./moq-peer"
 import { eventually, isolatedEnvironment, record } from "./versioned-relay-worker"
 
 export type Check = (label: string, run: () => Promise<void>) => Promise<void>
@@ -16,10 +17,15 @@ export function connectSocket(url: string, headers: Record<string, string>) {
 }
 
 export function socketURL(origin: string, version: "v4" | "v5", deviceID?: string) {
-  const url = new URL(`/ws/${version}/${deviceID ? "client" : "agent"}`, origin)
+  const url = new URL(`/${version === "v5" ? "moq" : "ws"}/${version}/${deviceID ? "client" : "agent"}`, origin)
   if (deviceID) url.searchParams.set("device", deviceID)
   url.protocol = "ws:"
   return url.toString()
+}
+
+/** The upgrade offer each relay version requires: v5 sockets negotiate exactly the MoQ subprotocol. */
+export function upgradeOffer(version: "v4" | "v5"): Record<string, string> {
+  return version === "v5" ? { "sec-websocket-protocol": MOQ_SUBPROTOCOL } : {}
 }
 
 export function browserHeaders(origin: string, cookie: string) {
@@ -146,10 +152,22 @@ export async function authorizationMatrix(
         headers: browser,
       },
     ]
+    if (version === "v5")
+      for (const [label, url, headers] of [
+        ["agent", socketURL(origin, version), { authorization: `Bearer ${probe.accessToken}` }],
+        ["client", socketURL(origin, version, probe.deviceID), browser],
+      ] as const)
+        for (const offer of [undefined, "qmux-01.moqt-15", `${MOQ_SUBPROTOCOL}, qmux-01.moqt-15`])
+          cases.push({
+            label: `${label} without exactly the MoQ subprotocol (${offer ?? "none"})`,
+            url,
+            status: 400,
+            headers: offer === undefined ? { ...headers, "sec-websocket-protocol": "" } : { ...headers, "sec-websocket-protocol": offer },
+          })
     for (const { label, url, status, headers } of cases) {
       await check(`${version} ${label}`, async () => {
         const response = await fetch(url.replace(/^ws:/, "http:"), {
-          headers: { upgrade: "websocket", ...headers },
+          headers: { upgrade: "websocket", ...upgradeOffer(version), ...headers },
           signal: AbortSignal.timeout(5000),
         })
         assert.equal(response.status, status)
@@ -173,7 +191,7 @@ export async function wireMatrix(origin: string, owner: string, probe: Device, c
       ["malformed protobuf", new Uint8Array([0xff])],
     ] as const) {
       await check(`v5 ${name} rejects ${label} before any application delivery`, async () => {
-        await rejectsFrame(v5, headers, value, 1008, true)
+        await rejectsMoqFrame(v5, headers, role, value)
       })
     }
     for (const [label, alter] of [
@@ -193,7 +211,7 @@ export async function wireMatrix(origin: string, owner: string, probe: Device, c
       ],
     ] as const) {
       await check(`v5 ${name} rejects a valid protobuf Hello with ${label}`, async () => {
-        const peer = new TestPeer(v5, headers, role, undefined, (frame) => {
+        const peer = new MoqPeer(v5, headers, role, undefined, (frame) => {
           alter(frame)
           return frame
         })
@@ -213,13 +231,7 @@ export async function wireMatrix(origin: string, owner: string, probe: Device, c
   }
 }
 
-async function rejectsFrame(
-  url: string,
-  headers: Record<string, string>,
-  payload: string | Uint8Array,
-  code: number,
-  binary = false,
-) {
+async function rejectsFrame(url: string, headers: Record<string, string>, payload: Uint8Array, code: number) {
   const socket = connectSocket(url, headers)
   socket.binaryType = "arraybuffer"
   const received: unknown[] = []
@@ -230,18 +242,61 @@ async function rejectsFrame(
     const result = await Promise.race([closed, Bun.sleep(5000).then(() => undefined)])
     assert.equal(result?.code, code, "The real Durable Object must reject the frame")
     for (const value of received) {
-      if (binary) {
-        assert.ok(value instanceof ArrayBuffer)
-        assert.equal(
-          decodeStrict(FrameSchema, new Uint8Array(value)).body.case,
-          "hello",
-          "Rejected frame disclosed state",
-        )
-      } else {
-        assert.equal(typeof value, "string")
-        assert.doesNotMatch(String(value), /"(?:result|response|event)"/, "Rejected frame disclosed state")
-      }
+      assert.equal(typeof value, "string")
+      assert.doesNotMatch(String(value), /"(?:result|response|event)"/, "Rejected frame disclosed state")
     }
+  } finally {
+    if (socket.readyState < WebSocket.CLOSING) socket.close()
+  }
+}
+
+/**
+ * Sends a text WebSocket message (a carrier failure) or one malformed v5 object over an otherwise valid
+ * draft-16 session and requires the v5 close before establishment, after a matching MoQ close.
+ */
+async function rejectsMoqFrame(
+  url: string,
+  headers: Record<string, string>,
+  role: PeerRole.AGENT | PeerRole.REMOTE_CLIENT,
+  payload: string | Uint8Array,
+) {
+  const socket = connectSocket(url, { ...headers, "sec-websocket-protocol": MOQ_SUBPROTOCOL })
+  socket.binaryType = "arraybuffer"
+  const carrier = MoqCarrier.create({
+    side: "initiator",
+    maxIncomingFrameBytes: role === PeerRole.AGENT ? WireLimit.CLIENT_FRAME_BYTES : WireLimit.SERVER_FRAME_BYTES,
+  })
+  const frames: Uint8Array[] = []
+  const moqCloses: unknown[] = []
+  let sent = false
+  socket.addEventListener("open", () => {
+    assert.equal(socket.protocol, MOQ_SUBPROTOCOL)
+    if (typeof payload === "string") {
+      sent = true
+      socket.send(payload)
+      return
+    }
+    for (const message of carrier.start()) socket.send(message)
+  }, { once: true })
+  socket.addEventListener("message", (event) => {
+    assert.ok(event.data instanceof ArrayBuffer)
+    const received = carrier.receive(new Uint8Array(event.data))
+    frames.push(...received.frames)
+    if (received.close) moqCloses.push(received.close.code)
+    if (socket.readyState !== WebSocket.OPEN) return
+    for (const message of received.send) socket.send(message)
+    if (!sent && typeof payload !== "string" && carrier.ready) {
+      sent = true
+      for (const message of carrier.send(payload)) socket.send(message)
+    }
+  })
+  const closed = new Promise<CloseEvent>((resolve) => socket.addEventListener("close", resolve, { once: true }))
+  try {
+    const result = await Promise.race([closed, Bun.sleep(5000).then(() => undefined)])
+    assert.equal(result?.code, 1008, "The real Durable Object must reject the input")
+    assert.deepEqual(moqCloses, [1008], "The relay must send the MoQ close before the WebSocket close")
+    for (const frame of frames)
+      assert.equal(decodeStrict(FrameSchema, frame).body.case, "hello", "Rejected input disclosed state")
   } finally {
     if (socket.readyState < WebSocket.CLOSING) socket.close()
   }

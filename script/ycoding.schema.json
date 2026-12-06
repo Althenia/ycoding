@@ -1,0 +1,3945 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ycoding.althenia.app/ycoding.schema.json",
+  "title": "YCoding configuration",
+  "$ref": "#/$defs/Config.Info",
+  "$defs": {
+    "Model.ProfileName": {
+      "type": "string",
+      "allOf": [
+        {
+          "minLength": 1
+        }
+      ]
+    },
+    "Config.ModelSelection": {
+      "anyOf": [
+        {
+          "type": "string",
+          "allOf": [
+            {
+              "pattern": "^(?:[^/#]+#)?[^/#]+\\/[^#]+(?:#[^#]+)?$"
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "providerID": {
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "^[^/#]+$"
+                }
+              ]
+            },
+            "model": {
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "^[^#]+$"
+                }
+              ]
+            },
+            "variant": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "allOf": [
+                    {
+                      "pattern": "^[^#]+$"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "profile": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Model.ProfileName"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "providerID",
+            "model"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Permission.Effect": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "deny",
+        "ask"
+      ]
+    },
+    "Permission.Rule": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "resource": {
+          "type": "string"
+        },
+        "effect": {
+          "$ref": "#/$defs/Permission.Effect"
+        }
+      },
+      "required": [
+        "action",
+        "resource",
+        "effect"
+      ],
+      "additionalProperties": false
+    },
+    "Permission.Ruleset": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Permission.Rule"
+      }
+    },
+    "Config.Provider.Request": {
+      "type": "object",
+      "properties": {
+        "headers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Agent": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Provider.Request"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "system": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "subagent",
+                "primary",
+                "all"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hidden": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "color": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "allOf": [
+                    {
+                      "pattern": "^#[0-9a-fA-F]{6}$"
+                    }
+                  ]
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "primary",
+                    "secondary",
+                    "accent",
+                    "success",
+                    "warning",
+                    "error",
+                    "info"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "steps": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Permission.Ruleset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Watcher": {
+      "type": "object",
+      "properties": {
+        "ignore": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Formatter.Entry": {
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "environment": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "extensions": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.LSP.Server": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "extensions": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "initialization": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "Config.Attachments.Image": {
+      "type": "object",
+      "properties": {
+        "auto_resize": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_width": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_height": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_base64_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Attachments": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Attachments.Image"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.ToolOutput": {
+      "type": "object",
+      "properties": {
+        "max_lines": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Mcp.TimeoutConfig": {
+      "type": "object",
+      "properties": {
+        "startup": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum time in milliseconds to establish and initialize the MCP server."
+        },
+        "catalog": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum time in milliseconds to wait for MCP discovery requests such as tools/list and prompts/list."
+        },
+        "execution": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum time in milliseconds to wait for MCP tool and prompt execution."
+        }
+      },
+      "additionalProperties": false
+    },
+    "Mcp.LocalConfig": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "local"
+          ]
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Working directory for the MCP server process. Relative paths resolve from the workspace directory."
+        },
+        "environment": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "codemode": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Expose this server's tools through Code Mode. Defaults to true."
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mcp.TimeoutConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "Mcp.OAuthConfig": {
+      "type": "object",
+      "properties": {
+        "client_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client_secret": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "callback_port": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 1,
+                  "maximum": 65535
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "redirect_uri": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Mcp.RemoteConfig": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "remote"
+          ]
+        },
+        "url": {
+          "type": "string"
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "oauth": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Mcp.OAuthConfig"
+                },
+                {
+                  "type": "boolean",
+                  "enum": [
+                    false
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "codemode": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Expose this server's tools through Code Mode. Defaults to true."
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mcp.TimeoutConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "Config.MCP": {
+      "type": "object",
+      "properties": {
+        "timeout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Mcp.TimeoutConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "servers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Mcp.LocalConfig"
+                  },
+                  {
+                    "$ref": "#/$defs/Mcp.RemoteConfig"
+                  }
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.AccountConnectors.ChatGPT": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "type": "string",
+              "allOf": [
+                {
+                  "minLength": 1
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connectors": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "enum": [
+                  "allow",
+                  "deny"
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "additionalProperties": false
+    },
+    "Config.AccountConnectors": {
+      "type": "object",
+      "properties": {
+        "chatgpt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.AccountConnectors.ChatGPT"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "claude": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "profile": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "allOf": [
+                        {
+                          "minLength": 1
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "connectors": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string",
+                        "enum": [
+                          "allow",
+                          "deny"
+                        ]
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "enabled"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Compaction": {
+      "type": "object",
+      "properties": {
+        "keep_recent_messages": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reserved_output_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context_safety_margin_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_output_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_manifest_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_internal_passes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "advisory": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "boolean",
+                  "enum": [
+                    false
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "consider_percent": {
+                      "type": "integer",
+                      "allOf": [
+                        {
+                          "minimum": 1,
+                          "maximum": 99
+                        }
+                      ]
+                    },
+                    "strongly_advised_percent": {
+                      "type": "integer",
+                      "allOf": [
+                        {
+                          "minimum": 1,
+                          "maximum": 99
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "consider_percent",
+                    "strongly_advised_percent"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Harness.Ceiling": {
+      "type": "object",
+      "properties": {
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "\\S"
+              }
+            ]
+          }
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "\\S"
+              }
+            ]
+          }
+        },
+        "plugins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "\\S"
+              }
+            ]
+          }
+        },
+        "scripts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "allOf": [
+              {
+                "pattern": "\\S"
+              }
+            ]
+          }
+        },
+        "max_item_bytes": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "max_items": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Harness": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "adaptive",
+            "parallel",
+            "sequential",
+            "disabled"
+          ]
+        },
+        "steps": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "max_concurrency": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "max_depth": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 255
+            }
+          ]
+        },
+        "max_tokens": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "max_latency_ms": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "min_signals": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "recall_limit": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          ]
+        },
+        "ceiling": {
+          "$ref": "#/$defs/Config.Harness.Ceiling"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Goal": {
+      "type": "object",
+      "properties": {
+        "stall_timeout_seconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.SessionRetention": {
+      "type": "object",
+      "properties": {
+        "days": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "records_days": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.AnalyticsRetention": {
+      "type": "object",
+      "properties": {
+        "usage_days": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latency_days": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "incident_days": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Memory": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enable on-demand workspace memory (default: true). Never automatically recalls or saves transcripts."
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "\\S"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Managed memory base; defaults to the YCoding data directory's memory folder. Relative paths resolve against the repository's main checkout, or the current Location folder outside Git."
+        },
+        "max_concept_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum UTF-8 bytes per concept (default: 65536)."
+        },
+        "max_bundle_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum total concept bytes per workspace (default: 8388608)."
+        },
+        "max_concepts": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum concepts per workspace (default: 1000)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Guardrail": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_concurrent_shells": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shell_wait_seconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_concurrent_subagents": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_pending_reviews": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Coordination": {
+      "type": "object",
+      "properties": {
+        "delegated_decisions": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "categories": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "question",
+                          "permission",
+                          "review"
+                        ]
+                      },
+                      "allOf": [
+                        {
+                          "maxItems": 3
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "actions": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "allOf": [
+                          {
+                            "minLength": 1
+                          },
+                          {
+                            "maxLength": 512
+                          }
+                        ]
+                      },
+                      "allOf": [
+                        {
+                          "maxItems": 32
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "resources": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "allOf": [
+                          {
+                            "minLength": 1
+                          },
+                          {
+                            "maxLength": 512
+                          }
+                        ]
+                      },
+                      "allOf": [
+                        {
+                          "maxItems": 32
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "expires_at": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "allOf": [
+                        {
+                          "minimum": 0
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Dots": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enable native Dots access from trusted global configuration (default: false)."
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "type": "string",
+              "allOf": [
+                {
+                  "minLength": 1
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "^[\\x21-\\x7e](?:[\\x20-\\x7e]{0,98}[\\x21-\\x7e])?$"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Display label this computer registers with ChatGPT from trusted global configuration: 1-100 printable ASCII characters without leading or trailing spaces (default: host name plus a short installation suffix)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionAutonomy.DecisionMode": {
+      "type": "string",
+      "enum": [
+        "manual",
+        "approve_for_me",
+        "auto"
+      ]
+    },
+    "Config.Autonomy.Defaults": {
+      "type": "object",
+      "properties": {
+        "permissions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionAutonomy.DecisionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "guardrails": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionAutonomy.DecisionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "answers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionAutonomy.DecisionMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Autonomy": {
+      "type": "object",
+      "properties": {
+        "defaults": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Autonomy.Defaults"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global-only saved default mode of each autonomy category for new root Sessions: manual or auto (default: manual)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Command": {
+      "type": "object",
+      "properties": {
+        "template": {
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subtask": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "template"
+      ],
+      "additionalProperties": false
+    },
+    "Config.Reference.Git": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string"
+        },
+        "branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hidden": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "repository"
+      ],
+      "additionalProperties": false
+    },
+    "Config.Reference.Local": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hidden": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "Config.Plugin.Entry": {
+      "type": "object",
+      "properties": {
+        "package": {
+          "type": "string"
+        },
+        "options": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "package"
+      ],
+      "additionalProperties": false
+    },
+    "Config.Provider.Catalog": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": [
+            "openai-models"
+          ]
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "additionalProperties": false
+    },
+    "Config.Model.Capabilities": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Money.USDPerMillionTokens": {
+      "type": "number"
+    },
+    "Config.Model.Cost.Cache": {
+      "type": "object",
+      "properties": {
+        "read": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Money.USDPerMillionTokens"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "write": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Money.USDPerMillionTokens"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Model.Cost": {
+      "type": "object",
+      "properties": {
+        "tier": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "context"
+                  ]
+                },
+                "size": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "size"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "$ref": "#/$defs/Money.USDPerMillionTokens"
+        },
+        "output": {
+          "$ref": "#/$defs/Money.USDPerMillionTokens"
+        },
+        "cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Model.Cost.Cache"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "input",
+        "output"
+      ],
+      "additionalProperties": false
+    },
+    "Model.API": {
+      "type": "string",
+      "enum": [
+        "chat",
+        "responses"
+      ]
+    },
+    "Config.Model.Limit": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Model": {
+      "type": "object",
+      "properties": {
+        "modelID": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Model.Capabilities"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "variants": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "settings": {
+                    "anyOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "headers": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "body": {
+                    "anyOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Config.Model.Cost"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Config.Model.Cost"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "api": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Model.API"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Model.Limit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Provider": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "package": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "route": {
+          "description": "Execution route for providers that support multiple transports: `antigravity` (default `\"acp\"`) and `anthropic` managed Claude Code accounts (default `\"oauth\"`).",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "acp",
+                "oauth"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "catalog": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Provider.Catalog"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "models": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/Config.Model"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.ProviderUsage.CodexAppServer": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "allOf": [
+            {
+              "minLength": 1
+            }
+          ]
+        },
+        "args": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "maximum": 30000
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "Config.ProviderUsage": {
+      "type": "object",
+      "properties": {
+        "codex_app_server": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ProviderUsage.CodexAppServer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigEfficiency.HelperModels.Compaction": {
+      "type": "object",
+      "properties": {
+        "main": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subagent": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigEfficiency.HelperModels": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prediction": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "session"
+                  ]
+                },
+                {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigEfficiency.HelperModels.Compaction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigEfficiency.PromptCache": {
+      "type": "object",
+      "properties": {
+        "anthropic_ttl": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "adaptive",
+                "5m",
+                "1h"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openai_mode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "implicit",
+                "explicit"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openai_extended_retention": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "family_scope": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "session",
+                "family-experiment"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigEfficiency.Info": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "local",
+                "model",
+                "off"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "helper_models": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigEfficiency.HelperModels"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt_cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigEfficiency.PromptCache"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openai_responses_continuation": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "on",
+                "off"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openai_responses_state": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "stored",
+                "stateless"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.ImageAnalyzer": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "variant": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_images": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Capabilities": {
+      "type": "object",
+      "properties": {
+        "instructions": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "global": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Load AGENTS.md from the global YCoding config directory (default: true)."
+                },
+                "project": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Load project AGENTS.md files, both upward discovery and nested files injected after reads (default: true)."
+                },
+                "exclude": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Wildcard patterns matched against absolute AGENTS.md paths; matching files are never loaded."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ambient AGENTS.md instruction discovery"
+        },
+        "builtin_instructions": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Set false to turn off every built-in instruction blocks (default: true)."
+                },
+                "allow": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "environment",
+                          "date",
+                          "subagent-reuse",
+                          "shell-memory",
+                          "git-worktree",
+                          "git-attribution",
+                          "decision-input",
+                          "decision-use",
+                          "task-completion",
+                          "memory",
+                          "model-guidance"
+                        ]
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When set, only built-in instruction blocks matching one of these names stay available."
+                },
+                "deny": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "environment",
+                          "date",
+                          "subagent-reuse",
+                          "shell-memory",
+                          "git-worktree",
+                          "git-attribution",
+                          "decision-input",
+                          "decision-use",
+                          "task-completion",
+                          "memory",
+                          "model-guidance"
+                        ]
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "built-in instruction blocks matching one of these names are unavailable; deny wins over allow."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Built-in instruction blocks by name"
+        },
+        "skills": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Set false to turn off every skills (default: true)."
+                },
+                "allow": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When set, only skills matching one of these names stay available."
+                },
+                "deny": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "skills matching one of these names are unavailable; deny wins over allow."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Skills by ID from every discovery source"
+        },
+        "tools": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Set false to turn off every tools (default: true)."
+                },
+                "allow": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When set, only tools matching one of these names stay available."
+                },
+                "deny": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "tools matching one of these names are unavailable; deny wins over allow."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tools by registered name"
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Set false to turn off every MCP servers (default: true)."
+                },
+                "allow": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When set, only MCP servers matching one of these names stay available."
+                },
+                "deny": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "MCP servers matching one of these names are unavailable; deny wins over allow."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MCP servers by configured name"
+        },
+        "plugins": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Set false to turn off every external plugins (default: true)."
+                },
+                "allow": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When set, only external plugins matching one of these names stay available."
+                },
+                "deny": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "external plugins matching one of these names are unavailable; deny wins over allow."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "External plugins by plugin ID"
+        },
+        "home_roots": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Discover ~/.agents and ~/.claude ecosystem roots (default: true)."
+        },
+        "websearch_provider": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "exa",
+                "parallel"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Pin the websearch tool provider instead of environment or Session-derived selection."
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConfigExperimental.Info": {
+      "type": "object",
+      "properties": {
+        "subagent_depth": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum subagent nesting depth. Defaults to 1."
+        },
+        "policies": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "provider.use"
+                    ]
+                  },
+                  "resource": {
+                    "type": "string"
+                  },
+                  "effect": {
+                    "type": "string",
+                    "enum": [
+                      "allow",
+                      "deny"
+                    ]
+                  }
+                },
+                "required": [
+                  "action",
+                  "resource",
+                  "effect"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered policies controlling access to configured resources"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Config.Info": {
+      "type": "object",
+      "properties": {
+        "$schema": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "JSON schema reference for configuration validation"
+        },
+        "shell": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default shell to use for terminal and shell tool execution"
+        },
+        "sandbox": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "writable_paths": {
+                  "anyOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Additional writable directory paths (absolute or ~/) allowed inside Sandboxed shell execution."
+                },
+                "network": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "deny",
+                        "allow"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Outbound network policy for Sandboxed shell execution (default: deny)."
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "OS shell sandbox policy (additional writable paths and network policy) applied when the Session family is in Sandboxed execution mode."
+        },
+        "shell_memory_limit_mb": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "minimum": 0
+                },
+                {
+                  "maximum": 1048576
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default resident-memory limit in MiB for shell command process trees. Zero or omission means unlimited; a command may override it."
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default model to use when no session or agent model is selected"
+        },
+        "model_context_window_tokens": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global default context-window cap in tokens. Models with smaller windows keep their reported limit; per-model limits override this value."
+        },
+        "model_fallbacks": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Config.ModelSelection"
+                },
+                "allOf": [
+                  {
+                    "maxItems": 3
+                  }
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Up to three models, keyed by provider/model, that rerun a Step in order when that model is unavailable, out of quota, or still failing after its retries"
+        },
+        "default_agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default primary agent to use when no session agent is selected"
+        },
+        "autoupdate": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "string",
+                  "enum": [
+                    "notify"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Check for updates and notify when a new version is available"
+        },
+        "share": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "manual",
+                "auto",
+                "disabled"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Control whether sessions may be shared manually, automatically, or not at all"
+        },
+        "enterprise": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enterprise sharing service configuration"
+        },
+        "username": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Username displayed in conversations and used for telemetry identity"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Permission.Ruleset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered tool permission rules applied to agent tool use"
+        },
+        "agents": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/Config.Agent"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named built-in agent overrides and custom agent definitions"
+        },
+        "snapshots": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enable snapshots used for undo and revert behavior"
+        },
+        "watcher": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Watcher"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Filesystem watcher configuration"
+        },
+        "formatter": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/Config.Formatter.Entry"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enable built-in formatters or configure formatter overrides"
+        },
+        "lsp": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "disabled": {
+                            "type": "boolean",
+                            "enum": [
+                              true
+                            ]
+                          }
+                        },
+                        "required": [
+                          "disabled"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "$ref": "#/$defs/Config.LSP.Server"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Enable built-in language servers or configure server overrides"
+        },
+        "attachments": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Attachments"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Attachment processing configuration"
+        },
+        "tool_output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ToolOutput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Tool output truncation thresholds"
+        },
+        "mcp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.MCP"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MCP server configuration"
+        },
+        "account_connectors": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.AccountConnectors"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opt-in account-hosted connector tools with isolated provider profiles and connector policies"
+        },
+        "compaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Compaction"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Conversation compaction behavior"
+        },
+        "harness": {
+          "$ref": "#/$defs/Config.Harness"
+        },
+        "prediction": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "memory": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "description": "Next-message prediction settings"
+        },
+        "extensions": {
+          "type": "array",
+          "description": "Extension configuration entries"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Goal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Goal Mode behavior: stall_timeout_seconds stops a goal-family tool call or provider stream with no progress for that long (default 600)"
+        },
+        "session_retention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.SessionRetention"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global-only idle root-family and Session-record retention (default days and records_days: 7)"
+        },
+        "analytics_retention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.AnalyticsRetention"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global-only retention of usage facts by request date and latency samples by receipt date (default days: 30)"
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Memory"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "On-demand workspace knowledge and offline graph configuration"
+        },
+        "guardrails": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Guardrail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session-wide guardrail enablement and runtime caps"
+        },
+        "coordination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Coordination"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global-only default policy for delegated routine coordination decisions; groups may only narrow it"
+        },
+        "dots": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Dots"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Dots remote connector enablement (default: disabled)"
+        },
+        "autonomy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Autonomy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Global-only autonomy configuration: saved default modes for new root Sessions"
+        },
+        "skills": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Additional paths or URLs to discover skills from"
+        },
+        "commands": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/Config.Command"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named slash command definitions"
+        },
+        "instructions": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Additional paths or URLs supplying ambient instructions"
+        },
+        "instruction_max_bytes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "allOf": [
+                {
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "maximum": 1048576
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Maximum UTF-8 bytes inlined from each ambient instruction source (default: 51200, max: 1048576)"
+        },
+        "references": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/Config.Reference.Git"
+                  },
+                  {
+                    "$ref": "#/$defs/Config.Reference.Local"
+                  }
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Named local directories or Git repositories available as external context"
+        },
+        "plugins": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/Config.Plugin.Entry"
+                  }
+                ]
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered plugin enablement directives and external package declarations"
+        },
+        "providers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/Config.Provider"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ProviderUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Read-only provider quota sources and optional local client bridges"
+        },
+        "efficiency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigEfficiency.Info"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Provider request, helper-model, prompt-cache, and continuation efficiency policy"
+        },
+        "image_analyzer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.ImageAnalyzer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Image analysis fallback for text-only models: vision provider/model, prompt, and thresholds"
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Config.Capabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Capability toggles for instructions, built-in blocks, skills, tools, MCP, plugins, and discovery roots"
+        },
+        "experimental": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigExperimental.Info"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -2,7 +2,6 @@ name: typecheck
 
 on:
   pull_request:
-    branches: [dev, v2]
   workflow_dispatch:
 
 permissions:
@@ -37,4 +36,4 @@ jobs:
             turbo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Run typecheck
-        run: bun typecheck
+        run: bun run typecheck

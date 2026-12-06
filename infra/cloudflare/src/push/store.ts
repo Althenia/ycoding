@@ -1,4 +1,4 @@
-import type { CoordinationPushFilter, PushCategories, PushKeys, PushRegistration, PushRenewal } from "../../../../packages/remote/src/index"
+import type { CoordinationPushFilter, PushCategories, PushKeys, PushRegistration, PushRenewal } from "../../../../apps/shared/src/remote/index"
 
 export type PushSubscription = {
   readonly endpoint: string

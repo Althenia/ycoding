@@ -1,18 +1,18 @@
 name: "Setup Rust"
-description: "Select the pinned Rust toolchain with rustfmt and clippy, and install a checksum-verified protoc"
+description: "Select the pinned Rust toolchain, optional components, checksum-verified protoc, and Cargo dependency cache"
 inputs:
   cache-profile:
-    description: "Cargo build profile key (release or dev)"
+    description: "Cache key name for the Cargo dependency cache (release, pr-release, dev, clients, or a job name); empty disables it"
     required: false
     default: "release"
-  release-cache:
-    description: "Restore the shared cache written by the Apple Silicon Desktop release job"
+  components:
+    description: "Space-separated rustup components to install (for example 'rustfmt clippy'); empty installs rustc and cargo only"
     required: false
-    default: ""
-  sccache:
-    description: "Install the checksum-verified sccache compiler wrapper"
+    default: "rustfmt clippy"
+  install-protoc:
+    description: "Whether to install checksum-verified protoc"
     required: false
-    default: "false"
+    default: "true"
 outputs:
   cargo-cache-hit:
     description: "Whether the dependency cache was restored by its exact key"
@@ -20,33 +20,66 @@ outputs:
   cargo-cache-key:
     description: "Primary key for the dependency cache saved by setup-rust/save"
     value: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-  release-cache-hit:
-    description: "Whether the Apple Silicon cache was restored"
-    value: ${{ steps.release-cache.outputs.cache-hit }}
-  release-cache-key:
-    description: "Primary key for the Apple Silicon cache"
-    value: ${{ steps.release-cache.outputs.cache-primary-key }}
 runs:
   using: "composite"
   steps:
-    - name: Cache Rust toolchain
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/.rustup/toolchains
-          ~/.rustup/update-hashes
-          ~/.rustup/settings.toml
-        key: ${{ runner.os }}-${{ runner.arch }}-rustup-1.98.1
+    - name: Configure Cargo environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = Windows ]; then
+          cargo_home="$(cygpath -w "$RUNNER_TEMP/cargo-home")"
+          cache_home="$(cygpath -m "$RUNNER_TEMP/cargo-home")"
+        else
+          cargo_home="$HOME/.cargo"
+          cache_home="$HOME/.cargo"
+        fi
+        {
+          echo "CARGO_HOME=$cargo_home"
+          echo "YCODING_CARGO_CACHE_HOME=$cache_home"
+        } >> "$GITHUB_ENV"
+
+    - name: Exclude Windows build paths from Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        try {
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".rustup")) | Where-Object { $_ }
+          foreach ($path in $paths) {
+            Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+          }
+        } catch {
+          Write-Host "::notice::Skipping Windows Defender path exclusions: $_"
+        }
 
     - name: Install Rust toolchain
       shell: bash
       env:
         RUST_VERSION: "1.98.1"
+        RUST_COMPONENTS: ${{ inputs.components }}
       run: |
         set -euo pipefail
         command -v rustup >/dev/null || { echo "rustup is not installed on this runner; setup-rust requires a runner image that provides rustup" >&2; exit 1; }
-        if ! { rustup run "$RUST_VERSION" rustc --version >/dev/null 2>&1 && rustup run "$RUST_VERSION" cargo fmt --version >/dev/null 2>&1 && rustup run "$RUST_VERSION" cargo clippy --version >/dev/null 2>&1; }; then
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
+        check_component() {
+          case "$1" in
+            rustfmt) rustup run "$RUST_VERSION" cargo fmt --version >/dev/null 2>&1 ;;
+            clippy) rustup run "$RUST_VERSION" cargo clippy --version >/dev/null 2>&1 ;;
+            *) rustup component list --toolchain "$RUST_VERSION" --installed | grep -q "^$1" ;;
+          esac
+        }
+        install_args=(toolchain install "$RUST_VERSION" --profile minimal)
+        missing=0
+        if ! rustup run "$RUST_VERSION" rustc --version >/dev/null 2>&1; then
+          missing=1
+        fi
+        for component in $RUST_COMPONENTS; do
+          install_args+=(--component "$component")
+          if [ "$missing" -eq 0 ] && ! check_component "$component"; then
+            missing=1
+          fi
+        done
+        if [ "$missing" -eq 1 ]; then
+          rustup "${install_args[@]}"
         fi
         {
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION"
@@ -60,16 +93,22 @@ runs:
           rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
         fi
         cargo --version
-        cargo fmt --version
-        cargo clippy --version
+        for component in $RUST_COMPONENTS; do
+          case "$component" in
+            rustfmt) cargo fmt --version ;;
+            clippy) cargo clippy --version ;;
+          esac
+        done
 
     - name: Cache protoc archive
+      if: inputs.install-protoc != 'false'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/protoc-cache-36.2
         key: ${{ runner.os }}-${{ runner.arch }}-protoc-36.2
 
     - name: Install protoc
+      if: inputs.install-protoc != 'false'
       shell: bash
       env:
         PROTOC_VERSION: "36.2"
@@ -113,78 +152,25 @@ runs:
         if [ "$RUNNER_OS" = "Windows" ]; then executable="$(cygpath -w "$executable")"; fi
         echo "PROTOC=$executable" >> "$GITHUB_ENV"
 
-    - name: Cache sccache archive
-      if: inputs.sccache == 'true'
-      id: sccache-archive
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/sccache-archive-0.19.0
-        key: ${{ runner.os }}-${{ runner.arch }}-sccache-archive-0.19.0
-
-    - name: Install sccache
-      if: inputs.sccache == 'true'
-      shell: bash
-      run: |
-        set -euo pipefail
-        version=0.19.0
-        case "$RUNNER_OS-$RUNNER_ARCH" in
-          macOS-ARM64) target=aarch64-apple-darwin; sha256=a35a0b7d622618774bc1bb8102d72562dfb21e619f88b153b370d7f89bc286af ;;
-          Linux-X64) target=x86_64-unknown-linux-musl; sha256=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd ;;
-          *) echo "Unsupported runner for sccache $version: $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
-        esac
-        name="sccache-v$version-$target"
-        cache="$RUNNER_TEMP/sccache-archive-$version"
-        directory="$RUNNER_TEMP/sccache-$version"
-        mkdir -p "$cache" "$directory"
-        archive="$cache/$name.tar.gz"
-        if [ -f "$archive" ] && [ "$(shasum -a 256 < "$archive" | cut -d' ' -f1)" != "$sha256" ]; then rm -f "$archive"; fi
-        if [ ! -f "$archive" ]; then
-          curl --fail --silent --show-error --location --retry 3 --output "$archive" "https://github.com/mozilla/sccache/releases/download/v$version/$name.tar.gz"
-        fi
-        test "$(shasum -a 256 < "$archive" | cut -d' ' -f1)" = "$sha256" || { echo "sccache checksum mismatch for $target" >&2; exit 1; }
-        tar -xzf "$archive" -C "$directory"
-        executable="$directory/$name/sccache"
-        test "$("$executable" --version)" = "sccache $version"
-        echo "$(dirname "$executable")" >> "$GITHUB_PATH"
-        echo "SCCACHE_DIR=$RUNNER_TEMP/sccache-store" >> "$GITHUB_ENV"
-
-    - name: Save sccache archive
-      if: inputs.sccache == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.sccache-archive.outputs.cache-hit != 'true'
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/sccache-archive-0.19.0
-        key: ${{ steps.sccache-archive.outputs.cache-primary-key }}
-
     - name: Restore Rust dependencies and build artifacts
-      if: inputs.release-cache == ''
+      if: inputs.cache-profile != ''
       id: cargo-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          rust/target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
+          target
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
         restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-
-
-    - name: Restore Apple Silicon release dependencies
-      if: inputs.release-cache != ''
-      id: release-cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          rust/target/release
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-desktop-release-${{ hashFiles('.github/actions/setup-rust/action.yml', 'rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**', 'rust/crates/**/Cargo.toml', 'rust/crates/**/build.rs') }}
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-v-${{ hashFiles('vendor/**') }}-
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.98.1-
 
     - name: Normalize vendored source timestamps
-      if: steps.release-cache.outputs.cache-hit == 'true' || steps.cargo-cache.outputs.cache-hit == 'true'
+      if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.98.1-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))
       shell: bash
-      run: find rust/vendor -exec touch -t 200001010000 {} +
+      run: find vendor -exec touch -t 200001010000 {} +
 
     - name: Verify Windows native build tools
       if: runner.os == 'Windows'

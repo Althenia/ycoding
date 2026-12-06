@@ -10,7 +10,7 @@
  *   credential (agent).
  */
 
-import type { RemoteErrorCode } from "../../../packages/remote/src/index"
+import type { RemoteErrorCode } from "../../../apps/shared/src/remote/index"
 
 /**
  * Security headers applied to every response this worker generates or delegates.

@@ -8,7 +8,7 @@ import {
   decodeRemoteResult,
   httpBulkQuery,
   readHttpBulk,
-} from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
 import { prepareRemoteRequest, readWireMessage } from "../../../../apps/web/src/remote/wire"
 
 export async function startRustRuntime(
@@ -17,10 +17,23 @@ export async function startRustRuntime(
   config: string,
   fixture?: { executable: string; packaged?: boolean; database?: string },
 ) {
-  const executable =
-    fixture?.executable ??
-    process.env.YCODING_RUNTIME_EXECUTABLE ??
-    new URL("../../../../rust/target/debug/ycoding-runtime", import.meta.url).pathname
+  let executable = fixture?.executable ?? process.env.YCODING_RUNTIME_EXECUTABLE
+  if (executable === undefined) {
+    const metadata = Bun.spawn(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"], {
+      cwd: new URL("../../../..", import.meta.url).pathname,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const [output, errors, exit] = await Promise.all([
+      new Response(metadata.stdout).text(),
+      new Response(metadata.stderr).text(),
+      metadata.exited,
+    ])
+    if (exit !== 0) throw new Error(`Cargo metadata failed: ${errors}`)
+    const target: unknown = JSON.parse(output).target_directory
+    if (typeof target !== "string") throw new Error("Cargo metadata has no target directory")
+    executable = join(target, "debug", "ycoding-runtime")
+  }
   if (executable === "") throw new Error("YCODING_RUNTIME_EXECUTABLE must name a native runtime executable")
   const password = crypto.randomUUID()
   await mkdir(join(root, "home"), { recursive: true })
@@ -117,7 +130,7 @@ export async function readRelayContent(input: {
   id: string
 }) {
   const peer = new TestPeer(
-    `${input.origin.replace("http", "ws")}/ws/v5/client?device=${input.deviceID}`,
+    `${input.origin.replace("http", "ws")}/moq/v5/client?device=${input.deviceID}`,
     { cookie: input.cookie, origin: input.origin },
     PeerRole.REMOTE_CLIENT,
   )

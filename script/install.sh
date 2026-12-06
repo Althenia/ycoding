@@ -7,10 +7,12 @@ install_dir="$HOME/.local/bin"
 receipt="$install_dir/.ycoding-native-release"
 temporary=
 candidate=
+runtime_candidate=
 receipt_candidate=
 helper_candidate=
 app_candidate=
 binary_backup=
+runtime_backup=
 receipt_backup=
 helper_backup=
 app_backup=
@@ -31,6 +33,7 @@ extension_candidate=
 extension_backup=
 install_transaction=false
 binary_backed_up=false
+runtime_backed_up=false
 receipt_backed_up=false
 helper_backed_up=false
 app_backed_up=false
@@ -39,6 +42,7 @@ legacy_helper_backed_up=false
 extension_backed_up=false
 extension_installed=false
 binary_installed=false
+runtime_installed=false
 receipt_installed=false
 helper_installed=false
 app_installed=false
@@ -52,6 +56,9 @@ cleanup() {
     if [ "$binary_installed" = true ] || [ "$binary_backed_up" = true ]; then
       rm -f "$install_dir/ycoding" || restore_status=1
     fi
+    if [ "$runtime_installed" = true ]; then
+      rm -f "$install_dir/ycoding-runtime" || restore_status=1
+    fi
     if [ "$receipt_installed" = true ]; then
       rm -f "$receipt" || restore_status=1
     fi
@@ -60,6 +67,16 @@ cleanup() {
     fi
     if [ "$app_installed" = true ] || [ "$app_backed_up" = true ]; then
       rm -rf "$install_dir/$app_name" || restore_status=1
+    fi
+    if [ "$runtime_backed_up" = true ]; then
+      if mv -f "$runtime_backup" "$install_dir/ycoding-runtime"; then
+        runtime_backed_up=false
+        runtime_backup=
+      else
+        printf 'ycoding installer: Runtime backup retained at %s\n' "$runtime_backup" >&2
+        printf 'ycoding installer: Move that backup to %s before retrying\n' "$install_dir/ycoding-runtime" >&2
+        restore_status=1
+      fi
     fi
     if [ "$binary_backed_up" = true ]; then
       if mv -f "$binary_backup" "$install_dir/ycoding"; then
@@ -145,10 +162,12 @@ cleanup() {
     fi
   fi
   if [ -n "$candidate" ]; then rm -f "$candidate"; fi
+  if [ -n "$runtime_candidate" ]; then rm -f "$runtime_candidate"; fi
   if [ -n "$receipt_candidate" ]; then rm -f "$receipt_candidate"; fi
   if [ -n "$helper_candidate" ]; then rm -f "$helper_candidate"; fi
   if [ -n "$app_candidate" ]; then rm -rf "$app_candidate"; fi
   if [ -n "$binary_backup" ] && [ "$binary_backed_up" = false ]; then rm -f "$binary_backup"; fi
+  if [ -n "$runtime_backup" ] && [ "$runtime_backed_up" = false ]; then rm -f "$runtime_backup"; fi
   if [ -n "$receipt_backup" ] && [ "$receipt_backed_up" = false ]; then rm -f "$receipt_backup"; fi
   if [ -n "$helper_backup" ] && [ "$helper_backed_up" = false ]; then rm -f "$helper_backup"; fi
   if [ -n "$app_backup" ] && [ "$app_backed_up" = false ]; then rm -rf "$app_backup"; fi
@@ -196,6 +215,10 @@ uses_native_layout() {
   '
 }
 
+uses_split_layout() {
+  printf '%s\n' "${1%%[-+]*}" | LC_ALL=C awk -F . '$1 > 0 || $2 >= 14 { split_layout = 1 } END { exit !split_layout }'
+}
+
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
     digest=$(sha256sum < "$1") || return 1
@@ -214,10 +237,19 @@ installed_native() {
   [ "$(wc -c < "$receipt")" -le 512 ] && [ "$(wc -l < "$receipt")" -eq 1 ] || return 1
   IFS= read -r record < "$receipt" || return 1
   installed_version=${record%% *}
-  expected_digest=${record#* }
+  digests=${record#* }
+  expected_digest=${digests%% *}
   printf '%s\n' "$installed_version" | valid_version && uses_native_layout "$installed_version" &&
     printf '%s\n' "$expected_digest" | grep -Eq '^[a-f0-9]{64}$' &&
     [ "$(sha256 "$install_dir/ycoding")" = "$expected_digest" ] || return 1
+  if uses_split_layout "$installed_version"; then
+    expected_runtime=${digests#* }
+    [ "$digests" != "$expected_runtime" ] && printf '%s\n' "$expected_runtime" | grep -Eq '^[a-f0-9]{64}$' &&
+      [ -f "$install_dir/ycoding-runtime" ] && [ ! -L "$install_dir/ycoding-runtime" ] && [ -O "$install_dir/ycoding-runtime" ] && [ -x "$install_dir/ycoding-runtime" ] &&
+      [ "$(sha256 "$install_dir/ycoding-runtime")" = "$expected_runtime" ] &&
+      [ "$(wc -c < "$receipt")" -eq "$((${#installed_version} + 131))" ]
+    return
+  fi
   [ "$(wc -c < "$receipt")" -eq "$((${#installed_version} + 66))" ]
 }
 
@@ -320,11 +352,23 @@ printf '%s\n' "$version" | valid_version ||
   fail "Invalid YCoding version: $version"
 
 binary=ycoding
+runtime_required=false
+if uses_split_layout "$version"; then runtime_required=true; fi
+recognized_native=false
+managed_runtime=false
+if installed_native; then
+  recognized_native=true
+  if uses_split_layout "$installed_version"; then managed_runtime=true; fi
+fi
+if [ "$runtime_required" = true ] && [ "$managed_runtime" = false ] &&
+  { [ -e "$install_dir/ycoding-runtime" ] || [ -L "$install_dir/ycoding-runtime" ]; }; then
+  fail "The installed ycoding-runtime does not match a verified release receipt"
+fi
 if uses_native_layout "$version"; then
   binary=ycoding-native
   if [ "$replace_bun" != 1 ] && [ "$replace_bun" != true ]; then
     data="${XDG_DATA_HOME:-$HOME/.local/share}/ycoding"
-    if { { [ -e "$install_dir/ycoding" ] || [ -L "$install_dir/ycoding" ]; } && ! installed_native; } ||
+    if { { [ -e "$install_dir/ycoding" ] || [ -L "$install_dir/ycoding" ]; } && [ "$recognized_native" = false ]; } ||
       { { [ -e "$data/ycoding.db" ] || [ -L "$data/ycoding.db" ]; } &&
         ! { [ -f "$data/core.redb" ] && [ ! -L "$data/core.redb" ] && [ -s "$data/core.redb" ] && [ -O "$data/core.redb" ]; }; }; then
       fail "An existing Bun or unrecognized installation was found. Set YCODING_VERSION=0.12.2 to stay on Bun, or pass --replace-bun to replace the executable without migrating data."
@@ -443,6 +487,7 @@ LC_ALL=C awk '
   END { exit bad || NR > 1024 }
 ' "$temporary/entries" || fail "Release archive has unsafe or duplicate entry names, or too many entries"
 required_files=$binary
+if [ "$runtime_required" = true ]; then required_files=$(printf '%s\n' "$required_files" ycoding-runtime); fi
 if [ "$operating_system" = "darwin" ]; then
   if [ "$helper_required" = true ]; then required_files=$(printf '%s\n' "$required_files" "$legacy_helper"); fi
   if [ "$app_required" = true ]; then
@@ -475,22 +520,33 @@ missing=$(while IFS= read -r file; do grep -Fx -- "$file" "$temporary/entries" >
 # Check types and advertised uncompressed sizes before writing extracted files.
 awk '
   substr($1, 1, 1) == "d" { next }
-  { size = $3 ~ /^[0-9]+$/ ? $3 : $5 }
+  { size = $2 ~ /\// ? $3 : $5 }
   substr($1, 1, 1) != "-" || size !~ /^[0-9]+$/ || size > 536870912 { exit 1 }
   { total += size; if (total > 536870912) exit 1 }
 ' "$temporary/details" || fail "Release archive has invalid entry types or sizes"
-awk '{ print substr($1, 1, 1) }' "$temporary/details" >"$temporary/types" || fail "Failed to inspect archive entry types"
-paste "$temporary/entries" "$temporary/types" | while IFS="$(printf '\t')" read -r entry type; do
+awk '{ print $1 }' "$temporary/details" >"$temporary/modes" || fail "Failed to inspect archive entry modes"
+paste "$temporary/entries" "$temporary/modes" | while IFS="$(printf '\t')" read -r entry mode; do
   case "$entry" in
-    */) [ "$type" = d ] || exit 1 ;;
-    *) [ "$type" = - ] || exit 1 ;;
+    */) case "$mode" in d*) ;; *) exit 1 ;; esac ;;
+    *) case "$mode" in -*) ;; *) exit 1 ;; esac ;;
   esac
 done || fail "Release archive has invalid entry types"
+if [ "$runtime_required" = true ]; then
+  paste "$temporary/entries" "$temporary/modes" | LC_ALL=C awk -F '\t' '
+    $1 == "ycoding-runtime" { valid = $2 ~ /^-[r-][w-]x[r-]-[x-][r-]-[x-]([+@.]?)$/ }
+    END { exit !valid }
+  ' || fail "Release archive has an invalid ycoding-runtime executable mode"
+fi
 mkdir "$temporary/extract"
 tar -xzf "$temporary/$asset" -C "$temporary/extract" -T "$temporary/required" || fail "Failed to extract $asset"
 binary_file="$temporary/extract/$binary"
 [ -f "$binary_file" ] && [ ! -L "$binary_file" ] && [ -s "$binary_file" ] ||
   fail "Release archive did not contain a regular ycoding executable"
+if [ "$runtime_required" = true ]; then
+  runtime_file="$temporary/extract/ycoding-runtime"
+  [ -f "$runtime_file" ] && [ ! -L "$runtime_file" ] && [ -s "$runtime_file" ] && [ -x "$runtime_file" ] ||
+    fail "Release archive did not contain a regular ycoding-runtime executable"
+fi
 if [ "$operating_system" = "darwin" ] && [ "$helper_required" = true ]; then
   [ -f "$temporary/extract/$legacy_helper" ] && [ ! -L "$temporary/extract/$legacy_helper" ] && [ -s "$temporary/extract/$legacy_helper" ] ||
     fail "Release archive did not contain a regular computer helper"
@@ -513,6 +569,12 @@ if [ "$app_required" = true ]; then
     signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
     /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$signer\"" "$binary_file" ||
       fail "YCoding executable signature verification failed"
+    if [ "$runtime_required" = true ]; then
+      /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$signer\"" "$runtime_file" ||
+        fail "ycoding-runtime signature verification failed"
+      runtime_version=$(unset YCODING_VERSION; "$runtime_file" --version) || fail "Could not read the ycoding-runtime version"
+      [ "$runtime_version" = "ycoding-runtime $version" ] || fail "The ycoding-runtime version does not match $version"
+    fi
     /usr/bin/codesign --verify --deep --strict -R "=identifier \"$bundle_id\" and certificate leaf = H\"$signer\"" "$app" ||
       fail "Interaction app signature verification failed"
   else
@@ -540,10 +602,20 @@ done
 candidate=$(mktemp "$install_dir/.ycoding.XXXXXX") || fail "Failed to create an install candidate"
 cp "$binary_file" "$candidate" || fail "Failed to prepare the ycoding executable"
 chmod 755 "$candidate" || fail "Failed to make the ycoding executable runnable"
+if [ "$runtime_required" = true ]; then
+  runtime_candidate=$(mktemp "$install_dir/.ycoding-runtime.XXXXXX") || fail "Failed to create a runtime install candidate"
+  cp "$runtime_file" "$runtime_candidate" || fail "Failed to prepare ycoding-runtime"
+  chmod 755 "$runtime_candidate" || fail "Failed to make ycoding-runtime runnable"
+fi
 if [ "$binary" = ycoding-native ]; then
   binary_digest=$(sha256 "$candidate") || fail "Failed to compute the native executable digest"
   receipt_candidate=$(mktemp "$install_dir/.ycoding-native-receipt.XXXXXX") || fail "Failed to create a native release receipt candidate"
-  printf '%s %s\n' "$version" "$binary_digest" > "$receipt_candidate" || fail "Failed to write the native release receipt candidate"
+  if [ -n "$runtime_candidate" ]; then
+    runtime_digest=$(sha256 "$runtime_candidate") || fail "Failed to compute the runtime digest"
+    printf '%s %s %s\n' "$version" "$binary_digest" "$runtime_digest" > "$receipt_candidate" || fail "Failed to write the native release receipt candidate"
+  else
+    printf '%s %s\n' "$version" "$binary_digest" > "$receipt_candidate" || fail "Failed to write the native release receipt candidate"
+  fi
 fi
 if [ "$extension_required" = true ]; then
   extension_candidate=$(mktemp -d "$install_dir/.ycoding-chrome-extension.XXXXXX") || fail "Failed to create a Chrome extension install candidate"
@@ -638,6 +710,16 @@ if [ -f "$receipt" ]; then
   mv -f "$receipt" "$receipt_backup" || fail "Failed to preserve the native release receipt"
   receipt_backed_up=true
 fi
+if [ "$managed_runtime" = true ]; then
+  runtime_backup=$(mktemp "$install_dir/.ycoding-runtime-backup.XXXXXX") || fail "Failed to reserve the runtime rollback path"
+  mv -f "$install_dir/ycoding-runtime" "$runtime_backup" || fail "Failed to preserve the installed runtime"
+  runtime_backed_up=true
+fi
+if [ -n "$runtime_candidate" ]; then
+  mv -f "$runtime_candidate" "$install_dir/ycoding-runtime" || fail "Failed to install ycoding-runtime"
+  runtime_installed=true
+  runtime_candidate=
+fi
 mv -f "$candidate" "$install_dir/ycoding" || fail "Failed to install ycoding"
 binary_installed=true
 candidate=
@@ -648,6 +730,7 @@ if [ -n "$receipt_candidate" ]; then
 fi
 install_transaction=false
 if [ -n "$binary_backup" ]; then rm -f "$binary_backup"; fi
+if [ -n "$runtime_backup" ]; then rm -f "$runtime_backup"; fi
 if [ -n "$receipt_backup" ]; then rm -f "$receipt_backup"; fi
 if [ -n "$helper_backup" ]; then rm -f "$helper_backup"; fi
 if [ -n "$app_backup" ]; then rm -rf "$app_backup"; fi
@@ -656,6 +739,7 @@ if [ -n "$computer_use_backup" ]; then rm -rf "$computer_use_backup"; fi
 if [ -n "$legacy_helper_backup" ]; then rm -f "$legacy_helper_backup"; fi
 if [ -n "$extension_backup" ]; then rm -rf "$extension_backup"; fi
 binary_backup=
+runtime_backup=
 receipt_backup=
 helper_backup=
 app_backup=
