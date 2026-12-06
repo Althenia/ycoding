@@ -1080,11 +1080,11 @@ private func stageDesktop(_ request: Request, target: DesktopTarget) throws -> R
     try requireSettable(element, kAXPositionAttribute)
     try requireSettable(element, kAXSizeAttribute)
     let margin = 16.0
-    let size = CGSize(
-        width: min(original.width, max(1, displayBounds.width - margin * 2)),
-        height: min(original.height, max(1, displayBounds.height - margin * 2)),
-    )
-    try moveWindow(element, to: CGRect(origin: CGPoint(x: displayBounds.minX + margin, y: displayBounds.minY + margin), size: size))
+    // Staging moves the window and never resizes it: a resize is visible to the
+    // user and unstage has to undo it. A window that does not fit stays put.
+    guard original.width <= displayBounds.width - margin * 2,
+          original.height <= displayBounds.height - margin * 2 else { throw HelperError.agentDisplayUnavailable }
+    try moveWindow(element, to: CGRect(origin: CGPoint(x: displayBounds.minX + margin, y: displayBounds.minY + margin), size: original.size))
     guard appearsOn(displayBounds, target) else {
         do { try moveWindow(element, to: original) }
         catch { throw HelperError.unknownOutcome }
