@@ -280,8 +280,12 @@ async fn session_live_track_hands_off_from_snapshot_watermark_without_gap() {
         let mut live = client.subscribe_session(session).await.unwrap();
         // Race the snapshot read against a commit, as a busy Session does while a client opens it.
         let (marker, event) = (format!("handoff-{round}"), format!("evt_handoff_{round}"));
-        let request =
-            from_json(parse_json(&format!(r#"{{"params":{{"sessionID":"{session}"}}}}"#)).unwrap());
+        let request = from_json(
+            parse_json(&format!(
+                r#"{{"params":{{"sessionID":"{session}"}},"query":{{"limit":100}}}}"#
+            ))
+            .unwrap(),
+        );
         let (snapshot, ()) = futures_util::join!(
             timeout(
                 WAIT,
