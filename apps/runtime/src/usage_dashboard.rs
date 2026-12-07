@@ -35,7 +35,7 @@ pub async fn read(
     .await
     .map_err(|_| unavailable())?;
     if let usage_dashboard::Info::Ready(ready) = &mut data {
-        let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh);
+        let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh).await;
         if selected.is_none_or(|selected| {
             accounting_matches(&ready.revision, selected.accounting_revision.as_ref())
         }) {

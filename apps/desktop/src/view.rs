@@ -98,7 +98,14 @@ pub fn connection_status(connection: &Connection) -> String {
     match &connection.phase {
         ConnectionPhase::Idle => "Not connected. Open Settings to choose a backend.".to_owned(),
         ConnectionPhase::Connecting => format!("Connecting to {}…", backend.to_lowercase()),
-        ConnectionPhase::Reconnecting => format!("Reconnecting to {}…", backend.to_lowercase()),
+        ConnectionPhase::Reconnecting => match &connection.cause {
+            Some(cause) => format!(
+                "Reconnecting to {}… {}",
+                backend.to_lowercase(),
+                safe_text(cause)
+            ),
+            None => format!("Reconnecting to {}…", backend.to_lowercase()),
+        },
         ConnectionPhase::Disconnecting => "Disconnecting…".to_owned(),
         ConnectionPhase::Failed(error) => format!("{backend}: {}", safe_text(error)),
         ConnectionPhase::Ready { version, pid, .. } => {

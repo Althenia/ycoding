@@ -551,11 +551,12 @@ async fn session_pending_list(
     invocation: Invocation,
     request: v5::SessionPendingListRequest,
 ) -> Result<v5::SessionPendingListResult, Failure> {
-    let core = invocation.core()?;
+    let sessions = invocation.core()?.sessions.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let records = core
-        .sessions
-        .pending_list(&id)
+    let lookup = id.clone();
+    let records = ycoding_core::exec::spawn_blocking(move || sessions.pending_list(&lookup))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|error| store_failure(error, &id))?;
     Ok(v5::SessionPendingListResult {
         data: v5::SessionPendingListResultData {

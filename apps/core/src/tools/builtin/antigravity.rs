@@ -530,19 +530,29 @@ impl CatalogSource {
         {
             return previous;
         }
-        let cached = (!force && previous.executable == executable && previous.inventory.is_some())
-            .then(|| previous.clone());
-        if !background {
-            let _refresh = refresh;
-            return self.refresh(executable, previous).await;
-        }
+        let cached = (background
+            && !force
+            && previous.executable == executable
+            && previous.inventory.is_some())
+        .then(|| previous.clone());
         let source = self.clone();
         let (tx, rx) = futures_channel::oneshot::channel();
-        crate::exec::spawn(async move {
+        let discovery = async move {
             let _refresh = refresh;
             let _ = tx.send(source.refresh(executable, previous).await);
-        })
-        .detach();
+        };
+        // Catalog reads arrive on the thread serving the client connection. Discovery starts
+        // `agy` processes and an ACP probe whose I/O tasks stay on the thread that spawns them,
+        // so it runs on a pool worker and outlives the reader that asked for it. A refused
+        // dispatch drops the discovery, which settles this read as unavailable below.
+        match crate::exec::CorePool::global() {
+            Some(pool) => {
+                if let Ok(task) = pool.try_spawn_round_robin(discovery) {
+                    task.detach();
+                }
+            }
+            None => crate::exec::spawn(discovery).detach(),
+        }
         if let Some(cached) = cached {
             return cached;
         }

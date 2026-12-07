@@ -34,9 +34,14 @@ const appleReleaseShims = {
   lipo: '#!/bin/sh\n[ "$1" = -archs ] && printf "%s\\n" "${SHIM_BINARY_ARCH:-arm64}"\n',
   codesign: [
     '#!/bin/sh',
-    '[ "$#" -eq 5 ] && [ "$1 $2 $3" = "--verify --strict -R" ] &&',
-    `  [ "$4" = '=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' ] &&`,
-    '  [ -f "$5" ] && [ "${SHIM_SIGNATURE_OK:-true}" = true ]',
+    'requirement=\'identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"\'',
+    '[ "${SHIM_SIGNATURE_OK:-true}" = true ] || exit 1',
+    'case "$*" in',
+    '  "--verify --strict -R =$requirement $5") [ -f "$5" ] ;;',
+    '  "-d -r- --verbose=2 $4") printf "CodeDirectory v=20500 size=512 flags=0x0(none) hashes=8+2 location=embedded\\n" >&2; printf "designated => %s\\n" "$requirement" ;;',
+    '  "-d --entitlements - --xml $5") ;;',
+    '  *) exit 64 ;;',
+    'esac',
   ].join("\n"),
 }
 

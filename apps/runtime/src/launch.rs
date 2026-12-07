@@ -782,16 +782,16 @@ pub fn run_inherited(
     launch_results([body, cleanup])
 }
 
-fn storage_lease_held(config: &LaunchConfig) -> bool {
-    let Storage::File(storage) = &config.storage else {
-        return false;
-    };
-    if !std::fs::symlink_metadata(&storage.lease).is_ok_and(|meta| meta.is_file()) {
+const STORE_OWNED: &str =
+    "Another runtime owns the selected store. Stop its owner before retrying.";
+
+fn lease_held(path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
         return false;
     }
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&storage.lease)
+        .open(path)
         .is_ok_and(|lease| matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
@@ -801,8 +801,17 @@ fn run_started(
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
 ) -> Result<(), LaunchError> {
     let started = Instant::now();
-    if config.mode == Mode::Service && storage_lease_held(&config) {
-        return Ok(());
+    // A managed owner takes the election lease before the store lease and
+    // releases the store first, so a held store without a held election lease
+    // belongs to a private or foreground runtime that this service cannot wait
+    // out. A held election lease means a managed owner is starting or retiring;
+    // admission waits for it.
+    if config.mode == Mode::Service
+        && let Storage::File(storage) = &config.storage
+        && lease_held(&storage.lease)
+        && !lease_held(&service_lease_path(&config))
+    {
+        return Err(LaunchError::Message(STORE_OWNED.into()));
     }
     let mut managed = if config.mode == Mode::Service {
         match runtime.block_on(ManagedLaunch::admit(&config))? {
@@ -872,27 +881,15 @@ fn run_bootstrap(
         }
     };
     if let Some(lease) = &lease {
-        match lease.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) if managed.is_some() => {
-                return match managed.as_mut() {
-                    Some(managed) => runtime.block_on(managed.close_http()),
-                    None => Ok(()),
-                };
+        let failure = match lease.try_lock() {
+            Ok(()) => None,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Some(BootFailure::Refused(message(STORE_OWNED)))
             }
-            Err(error) => {
-                let error = match error {
-                    std::fs::TryLockError::WouldBlock => message(
-                        "Another runtime owns the selected store. Stop its owner before retrying.",
-                    ),
-                    error => message(error),
-                };
-                return runtime.block_on(boot_failure(
-                    config,
-                    managed.as_mut(),
-                    BootFailure::Retained(error),
-                ));
-            }
+            Err(error) => Some(BootFailure::Retained(message(error))),
+        };
+        if let Some(failure) = failure {
+            return runtime.block_on(boot_failure(config, managed.as_mut(), failure));
         }
     }
     let mut diagnostics = match ycoding_core::observability::install_with_nonpersistent_fallback(
@@ -1169,6 +1166,7 @@ impl ManagedLaunch {
             options.mode(0o600);
         }
         let election = options.open(service_lease_path(config))?;
+        let mut retiring = false;
         let elected = ycoding_core::exec::timeout(Duration::from_secs(15), async {
             loop {
                 match election.try_lock() {
@@ -1182,6 +1180,7 @@ impl ManagedLaunch {
                         }
                         Incumbent::Changed => continue,
                         Incumbent::Unclaimed => {
+                            retiring = true;
                             ycoding_core::exec::sleep(Duration::from_millis(50)).await;
                         }
                     },
@@ -1194,6 +1193,12 @@ impl ManagedLaunch {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => return Ok(None),
             Ok(Err(error)) => return Err(error),
+            Err(_) if retiring => {
+                return Err(LaunchError::Message(
+                    "The previous managed service did not release ownership within 15 seconds"
+                        .into(),
+                ));
+            }
             Err(_) => {
                 return Err(LaunchError::Message(
                     "Managed service owner could not be authenticated".into(),
@@ -1366,11 +1371,16 @@ impl ManagedLaunch {
 
     async fn close_http(&mut self) -> Result<(), LaunchError> {
         let stopping = self.state.stopping().map_err(LaunchError::from);
+        // The registration names a serving endpoint. Withdraw it before the
+        // listener closes so a client never finds a registered endpoint that
+        // refuses connections while this process still owns the service and
+        // the store; contenders wait on the election lease instead.
+        let withdrawn = self.registration.remove_if_owned();
         let closed = match self.server.take() {
             Some(server) => server.shutdown().await.map_err(LaunchError::from),
             None => Ok(()),
         };
-        launch_results([stopping, closed])
+        launch_results([stopping, withdrawn, closed])
     }
 
     async fn finish(&mut self) -> Result<(), LaunchError> {

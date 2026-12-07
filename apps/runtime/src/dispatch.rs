@@ -1106,6 +1106,7 @@ async fn session_exists(
                 && !matches!(
                     operation,
                     "session.archive"
+                        | "session.active"
                         | "session.usage"
                         | "session.usageReport"
                         | "session.promptCosts"

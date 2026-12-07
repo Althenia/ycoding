@@ -2499,7 +2499,7 @@ fn retention_settings_survive_a_failed_reload_and_recover_on_the_next_valid_load
         r#"{"analytics_retention":{"latency_days":90,"usage_days":45}}"#,
     )
     .unwrap();
-    let settings = retention_settings(&options).unwrap();
+    let settings = retention_settings(&options).unwrap().reload;
     assert_eq!(
         (
             settings().latency_days,
@@ -2523,6 +2523,30 @@ fn retention_settings_survive_a_failed_reload_and_recover_on_the_next_valid_load
         (settings().latency_days, settings().usage_days),
         (5, 30),
         "a valid reload replaces them and keeps per-key defaults"
+    );
+}
+
+#[test]
+fn accounting_reads_serve_the_last_loaded_retention_without_reloading_configuration() {
+    let f = fixture("{}", "{}");
+    let source = f.roots.config.join("extra.json");
+    let mut options = f.factory.options.clone();
+    options.file = Some(source.clone());
+    std::fs::write(&source, r#"{"session_retention":{"records_days":11}}"#).unwrap();
+    let settings = retention_settings(&options).unwrap();
+    let reads = settings.current.clone();
+    assert_eq!(reads().records_days, 11);
+    std::fs::write(&source, r#"{"session_retention":{"records_days":3}}"#).unwrap();
+    assert_eq!(
+        reads().records_days,
+        11,
+        "an accounting read must not reload the global configuration"
+    );
+    assert_eq!((settings.reload)().records_days, 3);
+    assert_eq!(
+        reads().records_days,
+        3,
+        "the next maintenance reload publishes the new settings to reads"
     );
 }
 

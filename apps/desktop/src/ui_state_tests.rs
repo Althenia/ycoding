@@ -601,6 +601,29 @@ fn new_chat_captures_staged_controls_at_their_directory_and_revision() {
 }
 
 #[test]
+fn reconnecting_status_shows_the_latest_observed_cause() {
+    let mut connection = ui::Connection {
+        mode: Some(Mode::Shared),
+        phase: ConnectionPhase::Reconnecting,
+        ..Default::default()
+    };
+    assert_eq!(
+        view::connection_status(&connection),
+        "Reconnecting to shared backend…"
+    );
+    connection.cause = Some("Backend transport failed: health request timed out.".into());
+    assert_eq!(
+        view::connection_status(&connection),
+        "Reconnecting to shared backend… Backend transport failed: health request timed out."
+    );
+    connection.cause = Some("bad\u{202e}cause".into());
+    assert_eq!(
+        view::connection_status(&connection),
+        "Reconnecting to shared backend… badcause"
+    );
+}
+
+#[test]
 fn the_connection_banner_offers_retry_and_settings_only_after_a_failure() {
     let mut connection = ui::Connection::default();
     assert_eq!(view::connection_banner(&connection, None), None);

@@ -162,10 +162,6 @@ impl EventFeed {
                         }
                         return Feed::IndexEvent(event);
                     }
-                    Ok(None) => {
-                        self.index = State::Stopped;
-                        return Feed::Lost("index event stream ended");
-                    }
                     Err(error) if error.source_changed() => {
                         self.index = State::Stopped;
                         return Feed::Lost("runtime source changed");
@@ -174,35 +170,10 @@ impl EventFeed {
                         self.index = State::Stopped;
                         return Feed::Lost("index event stream rejected");
                     }
-                    Err(Error::ResyncRequired(_)) => {
-                        let consecutive = match &self.index {
-                            State::Live {
-                                consecutive_resyncs,
-                                ..
-                            } => *consecutive_resyncs,
-                            _ => 0,
-                        };
-                        let next_attempt = consecutive.saturating_add(1);
-                        self.index = if consecutive == 0 {
-                            State::Subscribing {
-                                pending: Box::pin(subscribe_index(self.client.clone())),
-                                resubscribe: true,
-                                attempt: next_attempt,
-                            }
-                        } else {
-                            State::Backoff {
-                                sleep: Box::pin(sleep(resubscribe_backoff(consecutive))),
-                                attempt: next_attempt,
-                            }
-                        };
-                    }
-                    Err(Error::StreamInterrupted) => {
-                        self.index = State::Stopped;
-                        return Feed::Lost("event stream interrupted");
-                    }
-                    Err(Error::Transport(_)) => {
-                        self.index = State::Stopped;
-                        return Feed::Lost("event stream transport lost");
+                    Ok(None)
+                    | Err(Error::ResyncRequired(_) | Error::StreamInterrupted | Error::Transport(_)) => {
+                        let client = self.client.clone();
+                        self.index = resubscribe(&self.index, || subscribe_index(client));
                     }
                     Err(_) => {
                         self.index = State::Stopped;
@@ -230,15 +201,23 @@ impl EventFeed {
                             } => (resubscribe, attempt),
                             _ => (false, 0),
                         };
-                    let Ok(stream) = result else {
-                        return Feed::Lost("event resubscription failed");
-                    };
-                    self.index = State::Live {
-                        stream,
-                        consecutive_resyncs: attempt,
-                    };
-                    if resubscribe {
-                        return Feed::IndexResubscribed;
+                    match result {
+                        Ok(stream) => {
+                            self.index = State::Live {
+                                stream,
+                                consecutive_resyncs: attempt,
+                            };
+                            if resubscribe {
+                                return Feed::IndexResubscribed;
+                            }
+                        }
+                        Err(SubscribeError::Client(error)) if error.source_changed() => {
+                            return Feed::Lost("runtime source changed");
+                        }
+                        Err(SubscribeError::Client(error)) if connection_retired(&error) => {
+                            return Feed::Lost("connection closed");
+                        }
+                        Err(_) => self.index = backoff(attempt),
                     }
                 }
                 (PollTarget::Session(id), PollOutcome::Next(result)) => match result {
@@ -270,39 +249,14 @@ impl EventFeed {
                             reason,
                         };
                     }
-                    Err(Error::ResyncRequired(_)) => {
-                        let consecutive = match self.live.get(&id) {
-                            Some(State::Live {
-                                consecutive_resyncs,
-                                ..
-                            }) => *consecutive_resyncs,
-                            _ => 0,
+                    Err(Error::ResyncRequired(_) | Error::StreamInterrupted | Error::Transport(_)) => {
+                        let client = self.client.clone();
+                        let session = id.clone();
+                        let next = match self.live.get(&id) {
+                            Some(state) => resubscribe(state, || subscribe_session(client, session)),
+                            None => continue,
                         };
-                        let next_attempt = consecutive.saturating_add(1);
-                        let next_state = if consecutive == 0 {
-                            State::Subscribing {
-                                pending: Box::pin(subscribe_session(
-                                    self.client.clone(),
-                                    id.clone(),
-                                )),
-                                resubscribe: true,
-                                attempt: next_attempt,
-                            }
-                        } else {
-                            State::Backoff {
-                                sleep: Box::pin(sleep(resubscribe_backoff(consecutive))),
-                                attempt: next_attempt,
-                            }
-                        };
-                        self.live.insert(id, next_state);
-                    }
-                    Err(Error::StreamInterrupted) => {
-                        self.live.insert(id, State::Stopped);
-                        return Feed::Lost("event stream interrupted");
-                    }
-                    Err(Error::Transport(_)) => {
-                        self.live.insert(id, State::Stopped);
-                        return Feed::Lost("event stream transport lost");
+                        self.live.insert(id, next);
                     }
                     Err(_) => {
                         self.live.insert(id.clone(), State::Stopped);
@@ -352,13 +306,9 @@ impl EventFeed {
                             self.live.insert(id, State::Stopped);
                             return Feed::Lost("runtime source changed");
                         }
-                        Err(SubscribeError::Client(Error::StreamInterrupted)) => {
+                        Err(SubscribeError::Client(error)) if connection_retired(&error) => {
                             self.live.insert(id, State::Stopped);
-                            return Feed::Lost("event stream interrupted");
-                        }
-                        Err(SubscribeError::Client(Error::Transport(_))) => {
-                            self.live.insert(id, State::Stopped);
-                            return Feed::Lost("event stream transport lost");
+                            return Feed::Lost("connection closed");
                         }
                         Err(SubscribeError::Client(error @ Error::ResyncRequired(reason)))
                             if error.track_terminal() =>
@@ -377,14 +327,7 @@ impl EventFeed {
                             };
                         }
                         Err(_) => {
-                            let next_attempt = attempt.saturating_add(1);
-                            self.live.insert(
-                                id,
-                                State::Backoff {
-                                    sleep: Box::pin(sleep(resubscribe_backoff(next_attempt))),
-                                    attempt: next_attempt,
-                                },
-                            );
+                            self.live.insert(id, backoff(attempt));
                         }
                     }
                 }
@@ -409,6 +352,54 @@ fn poll_state(state: &mut State) -> Option<PollTask<'_>> {
         })),
         State::Stopped => None,
     }
+}
+
+/// A failed track subscribes again at once; repeated failures without a delivered event back off.
+fn resubscribe<F>(state: &State, subscribe: impl FnOnce() -> F) -> State
+where
+    F: Future<Output = Result<Subscription, SubscribeError>> + 'static,
+{
+    let consecutive = match state {
+        State::Live {
+            consecutive_resyncs,
+            ..
+        } => *consecutive_resyncs,
+        _ => 0,
+    };
+    let attempt = consecutive.saturating_add(1);
+    if consecutive == 0 {
+        State::Subscribing {
+            pending: Box::pin(subscribe()),
+            resubscribe: true,
+            attempt,
+        }
+    } else {
+        State::Backoff {
+            sleep: Box::pin(sleep(resubscribe_backoff(consecutive))),
+            attempt,
+        }
+    }
+}
+
+fn backoff(attempt: u32) -> State {
+    let attempt = attempt.saturating_add(1);
+    State::Backoff {
+        sleep: Box::pin(sleep(resubscribe_backoff(attempt))),
+        attempt,
+    }
+}
+
+/// Errors that mean the client's connection itself is gone; every other subscription failure
+/// is scoped to that one track and retried on the same connection.
+fn connection_retired(error: &Error) -> bool {
+    use ycoding_protocol::connection::ProtocolError;
+    matches!(
+        error,
+        Error::Unsent
+            | Error::Authentication
+            | Error::Protocol(ProtocolError::Closed | ProtocolError::Epoch)
+            | Error::RequestRejected(ProtocolError::Closed | ProtocolError::Epoch)
+    )
 }
 
 async fn subscribe_index(client: Client) -> Result<Subscription, SubscribeError> {
@@ -543,6 +534,20 @@ mod tests {
                 outcome: Some(v5::result::Outcome::Success(payload(
                     &operation(name).result_type,
                     result,
+                ))),
+            });
+            self.queue(v5::LedgerClass::Normal, body);
+            self.flush().await;
+        }
+
+        async fn reject(&mut self, request: v5::Request, name: &str) {
+            let body = v5::frame::Body::Result(v5::Result {
+                request_id: request.request_id,
+                operation_id: request.operation_id,
+                settlement: operation(name).settlement,
+                outcome: Some(v5::result::Outcome::Error(payload(
+                    "ycoding.v5.InvalidRequestError",
+                    json!({"_tag": "InvalidRequestError", "message": "fixture rejection"}),
                 ))),
             });
             self.queue(v5::LedgerClass::Normal, body);
@@ -1172,6 +1177,67 @@ mod tests {
     }
 
     #[compio::test]
+    async fn failed_index_resubscription_retries_with_backoff_on_the_same_connection() {
+        let mut fixture = Fixture::bind_legacy().await;
+        let (_client, mut runtime, mut feed) = fixture.subscribe_legacy("sub-1").await;
+        runtime.end("sub-1").await;
+        let started = std::time::Instant::now();
+        let (outcome, elapsed) = {
+            let serve = async {
+                let request = runtime.request("event.subscribe").await;
+                runtime.reject(request, "event.subscribe").await;
+                runtime.accept("sub-2").await;
+                started.elapsed()
+            }
+            .fuse();
+            let mut serve = std::pin::pin!(serve);
+            select! {
+                outcome = feed.next().fuse() => panic!(
+                    "a refused index resubscription must not end the connection, got {outcome:?}"
+                ),
+                elapsed = serve => (next(&mut feed).await, elapsed),
+            }
+        };
+        assert!(
+            matches!(outcome, Feed::IndexResubscribed),
+            "expected IndexResubscribed after the retry, got {outcome:?}"
+        );
+        assert!(
+            elapsed >= INITIAL_RESUBSCRIBE_BACKOFF - Duration::from_millis(15),
+            "a refused resubscription must back off before retrying (elapsed {elapsed:?})"
+        );
+        assert_eq!(index_event_type(next(&mut feed).await), "server.connected");
+        runtime.publish("sub-2", "evt-after").await;
+        assert_eq!(index_event_id(next(&mut feed).await), "evt-after");
+        assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_a_retired_connection_or_source_change_loses_the_feed() {
+        use ycoding_protocol::connection::ProtocolError;
+        for error in [
+            Error::Transport("MoQ track subscribe timed out"),
+            Error::Transport("MoQ track subscribe failed"),
+            Error::StreamInterrupted,
+            Error::Unknown,
+            Error::RequestRejected(ProtocolError::Limit),
+            Error::ResyncRequired("track stalled"),
+        ] {
+            assert!(
+                !connection_retired(&error),
+                "{error:?} is scoped to one subscription"
+            );
+        }
+        for error in [
+            Error::Unsent,
+            Error::Protocol(ProtocolError::Closed),
+            Error::RequestRejected(ProtocolError::Epoch),
+        ] {
+            assert!(connection_retired(&error), "{error:?} retires the connection");
+        }
+    }
+
+    #[compio::test]
     async fn closed_transport_is_reported_as_lost() {
         let (mut feed, mut runtime) = open_legacy().await;
         runtime
@@ -1180,10 +1246,11 @@ mod tests {
             .unwrap()
             .close(0, "fixture closed")
             .await;
-        assert!(matches!(
-            next(&mut feed).await,
-            Feed::Lost("event stream interrupted")
-        ));
+        let outcome = next(&mut feed).await;
+        assert!(
+            matches!(outcome, Feed::Lost("connection closed")),
+            "{outcome:?}"
+        );
     }
 
     #[compio::test]

@@ -1388,29 +1388,47 @@ impl Bridge {
                 let Ok(listener) = UnixListener::from_std(std_listener) else {
                     return;
                 };
+                // A provider may hold several relays open at once (a restarted MCP client
+                // or concurrent provider subagents), so no connection's handshake or
+                // service may delay accepting the next one. The connections live inside
+                // this task, so aborting the bridge task ends all of them.
+                let mut connections = futures_util::stream::FuturesUnordered::new();
+                let mut accept = std::pin::pin!(listener.accept().fuse());
                 let mut next_peer_id = 0u64;
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let Ok(BufResult(Ok(()), supplied)) =
-                        timeout(Duration::from_secs(5), stream.read_exact([0u8; 64])).await
-                    else {
-                        continue;
+                loop {
+                    let accepted = futures_util::select_biased! {
+                        accepted = accept.as_mut() => accepted,
+                        () = futures_util::StreamExt::select_next_some(&mut connections) => continue,
                     };
-                    if supplied
-                        .iter()
-                        .zip(secret.as_bytes())
-                        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-                        != 0
-                    {
-                        continue;
-                    }
-                    let (read, write) = stream.into_split();
-                    let read = LimitedRead {
-                        reader: read,
-                        line_bytes: 0,
+                    accept.set(listener.accept().fuse());
+                    let Ok((mut stream, _)) = accepted else {
+                        break;
                     };
                     let peer_id = next_peer_id;
                     next_peer_id = next_peer_id.wrapping_add(1);
-                    serve_connection(handler.clone(), read, write, peer_id).await;
+                    let handler = handler.clone();
+                    let secret = secret.clone();
+                    connections.push(async move {
+                        let Ok(BufResult(Ok(()), supplied)) =
+                            timeout(Duration::from_secs(5), stream.read_exact([0u8; 64])).await
+                        else {
+                            return;
+                        };
+                        if supplied
+                            .iter()
+                            .zip(secret.as_bytes())
+                            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+                            != 0
+                        {
+                            return;
+                        }
+                        let (read, write) = stream.into_split();
+                        let read = LimitedRead {
+                            reader: read,
+                            line_bytes: 0,
+                        };
+                        serve_connection(handler, read, write, peer_id).await;
+                    });
                 }
             })
             .await;
@@ -1580,6 +1598,41 @@ mod tests {
             write.shutdown().await.unwrap();
             line.clear();
             assert_eq!(read.read_line(&mut line).await.unwrap(), 0);
+        }
+    }
+
+    #[compio::test]
+    async fn bridge_serves_concurrent_relays_while_an_earlier_relay_stays_open() {
+        let bridge = Bridge::open(&[tool("read")], Path::new("/synthetic/runtime")).unwrap();
+        let socket = &bridge.relay.env[0].1;
+        let capability = &bridge.relay.env[1].1;
+        let _unauthenticated = UnixStream::connect(socket).await.unwrap();
+        let mut open = Vec::new();
+        for relay in 0..3 {
+            let mut stream = UnixStream::connect(socket).await.unwrap();
+            stream
+                .write_all(capability.as_bytes().to_vec())
+                .await
+                .0
+                .unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut read = LineReader::new(read);
+            write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n".as_slice()).await.0.unwrap();
+            let mut line = String::new();
+            let answered = timeout(Duration::from_secs(2), read.read_line(&mut line))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("relay {relay} was not served while earlier relays stayed open")
+                })
+                .unwrap();
+            assert_ne!(answered, 0, "relay {relay} closed before initialization");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&line)
+                    .unwrap()
+                    .get("result")
+                    .is_some()
+            );
+            open.push((read, write));
         }
     }
 

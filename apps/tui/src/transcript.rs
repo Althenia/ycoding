@@ -78,6 +78,17 @@ impl Transcript {
         self.execution = ExecutionObservation::Sample;
     }
 
+    /// Drops live-only state that cannot stay current while the Session is not selected; the
+    /// resident rows stay so a later switch back can show them until the next snapshot.
+    pub fn park(&mut self) {
+        if !self.session.is_empty() {
+            self.overlay.clear_session(&self.session);
+        }
+        self.overlay_messages.clear();
+        self.running = false;
+        self.reset_execution_observation();
+    }
+
     pub fn sample_execution(&mut self, running: bool) {
         if matches!(self.execution, ExecutionObservation::Sample) {
             self.running = running;

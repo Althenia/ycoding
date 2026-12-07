@@ -285,6 +285,138 @@ fn selects_the_latest_measured_assistant_before_the_boundary() {
 }
 
 #[test]
+fn current_diagnostics_take_the_revert_boundary_from_the_same_snapshot() {
+    use ycoding_store::{project, session as rows, session::Document};
+    let (store, service) = setup();
+    let activity = ycoding_core::generation_activity::Service::new(0, 0);
+    assert!(
+        service
+            .current_diagnostics(&id("ses_one"), &activity)
+            .unwrap()
+            .is_none(),
+        "an unknown Session has no diagnostics"
+    );
+    let session = |revert: Option<&str>| rows::Session {
+        id: "ses_one".into(),
+        project_id: "p".into(),
+        workspace_id: None,
+        parent_id: None,
+        fork_session_id: None,
+        fork_message_id: None,
+        fork_seq: None,
+        directory: "".into(),
+        path: None,
+        title: "Diagnostics".into(),
+        cost: 0.0,
+        tokens_input: 0,
+        tokens_output: 0,
+        tokens_reasoning: 0,
+        tokens_cache_read: 0,
+        tokens_cache_write: 0,
+        revert: revert.map(|message| {
+            Document::from_domain(&ycoding_schema::session_revert::Revert {
+                message_id: message_id(message),
+                snapshot: None,
+                files: None,
+            })
+            .unwrap()
+        }),
+        permission: None,
+        autonomy: None,
+        autonomy_revision: 0,
+        orchestration_revision: 0,
+        agent: None,
+        model: None,
+        profile_binding: None,
+        daybreak: None,
+        time_created: 0,
+        time_updated: 0,
+        time_archived: None,
+        time_active: None,
+        time_pinned: None,
+        time_suspended: None,
+        usage_pruned_through: None,
+        origin: None,
+        scope: "bound".into(),
+    };
+    let reverted = session(Some("msg_boundary"));
+    store
+        .submit(move |tx| {
+            project::ProjectTable::put(
+                tx,
+                &project::Project {
+                    id: "p".into(),
+                    worktree: "".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 0,
+                    time_updated: 0,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            rows::SessionTable::put(tx, &reverted)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    put(
+        &store,
+        "msg_diagnostic",
+        "assistant",
+        0,
+        &assistant(
+            &measured(10, Some("0.25"), Some(r#"{"contextLimit":100}"#)),
+            "local",
+            "test",
+        ),
+    );
+    put(
+        &store,
+        "msg_boundary",
+        "user",
+        1,
+        r#"{"text":"boundary","time":{"created":1}}"#,
+    );
+    put(
+        &store,
+        "msg_newer",
+        "assistant",
+        2,
+        &assistant(&measured(99, None, None), "local", "test"),
+    );
+    let reverted = service
+        .current_diagnostics(&id("ses_one"), &activity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reverted.context.total.get(),
+        20,
+        "a reverted Session reports the last measured Step before its boundary"
+    );
+    let restored = session(None);
+    store
+        .submit(move |tx| rows::SessionTable::put(tx, &restored))
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        service
+            .current_diagnostics(&id("ses_one"), &activity)
+            .unwrap()
+            .unwrap()
+            .context
+            .total
+            .get(),
+        109
+    );
+}
+
+#[test]
 fn bounds_compaction_and_missing_measurements() {
     let (store, service) = setup();
     let plain = |tokens: bool| {

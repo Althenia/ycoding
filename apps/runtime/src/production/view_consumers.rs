@@ -9,6 +9,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use ycoding_core::session::index::SessionIndex;
 use ycoding_core::ycoding_store::{
     Client, Error, TableSpec,
     analytics::facts::{self, Consumed, Retirement},
@@ -49,12 +50,28 @@ impl ViewConsumers {
             }
             !live.load(Ordering::Acquire)
         });
+        let session_index = SessionIndex::for_client(&client);
+        let signal = wake.clone();
+        let live = stopped.clone();
+        session_index.on_degraded(move || {
+            let _ = signal.try_send(());
+            !live.load(Ordering::Acquire)
+        });
         let live = stopped.clone();
         let halt = shutdown.clone();
         let task = match std::thread::Builder::new()
             .name("ycoding-view-consumers".into())
-            .spawn(move || run(client, live, halt, cursor_advanced, incoming, ready))
-        {
+            .spawn(move || {
+                run(
+                    client,
+                    session_index,
+                    live,
+                    halt,
+                    cursor_advanced,
+                    incoming,
+                    ready,
+                )
+            }) {
             Ok(task) => task,
             Err(error) => {
                 stopped.store(true, Ordering::Release);
@@ -89,6 +106,7 @@ impl Drop for ViewConsumers {
 
 fn run(
     client: Client,
+    session_index: Arc<SessionIndex>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
     cursor_advanced: Arc<AtomicBool>,
@@ -123,7 +141,6 @@ fn run(
         (workspace_view::CONSUMER, workspace_view::consume),
         (usage_cells::CONSUMER, usage_cells::consume),
     ];
-    let session_index = ycoding_core::session::index::SessionIndex::for_client(&client);
     let mut maintenance = Instant::now();
     let mut blocked_until: Option<Instant> = None;
     let mut reclaimed_rows = false;

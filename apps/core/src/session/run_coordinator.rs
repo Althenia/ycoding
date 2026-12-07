@@ -897,7 +897,7 @@ fn start(
     }
 }
 
-fn session_key(id: &session::Id) -> std::borrow::Cow<'_, str> {
+pub(crate) fn session_key(id: &session::Id) -> std::borrow::Cow<'_, str> {
     id.as_lossless()
         .as_str()
         .map(std::borrow::Cow::Borrowed)

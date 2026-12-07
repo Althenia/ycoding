@@ -34,6 +34,7 @@ pub enum ConnectionFailure {
     Credentials,
     CredentialRenewal,
     UpgradeTimedOut,
+    HandshakeTimedOut,
     UpgradeRefused(u16),
     Tls,
     Open,

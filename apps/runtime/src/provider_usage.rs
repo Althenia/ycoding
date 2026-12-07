@@ -133,7 +133,7 @@ fn loaded_usage_location(
     }
 }
 
-fn resolve(
+async fn resolve(
     invocation: &Invocation,
     query: &v5::ProviderUsageQuery,
 ) -> Result<Option<ResolvedQuota>, Failure> {
@@ -167,23 +167,26 @@ fn resolve(
         directory: location.info.directory.clone(),
         workspace_id: location.info.workspace_id.clone(),
     };
-    if refresh {
-        usage
-            .quota
-            .request_refresh(&reference, usage.generation)
-            .map_err(|_| unavailable())?;
-    }
-    let published = usage
-        .quota
-        .read_prepared(&reference, usage.generation)
-        .map_err(|_| unavailable())?;
+    // The prepared read checks accounting coherence against a store snapshot
+    // and the analytics root, so it leaves the `compio` worker.
+    let quota = usage.quota.clone();
+    let generation = usage.generation;
+    let published = ycoding_core::exec::spawn_blocking(move || {
+        if refresh {
+            quota.request_refresh(&reference, generation)?;
+        }
+        quota.read_prepared(&reference, generation)
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?;
     if !invocation.core()?.locations.is_current(&location) {
         return Err(unavailable());
     }
     Ok(Some((location.info.clone(), published)))
 }
 
-pub(crate) fn dashboard(
+pub(crate) async fn dashboard(
     invocation: &Invocation,
     refresh: bool,
 ) -> (
@@ -197,7 +200,9 @@ pub(crate) fn dashboard(
             location: None,
             refresh: Some(refresh),
         },
-    ) {
+    )
+    .await
+    {
         Ok(Some((_, Some(value)))) => (
             Quota::Ready {
                 providers: value.providers.clone(),
@@ -232,7 +237,9 @@ pub async fn get(
     {
         return Err(Failure::Invalid(provider::RETIRED_DIAGNOSTIC.into()));
     }
-    let (location, usage) = resolve(&invocation, &request.query)?.ok_or_else(unavailable)?;
+    let (location, usage) = resolve(&invocation, &request.query)
+        .await?
+        .ok_or_else(unavailable)?;
     let usage = usage.ok_or_else(unavailable)?;
     let snapshot = usage
         .primary
@@ -249,7 +256,9 @@ pub async fn list(
     invocation: Invocation,
     request: v5::ProviderUsageListRequest,
 ) -> Result<v5::ProviderUsageListResult, Failure> {
-    let (location, usage) = resolve(&invocation, &request.query)?.ok_or_else(unavailable)?;
+    let (location, usage) = resolve(&invocation, &request.query)
+        .await?
+        .ok_or_else(unavailable)?;
     let usage = usage.ok_or_else(unavailable)?;
     Ok(v5::ProviderUsageListResult {
         location: convert::location_info(&location),
@@ -285,7 +294,8 @@ pub async fn forecast(
                 }),
             refresh: None,
         },
-    )?
+    )
+    .await?
     .ok_or_else(unavailable)?;
     let usage = usage.ok_or_else(unavailable)?;
     let data = match request.query.local_scope {

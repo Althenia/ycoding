@@ -238,7 +238,7 @@ impl Driver {
                     .environment
                     .subscriptions
                     .arm(&self.epoch, id.clone());
-                let owner = crate::remote_derived::target::verify(
+                let owner = crate::remote_derived::target::verify_recorded(
                     self.events
                         .environment
                         .services
@@ -247,8 +247,7 @@ impl Driver {
                         .ok_or(Error::Setup)?,
                     &session,
                 )
-                .map_err(|_| Error::Transport)?
-                .0;
+                .map_err(|_| Error::Transport)?;
                 self.events.logs.insert(
                     id.clone(),
                     Log {
@@ -540,9 +539,8 @@ impl Driver {
                 }
                 continue;
             }
-            let current = crate::remote_derived::target::verify(core, &log.session)
-                .map_err(|_| Error::Transport)?
-                .0;
+            let current = crate::remote_derived::target::verify_recorded(core, &log.session)
+                .map_err(|_| Error::Transport)?;
             if current.parent_id != log.owner.parent_id
                 || current.location != log.owner.location
                 || current.project_id != log.owner.project_id

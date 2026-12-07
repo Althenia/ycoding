@@ -56,6 +56,7 @@ pub enum FirstConnection {
     CloseBeforeReady(u16),
     RefuseUpgrade,
     WithholdInventoryCredit,
+    WithholdReady,
 }
 
 struct Shared {
@@ -382,6 +383,9 @@ async fn drive(mut socket: ycoding_moq::Carrier, shared: Arc<Shared>) {
                 {
                     socket.close(code, "stand-in close").await;
                     return shared.frames.send(Seen { generation, frame: None }).await.unwrap_or(());
+                }
+                if generation == 1 && matches!(shared.first, FirstConnection::WithholdReady) {
+                    continue;
                 }
                 let Some(token) = machine.admit_incoming(bytes.len() as u64) else { break; };
                 let ordinal = frame.delivery_ordinal;

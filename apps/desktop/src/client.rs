@@ -110,6 +110,8 @@ pub enum ClientError {
     Authentication,
     #[error("Could not reach the backend. Check that it is running.")]
     Unavailable,
+    #[error("Could not reach the backend: {0}. Check that it is running.")]
+    Refused(&'static str),
     #[error("The backend returned HTTP {0}.")]
     EndpointStatus(u16),
     #[error("Backend transport failed: {0}.")]
@@ -521,8 +523,10 @@ fn connect_error(error: SharedError) -> ClientError {
     match error {
         SharedError::Authentication => ClientError::Authentication,
         SharedError::EndpointStatus(code) => ClientError::EndpointStatus(code),
-        SharedError::Transport("health connection refused")
-        | SharedError::RegistrationIo(ErrorKind::NotFound)
+        SharedError::Transport(reason @ "health connection refused") => {
+            ClientError::Refused(reason)
+        }
+        SharedError::RegistrationIo(ErrorKind::NotFound)
         | SharedError::Unsent
         | SharedError::Unknown => ClientError::Unavailable,
         SharedError::Transport(reason) => ClientError::Transport(reason),
@@ -860,24 +864,7 @@ impl NativeClient {
                                         {
                                             stopped.insert(session_id);
                                         }
-                                        Err(error @ SharedError::ResyncRequired(_))
-                                            if !error.source_changed() =>
-                                        {
-                                            sessions.insert(
-                                                session_id.clone(),
-                                                SessionState::Backoff {
-                                                    until: Instant::now()
-                                                        + resubscribe_backoff(next_attempt),
-                                                    attempt: next_attempt,
-                                                },
-                                            );
-                                            break ActiveOutcome::Event(Ok(Some(
-                                                ClientEvent::SessionResync(session_id),
-                                            )));
-                                        }
-                                        Err(SharedError::RequestRejected(
-                                            ycoding_protocol::connection::ProtocolError::Limit,
-                                        )) => {
+                                        Err(error) if session_subscribe_retryable(&error) => {
                                             sessions.insert(
                                                 session_id.clone(),
                                                 SessionState::Backoff {
@@ -932,22 +919,7 @@ impl NativeClient {
                                     {
                                         stopped.insert(session_id);
                                     }
-                                    Err(error @ SharedError::ResyncRequired(_))
-                                        if !error.source_changed() =>
-                                    {
-                                        let next_attempt = attempt.saturating_add(1);
-                                        sessions.insert(
-                                            session_id,
-                                            SessionState::Backoff {
-                                                until: Instant::now()
-                                                    + resubscribe_backoff(next_attempt),
-                                                attempt: next_attempt,
-                                            },
-                                        );
-                                    }
-                                    Err(SharedError::RequestRejected(
-                                        ycoding_protocol::connection::ProtocolError::Limit,
-                                    )) => {
+                                    Err(error) if session_subscribe_retryable(&error) => {
                                         let next_attempt = attempt.saturating_add(1);
                                         sessions.insert(
                                             session_id,
@@ -1027,19 +999,7 @@ impl NativeClient {
                 Err(error @ SharedError::ResyncRequired(_)) if error.track_terminal() => {
                     stopped.insert(id.clone());
                 }
-                Err(error @ SharedError::ResyncRequired(_)) if !error.source_changed() => {
-                    sessions.insert(
-                        id.clone(),
-                        SessionState::Backoff {
-                            until: Instant::now() + resubscribe_backoff(1),
-                            attempt: 1,
-                        },
-                    );
-                    pending.push_back(ClientEvent::SessionResync(id.clone()));
-                }
-                Err(SharedError::RequestRejected(
-                    ycoding_protocol::connection::ProtocolError::Limit,
-                )) => {
+                Err(error) if session_subscribe_retryable(&error) => {
                     sessions.insert(
                         id.clone(),
                         SessionState::Backoff {
@@ -1066,6 +1026,22 @@ async fn next_index_event(index: &mut IndexState) -> IndexPoll {
             }
             IndexPoll::RetryDue
         }
+    }
+}
+
+/// A failure confined to one Session track. The track resubscribes with backoff and
+/// the shared event stream, its index track and sibling Session tracks keep running.
+fn session_subscribe_retryable(error: &SharedError) -> bool {
+    match error {
+        SharedError::ResyncRequired(_) => !error.source_changed() && !error.track_terminal(),
+        SharedError::RequestRejected(ycoding_protocol::connection::ProtocolError::Limit) => true,
+        SharedError::Transport(reason) => {
+            matches!(
+                *reason,
+                "MoQ track subscribe timed out" | "MoQ track subscribe failed"
+            )
+        }
+        _ => false,
     }
 }
 
@@ -1725,8 +1701,8 @@ mod tests {
             ClientError::StreamInterrupted
         );
         for reason in [
-            "health request",
-            "service response",
+            "health request timed out",
+            "service response interrupted",
             "MoQ session closed (1012 epoch/restart)",
             "MoQ send",
             "protocol owner closed during handshake",
@@ -1737,8 +1713,15 @@ mod tests {
                 ClientError::Transport(reason)
             );
         }
+        assert_eq!(
+            connect_error(SharedError::Transport("health connection refused")),
+            ClientError::Refused("health connection refused")
+        );
+        assert_eq!(
+            ClientError::Refused("health connection refused").to_string(),
+            "Could not reach the backend: health connection refused. Check that it is running."
+        );
         for unavailable in [
-            SharedError::Transport("health connection refused"),
             SharedError::RegistrationIo(ErrorKind::NotFound),
             SharedError::Unsent,
             SharedError::Unknown,
@@ -1882,6 +1865,31 @@ mod tests {
         trigger.await.unwrap();
         server.await.unwrap();
         assert!(matches!(result, Ok(Err(ClientError::Cancelled))));
+    }
+
+    #[test]
+    fn only_track_local_subscribe_failures_retry_a_single_session_track() {
+        for retryable in [
+            SharedError::ResyncRequired("event buffer is full"),
+            SharedError::RequestRejected(ycoding_protocol::connection::ProtocolError::Limit),
+            SharedError::Transport("MoQ track subscribe timed out"),
+            SharedError::Transport("MoQ track subscribe failed"),
+        ] {
+            assert!(session_subscribe_retryable(&retryable), "{retryable:?}");
+        }
+        for connection_wide in [
+            SharedError::ResyncRequired("event source changed"),
+            SharedError::ResyncRequired("track unauthorized"),
+            SharedError::Unsent,
+            SharedError::StreamInterrupted,
+            SharedError::Transport("MoQ send"),
+            SharedError::Protocol(ycoding_protocol::connection::ProtocolError::Malformed),
+        ] {
+            assert!(
+                !session_subscribe_retryable(&connection_wide),
+                "{connection_wide:?}"
+            );
+        }
     }
 
     #[compio::test]

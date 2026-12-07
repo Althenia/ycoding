@@ -85,11 +85,11 @@ pub async fn todo_list(
     invocation: Invocation,
     request: v5::SessionTodoListRequest,
 ) -> Result<v5::SessionTodoListResult, Failure> {
-    let core = invocation.core()?;
+    let sessions = invocation.core()?.sessions.clone();
     let id = invocation.session(&request.params.session_id)?;
-    let items = core
-        .sessions
-        .todos(&id)
+    let items = ycoding_core::exec::spawn_blocking(move || sessions.todos(&id))
+        .await
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
         .iter()
         .map(|todo| {
@@ -197,18 +197,11 @@ pub async fn diagnostics(
     let core = invocation.core()?.clone();
     let id = invocation.session(&request.params.session_id)?;
     let diagnostics = ycoding_core::exec::spawn_blocking(move || {
-        let boundary = core
-            .sessions
-            .get(&id)
-            .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))?
-            .and_then(|session| session.revert)
-            .map(|revert| revert.message_id);
-        core.sessions
-            .diagnostics(&id, boundary.as_ref(), &core.generation)
-            .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))
+        core.sessions.current_diagnostics(&id, &core.generation)
     })
     .await
-    .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))??;
+    .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))?
+    .map_err(|_| Failure::Unavailable("Session diagnostics unavailable".into()))?;
     Ok(v5::SessionDiagnosticsResult {
         data: diagnostics
             .as_ref()

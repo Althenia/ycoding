@@ -29,19 +29,18 @@ pub async fn list(
                 .and_then(|value| cursor::decode_subagent(&parent, &value))
         })
         .transpose()?;
-    let page = core
-        .orchestration
-        .page(
-            &parent,
-            Some(
-                request
-                    .query
-                    .limit
-                    .map_or(DEFAULT_LIMIT, |limit| limit as usize),
-            ),
-            anchor.as_ref(),
-        )
-        .map_err(failure)?;
+    let orchestration = core.orchestration.clone();
+    let limit = request
+        .query
+        .limit
+        .map_or(DEFAULT_LIMIT, |limit| limit as usize);
+    let lookup = parent.clone();
+    let page = ycoding_core::exec::spawn_blocking(move || {
+        orchestration.page(&lookup, Some(limit), anchor.as_ref())
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+    .map_err(failure)?;
     let count = |value: ycoding_core::ycoding_schema::schema::NonNegativeInt| value.get() as u64;
     let link = |anchor: &ListAnchor| convert::text(&cursor::encode_subagent(&parent, anchor));
     Ok(v5::SessionSubagentListResult {

@@ -172,7 +172,7 @@ require_context() {
 
 require_local_runtime() {
   test "$(lipo -archs "$1")" = arm64 || fail "runtime is not an Apple Silicon artifact"
-  codesign --verify --strict -R '=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$1" || fail "runtime signature verification failed"
+  /bin/sh "$(dirname "$0")/macos-signing.sh" verify runtime "$1" || fail "runtime signature verification failed"
 }
 
 expected() {

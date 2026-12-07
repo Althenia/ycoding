@@ -29,6 +29,43 @@ const PAGE: usize = 128;
 const EXECUTION_STARTED: &str = "session.execution.started.1";
 const EXECUTION_FAILED: &str = "session.execution.failed.1";
 const RESTART_LOST_PREFIX: &str = "evt_task_restart_lost_";
+const PROJECTED_TABLES: [&str; 5] = [
+    SessionTable::NAME,
+    TaskTable::NAME,
+    PendingTable::NAME,
+    NotificationTable::NAME,
+    ShellTable::NAME,
+];
+/// Past this many recorded keys and events, recovery rebuilds again instead
+/// of re-applying the backlog.
+const BACKLOG_LIMIT: usize = 4_096;
+const CATCH_UP_ROUNDS: usize = 8;
+
+/// `Error::Domain` kind for reads that hit a Session index whose projection is
+/// behind committed state and is being rebuilt.
+pub const PROJECTION_RECOVERING: &str = "projection_recovering";
+
+pub fn recovering() -> Error {
+    Error::Domain {
+        kind: PROJECTION_RECOVERING,
+        message: "The Session index is recovering. Retry shortly.",
+    }
+}
+
+pub fn is_recovering(error: &Error) -> bool {
+    matches!(error, Error::Domain { kind, .. } if *kind == PROJECTION_RECOVERING)
+}
+
+fn cause(error: &Error) -> &'static str {
+    match error {
+        Error::SnapshotLimit => "snapshot_limit",
+        Error::Closed => "closed",
+        Error::Record(_) => "record",
+        Error::Storage(_) | Error::Io(_) => "storage",
+        Error::Rejected(_) => "rejected",
+        _ => "other",
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct SessionKeyInner {
@@ -1376,12 +1413,61 @@ struct RegistryEntry {
     index: Weak<SessionIndex>,
 }
 
+/// Projection inputs committed while the index is degraded. Recovery
+/// re-applies them after its rebuild snapshot, so a commit that lands between
+/// that snapshot and the end of recovery is never lost. Re-applying a change
+/// the snapshot already holds is harmless: rows are re-read by key and event
+/// folds are guarded by sequence.
+#[derive(Default)]
+struct Backlog {
+    keys: Vec<(&'static str, Vec<u8>)>,
+    events: Vec<Event>,
+    overflowed: bool,
+}
+
+impl Backlog {
+    fn record(&mut self, changed_keys: &[(&'static str, Vec<u8>)], events: &[Event]) {
+        if self.overflowed {
+            return;
+        }
+        self.keys.extend(
+            changed_keys
+                .iter()
+                .filter(|(table, _)| PROJECTED_TABLES.contains(table))
+                .cloned(),
+        );
+        self.events.extend(
+            events
+                .iter()
+                .filter(|event| is_indexed_event(event))
+                .cloned(),
+        );
+        if self.keys.len() + self.events.len() > BACKLOG_LIMIT {
+            *self = Self {
+                overflowed: true,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.overflowed && self.keys.is_empty() && self.events.is_empty()
+    }
+}
+
+type DegradedObserver = Box<dyn Fn() -> bool + Send + Sync>;
+
 pub struct SessionIndex {
     client: WeakClient,
     support: CatalogSupport,
     boot_epoch: u64,
     current: ArcSwapOption<SessionIndexSnapshot>,
+    /// Set while the published snapshot is behind committed state. Only
+    /// changed while `backlog` is locked, so recovery and the commit observer
+    /// agree on which commits the backlog must carry.
     needs_recovery: AtomicBool,
+    backlog: Mutex<Backlog>,
+    degraded_observers: Mutex<Vec<DegradedObserver>>,
     state: Mutex<()>,
 }
 
@@ -1421,6 +1507,8 @@ impl SessionIndex {
             boot_epoch: next_boot_epoch(),
             current: ArcSwapOption::empty(),
             needs_recovery: AtomicBool::new(false),
+            backlog: Mutex::default(),
+            degraded_observers: Mutex::default(),
             state: Mutex::new(()),
         });
         let mut guard = index
@@ -1457,8 +1545,8 @@ impl SessionIndex {
             );
         }
         index.attach_projection_observer(client);
-        if index.hydrate_locked(&mut guard, client).is_err() {
-            index.needs_recovery.store(true, AtomicOrdering::Release);
+        if let Err(error) = index.hydrate_locked(&mut guard, client) {
+            index.degrade(&error);
         }
         drop(guard);
         index
@@ -1471,7 +1559,14 @@ impl SessionIndex {
                 return false;
             };
             if index.needs_recovery.load(AtomicOrdering::Acquire) {
-                return true;
+                let mut backlog = index
+                    .backlog
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if index.needs_recovery.load(AtomicOrdering::Acquire) {
+                    backlog.record(changed_keys, events);
+                    return true;
+                }
             }
             let has_indexed_event = events.iter().any(is_indexed_event);
             if changed_keys.is_empty() && !has_indexed_event {
@@ -1484,29 +1579,72 @@ impl SessionIndex {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if index.needs_recovery.load(AtomicOrdering::Acquire) {
-                return true;
-            }
-            if index
-                .apply_projection_locked(&mut guard, &client, changed_keys, events)
-                .is_err()
-            {
-                index.needs_recovery.store(true, AtomicOrdering::Release);
+            // A panic here would unregister this observer and leave the index
+            // stale without marking it degraded, so it is caught and degrades.
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                index.apply_projection_locked(&mut guard, &client, changed_keys, events)
+            }))
+            .unwrap_or(Err(Error::Rejected("session index projection panicked")));
+            drop(guard);
+            if let Err(error) = applied {
+                index.degrade(&error);
             }
             true
         });
     }
 
+    /// Marks the published snapshot as behind committed state. Readers get
+    /// [`recovering`] until the owned maintenance workflow, woken here,
+    /// rebuilds it with [`SessionIndex::recover_if_needed`].
+    fn degrade(&self, error: &Error) {
+        let first = {
+            let _backlog = self
+                .backlog
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            !self.needs_recovery.swap(true, AtomicOrdering::AcqRel)
+        };
+        if first {
+            tracing::warn!(
+                cause = cause(error),
+                "session index projection degraded; reads report recovering"
+            );
+        }
+        self.degraded_observers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|wake| wake());
+    }
+
+    /// Registers the workflow that recovers this index. `wake` runs on every
+    /// degradation (on the committing thread, so it must not block) and stays
+    /// registered while it returns `true`. It runs at once when the index is
+    /// already degraded.
+    pub fn on_degraded(&self, wake: impl Fn() -> bool + Send + Sync + 'static) {
+        if self.is_degraded() && !wake() {
+            return;
+        }
+        self.degraded_observers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::new(wake));
+    }
+
+    /// The current snapshot, or [`recovering`] while it is behind committed
+    /// state. A degraded index never serves its last published snapshot.
     pub fn snapshot(&self) -> Result<Arc<SessionIndexSnapshot>, Error> {
-        self.current
-            .load_full()
-            .ok_or(Error::Rejected("session index projection unavailable"))
+        if self.needs_recovery.load(AtomicOrdering::Acquire) {
+            return Err(recovering());
+        }
+        self.current.load_full().ok_or_else(recovering)
     }
 
     pub fn is_degraded(&self) -> bool {
         self.needs_recovery.load(AtomicOrdering::Acquire)
     }
 
+    /// Rebuilds a degraded index from committed rows, then re-applies the
+    /// changes committed while it rebuilt. Commands are never replayed.
     pub fn recover_if_needed(&self, client: &Client) -> Result<bool, Error> {
         if !self.needs_recovery.load(AtomicOrdering::Acquire) && self.current.load().is_some() {
             return Ok(false);
@@ -1515,13 +1653,59 @@ impl SessionIndex {
         if !self.needs_recovery.load(AtomicOrdering::Acquire) && self.current.load().is_some() {
             return Ok(false);
         }
+        // Everything recorded so far committed before the rebuild snapshot.
+        *self
+            .backlog
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Backlog::default();
         self.hydrate_locked(&mut guard, client)?;
-        self.needs_recovery.store(false, AtomicOrdering::Release);
+        self.catch_up_locked(&mut guard, client)?;
         Ok(true)
     }
 
+    fn catch_up_locked(&self, guard: &mut (), client: &Client) -> Result<(), Error> {
+        for _ in 0..CATCH_UP_ROUNDS {
+            let pending = {
+                let mut backlog = self
+                    .backlog
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if backlog.is_empty() {
+                    self.needs_recovery.store(false, AtomicOrdering::Release);
+                    return Ok(());
+                }
+                std::mem::take(&mut *backlog)
+            };
+            if pending.overflowed {
+                self.hydrate_locked(guard, client)?;
+            } else {
+                self.apply_projection_locked(guard, client, &pending.keys, &pending.events)?;
+            }
+        }
+        Err(Error::Rejected(
+            "session index projection is still catching up with commits",
+        ))
+    }
+
+    /// Point lookup. While the projection recovers, this reads the committed
+    /// row instead, so command paths stay correct without serving a stale
+    /// entry.
     pub fn get_cached(&self, id: &session::Id) -> Result<Option<Arc<SessionEntry>>, Error> {
-        Ok(self.snapshot()?.get(id.as_lossless()).cloned())
+        match self.snapshot() {
+            Ok(snapshot) => Ok(snapshot.get(id.as_lossless()).cloned()),
+            Err(error) if is_recovering(&error) => {
+                if !self.support.session {
+                    return Ok(None);
+                }
+                let client = self.client.upgrade().ok_or(Error::Closed)?;
+                client
+                    .snapshot()?
+                    .get::<SessionTable>(&key(id.as_lossless()))?
+                    .map(|row| SessionEntry::from_row(&row).map(Arc::new))
+                    .transpose()
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn root_id_of(&self, id: &LosslessString) -> Result<Option<LosslessString>, Error> {
@@ -3309,55 +3493,151 @@ mod tests {
     }
 
     #[compio::test]
-    async fn transient_snapshot_limit_marks_degraded_and_recover_restores() {
+    async fn degraded_projection_serves_no_stale_reads_and_recovery_keeps_commits() {
         let store = new_store_with_options(Options {
             cache_bytes: 1024 * 1024,
             queue_capacity: 16,
             max_snapshots: 1,
         });
         let service = Service::new(store.client());
+        let a = session::Id::new("ses_fault_a").unwrap();
         service
-            .create(create_event("ses_deg_1", None, "Before", 100))
+            .create(create_event("ses_fault_a", None, "Before", 100))
             .await
             .unwrap();
-        assert!(!service.index_is_degraded());
+        let healthy = service.index_snapshot().unwrap().revision;
+        let retitle = |title: &'static str, time: i64| {
+            store
+                .submit(move |tx| {
+                    let mut row = tx
+                        .get::<SessionTable>(&key(&"ses_fault_a".into()))?
+                        .unwrap();
+                    row.title = title.into();
+                    row.time_updated = time;
+                    SessionTable::put(tx, &row)
+                })
+                .unwrap()
+        };
 
+        // Holding the only snapshot makes applying the next commit fail.
         let held = store.snapshot().unwrap();
-        store
-            .submit(|tx| {
-                let mut row = tx.get::<SessionTable>(&key(&"ses_deg_1".into()))?.unwrap();
-                row.title = "During Limit".into();
-                row.time_updated = 200;
-                SessionTable::put(tx, &row)
-            })
-            .unwrap()
-            .await
-            .unwrap();
-
+        retitle("During", 200).await.unwrap();
         assert!(service.index_is_degraded());
-        assert_eq!(
+        assert!(
+            service.index_snapshot().is_err(),
+            "a degraded index served its last published snapshot as current"
+        );
+        assert!(service.list(&Query::default()).is_err());
+        assert!(
             service
-                .index_snapshot()
-                .unwrap()
-                .get(&"ses_deg_1".into())
-                .unwrap()
-                .title_text,
-            "Before"
+                .get_cached(&a)
+                .map_or(true, |entry| entry.unwrap().title_text != "Before"),
+            "a point lookup returned the stale entry"
+        );
+        drop(held);
+        assert_eq!(
+            service.get_cached(&a).unwrap().unwrap().title_text,
+            "During"
         );
 
-        drop(held);
+        // Commits while degraded stay durable and survive recovery.
+        retitle("Again", 300).await.unwrap();
+        assert!(service.index_is_degraded());
         assert!(service.recover_index_if_needed().unwrap());
         assert!(!service.index_is_degraded());
-        assert_eq!(
+        let recovered = service.index_snapshot().unwrap();
+        assert!(recovered.revision > healthy);
+        assert_eq!(recovered.get(a.as_lossless()).unwrap().title_text, "Again");
+        drop(recovered);
+        assert!(!service.recover_index_if_needed().unwrap());
+
+        service
+            .create(create_event("ses_fault_c", None, "After", 400))
+            .await
+            .unwrap();
+        assert!(!service.index_is_degraded());
+        assert!(
             service
                 .index_snapshot()
                 .unwrap()
-                .get(&"ses_deg_1".into())
+                .get(&"ses_fault_c".into())
+                .is_some()
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn degradation_wakes_recovery_and_commits_during_rebuild_are_caught_up() {
+        let store = new_store_with_options(Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 16,
+            max_snapshots: 1,
+        });
+        let service = Service::new(store.client());
+        let index = SessionIndex::for_client(&store.client());
+        let wakes = Arc::new(AtomicU64::new(0));
+        let counter = wakes.clone();
+        index.on_degraded(move || {
+            counter.fetch_add(1, AtomicOrdering::Relaxed);
+            true
+        });
+        service
+            .create(create_event("ses_race_a", None, "Before", 100))
+            .await
+            .unwrap();
+        assert_eq!(wakes.load(AtomicOrdering::Relaxed), 0);
+        let retitle = |title: &'static str, time: i64| {
+            store
+                .submit(move |tx| {
+                    let mut row = tx.get::<SessionTable>(&key(&"ses_race_a".into()))?.unwrap();
+                    row.title = title.into();
+                    row.time_updated = time;
+                    SessionTable::put(tx, &row)
+                })
+                .unwrap()
+        };
+
+        let held = store.snapshot().unwrap();
+        retitle("During", 200).await.unwrap();
+        assert_eq!(
+            wakes.load(AtomicOrdering::Relaxed),
+            1,
+            "degradation must wake the recovery workflow before the write settles"
+        );
+        assert!(matches!(service.index_snapshot(), Err(error) if is_recovering(&error)));
+        assert!(matches!(service.list(&Query::default()), Err(error) if is_recovering(&error)));
+        drop(held);
+        retitle("Degraded", 300).await.unwrap();
+        assert_eq!(wakes.load(AtomicOrdering::Relaxed), 1);
+
+        // Recovery rebuilds from a snapshot; a commit lands before it publishes.
+        let client = store.client();
+        let mut guard = index.state.lock().unwrap();
+        *index.backlog.lock().unwrap() = Backlog::default();
+        index.hydrate_locked(&mut guard, &client).unwrap();
+        retitle("Raced", 400).wait().unwrap();
+        assert!(index.is_degraded());
+        index.catch_up_locked(&mut guard, &client).unwrap();
+        drop(guard);
+
+        assert!(!index.is_degraded());
+        assert_eq!(
+            index
+                .snapshot()
+                .unwrap()
+                .get(&"ses_race_a".into())
                 .unwrap()
                 .title_text,
-            "During Limit"
+            "Raced"
         );
-        assert!(!service.recover_index_if_needed().unwrap());
+        let late = Arc::new(AtomicU64::new(0));
+        let observed = late.clone();
+        index.on_degraded(move || {
+            observed.fetch_add(1, AtomicOrdering::Relaxed);
+            false
+        });
+        assert_eq!(late.load(AtomicOrdering::Relaxed), 0);
+        drop(index);
         store.shutdown().unwrap();
     }
 

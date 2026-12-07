@@ -616,6 +616,113 @@ fn managed_contender_acquires_ownership_after_retiring_owner_releases_lock() {
     assert!(!file.exists());
 }
 
+fn hold(path: &std::path::Path) -> std::fs::File {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn managed_contender_waits_for_a_retiring_owner_that_still_holds_the_store() {
+    let directory = Directory::new();
+    let file = directory.registration("local");
+    // A retiring managed owner has withdrawn its registration and still holds
+    // the store lease while Core shuts down; it releases the store before the
+    // election lease.
+    let election = hold(&file.with_file_name("service-local.json.lock"));
+    let store = hold(&directory.0.join("data/ycoding/runtime-local.lock"));
+    let retiring = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(store);
+        drop(election);
+    });
+    let mut contender = Runtime::spawn(
+        directory.isolated("test-v1", "local"),
+        &["serve", "--service", "--port", "0"],
+    );
+    let line = contender.ready();
+    retiring.join().unwrap();
+    let registration = read(&file);
+    let url = string(&registration, "url");
+    assert_eq!(line, format!("server listening on {url}"));
+    assert_eq!(
+        request(
+            &url,
+            "/api/health",
+            Some(&string(&registration, "password")),
+            None
+        )
+        .0,
+        200
+    );
+    contender.signal("-TERM");
+    assert!(contender.wait().success());
+}
+
+#[test]
+fn managed_service_refuses_promptly_when_a_private_runtime_owns_the_store() {
+    let directory = Directory::new();
+    let mut private = Runtime::spawn(
+        directory.isolated("test-v1", "local"),
+        &["serve", "--stdio", "--port", "0"],
+    );
+    private.ready();
+    let error_file = directory.0.join("startup-error.txt");
+    let mut command = directory.isolated("test-v1", "local");
+    command.env("YCODING_SERVICE_STARTUP_ERROR_FILE", &error_file);
+    let started = std::time::Instant::now();
+    let mut service = Runtime::spawn(command, &["serve", "--service", "--port", "0"]);
+    let status = service.wait();
+    assert!(!status.success(), "{status}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        std::fs::read_to_string(&error_file)
+            .unwrap()
+            .contains("Another runtime owns the selected store"),
+    );
+    assert!(!directory.registration("local").exists());
+    drop(private.child.stdin.take());
+    assert!(private.wait().success());
+}
+
+#[test]
+fn retiring_service_withdraws_its_registration_before_it_refuses_connections() {
+    for _ in 0..5 {
+        let directory = Directory::new();
+        let (mut runtime, url, password, _) = service(&directory, "local");
+        let address = url.strip_prefix("http://").unwrap().to_owned();
+        let file = directory.registration("local");
+        let authorization = base64(format!("ycoding:{password}").as_bytes());
+        runtime.signal("-TERM");
+        while runtime.child.try_wait().unwrap().is_none() {
+            let registered = file.exists();
+            let refused = match TcpStream::connect(&address) {
+                Ok(mut stream) => {
+                    let _ = write!(
+                        stream,
+                        "GET /api/health HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {authorization}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.read_to_end(&mut Vec::new());
+                    false
+                }
+                Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
+            };
+            assert!(
+                !(registered && refused && file.exists()),
+                "the registration named an endpoint that refused connections"
+            );
+        }
+        assert!(runtime.wait().success());
+        assert!(!file.exists());
+    }
+}
+
 #[test]
 fn managed_contender_authenticates_new_registration_after_mid_probe_rotation() {
     use std::sync::{

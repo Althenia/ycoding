@@ -124,6 +124,248 @@ async fn antigravity_subscription_tools_route_configured_children_through_the_se
 }
 
 #[compio::test]
+async fn navigating_an_antigravity_family_with_running_children_keeps_one_connection_and_health()
+{
+    timeout(Duration::from_secs(240), navigation_stress())
+        .await
+        .expect("navigation stress timed out");
+}
+
+async fn navigation_stress() {
+    let directory = launcher::Directory::new();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (release, wait) = see::sync::channel(false);
+    let router = axum::Router::new().route("/chat/completions", axum::routing::post(move |_: axum::body::Bytes| {
+        let mut wait = wait.clone();
+        async move {
+            wait.wait_for(|released| *released).await.unwrap();
+            ([("content-type", "text/event-stream")], "data: {\"id\":\"child\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Child complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    }));
+    let mut server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router).await.unwrap()
+    });
+    let (mut runtime, url, client, location) =
+        spawn_server(&directory, Some(&endpoint), false).await;
+    let stderr = runtime.child.stderr.take().unwrap();
+    let log_path = directory.0.join("runtime-stderr.log");
+    let log_file = std::fs::File::create(&log_path).unwrap();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(
+            &mut std::io::BufReader::new(stderr),
+            &mut std::io::BufWriter::new(log_file),
+        );
+    });
+    let created = call(
+        &client,
+        "session.create",
+        location,
+        &format!(
+            r#"{{"payload":{{"title":"Navigation","location":{{"directory":{}}}}}}}"#,
+            quoted(directory.0.join("project").to_str().unwrap())
+        ),
+    )
+    .await;
+    let parent = launcher::string(field(&created, "data"), "id");
+    switch_fixture_model(&client, &parent, MODEL, "Antigravity").await;
+    let mut events = subscribe(&client, &parent).await;
+    prompt(&client, &parent, "msg_workers", "route five workers").await;
+    next(&mut events, "session.execution.succeeded", None, true).await;
+    drop(events);
+    let page = call(
+        &client,
+        "session.subagent.list",
+        Scope::Session(parent.clone()),
+        &format!(r#"{{"params":{{"parentID":"{parent}"}},"query":{{}}}}"#),
+    )
+    .await;
+    let children = array(field(field(&page, "data"), "data"))
+        .iter()
+        .map(|task| launcher::string(task, "sessionID"))
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 5);
+
+    let address = url.trim_start_matches("http://").to_owned();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let prober = {
+        let stop = stop.clone();
+        std::thread::spawn(move || health_probe(&address, &stop))
+    };
+
+    let rounds = std::env::var("YCODING_NAVIGATION_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(40usize);
+    let mut targets = vec![parent.clone()];
+    for child in &children {
+        targets.push(child.clone());
+        targets.push(parent.clone());
+    }
+    let mut switches = Vec::new();
+    let mut subscription: Option<Subscription> = None;
+    for round in 0..rounds {
+        for target in &targets {
+            let started = std::time::Instant::now();
+            let next_subscription = client.subscribe_session(target.clone()).await;
+            let next_subscription = next_subscription
+                .unwrap_or_else(|error| panic!("round {round}: subscribe {target}: {error}"));
+            drop(subscription.replace(next_subscription));
+            navigation_reads(&client, target, &parent)
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: switch to {target}: {error}"));
+            switches.push(started.elapsed());
+        }
+    }
+    drop(subscription);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let (health, failures) = prober.join().unwrap();
+    report("navigation switch", switches);
+    report("health request", health);
+    assert!(
+        failures.is_empty(),
+        "health requests failed during navigation: {failures:?}"
+    );
+
+    release.send(true).unwrap();
+    for child in &children {
+        let mut child_events = subscribe(&client, child).await;
+        let status = call(
+            &client,
+            "session.get",
+            Scope::Session(child.clone()),
+            &format!(r#"{{"params":{{"sessionID":"{child}"}}}}"#),
+        )
+        .await;
+        assert_eq!(launcher::string(field(&status, "data"), "id"), *child);
+        let log = log(&client, child, None).await;
+        if !log
+            .iter()
+            .any(|event| kind(event) == Some("session.execution.succeeded"))
+        {
+            next(&mut child_events, "session.execution.succeeded", None, true).await;
+        }
+    }
+    client.shutdown().await.unwrap();
+    drop(runtime.child.stdin.take());
+    assert!(runtime.wait().success());
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+async fn navigation_reads(
+    client: &Client,
+    id: &str,
+    parent: &str,
+) -> Result<(), ycoding_client::Error> {
+    let session = Scope::Session(id.into());
+    let params = format!(r#"{{"params":{{"sessionID":"{id}"}}}}"#);
+    let read = |operation: &'static str, scope: Scope, request: String| async move {
+        client.call(operation, scope, payload(&request)).await
+    };
+    futures_util::try_join!(
+        read("session.get", session.clone(), params.clone()),
+        read(
+            "session.snapshot",
+            session.clone(),
+            format!(r#"{{"params":{{"sessionID":"{id}"}},"query":{{"limit":100}}}}"#),
+        ),
+        read("session.pending.list", session.clone(), params.clone()),
+        read("session.active", Scope::Machine, "{}".into()),
+        read("session.autonomy.get", session.clone(), params.clone()),
+        read("session.todo.list", session.clone(), params.clone()),
+        read("session.permission.list", session.clone(), params.clone()),
+        read("session.question.list", session.clone(), params.clone()),
+        read(
+            "session.guardrail.request.list",
+            session.clone(),
+            params.clone()
+        ),
+        read("session.review.list", session.clone(), params.clone()),
+        read(
+            "session.subagent.list",
+            Scope::Session(parent.into()),
+            format!(r#"{{"params":{{"parentID":"{parent}"}},"query":{{}}}}"#),
+        ),
+    )?;
+    Ok(())
+}
+
+fn health_probe(
+    address: &str,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (Vec<Duration>, Vec<String>) {
+    use std::io::{Read, Write};
+    let authorization = base64_basic(&format!("ycoding:{PASSWORD}"));
+    let mut samples = Vec::new();
+    let mut failures = Vec::new();
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let started = std::time::Instant::now();
+        let result = (|| -> std::io::Result<()> {
+            let mut stream = std::net::TcpStream::connect(address)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            write!(
+                stream,
+                "GET /api/health HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {authorization}\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut response = String::new();
+            stream.read_to_string(&mut response)?;
+            if !response.starts_with("HTTP/1.1 200") {
+                return Err(std::io::Error::other(
+                    response.lines().next().unwrap_or("empty").to_owned(),
+                ));
+            }
+            Ok(())
+        })();
+        let elapsed = started.elapsed();
+        match result {
+            Ok(()) => samples.push(elapsed),
+            Err(error) => failures.push(format!("{elapsed:?}: {error}")),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (samples, failures)
+}
+
+fn base64_basic(value: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = value.as_bytes();
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let block = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                encoded.push(TABLE[(block >> (18 - index * 6)) as usize & 63] as char);
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
+fn report(label: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    let at = |quantile: f64| {
+        samples
+            .get(((samples.len() as f64 * quantile).ceil() as usize).saturating_sub(1))
+            .copied()
+            .unwrap_or_default()
+    };
+    eprintln!(
+        "{label}: n={} p50={:?} p95={:?} p99={:?} max={:?}",
+        samples.len(),
+        at(0.50),
+        at(0.95),
+        at(0.99),
+        samples.last().copied().unwrap_or_default()
+    );
+}
+
+#[compio::test]
 async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
     let directory = launcher::Directory::new();
     let blocked = directory.0.join("blocked");

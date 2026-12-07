@@ -27,6 +27,8 @@ Not here: the bridge contract and tool name mapping (`../downstream/`), the MCP 
 - A downstream process is owned: it is started in its own process group with `kill_on_drop`, and `Process::shutdown` stops the whole group (TERM, then kill after 500 ms) within a 5 second bound. Never leave it running after the attempt that started it.
 - The downstream agent owns its inner loop. Nothing here may add a second prompt loop, replay a provider attempt, or let the provider dispatch YCoding tools without going through the runner.
 - Keep `ycoding` (Claude) and `mcp_ycoding_` (Antigravity) tool-name prefixes and the downstream contract text in `../downstream/mod.rs`; do not duplicate them here.
+- An ACP process's pipe, JSON-RPC and child-wait tasks run on the thread that started it. Start a Session's process only on that Session's `CorePool` core (the runner, or `spawn_pinned` for ingress capacity probes in `apps/core/src/tools/builtin/antigravity/acp.rs`), and start catalog discovery on a pool worker (`CatalogSource::check` in `apps/core/src/tools/builtin/antigravity.rs`), never on the thread serving a client connection.
+- The `ycoding` relay socket (`../provider_mcp.rs`) serves its connections concurrently; never await one connection's handshake or service inside the accept loop.
 - Errors shown to users are the fixed `Error` strings in `mod.rs`; never include the downstream process output, credentials or environment in an error.
 
 ## Changing it

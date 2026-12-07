@@ -167,10 +167,7 @@ impl Endpoint {
         )
         .await
         .map_err(|_| Error::Transport("MoQ handshake timeout"))?
-        .map_err(|error| match error {
-            ycoding_moq::Error::Closed(Some(4401 | 4403)) => Error::Authentication,
-            _ => Error::Transport("MoQ handshake"),
-        })?;
+        .map_err(handshake_error)?;
         Ok((health, carrier))
     }
 
@@ -183,14 +180,8 @@ impl Endpoint {
             .map(|value| value.as_bytes().to_vec());
         let response = compio::time::timeout(DIAL_TIMEOUT, client.execute(request))
             .await
-            .map_err(|_| Error::Transport("health request"))?
-            .map_err(|error| {
-                if self.managed.is_some() && is_connect(&error) && connection_refused(&error) {
-                    Error::Transport("health connection refused")
-                } else {
-                    Error::Transport("health request")
-                }
-            })?;
+            .map_err(|_| Error::Transport("health request timed out"))?
+            .map_err(|error| Error::Transport(health_failure(&error)))?;
         Ok((response, token))
     }
 
@@ -311,7 +302,7 @@ async fn document(response: cyper::Response) -> Result<Vec<u8>, Error> {
         let stream = response.bytes_stream();
         pin_mut!(stream);
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| Error::Transport("service response"))?;
+            let chunk = chunk.map_err(|_| Error::Transport("service response interrupted"))?;
             if chunk.len() > DOCUMENT_BYTES - body.len() {
                 return Err(Error::InvalidHealth);
             }
@@ -320,27 +311,49 @@ async fn document(response: cyper::Response) -> Result<Vec<u8>, Error> {
         Ok(body)
     })
     .await
-    .map_err(|_| Error::Transport("service response"))?
+    .map_err(|_| Error::Transport("service response timed out"))?
 }
 
-fn is_connect(error: &cyper::Error) -> bool {
-    matches!(error, cyper::Error::HyperClient(err) if err.is_connect())
-        || matches!(error, cyper::Error::System(_))
+fn handshake_error(error: ycoding_moq::Error) -> Error {
+    match error {
+        ycoding_moq::Error::Closed(Some(4401 | 4403)) => Error::Authentication,
+        ycoding_moq::Error::Closed(Some(1012)) => Error::Transport("MoQ handshake refused: starting"),
+        ycoding_moq::Error::Closed(_) => Error::Transport("MoQ handshake closed by the runtime"),
+        ycoding_moq::Error::Io(io::ErrorKind::ConnectionRefused) => {
+            Error::Transport("MoQ handshake connection refused")
+        }
+        ycoding_moq::Error::Io(_) => Error::Transport("MoQ handshake I/O failure"),
+        ycoding_moq::Error::Timeout => Error::Transport("MoQ handshake timeout"),
+        ycoding_moq::Error::Protocol => Error::Transport("MoQ handshake protocol violation"),
+        ycoding_moq::Error::Status(_) => Error::Transport("MoQ handshake upgrade refused"),
+        ycoding_moq::Error::Subprotocol => Error::Transport("MoQ handshake subprotocol mismatch"),
+        ycoding_moq::Error::Tls => Error::Transport("MoQ handshake TLS failure"),
+        ycoding_moq::Error::Transport(_) => Error::Transport("MoQ handshake transport failure"),
+    }
 }
 
-fn connection_refused(error: &cyper::Error) -> bool {
+fn health_failure(error: &cyper::Error) -> &'static str {
     let mut cause: &(dyn std::error::Error + 'static) = error;
     loop {
-        if cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
-        {
-            return true;
+        if let Some(error) = cause.downcast_ref::<io::Error>() {
+            return match error.kind() {
+                io::ErrorKind::ConnectionRefused => "health connection refused",
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                    "health connection reset"
+                }
+                io::ErrorKind::TimedOut => "health request timed out",
+                _ => "health request I/O failure",
+            };
         }
         let Some(source) = cause.source() else {
-            return false;
+            break;
         };
         cause = source;
+    }
+    match error {
+        cyper::Error::HyperClient(error) if error.is_connect() => "health connection failed",
+        cyper::Error::HyperClient(_) => "health connection ended without a valid response",
+        _ => "health request failed",
     }
 }
 
@@ -456,6 +469,54 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[compio::test]
+    async fn health_failures_keep_their_transport_cause() {
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_url = format!("http://{}", refused.local_addr().unwrap());
+        drop(refused);
+        let result = Endpoint::explicit(&refused_url, None)
+            .unwrap()
+            .health_response()
+            .await;
+        assert!(
+            matches!(result, Err(Error::Transport("health connection refused"))),
+            "{:?}",
+            result.err()
+        );
+
+        let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closing_url = format!("http://{}", closing.local_addr().unwrap());
+        let closer = std::thread::spawn(move || drop(closing.accept().unwrap()));
+        let result = Endpoint::explicit(&closing_url, None)
+            .unwrap()
+            .health_response()
+            .await;
+        closer.join().unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(Error::Transport(
+                    "health connection ended without a valid response" | "health connection reset"
+                ))
+            ),
+            "{:?}",
+            result.err()
+        );
+
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        let result = Endpoint::explicit(&silent_url, None)
+            .unwrap()
+            .health_response()
+            .await;
+        drop(silent);
+        assert!(
+            matches!(result, Err(Error::Transport("health request timed out"))),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[test]

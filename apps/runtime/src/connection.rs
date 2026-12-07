@@ -132,7 +132,8 @@ impl Lanes {
         let _ = sender.try_send(job);
         senders.insert(key.clone(), (lane_id, sender));
         let weak_senders = Arc::downgrade(&self.senders);
-        ycoding_core::exec::spawn(async move {
+        let core_key = key.clone().unwrap_or_default();
+        offload(&core_key, async move {
             loop {
                 match ycoding_core::exec::timeout(LANE_IDLE_TIMEOUT, receiver.recv()).await {
                     Ok(Ok(job)) => job.await,
@@ -167,6 +168,22 @@ impl Lanes {
         })
         .detach();
     }
+}
+
+// Request handlers run on the CorePool, pinned by Session, so the runtime thread that accepts
+// connections, drives QUIC and WebSocket I/O and answers /api/health never runs handler work.
+// The local shim owns the remote handle: aborting or dropping it cancels the handler.
+fn offload<F>(key: &str, job: F) -> TaskHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some(pool) = ycoding_core::exec::CorePool::global() else {
+        return ycoding_core::exec::spawn(job);
+    };
+    let core = pool.core_for_session(key);
+    ycoding_core::exec::spawn_local(async move {
+        let _ = pool.spawn_on_core_bounded(core, job).await.await;
+    })
 }
 
 struct Driver {
@@ -754,7 +771,7 @@ impl Driver {
             self.lanes.submit(lane, Box::pin(job));
             None
         } else {
-            Some(ycoding_core::exec::spawn(job))
+            Some(offload(lane.as_deref().unwrap_or(&request_id), job))
         };
         if let Some(stashed) = stashed {
             self.pending_logs.insert(request_id.clone(), stashed);

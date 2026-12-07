@@ -63,7 +63,17 @@ impl Host {
     ) -> Result<i64, Error> {
         let selection = selected_options(selection, slug)?;
         let host = self.host(cwd)?;
-        host.capacity(selection, context).await.map_err(acp_error)
+        // Capacity probes also run from Session ingress (`session.compact`,
+        // `session.switchModel`) on the thread serving the client connection. The probe owns
+        // an `agy acp` process whose I/O tasks stay on the spawning thread, so it runs on the
+        // Session's core like the Session's own ACP runs.
+        let context = context.clone();
+        let key = crate::session::run_coordinator::session_key(&context.session_id).into_owned();
+        crate::exec::spawn_pinned(&key, async move {
+            host.capacity(selection, &context).await.map_err(acp_error)
+        })
+        .await
+        .unwrap_or(Err(Error::ExecutionFailed))
     }
 
     pub(crate) async fn model(

@@ -810,6 +810,14 @@ async fn relay_close_before_ready_reports_handshake_failure_and_reconnects() {
 }
 
 #[compio::test]
+async fn relay_silent_before_ready_reports_handshake_timeout_and_reconnects() {
+    assert_eq!(
+        relay_retry_message(FirstConnection::WithholdReady).await,
+        "The relay did not complete the Remote handshake in time; retrying."
+    );
+}
+
+#[compio::test]
 async fn relay_upgrade_refusal_reports_unavailable_and_reconnects() {
     assert_eq!(
         relay_retry_message(FirstConnection::RefuseUpgrade).await,

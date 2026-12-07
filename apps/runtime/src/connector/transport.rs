@@ -503,6 +503,7 @@ fn cause(result: &Result<(), Error>) -> &'static str {
             ConnectionFailure::Credentials => "credentials",
             ConnectionFailure::CredentialRenewal => "credential_renewal",
             ConnectionFailure::UpgradeTimedOut => "upgrade_timeout",
+            ConnectionFailure::HandshakeTimedOut => "handshake_timeout",
             ConnectionFailure::UpgradeRefused(_) => "upgrade_refused",
             ConnectionFailure::Tls => "tls",
             ConnectionFailure::Open => "open",
@@ -540,6 +541,9 @@ impl ConnectionFailure {
             Self::Credentials => "Could not refresh the Remote device credential; retrying.",
             Self::CredentialRenewal => "Refreshing the Remote device credential and reconnecting.",
             Self::UpgradeTimedOut => "Timed out opening the Remote WebSocket; retrying.",
+            Self::HandshakeTimedOut => {
+                "The relay did not complete the Remote handshake in time; retrying."
+            }
             Self::UpgradeRefused(_) => "The relay declined the WebSocket upgrade; retrying.",
             Self::Tls => "Could not establish TLS with the Remote relay; retrying.",
             Self::Open => "Could not open the Remote socket to the relay; retrying.",
@@ -765,7 +769,7 @@ async fn connect(
         let now = driver.now();
         for decision in driver.machine.advance(now) {
             match decision {
-                Decision::Closed(close) => return Err(driver.protocol_close(close.category)),
+                Decision::Closed(close) => return Err(driver.timer_close(close.category)),
                 Decision::TrackStalled { track_id } => driver.stall_track(&track_id)?,
                 _ => {}
             }
@@ -1222,7 +1226,7 @@ async fn connect(
                             };
                             let read_cancel = (!mutation).then(CancellationToken::new);
                             let read_token = read_cancel.clone();
-                            let job = ycoding_core::exec::spawn(async move {
+                            let job = spawn_work(async move {
                                 let _permit = permit;
                                 let _lane = match &lane {
                                     Some(lane) => Some(lane.lock().await),
@@ -1311,6 +1315,21 @@ async fn connect(
     }
 }
 
+/// Starts request handlers and track publishers on the shared `CorePool`. The connector thread drives the
+/// carrier, the v5 heartbeat and credits for the whole relay connection, so handler work, including any
+/// synchronous store read or Location boot, must never hold it. Without an installed pool (embedded use) the
+/// task stays on this thread.
+fn spawn_work<F>(future: F) -> TaskHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match ycoding_core::exec::CorePool::global() {
+        Some(pool) => pool.spawn_round_robin(future),
+        None => ycoding_core::exec::spawn(future),
+    }
+}
+
 fn renewal_delay(expires_at: i64, now: i64) -> Duration {
     let remaining = expires_at.saturating_sub(now).max(0) as u64;
     let lead = (remaining / 4).min(60_000);
@@ -1341,6 +1360,16 @@ impl Driver {
             protocol_error(category)
         } else {
             Error::Incompatible
+        }
+    }
+
+    /// A close raised by the machine's own clock. Before Ready it is the handshake deadline: the relay was slow
+    /// or unreachable, which says nothing about its protocol version, so the connector retries.
+    fn timer_close(&self, category: ProtocolError) -> Error {
+        if self.established {
+            protocol_error(category)
+        } else {
+            ConnectionFailure::HandshakeTimedOut.into()
         }
     }
 
@@ -1488,14 +1517,15 @@ impl Driver {
             .identity
             .source_epoch
             .clone();
+        let epoch = self.epoch.clone();
+        let stop = self.track_stop.subscribe();
+        let core = core.clone();
         match track {
             crate::tracks::TrackName::Index => {
                 let publisher = request.accept(1);
-                let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_index_track(
+                spawn_work(crate::tracks::run_index_track(
                     publisher,
-                    core.clone(),
+                    core,
                     epoch,
                     source_epoch,
                     true,
@@ -1508,25 +1538,23 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
                     return;
                 };
-                let owner = match verify_remote_track_session(core, &id) {
-                    Ok(owner) => owner,
-                    Err((code, reason)) => {
-                        request.reject(code, reason);
-                        return;
+                spawn_work(async move {
+                    match verify_track_owner(&core, &id).await {
+                        Ok(owner) => {
+                            crate::tracks::run_session_live_track(
+                                request.accept(1),
+                                core,
+                                id,
+                                epoch,
+                                source_epoch,
+                                Some(owner),
+                                stop,
+                            )
+                            .await
+                        }
+                        Err((code, reason)) => request.reject(code, reason),
                     }
-                };
-                let publisher = request.accept(1);
-                let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_session_live_track(
-                    publisher,
-                    core.clone(),
-                    id,
-                    epoch,
-                    source_epoch,
-                    Some(owner),
-                    stop,
-                ))
+                })
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
@@ -1534,32 +1562,30 @@ impl Driver {
                     request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
                     return;
                 };
-                let owner = match verify_remote_track_session(core, &id) {
-                    Ok(owner) => owner,
-                    Err((code, reason)) => {
-                        request.reject(code, reason);
-                        return;
-                    }
-                };
                 let (after, follow) = self
                     .events
                     .take_log_for_track(&id, &sub_id, &self.epoch)
                     .unwrap_or((None, false));
-                let publisher = request.accept(1);
-                let epoch = self.epoch.clone();
-                let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(crate::tracks::run_session_log_track(
-                    publisher,
-                    core.clone(),
-                    id,
-                    sub_id,
-                    after,
-                    follow,
-                    epoch,
-                    source_epoch,
-                    Some(owner),
-                    stop,
-                ))
+                spawn_work(async move {
+                    match verify_track_owner(&core, &id).await {
+                        Ok(owner) => {
+                            crate::tracks::run_session_log_track(
+                                request.accept(1),
+                                core,
+                                id,
+                                sub_id,
+                                after,
+                                follow,
+                                epoch,
+                                source_epoch,
+                                Some(owner),
+                                stop,
+                            )
+                            .await
+                        }
+                        Err((code, reason)) => request.reject(code, reason),
+                    }
+                })
                 .detach();
             }
             crate::tracks::TrackName::Bulk(transfer_id) => {
@@ -1646,6 +1672,17 @@ impl Driver {
         }
         Ok(())
     }
+}
+
+/// Verifies a remote track's Session placement off the reactor: the check can boot the Session's Location.
+async fn verify_track_owner(
+    core: &crate::Core,
+    id: &session::Id,
+) -> Result<session::Info, (u64, &'static str)> {
+    let (core, id) = (core.clone(), id.clone());
+    ycoding_core::exec::spawn_blocking(move || verify_remote_track_session(&core, &id))
+        .await
+        .unwrap_or(Err((REQUEST_ERROR_DOES_NOT_EXIST, "session not found")))
 }
 
 fn verify_remote_track_session(

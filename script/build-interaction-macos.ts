@@ -1,27 +1,29 @@
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
-import { interactionApplication, interactionSigningSHA1 } from "./release-layout"
+import { interactionApplication } from "./release-layout"
 
 const sources = path.resolve(import.meta.dir, "interaction-macos")
 const computer = path.resolve(import.meta.dir, "computer-use")
 const icon = path.resolve(import.meta.dir, "../assets/brand/ycoding-icon-512.png")
+const signing = path.resolve(import.meta.dir, "macos-signing.sh")
 
 function run(command: string[]) {
   const result = Bun.spawnSync(command, {
-    env: Object.fromEntries(Object.entries({ HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: "C" })
+    env: Object.fromEntries(Object.entries({ HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: "C", PATH: "/usr/bin:/bin" })
       .flatMap(([key, value]) => value === undefined ? [] : [[key, value]])),
     stdin: "ignore", stdout: "pipe", stderr: "pipe",
   })
   if (result.success) return
-  const diagnostics = result.stderr.toString().split("\n").filter((line) => /\/(?:interaction-macos|computer-use)\/[^/:]+\.swift:\d+:\d+: (?:warning|error):/.test(line))
+  const diagnostics = result.stderr.toString().split("\n")
+    .filter((line) => /\/(?:interaction-macos|computer-use)\/[^/:]+\.swift:\d+:\d+: (?:warning|error):|^macOS signing: /.test(line))
   for (const diagnostic of diagnostics.slice(0, 15)) console.error(diagnostic)
   throw new Error(`${path.basename(command[0])} exited ${result.exitCode}`)
 }
 
-export async function buildInteractionMacOS(application: string, identity: string, arch = process.arch) {
+export async function buildInteractionMacOS(application: string, arch = process.arch) {
   if (process.platform !== "darwin" || (arch !== "arm64" && arch !== "x64")) throw new Error("A supported macOS host is required")
-  if (!path.isAbsolute(application) || path.basename(application) !== interactionApplication.name || !identity || identity === "-") {
-    throw new Error(`Supply a new absolute ${interactionApplication.name} path and an existing stable signing identity`)
+  if (!path.isAbsolute(application) || path.basename(application) !== interactionApplication.name) {
+    throw new Error(`Supply a new absolute ${interactionApplication.name} path`)
   }
   await mkdir(application, { mode: 0o700 })
   const contents = path.join(application, "Contents")
@@ -47,16 +49,12 @@ export async function buildInteractionMacOS(application: string, identity: strin
 <key>LSUIElement</key><true/>
 </dict></plist>
 `)
-  run(["/usr/bin/codesign", "--sign", identity, "--options", "runtime", "--timestamp=none", application])
-  run(["/usr/bin/codesign", "--verify", "--deep", "--strict", application])
-  if (identity.toLowerCase() === interactionSigningSHA1) run(["/usr/bin/codesign", "--verify", "--strict", "-R",
-    `=identifier "${interactionApplication.identifier}" and certificate leaf = H"${interactionSigningSHA1}"`, application])
+  run(["/bin/sh", signing, "sign", "interaction", application])
   return application
 }
 
 if (import.meta.main) {
   const application = process.argv[2]
-  const identity = process.argv[3] ?? interactionSigningSHA1
-  if (!application || !identity || process.argv.length > 4) throw new Error("Usage: build-interaction-macos.ts <absolute app path> [development signing identity]")
-  console.log(await buildInteractionMacOS(application, identity))
+  if (!application || process.argv.length > 3) throw new Error("Usage: build-interaction-macos.ts <absolute app path>")
+  console.log(await buildInteractionMacOS(application))
 }

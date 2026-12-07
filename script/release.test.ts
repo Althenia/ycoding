@@ -264,7 +264,8 @@ test("release archives include the Chrome extension beside the executable", () =
 })
 
 test("macOS release archives stage the signed app and preserve its bundle tree", () => {
-  expect(darwinStep("Stage native executables")).toContain('bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"')
+  expect(darwinStep("Stage native executables")).toContain('bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app"\n')
+  expect(darwinStep("Stage native executables")).toContain('/bin/sh script/macos-signing.sh sign cli "$staging/ycoding"')
   expect(workflow).toContain('"$payload/YCoding Interaction.app"')
   expect(workflow).not.toContain("bin/ycoding-computer-use")
   expect(darwinBuild).toContain("Create and validate native archive")
@@ -842,7 +843,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
     'set -euo pipefail',
     'runtime="$RUNNER_TEMP/runtime-signing/ycoding-runtime"',
     'install -m 755 "$RUNNER_TEMP/ycoding-runtime" "$runtime"',
-    `codesign --sign ${signer} --force --timestamp=none --identifier app.ycoding.runtime "$runtime"`,
+    '/bin/sh script/macos-signing.sh sign runtime "$runtime"',
     'codesign --verify --strict -R "$requirement" "$runtime"',
     'test "$(lipo -archs "$runtime")" = arm64',
     'test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"',
@@ -852,7 +853,7 @@ test("both Darwin packagers and the artifact receive the same signed runtime fro
     'shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json"',
     `printf 'receipt-sha256=%s\\n' "$digest" >> "$GITHUB_OUTPUT"`,
     `install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"`,
-    `codesign --sign ${signer} --force --timestamp=none --identifier app.ycoding.chrome-host "$host"`,
+    '/bin/sh script/macos-signing.sh sign chrome-host "$host"',
   ].map((command) => stage.indexOf(command))
   expect(stage).toContain(`requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"${signer}"'`)
   expect(stages.every((index) => index >= 0)).toBe(true)

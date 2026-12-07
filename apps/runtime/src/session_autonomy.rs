@@ -213,7 +213,13 @@ async fn view(
     core: &crate::Core,
     id: &ycoding_core::ycoding_schema::session::Id,
 ) -> Result<v5::SessionAutonomyView, Failure> {
-    let (state, revision, resolved) = core.autonomy.view(id).map_err(failure)?;
+    let autonomy = core.autonomy.clone();
+    let lookup = id.clone();
+    let (state, revision, resolved) =
+        ycoding_core::exec::spawn_blocking(move || autonomy.view(&lookup))
+            .await
+            .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+            .map_err(failure)?;
     let (_, services) = core.locations.session_async(id).await?;
     let mut view = convert::autonomy_view(
         &state,

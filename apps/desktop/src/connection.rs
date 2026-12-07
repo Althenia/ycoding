@@ -1,6 +1,6 @@
 use std::future::{Future, pending};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;
@@ -20,6 +20,10 @@ const HEALTH: Duration = Duration::from_secs(5);
 const FIRST_EVENT: Duration = Duration::from_secs(2);
 const NATIVE_RETIREMENT: Duration = Duration::from_secs(10);
 const RECONNECT_DELAYS_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
+// A connection that drops sooner than this after Ready keeps the reconnect backoff
+// growing instead of restarting it, so a runtime that accepts and drops cannot
+// drive a reconnect storm.
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 const RENDER_EVENT_BYTES: usize = 16_384;
 const RENDER_EVENT_SLOTS: usize = 64;
 
@@ -36,10 +40,22 @@ pub struct Ready {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
-    Connecting { mode: Mode },
-    Reconnecting { mode: Mode },
-    Disconnecting { mode: Mode },
-    Failed { mode: Mode, error: LifecycleError },
+    Connecting {
+        mode: Mode,
+    },
+    /// `cause` is the latest observed failure: the stream end that started the
+    /// reconnect, then the failure of each automatic retry.
+    Reconnecting {
+        mode: Mode,
+        cause: LifecycleError,
+    },
+    Disconnecting {
+        mode: Mode,
+    },
+    Failed {
+        mode: Mode,
+        error: LifecycleError,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +214,7 @@ struct Attempt {
     client: Option<Arc<dyn Client>>,
     closing: Option<TaskHandle<Result<(), LifecycleError>>>,
     native_uncertain: bool,
+    ready_at: Option<Instant>,
 }
 
 impl Attempt {
@@ -289,7 +306,7 @@ impl Attempt {
 enum End {
     Command(Option<Command>),
     Failure(LifecycleError),
-    Interrupted,
+    Interrupted(LifecycleError),
 }
 
 impl<E> From<E> for End
@@ -349,28 +366,39 @@ where
                             }
                             _ => None,
                         };
-                        let reconnect = match end {
-                            End::Interrupted => Some(0),
-                            End::Failure(
-                                LifecycleError::Timeout
-                                | LifecycleError::FirstEvent
-                                | LifecycleError::Client(ClientError::Unavailable),
-                            ) => reconnecting
-                                .map(|step| (step + 1).min(RECONNECT_DELAYS_MS.len() - 1)),
+                        let escalate = |step: usize| (step + 1).min(RECONNECT_DELAYS_MS.len() - 1);
+                        let reconnect = match &end {
+                            End::Interrupted(_) => Some(match (reconnecting, attempt.ready_at) {
+                                (Some(step), Some(ready))
+                                    if ready.elapsed() < STABLE_CONNECTION =>
+                                {
+                                    escalate(step)
+                                }
+                                _ => 0,
+                            }),
+                            End::Failure(error) if transient(error) => reconnecting.map(escalate),
                             _ => None,
                         };
                         let error = match &end {
-                            End::Interrupted => {
-                                self.state(State::Reconnecting { mode });
+                            End::Interrupted(cause) => {
+                                self.state(State::Reconnecting {
+                                    mode,
+                                    cause: *cause,
+                                });
                                 LifecycleError::Stream
                             }
                             End::Failure(error) => {
-                                if reconnect.is_none() {
-                                    self.state(State::Failed {
+                                self.state(if reconnect.is_some() {
+                                    State::Reconnecting {
+                                        mode,
+                                        cause: *error,
+                                    }
+                                } else {
+                                    State::Failed {
                                         mode,
                                         error: *error,
-                                    });
-                                }
+                                    }
+                                });
                                 *error
                             }
                             End::Command(_) => {
@@ -479,6 +507,7 @@ where
             },
             None,
         );
+        attempt.ready_at = Some(Instant::now());
         if let Some(reply) = reply.take() {
             let _ = reply.send(Ok(()));
         }
@@ -510,7 +539,10 @@ where
                 Ok(Some(ClientEvent::SessionResync(session_id))) => {
                     Event::SessionResync(session_id)
                 }
-                _ => return End::Interrupted,
+                Err(error) if error != ClientError::Cancelled => {
+                    return End::Interrupted(error.into());
+                }
+                _ => return End::Interrupted(LifecycleError::Stream),
             };
             (self.publish)(Notice::Event { revision, event }, Some(permit));
         }
@@ -626,12 +658,14 @@ where
                     attempt.native_uncertain = true;
                     return Err(LifecycleError::NativeRetirement.into());
                 }
-                Ok(Err(ClientError::Unavailable)) if starting_managed => {
+                Ok(Err(ClientError::Unavailable | ClientError::Refused(_))) if starting_managed => {
                     return Err(ClientError::ManagedStartup.into());
                 }
                 Ok(Err(error)) => {
                     let (
-                        ClientError::Unavailable | ClientError::Incompatible,
+                        ClientError::Unavailable
+                        | ClientError::Refused(_)
+                        | ClientError::Incompatible,
                         Some(runtime),
                         Endpoint::Managed { registration, .. },
                     ) = (error, recovery.take(), endpoint.as_ref())
@@ -697,6 +731,27 @@ where
 #[cfg(test)]
 #[path = "../tests/lifecycle_support/mod.rs"]
 mod tests;
+
+/// Failures an automatic reconnect retries with backoff. Authentication, identity,
+/// version, protocol and ownership failures cannot heal by retrying, so they end
+/// the reconnect with their own cause.
+fn transient(error: &LifecycleError) -> bool {
+    match error {
+        LifecycleError::Timeout | LifecycleError::FirstEvent | LifecycleError::Stream => true,
+        LifecycleError::Client(error) => match error {
+            ClientError::Unavailable
+            | ClientError::Refused(_)
+            | ClientError::StreamInterrupted
+            | ClientError::EndpointStatus(502..=504) => true,
+            ClientError::Transport(reason) => !matches!(
+                *reason,
+                "MoQ handshake subprotocol mismatch" | "MoQ handshake TLS failure"
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 fn valid_epoch(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())

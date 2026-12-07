@@ -78,7 +78,7 @@ runtime_bytes=$(jq -er '.binary.bytes' "$receipt") || fail "Invalid runtime rece
 [ -f "$runtime" ] && [ ! -L "$runtime" ] && [ -x "$runtime" ] && [ "$(digest "$runtime")" = "$runtime_sha" ] &&
   [ "$(wc -c < "$runtime")" -eq "$runtime_bytes" ] || fail "The packaged runtime does not match the producer receipt"
 [ "$(lipo -archs "$runtime")" = arm64 ] || fail "Runtime is not an Apple Silicon artifact"
-codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$signer\"" "$runtime" || fail "Runtime signature verification failed"
+/bin/sh "$here/macos-signing.sh" verify runtime "$runtime" || fail "Runtime signature verification failed"
 actual_version=$(unset YCODING_VERSION; "$runtime" --version) || fail "Could not read the runtime version"
 [ "$actual_version" = "ycoding-runtime $version" ] || fail "Runtime version does not match $version"
 
@@ -106,8 +106,7 @@ EOF
 jq -n --arg version "$version" --arg path "$runtime_path" --arg sha256 "$runtime_sha" '{version: $version, files: {($path): $sha256}}' > "$manifest"
 manifest_sha=$(digest "$manifest") || fail "Could not hash the backend manifest"
 
-codesign --sign "$signer" --force --timestamp=none --identifier app.ycoding.desktop "$app" || fail "Desktop app signing failed"
-codesign --verify --deep --strict -R "=identifier \"app.ycoding.desktop\" and certificate leaf = H\"$signer\"" "$app" || fail "Desktop app signature verification failed"
+/bin/sh "$here/macos-signing.sh" sign desktop "$app" || fail "Desktop app signing failed"
 [ -s "$contents/_CodeSignature/CodeResources" ] || fail "Desktop app has no resource seal"
 [ "$(digest "$runtime")" = "$runtime_sha" ] && [ "$(digest "$manifest")" = "$manifest_sha" ] || fail "Desktop signing changed the sealed backend"
 launcher_sha=$(digest "$launcher") || fail "Could not hash the signed Desktop launcher"

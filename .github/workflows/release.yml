@@ -150,7 +150,7 @@ jobs:
 
       - name: Verify native release bootstrap
         if: matrix.suite == 'tui-runtime'
-        run: bun test --cwd script ./native-bootstrap.test.ts ./native-setup-release.test.ts ./runtime-receipt.test.ts
+        run: bun test --cwd script ./native-bootstrap.test.ts ./native-setup-release.test.ts ./runtime-receipt.test.ts ./macos-signing.test.ts
 
       - name: Setup Rust for native contracts
         id: native-rust
@@ -411,7 +411,7 @@ jobs:
           requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"'
           mkdir "$RUNNER_TEMP/runtime-signing"
           install -m 755 "$RUNNER_TEMP/ycoding-runtime" "$runtime"
-          codesign --sign 9dd524184b0db949ffac7f0ada0ae860ac7f5f85 --force --timestamp=none --identifier app.ycoding.runtime "$runtime"
+          /bin/sh script/macos-signing.sh sign runtime "$runtime"
           codesign --verify --strict -R "$requirement" "$runtime"
           test "$(lipo -archs "$runtime")" = arm64
           test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
@@ -423,7 +423,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/chrome-host"
           host="$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
           install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"
-          codesign --sign 9dd524184b0db949ffac7f0ada0ae860ac7f5f85 --force --timestamp=none --identifier app.ycoding.chrome-host "$host"
+          /bin/sh script/macos-signing.sh sign chrome-host "$host"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\"" "$host"
 
       - name: Upload Apple Silicon release runtime
@@ -448,14 +448,14 @@ jobs:
           staging="dist/release-bin/darwin-arm64"
           mkdir -p "$staging"
           install -m 755 "$RUNNER_TEMP/launchers/ycoding-tui" "$staging/ycoding"
-          codesign --sign "$YCODING_MACOS_SIGNING_SHA1" --force --timestamp=none --identifier app.ycoding.cli "$staging/ycoding"
+          /bin/sh script/macos-signing.sh sign cli "$staging/ycoding"
           RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
             bash script/runtime-receipt.sh verify "$RUNNER_TEMP/release-runtime" "$staging/ycoding-runtime"
           codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"
           install -m 755 "$RUNNER_TEMP/chrome-host/ycoding-chrome-host" "$staging/ycoding-chrome-host"
           codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"
           bun script/chrome-extension.ts "$staging"
-          bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app" "$YCODING_MACOS_SIGNING_SHA1"
+          bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app"
 
       - name: Create and validate native archive
         if: needs.release-target.outputs.target == 'full'

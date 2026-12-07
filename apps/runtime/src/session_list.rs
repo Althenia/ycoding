@@ -6,7 +6,7 @@ use crate::{
 use std::{cmp::Ordering, collections::BTreeSet, iter::Peekable, ops::Bound, sync::Arc};
 use ycoding_core::session::{
     index::{
-        ActiveTimeKey, PinnedKey, ScopeOrders, SessionEntry, SessionIndexSnapshot, UpdatedKey,
+        self, ActiveTimeKey, PinnedKey, ScopeOrders, SessionEntry, SessionIndexSnapshot, UpdatedKey,
     },
     list::{Background, Order, Parent, Query, Scope},
     outstanding,
@@ -19,6 +19,7 @@ use ycoding_core::ycoding_schema::{
     session, stringify_json,
     workspace_id::WorkspaceId,
 };
+use ycoding_core::ycoding_store::Error;
 use ycoding_protocol::{limits, v5};
 
 const DEFAULT_LIMIT: usize = 50;
@@ -328,10 +329,7 @@ pub async fn list(
         needle,
         summary,
     };
-    let index = core
-        .sessions
-        .index_snapshot()
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
+    let index = core.sessions.index_snapshot().map_err(index_failure)?;
     let classified = sort == Sort::Active || status.is_some();
     let classification = if classified {
         classify(core, &index)
@@ -1353,7 +1351,7 @@ fn local(
             limit: Some(limit),
             ..query.clone()
         })
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
+        .map_err(index_failure)?;
     let link = |info: &session::Info, direction: &str| -> Result<v5::LosslessString, Failure> {
         let anchor = session::ListAnchor {
             id: info.id.clone(),
@@ -1597,6 +1595,38 @@ fn invalid_cursor<E>(_: E) -> Failure {
     Failure::InvalidCursor("Invalid cursor".into())
 }
 
+/// Maps a Session index read error. A recovering projection is a typed,
+/// retryable service unavailability, never stale data or a generic store error.
+pub(crate) fn index_failure(error: Error) -> Failure {
+    if index::is_recovering(&error) {
+        return Failure::ServiceUnavailable {
+            service: "session_index",
+            message: "The Session index is recovering. Retry shortly.".into(),
+        };
+    }
+    Failure::Unavailable("Session store unavailable".into())
+}
+
 fn unrepresentable() -> Failure {
     Failure::Unavailable("stored Session is not representable on the wire".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Failure, index, index_failure};
+
+    #[test]
+    fn recovering_index_reads_fail_as_typed_service_unavailability() {
+        assert_eq!(
+            index_failure(index::recovering()),
+            Failure::ServiceUnavailable {
+                service: "session_index",
+                message: "The Session index is recovering. Retry shortly.".into(),
+            }
+        );
+        assert_eq!(
+            index_failure(Error::SnapshotLimit),
+            Failure::Unavailable("Session store unavailable".into())
+        );
+    }
 }

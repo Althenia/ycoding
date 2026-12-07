@@ -1,5 +1,4 @@
 export const interactionExtensionDirectory = "ycoding-chrome-extension"
-export const interactionSigningSHA1 = "9dd524184b0db949ffac7f0ada0ae860ac7f5f85"
 export const legacyExtensionFiles = [
   "icons/ycoding-128.png", "icons/ycoding-16.png", "icons/ycoding-32.png", "icons/ycoding-48.png",
   "manifest.json", "popup.css", "popup.html", "popup.js", "protocol.js", "service-worker.js",

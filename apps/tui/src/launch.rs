@@ -432,7 +432,18 @@ mod unix {
                             "managed runtime version differs from this terminal",
                         ));
                     }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Some(current),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                        // A refused endpoint whose owner still holds the
+                        // service lease is retiring; a replacement would only
+                        // wait behind it, so retry once the lease is released.
+                        if lease_held(&lease_path(&self.registration))? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "the managed runtime is shutting down",
+                            ));
+                        }
+                        Some(current)
+                    }
                     Err(error) => return Err(error),
                 },
                 None => None,
@@ -575,11 +586,8 @@ mod unix {
                         Err(error) if still_starting(&error) => {
                             sleep(Duration::from_millis(100)).await
                         }
-                        Err(Error::Transport("health connection refused")) => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::ConnectionRefused,
-                                Error::Transport("health request").to_string(),
-                            ));
+                        Err(error @ Error::Transport("health connection refused")) => {
+                            return Err(client_error(error));
                         }
                         Err(Error::EndpointStatus(500)) => {
                             return Err(io::Error::other(MANAGED_STARTUP_FAILED));
@@ -854,9 +862,12 @@ mod unix {
     fn client_error(error: Error) -> io::Error {
         let kind = match error {
             Error::Transport("health connection refused") => io::ErrorKind::ConnectionRefused,
-            Error::Transport("connection timed out" | "MoQ handshake timeout") => {
-                io::ErrorKind::TimedOut
-            }
+            Error::Transport(
+                "connection timed out"
+                | "MoQ handshake timeout"
+                | "health request timed out"
+                | "service response timed out",
+            ) => io::ErrorKind::TimedOut,
             _ => io::ErrorKind::Other,
         };
         io::Error::new(kind, error.to_string())
@@ -1328,6 +1339,61 @@ mod unix {
             });
             assert!(target.connect_operator().await.is_err());
             assert!(marker.is_file());
+        }
+
+        #[compio::test]
+        async fn refused_registration_of_a_live_owner_waits_instead_of_starting() {
+            let root =
+                std::env::temp_dir().join(format!("ycoding-tui-retiring-{}", random_hex().unwrap()));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let registration = root.join("service.json");
+            let runtime = root.join("ycoding-runtime");
+            let marker = root.join("started");
+            fs::write(
+                &runtime,
+                "#!/bin/sh\n[ \"$1:$2\" = 'serve:--service' ] || exit 2\n: > \"${0%/*}/started\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            drop(socket);
+            fs::write(
+                &registration,
+                serde_json::json!({
+                    "id": "retiring-owner",
+                    "version": VERSION,
+                    "pid": 101,
+                    "url": origin,
+                    "password": "synthetic"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let lease = fs::File::create(lease_path(&registration)).unwrap();
+            lease.lock().unwrap();
+            let managed = Managed {
+                registration: registration.clone(),
+                bundle: Bundle {
+                    runtime,
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: true,
+            };
+            let error = managed.connect_once().await.err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+            assert!(!marker.exists(), "a live owner's refusal started a runtime");
+
+            drop(lease);
+            assert!(managed.connect_once().await.is_err());
+            assert!(marker.is_file(), "a stale registration did not start a runtime");
         }
 
         #[compio::test]

@@ -120,7 +120,7 @@ pub(crate) struct Prepared {
 pub(crate) struct Factory {
     parent_plugins: Option<ycoding_core::extension::ParentHandle>,
     options: config::LoadOptions,
-    settings: Arc<dyn Fn() -> retention::Settings + Send + Sync>,
+    settings: RetentionSettings,
     catalog_refresh: bool,
     client: Client,
     events: Feed,
@@ -838,7 +838,6 @@ impl Core {
         let maintenance = Maintenance::new(&factory);
         let events_key = factory.options.roots.data.join("mcp-events-native.key");
         started.maintenance = Some(maintenance.clone());
-        let telemetry_settings = factory.settings.clone();
         maintenance.subscribe(
             &factory,
             autonomy.changes(),
@@ -1102,11 +1101,14 @@ impl Core {
                     .map_err(|_| unavailable("managed attachments"))?,
             )),
             platform_default_location: None,
-            telemetry: ycoding_core::telemetry::Service::new(client, telemetry_settings.clone()),
+            telemetry: ycoding_core::telemetry::Service::new(
+                client,
+                factory.settings.reload.clone(),
+            ),
             keep_awake,
             provider_usage: Some(provider_usage),
             quota_published: Some(factory.globals.composition.quota_published()),
-            retention: telemetry_settings,
+            retention: factory.settings.current.clone(),
             state: factory.options.roots.state.clone(),
             sessions: sessions.clone(),
             execution,
@@ -3275,10 +3277,20 @@ fn load_global_configuration(
         .map_err(global_configuration_error)
 }
 
+/// Retention settings for maintenance and for reads. `reload` reloads the
+/// global configuration and is called only by maintenance (retention sweep,
+/// telemetry); `current` serves the last loaded settings so accounting reads
+/// never parse configuration files.
+#[derive(Clone)]
+pub(crate) struct RetentionSettings {
+    pub(crate) reload: Arc<dyn Fn() -> retention::Settings + Send + Sync>,
+    pub(crate) current: crate::services::Retention,
+}
+
 fn retention_settings_with_initial(
     options: &config::LoadOptions,
     initial: &config::Configuration,
-) -> Arc<dyn Fn() -> retention::Settings + Send + Sync> {
+) -> RetentionSettings {
     let options = options.clone();
     let load = move || {
         let mut options = options.clone();
@@ -3290,22 +3302,25 @@ fn retention_settings_with_initial(
             .map(|configuration| retention::settings(&configuration))
     };
     let last = Arc::new(Mutex::new(retention::settings(initial)));
-    Arc::new(move || {
-        let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-        match load() {
-            Ok(settings) => *last = settings,
-            Err(_) => tracing::error!(
-                "retention configuration reload failed; keeping the last loaded settings"
-            ),
-        }
-        *last
-    })
+    let current = last.clone();
+    RetentionSettings {
+        reload: Arc::new(move || {
+            let settings = load();
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            match settings {
+                Ok(settings) => *last = settings,
+                Err(_) => tracing::error!(
+                    "retention configuration reload failed; keeping the last loaded settings"
+                ),
+            }
+            *last
+        }),
+        current: Arc::new(move || *current.lock().unwrap_or_else(PoisonError::into_inner)),
+    }
 }
 
 #[cfg(test)]
-fn retention_settings(
-    options: &config::LoadOptions,
-) -> Result<Arc<dyn Fn() -> retention::Settings + Send + Sync>, Failure> {
+fn retention_settings(options: &config::LoadOptions) -> Result<RetentionSettings, Failure> {
     let initial = load_global_configuration(options)?;
     Ok(retention_settings_with_initial(options, &initial))
 }
@@ -3435,20 +3450,22 @@ impl Maintenance {
     }
 
     async fn housekeeping(&self, factory: &Factory) -> Result<(), Failure> {
-        let task =
-            ycoding_core::telemetry::Service::new(factory.client.clone(), factory.settings.clone())
-                .housekeeping(self.stop.subscribe(), |error| {
-                    tracing::warn!(
-                        stage = TELEMETRY_PRUNING,
-                        cause = error.category(),
-                        "Web latency housekeeping will retry"
-                    );
-                })
-                .await
-                .map_err(|error| Failure::ServiceUnavailable {
-                    service: TELEMETRY_PRUNING,
-                    message: error.category().into(),
-                })?;
+        let task = ycoding_core::telemetry::Service::new(
+            factory.client.clone(),
+            factory.settings.reload.clone(),
+        )
+        .housekeeping(self.stop.subscribe(), |error| {
+            tracing::warn!(
+                stage = TELEMETRY_PRUNING,
+                cause = error.category(),
+                "Web latency housekeeping will retry"
+            );
+        })
+        .await
+        .map_err(|error| Failure::ServiceUnavailable {
+            service: TELEMETRY_PRUNING,
+            message: error.category().into(),
+        })?;
         *self
             .telemetry
             .lock()
@@ -3461,7 +3478,7 @@ impl Maintenance {
             ycoding_core::session::cleanups::Cleanups::process(
                 factory.client.clone(),
                 &factory.options.roots,
-                factory.settings.clone(),
+                factory.settings.reload.clone(),
             ),
         )
         .await

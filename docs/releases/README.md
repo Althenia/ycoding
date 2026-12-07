@@ -32,5 +32,34 @@ These rules bind every change to `.github/workflows/release.yml`, `.github/workf
 - Push a version tag only after its commit is on `main` and its release notes are ready. Verification, build, and publication each check that the fetched tag still points to the event commit and that `origin/main` contains it. Finalization uses runtime-only Bun, validates the current run's archives for the selected target, and uploads their versioned checksum manifest.
 - Only a tag run can publish. Only the two publication jobs have GitHub write access. Each checks the finalizer's manifest digest and the assets. The full release publishes the tagged notes with the comparison link. A stable Rust release becomes GitHub Latest only if the current Latest is not a stable Rust release or is no newer. Deploy the verified Rust and Bun Web bundle from that run after publication, with read-only GitHub access and the `CLOUDFLARE_API_TOKEN` secret. Deploy the `ycoding-preview` Worker after the relay only when `YCODING_APP_PREVIEW_DEPLOY` is `true`.
 - To replace an existing release, `script/release-publish.ts` uploads under `staged-<run>-` names and verifies all sizes and SHA-256 digests before swapping public names, checksums last. Preserve replaced assets as `prior-<run>-<name>`, restore original names and metadata on failure, and retain the replacement's recovery manifest. Never delete a replaced asset. A download during the swap can briefly miss or mismatch and fail closed because GitHub does not swap assets atomically.
-- Import `YCODING_MACOS_SIGNING_P12` (base64 PKCS#12) and `YCODING_MACOS_SIGNING_PASSWORD` into a temporary keychain for macOS builds. Restore the keychain search list and delete that keychain afterwards. Require `YCoding Code Signing` with no ad-hoc fallback. Verify the CLI, Interaction helper, and Desktop app signatures against their required identifiers and the `YCODING_MACOS_SIGNING_SHA1` pin in `release.yml`.
+- Import `YCODING_MACOS_SIGNING_P12` (base64 PKCS#12) and `YCODING_MACOS_SIGNING_PASSWORD` into a temporary keychain for macOS builds. Restore the keychain search list and delete that keychain afterwards. Require `YCoding Code Signing` with no ad-hoc fallback. Sign every macOS component only through the [macOS signing contract](#macos-signing-contract), then verify the CLI, runtime, Chrome host, Interaction helper, and Desktop app signatures against their required identifiers and the `YCODING_MACOS_SIGNING_SHA1` pin in `release.yml`.
 - Validate the archive inventory for the release version. Publish only the Apple Silicon CLI and Desktop archives for a v0.13.0 replacement and for v0.13.2 or later. For v0.14.0 and later, compile the native launchers with the checked-out Cargo lockfile; v0.15.0 and later combined releases compile only the TUI launcher and publish no Desktop archive, which only a `desktop-v<version>` release builds. The CLI archive contains `ycoding-native`, the signed sibling `ycoding-runtime`, `ycoding-chrome-extension`, and `YCoding Interaction.app`. The Desktop app contains its signed native launcher, a backend manifest, and the same signed `ycoding-runtime` bytes. Attach `LICENSE` and `NOTICE` separately. When replacing v0.13.0, retain its complete original nine-asset set, including all three retired target archives. Bundle Interaction modules into `service-worker.js` and keep the release extension file list exact.
+
+## macOS signing contract
+
+`script/macos-signing.sh sign|verify <component> <path>` is the only production signer. `release.yml`, `script/build-desktop-release.sh`, `script/build-interaction-macos.ts` and the local release receipt in `script/runtime-receipt.sh` call it, so a component published from a workstation and the same component published by the release workflow carry one macOS identity. It takes no identity argument: it signs with the pinned `YCoding Code Signing` certificate (SHA-1 `9dd524184b0db949ffac7f0ada0ae860ac7f5f85`), `--force` and `--timestamp=none`, and sets the designated requirement explicitly, because codesign otherwise derives it from the certificate chain in the signer's keychain search list. After signing, and for `verify`, it checks the requirement, the designated requirement text, the code-directory flags, the absence of a secure timestamp and the absence of entitlements, and for bundles the `CFBundleIdentifier`.
+
+| Component | Artifact | Identifier | Options |
+| --- | --- | --- | --- |
+| `cli` | `ycoding` in the CLI archive | `app.ycoding.cli` | none |
+| `runtime` | `ycoding-runtime` in the CLI archive and in `YCoding Desktop.app/Contents/Resources/backend/` | `app.ycoding.runtime` | none |
+| `chrome-host` | `ycoding-chrome-host` | `app.ycoding.chrome-host` | none |
+| `interaction` | `YCoding Interaction.app` | `app.ycoding.interaction` | hardened runtime |
+| `desktop` | `YCoding Desktop.app` | `app.ycoding.desktop` | none |
+
+Each designated requirement is `identifier "<identifier>" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"`, the requirement that `script/install.sh`, the Desktop bundle and update check (`apps/desktop/src/resources.rs`) and the runtime's Interaction launcher (`apps/core/src/platform/interaction/macos.rs`) evaluate. Sign nested code before its container: `build-desktop-release.sh` verifies the runtime against the contract before it signs the Desktop app. `script/macos-signing.test.ts` checks that no other release script or workflow signs and that every consumer pins the same certificate and identifiers.
+
+Development builds keep a separate identity and never pass through the contract: the debug-only `local-bundle` Desktop feature verifies `app.ycoding.desktop.local`, uses its own preference directory and has no update installer.
+
+To publish locally, use the same contract on Apple Silicon with the pinned identity in the keychain search list. Compile with `YCODING_VERSION=<version>` and `YCODING_CHANNEL=latest` exported, as `release.yml` does, because Desktop and the TUI read both at compile time. Then sign a copy of each executable in an absolute staging directory `$stage`, as the workflow does:
+
+```sh
+/bin/sh script/macos-signing.sh sign runtime "$stage/ycoding-runtime"
+YCODING_LOCAL_RELEASE_TAG=v$RELEASE_VERSION RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
+  bash script/runtime-receipt.sh write "$stage/ycoding-runtime" "$stage/release-runtime"
+/bin/sh script/macos-signing.sh sign chrome-host "$stage/ycoding-chrome-host"
+/bin/sh script/macos-signing.sh sign cli "$stage/ycoding"
+bun script/build-interaction-macos.ts "$stage/YCoding Interaction.app"
+```
+
+`build-desktop-release.sh` then takes `YCODING_RELEASE_RUNTIME_DIR="$stage/release-runtime"`, the receipt digest and `--sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85`, and signs the Desktop app through the contract. A local receipt records `source.tag` and the workstation toolchain in schema `ycoding.local-release-runtime.receipt/1`; the signed bytes follow the same contract as a release run.

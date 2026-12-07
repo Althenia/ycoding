@@ -1073,8 +1073,15 @@ pub(crate) async fn run_session_live_track(
                                     entry.into_mut()
                                 }
                                 std::collections::hash_map::Entry::Vacant(entry) => {
+                                    // A full command queue drops only this droppable delta; the
+                                    // next durable send reports the backpressure as
+                                    // TOO_FAR_BEHIND. Returning here would end the track with a
+                                    // graceful TRACK_ENDED and the client would never resync.
                                     let Ok(sub_pub) = publisher.open_subgroup(2) else {
-                                        return;
+                                        if publisher.is_closed() {
+                                            return;
+                                        }
+                                        continue;
                                     };
                                     entry.insert(sub_pub)
                                 }
