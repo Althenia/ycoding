@@ -20,36 +20,15 @@ env:
 jobs:
   warm:
     name: warm Rust cache (${{ matrix.target.name }})
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     strategy:
       fail-fast: false
       matrix:
         target:
-          - name: linux-pr-release
-            os: ubuntu-24.04
-            cache_profile: pr-release
-            components: ""
-            timeout: 30
-          - name: windows-pr-release
-            os: windows-2025
-            cache_profile: pr-release
-            components: ""
-            timeout: 45
-          - name: linux-debug
-            os: ubuntu-24.04
-            cache_profile: linux-debug
-            components: "rustfmt clippy"
-            timeout: 50
           - name: macos-desktop
             os: macos-26
             cache_profile: desktop-macos-1.100.0
             components: ""
             timeout: 35
-          - name: macos-release
-            os: macos-26
-            cache_profile: release
-            components: ""
-            timeout: 55
     runs-on: ${{ matrix.target.os }}
     timeout-minutes: ${{ matrix.target.timeout }}
     defaults:
