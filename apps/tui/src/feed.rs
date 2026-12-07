@@ -896,10 +896,12 @@ mod tests {
         assert!(client.supports_tracks());
         let requests = runtime.socket().take_track_requests().unwrap();
 
-        let mut feed = EventFeed::open(&client).await.unwrap();
-        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        assert_eq!(index_req.track(), "index");
-        let index_pub = index_req.accept(1);
+        let (feed, index_pub) = futures_util::join!(EventFeed::open(&client), async {
+            let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(index_req.track(), "index");
+            index_req.accept(1)
+        });
+        let mut feed = feed.unwrap();
 
         feed.set_sessions(BTreeSet::from(["ses_a".into(), "ses_b".into()]));
 
@@ -1000,10 +1002,12 @@ mod tests {
         let (client, mut runtime) = fixture.connect().await;
         let requests = runtime.socket().take_track_requests().unwrap();
 
-        let mut feed = EventFeed::open(&client).await.unwrap();
-        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        assert_eq!(index_req.track(), "index");
-        let _index_pub = index_req.accept(1);
+        let (feed, _index_pub) = futures_util::join!(EventFeed::open(&client), async {
+            let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(index_req.track(), "index");
+            index_req.accept(1)
+        });
+        let mut feed = feed.unwrap();
 
         feed.set_sessions(BTreeSet::from(["ses_a".into()]));
         let (first, ses_a_pub) = futures_util::join!(next(&mut feed), async {
@@ -1053,9 +1057,12 @@ mod tests {
         let (client, mut runtime) = fixture.connect().await;
         let requests = runtime.socket().take_track_requests().unwrap();
 
-        let mut feed = EventFeed::open(&client).await.unwrap();
-        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        let index_pub = index_req.accept(1);
+        let (feed, index_pub) = futures_util::join!(EventFeed::open(&client), async {
+            let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(index_req.track(), "index");
+            index_req.accept(1)
+        });
+        let mut feed = feed.unwrap();
 
         assert!(index_pub.send(track_event_frame(
             "track:index",
@@ -1268,9 +1275,12 @@ mod tests {
         let (client, mut runtime) = fixture.connect().await;
         let requests = runtime.socket().take_track_requests().unwrap();
 
-        let mut feed = EventFeed::open(&client).await.unwrap();
-        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        let index_pub = index_req.accept(1);
+        let (feed, index_pub) = futures_util::join!(EventFeed::open(&client), async {
+            let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(index_req.track(), "index");
+            index_req.accept(1)
+        });
+        let mut feed = feed.unwrap();
 
         let desired = BTreeSet::from([
             "ses_ended".into(),
@@ -1356,9 +1366,12 @@ mod tests {
         let (client, mut runtime) = fixture.connect().await;
         let requests = runtime.socket().take_track_requests().unwrap();
 
-        let mut feed = EventFeed::open(&client).await.unwrap();
-        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        let index_pub = index_req.accept(1);
+        let (feed, index_pub) = futures_util::join!(EventFeed::open(&client), async {
+            let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(index_req.track(), "index");
+            index_req.accept(1)
+        });
+        let mut feed = feed.unwrap();
 
         feed.set_sessions(BTreeSet::from(["ses_flaky".into()]));
         let (first_resync, second_pub) = futures_util::join!(next(&mut feed), async {
@@ -1409,9 +1422,12 @@ mod tests {
         let (client, mut runtime) = fixture.connect().await;
         let requests = runtime.socket().take_track_requests().unwrap();
 
-        let mut feed = EventFeed::open(&client).await.unwrap();
-        let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
-        let index_pub = index_req.accept(1);
+        let (feed, index_pub) = futures_util::join!(EventFeed::open(&client), async {
+            let index_req = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(index_req.track(), "index");
+            index_req.accept(1)
+        });
+        let mut feed = feed.unwrap();
 
         // Empty session ID fails client.subscribe_session locally with Error::Domain.
         feed.set_sessions(BTreeSet::from([String::new(), "ses_ok".into()]));
