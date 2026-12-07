@@ -292,7 +292,7 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   expect(verify[buildWeb]?.if).toBe("matrix.suite == 'web'")
   expect(verify[uploadWeb]).toMatchObject({ if: "matrix.suite == 'web'", with: { name: "verified-web" } })
   const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => step.name === "Build desktop app")
-  expect(desktop?.if).toBe(packaging)
+  expect(desktop?.if).toBe("needs.release-target.outputs.target == 'desktop'")
   expect(desktop?.run).toContain("/bin/sh script/build-desktop-release.sh")
   const directory = mkdtempSync(path.join(tmpdir(), "ycoding-release-suites-"))
   try {

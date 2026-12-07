@@ -36,3 +36,8 @@ export function usesNativeReleaseLayout(version: string) {
   const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
   return match !== null && (Number(match[1]) > 0 || Number(match[2]) >= 13)
 }
+
+export function includesDesktopArchive(version: string) {
+  const match = /^([0-9]+)[.]([0-9]+)[.]([0-9]+)(?=$|[+-])/.exec(version)
+  return match !== null && Number(match[1]) === 0 && Number(match[2]) < 15
+}

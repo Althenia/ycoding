@@ -1412,11 +1412,11 @@ test("preparation builds the full unsigned native set without running Desktop pa
     "Upload native archive": targetIs("full"),
     "Save prepared Apple Silicon executables": `${defaultBranchDispatch} && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && ${targetIs("prepare")}`,
     "Remove macOS signing keychain": `always() && (${packagesAppleRuntime})`,
+    ...Object.fromEntries(["Install Bun", "Import macOS signing identity"].map((name) => [name, packagesAppleRuntime])),
     ...Object.fromEntries([
-      "Install Bun", "Import macOS signing identity", "Build desktop app",
-      "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive", "Verify archived Desktop signatures",
-      "Upload desktop archive",
-    ].map((name) => [name, packagesAppleRuntime])),
+      "Build desktop app", "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive",
+      "Verify archived Desktop signatures", "Upload desktop archive",
+    ].map((name) => [name, targetIs("desktop")])),
   })
   const preparation = steps.filter((step) => step.name !== "Verify release tag provenance" &&
     step.if !== targetIs("full") && !step.if?.includes(targetIs("desktop")))

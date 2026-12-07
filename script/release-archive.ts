@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout } from "./release-layout"
+import { interactionApplication, interactionChromeHostExecutable, interactionExtensionDirectory, interactionExtensionFiles, includesDesktopArchive, legacyExtensionFiles, usesChromeHostLayout, usesInteractionLayout, usesNativeReleaseLayout } from "./release-layout"
 
 const targets = ["darwin-arm64", "darwin-x64", "linux-x64", "windows-x64"] as const
 type Target = typeof targets[number]
@@ -71,7 +71,7 @@ function releaseTargets(version: string): readonly Target[] {
 }
 
 export function releaseArchives(version: string) {
-  return [...releaseTargets(version).map((target) => filename(target, version)), desktopFilename(version)]
+  return [...releaseTargets(version).map((target) => filename(target, version)), ...(includesDesktopArchive(version) ? [desktopFilename(version)] : [])]
 }
 
 export function historicalRustArchives(version: string) {
@@ -294,8 +294,9 @@ async function finalize(version: string, directory: string, output: string, desk
   await fs.mkdir(output, { recursive: true })
   if ((await fs.readdir(output)).length !== 0) throw new Error("Release output must be empty")
   if (!desktopOnly) for (const target of releaseTargets(version)) await validateArchive(path.join(directory, filename(target, version)), target, version)
-  const desktopDigest = await validateDesktopArchive(path.join(directory, desktopFilename(version)), version)
-  if (!desktopOnly && usesSplitLayout(version) && await archiveDigest(["tar", "-xOzf", path.join(directory, filename("darwin-arm64", version)), runtimeExecutable]) !== desktopDigest)
+  const withDesktop = desktopOnly || includesDesktopArchive(version)
+  const desktopDigest = withDesktop ? await validateDesktopArchive(path.join(directory, desktopFilename(version)), version) : undefined
+  if (!desktopOnly && withDesktop && usesSplitLayout(version) && await archiveDigest(["tar", "-xOzf", path.join(directory, filename("darwin-arm64", version)), runtimeExecutable]) !== desktopDigest)
     throw new Error("CLI and Desktop runtime digests do not match")
   for (const name of expected) await fs.copyFile(path.join(directory, name), path.join(output, name))
   for (const name of ["LICENSE", "NOTICE"]) await fs.copyFile(path.join(import.meta.dir, "..", name), path.join(output, name))
