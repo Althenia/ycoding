@@ -117,7 +117,12 @@ impl Tool for Patch {
                     Err(error) => return Err(failure(&[], &path, Some(error))),
                 }
             }
-            let files = prepared.iter().map(file_info).collect::<Vec<_>>();
+            let (prepared, files) = crate::exec::spawn_blocking(move || {
+                let files = prepared.iter().map(file_info).collect::<Vec<_>>();
+                (prepared, files)
+            })
+            .await
+            .map_err(|error| failure(&[], "patch", Some(Failure::message(error.to_string()))))?;
             let file_values = files.iter().map(FileInfo::value).collect::<Vec<_>>();
             let mut resource_set = HashSet::new();
             let resources = targets
@@ -253,9 +258,11 @@ impl Patch {
                 )
             }
             Hunk::Delete { .. } => {
-                let raw = std::fs::read(&target.mutation.canonical).map_err(|error| {
-                    Failure::message(format!("patch verification failed: {error}"))
-                })?;
+                let raw = crate::exec::fs::read(&target.mutation.canonical)
+                    .await
+                    .map_err(|error| {
+                        Failure::message(format!("patch verification failed: {error}"))
+                    })?;
                 let original = String::from_utf8_lossy(&raw);
                 (
                     Kind::Delete,
@@ -271,12 +278,14 @@ impl Patch {
             Hunk::Update {
                 move_path, chunks, ..
             } => {
-                let raw = std::fs::read(&target.mutation.canonical).map_err(|_| {
-                    Failure::message(format!(
-                        "patch verification failed: Failed to read file to update: {}",
-                        target.mutation.canonical.display()
-                    ))
-                })?;
+                let raw = crate::exec::fs::read(&target.mutation.canonical)
+                    .await
+                    .map_err(|_| {
+                        Failure::message(format!(
+                            "patch verification failed: Failed to read file to update: {}",
+                            target.mutation.canonical.display()
+                        ))
+                    })?;
                 let original = String::from_utf8_lossy(&raw);
                 let before = original
                     .strip_prefix('\u{feff}')
@@ -309,7 +318,8 @@ impl Patch {
 
     async fn resolve(&self, path: &str, context: &Context) -> Result<Target, Failure> {
         let lexical = crate::platform::filesystem::normalize(&self.paths.directory.join(path));
-        if std::fs::symlink_metadata(&lexical)
+        if crate::exec::fs::symlink_stat(&lexical)
+            .await
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
             && crate::platform::filesystem::contains(&self.paths.directory, &lexical)
         {
@@ -322,9 +332,11 @@ impl Patch {
                 mutation: mutation::Target::new(lexical, resource),
             });
         }
-        let target = self
-            .paths
-            .resolve(path, false)
+        let paths = self.paths.clone();
+        let path_owned = path.to_owned();
+        let target = crate::exec::spawn_blocking(move || paths.resolve(&path_owned, false))
+            .await
+            .map_err(|error| Failure::message(format!("patch verification failed: {error}")))?
             .map_err(|error| Failure::message(format!("patch verification failed: {error}")))?;
         if let Some((resource, save)) = &target.external {
             let metadata = match ObjectEncoder::new()
@@ -354,36 +366,53 @@ impl Patch {
     }
 
     async fn apply(&self, change: &Prepared) -> Result<(), Failure> {
+        let files = self.files.clone();
         match change.kind {
-            Kind::Add => self
-                .files
-                .write(&change.target.mutation, &change.content)
-                .map(|_| ())
-                .map_err(|error| Failure::message(error.to_string())),
-            Kind::Delete => self
-                .files
-                .remove(&change.target.mutation)
-                .map(|_| ())
-                .map_err(|error| Failure::message(error.to_string())),
+            Kind::Add => {
+                let target = change.target.mutation.clone();
+                let content = change.content.clone();
+                crate::exec::spawn_blocking(move || files.write(&target, &content).map(|_| ()))
+                    .await
+                    .map_err(|error| Failure::message(error.to_string()))?
+                    .map_err(|error| Failure::message(error.to_string()))
+            }
+            Kind::Delete => {
+                let target = change.target.mutation.clone();
+                crate::exec::spawn_blocking(move || files.remove(&target).map(|_| ()))
+                    .await
+                    .map_err(|error| Failure::message(error.to_string()))?
+                    .map_err(|error| Failure::message(error.to_string()))
+            }
             Kind::Update => {
                 if let Some(move_target) = &change.move_target {
-                    self.files
-                        .write(&move_target.mutation, &change.content)
-                        .map_err(|error| Failure::message(error.to_string()))?;
-                    self.files
-                        .remove(&change.target.mutation)
-                        .map_err(|error| Failure::message(error.to_string()))?;
-                    return Ok(());
+                    let destination = move_target.mutation.clone();
+                    let source = change.target.mutation.clone();
+                    let content = change.content.clone();
+                    return crate::exec::spawn_blocking(move || {
+                        files.write(&destination, &content)?;
+                        files.remove(&source)?;
+                        Ok::<(), mutation::Error>(())
+                    })
+                    .await
+                    .map_err(|error| Failure::message(error.to_string()))?
+                    .map_err(|error| Failure::message(error.to_string()));
                 }
                 let Some(expected) = &change.expected else {
                     return Err(Failure::Defect(
                         "Update patch has no source snapshot".into(),
                     ));
                 };
-                self.files
-                    .write_if_unchanged(&change.target.mutation, expected, &change.content)
-                    .map(|_| ())
-                    .map_err(|error| Failure::message(error.to_string()))
+                let target = change.target.mutation.clone();
+                let expected = expected.clone();
+                let content = change.content.clone();
+                crate::exec::spawn_blocking(move || {
+                    files
+                        .write_if_unchanged(&target, &expected, &content)
+                        .map(|_| ())
+                })
+                .await
+                .map_err(|error| Failure::message(error.to_string()))?
+                .map_err(|error| Failure::message(error.to_string()))
             }
         }
     }

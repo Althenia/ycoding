@@ -3,25 +3,19 @@ use crate::{
     dispatch::{Failure, Invocation},
 };
 use prost::Message;
-use std::{collections::BTreeMap, ops::Bound};
+use std::collections::BTreeSet;
 use ycoding_core::{
-    session::review_fold,
+    session::index::SessionIndexSnapshot,
     ycoding_schema::{
         DomainEncode, JsonObject, JsonValue, LosslessString, ObjectEncoder, form, question,
         session_review::Payload, stringify_json,
     },
-    ycoding_store::{TableSpec, session::SessionTable},
 };
 use ycoding_protocol::{domain_json, v5};
 
 const GLOBAL: &str = "global";
 const REPLY_LABEL: &str = "Reply (replace answer values)";
 const TEMPLATE_HINT: &str = "Replace each entire quoted placeholder, including its quotes, with a JSON value matching options. Replace <answer:fields> with the complete answer object, including only active fields.";
-
-struct Owner {
-    title: LosslessString,
-    directory: LosslessString,
-}
 
 struct Answer {
     label: LosslessString,
@@ -376,18 +370,21 @@ fn review_choices(payload: &Payload) -> Vec<Answer> {
 
 fn wire(
     draft: Draft,
-    owners: &BTreeMap<LosslessString, Owner>,
+    index: &SessionIndexSnapshot,
     directory: &LosslessString,
 ) -> Result<Option<v5::DecisionItem>, Failure> {
-    let owner = owners.get(&draft.session);
+    let owner = index.get(&draft.session).filter(|entry| !entry.archived);
     if owner.is_none() && draft.session != LosslessString::from(GLOBAL) {
         return Ok(None);
     }
     let title = owner.map_or_else(
         || LosslessString::from("Global"),
-        |owner| owner.title.clone(),
+        |owner| owner.info.title.clone(),
     );
-    let directory = owner.map_or(directory.clone(), |owner| owner.directory.clone());
+    let directory = owner.map_or_else(
+        || directory.clone(),
+        |owner| owner.info.location.directory.as_lossless().clone(),
+    );
     let json = ObjectEncoder::new()
         .field("kind", draft.kind)
         .field("sessionID", &draft.session)
@@ -410,33 +407,41 @@ fn wire(
         .map_err(|_| unrepresentable())
 }
 
-fn owners(
-    snapshot: &ycoding_core::ycoding_store::Snapshot,
-) -> Result<BTreeMap<LosslessString, Owner>, Failure> {
-    let unavailable = |_| Failure::Unavailable("Session store unavailable".into());
-    let mut owners = BTreeMap::new();
-    let mut after: Option<Vec<u8>> = None;
-    loop {
-        let rows = snapshot
-            .scan::<SessionTable>(
-                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                Bound::Unbounded,
-                128,
+fn form_draft(request: &form::Info, directory: Option<&LosslessString>) -> Draft {
+    let (session, id) = (request.session_id.clone(), text(&request.id));
+    let header = (session == LosslessString::from(GLOBAL))
+        .then_some(directory)
+        .flatten();
+    let mut decide = form_answers(&request.fields.0)
+        .into_iter()
+        .map(|answer| {
+            command(
+                answer.label,
+                "session.form.reply",
+                &session,
+                ("formID", &id),
+                Some(object(vec![("answer".into(), answer.value)])),
+                answer.template,
+                header,
             )
-            .map_err(unavailable)?;
-        let Some(last) = rows.last() else {
-            return Ok(owners);
-        };
-        after = Some(SessionTable::primary_key(last));
-        for row in rows.into_iter().filter(|row| row.time_archived.is_none()) {
-            owners.insert(
-                row.id,
-                Owner {
-                    title: row.title,
-                    directory: row.directory,
-                },
-            );
-        }
+        })
+        .collect::<Vec<_>>();
+    decide.push(command(
+        "Cancel".into(),
+        "session.form.cancel",
+        &session,
+        ("formID", &id),
+        None,
+        false,
+        header,
+    ));
+    Draft {
+        kind: "form",
+        summary: request.title.clone(),
+        options: Some(request.fields.encode()),
+        decide,
+        session,
+        id,
     }
 }
 
@@ -450,13 +455,12 @@ pub async fn list(
     _: v5::DecisionListRequest,
 ) -> Result<v5::DecisionListResult, Failure> {
     let core = invocation.core()?;
-    let snapshot = core
-        .locations
-        .client()
-        .snapshot()
+    let index = core
+        .sessions
+        .index_snapshot()
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
-    let owners = owners(&snapshot)?;
     let mut items = Vec::new();
+    let mut seen_forms = BTreeSet::new();
     for group in core.locations.loaded_groups() {
         let directory = group[0].info.directory.as_lossless().clone();
         let mut drafts = Vec::new();
@@ -546,53 +550,44 @@ pub async fn list(
                 .flat_map(|set| set.forms.list_ordered(None))
                 .collect(),
         ) {
-            let (session, id) = (request.session_id.clone(), text(&request.id));
-            let header = (session == LosslessString::from(GLOBAL)).then_some(&directory);
-            let mut decide = form_answers(&request.fields.0)
-                .into_iter()
-                .map(|answer| {
-                    command(
-                        answer.label,
-                        "session.form.reply",
-                        &session,
-                        ("formID", &id),
-                        Some(object(vec![("answer".into(), answer.value)])),
-                        answer.template,
-                        header,
-                    )
-                })
-                .collect::<Vec<_>>();
-            decide.push(command(
-                "Cancel".into(),
-                "session.form.cancel",
-                &session,
-                ("formID", &id),
-                None,
-                false,
-                header,
-            ));
-            drafts.push(Draft {
-                kind: "form",
-                summary: request.title.clone(),
-                options: Some(request.fields.encode()),
-                decide,
-                session,
-                id,
-            });
+            seen_forms.insert((request.session_id.clone(), text(&request.id)));
+            drafts.push(form_draft(&request, Some(&directory)));
         }
         for draft in drafts {
-            items.extend(wire(draft, &owners, &directory)?);
+            items.extend(wire(draft, &index, &directory)?);
         }
     }
-    let identifiers = owners.keys().cloned().collect::<Vec<_>>();
-    let folded = review_fold::fold(&snapshot, &identifiers)
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
-    for item in folded.iter().filter(|item| item.is_open()) {
+    let extra_forms = ordered(
+        core.locations
+            .all_form_sets()
+            .into_iter()
+            .flat_map(|forms| forms.list_ordered(None))
+            .filter(|(_, request)| {
+                !seen_forms.contains(&(request.session_id.clone(), text(&request.id)))
+            })
+            .collect(),
+    );
+    let empty_dir = LosslessString::default();
+    for request in extra_forms {
+        if seen_forms.insert((request.session_id.clone(), text(&request.id))) {
+            let directory = index.get(&request.session_id).map_or(&empty_dir, |owner| {
+                owner.info.location.directory.as_lossless()
+            });
+            items.extend(wire(
+                form_draft(&request, Some(directory)),
+                &index,
+                directory,
+            )?);
+        }
+    }
+    for item in index.open_reviews_all_unarchived() {
         let (session, id) = (text(&item.session_id), text(&item.item_id));
         let payload = &item.deferral.payload;
-        let directory = owners
+        let directory = index
             .get(&session)
-            .map_or_else(LosslessString::default, |owner| owner.directory.clone());
+            .map_or_else(LosslessString::default, |owner| {
+                owner.info.location.directory.as_lossless().clone()
+            });
         let decide = review_choices(payload)
             .into_iter()
             .map(|choice| {
@@ -616,7 +611,7 @@ pub async fn list(
                 session,
                 id,
             },
-            &owners,
+            &index,
             &directory,
         )?);
     }

@@ -4,7 +4,7 @@
 
 ## Owns
 
-- The engine: `Store` (lifecycle owner), `Client` (shared handle), `Write`, `Snapshot`, `Receipt`, budgets, backup and reclaim.
+- The engine: `Store` (lifecycle owner), `Client` (shared handle), `Write`, `Snapshot`, `Receipt`, budgets, `StorageMetrics` (`storage_metrics`, `active_snapshots`), backup and snapshot-aware `reclaim_compacted`.
 - `TableSpec`, `IndexDefinition`, `Catalog`, the ordered key codec (`tuple_key`) and the record codecs, with the compiled catalogs in `src/native/mod.rs` (`Core`, `Bootstrap`, `Meeting`).
 - Typed operations per domain: sessions and events, projects, coordination, resources and key-value rows, model incidents, MCP events, usage cells, workspace views and Meeting.
 - Upgrades between recognized catalog manifests and the DuckDB analytics engine (`src/analytics`, with C++ units compiled by `build.rs`).
@@ -37,7 +37,8 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 - A failed typed operation latches rollback even when the closure catches it. Use `Write::reject` with `Error::Domain { kind, message }` constants for cross-record checks.
 - The compiled catalog manifest is part of the file. Adding, removing or reindexing a table changes the manifest, so an existing file opens only through a pinned `Predecessor` in `upgrade.rs`. Open errors fail closed: never reset data, never fall back to memory.
 - Key strings order by UTF-16 code units and keep lone surrogates. Do not compare IDs through `str` ordering where a tuple key is used.
-- Analytics is derived and rebuildable. Source of truth stays in the redb tables; source mutations append to `usage_fact` in the same write transaction, downstream consumers (`usage_cells`, `workspace_view`) advance durable positions in `consumer_cursor`, and `facts::retire_batch` retires entries only up to the minimum cursor across all registered consumers. Close the analytics engine before the store.
+- Analytics is derived and rebuildable. Source of truth stays in the redb tables; source mutations append to `usage_fact` in the same write transaction, downstream consumers (`usage_cells`, `workspace_view`) advance durable positions in `consumer_cursor`, and `facts::retire_batch` retires entries only up to the minimum cursor across all registered consumers. Prepared presentations retain `last_good` across failed/pending refreshes (subject to privacy/deletion fences), separate protected `Standard` (24) from LRU `Custom` (32) entries, expose pure side-effect-free readers (`usage_data_latest`, `read_presentation`, `read_presentations_in`), and enforce deadlines on one persistent `Watchdog` thread. Close the analytics engine before the store.
+- Release read `Snapshot`s promptly so obsolete redb pages stay reclaimable; `Client::reclaim_compacted()` skips compaction while any `Snapshot` is active (`active_snapshots() > 0`) and never runs on normal reads or writes.
 - Keep each domain cascade in its single delete entry point (`project::delete`, `session::delete`); do not add parallel cleanup paths.
 
 ## Changing it

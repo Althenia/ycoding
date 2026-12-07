@@ -121,12 +121,18 @@ mod tests {
         session::Id::new(value).unwrap()
     }
 
-    fn user(store: &ycoding_store::Store, name: &str, session: &str, seq: i64, metadata: &str) {
+    async fn user(
+        store: &ycoding_store::Store,
+        name: &str,
+        session: &str,
+        seq: i64,
+        metadata: &str,
+    ) {
         let data = format!(r#"{{"text":"work","metadata":{metadata},"time":{{"created":1}}}}"#);
-        insert(store, name, session, "user", seq, &data);
+        insert(store, name, session, "user", seq, &data).await;
     }
 
-    fn insert(
+    async fn insert(
         store: &ycoding_store::Store,
         name: &str,
         session: &str,
@@ -146,11 +152,11 @@ mod tests {
         store
             .submit(move |tx| MessageTable::insert(tx, &message))
             .unwrap()
-            .wait()
+            .await
             .unwrap();
     }
 
-    fn event(store: &ycoding_store::Store, name: &str, session: &str, kind: &str) -> i64 {
+    async fn event(store: &ycoding_store::Store, name: &str, session: &str, kind: &str) -> i64 {
         let request = NewEvent {
             id: name.into(),
             aggregate_id: session.into(),
@@ -161,7 +167,7 @@ mod tests {
         let Append::Appended(event) = store
             .submit(move |tx| append(tx, &request, None))
             .unwrap()
-            .wait()
+            .await
             .unwrap()
         else {
             panic!("expected an appended event")
@@ -183,19 +189,19 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn the_latest_coordination_user_message_carries_the_exact_model_reference() {
+    #[compio::test]
+    async fn the_latest_coordination_user_message_carries_the_exact_model_reference() {
         let store = test_support::store();
         assert_eq!(current(&store, "ses_one"), None);
-        user(&store, "msg_one", "ses_one", 1, COORDINATION);
+        user(&store, "msg_one", "ses_one", 1, COORDINATION).await;
         let selected = current(&store, "ses_one").unwrap();
         assert_eq!(selected, requested_model());
         assert_eq!(selected.encode(), requested_model().encode());
         assert_eq!(current(&store, "ses_two"), None);
     }
 
-    #[test]
-    fn plain_forged_wrong_origin_and_malformed_metadata_never_select_a_model() {
+    #[compio::test]
+    async fn plain_forged_wrong_origin_and_malformed_metadata_never_select_a_model() {
         let model = r#""model":{"providerID":"openai","id":"chat-b"}"#;
         for metadata in [
             "null".to_owned(),
@@ -210,13 +216,13 @@ mod tests {
             r#"{"inputOrigin":"coordination","coordination":{"model":{"id":"chat-b"}}}"#.to_owned(),
         ] {
             let store = test_support::store();
-            user(&store, "msg_one", "ses_one", 1, &metadata);
+            user(&store, "msg_one", "ses_one", 1, &metadata).await;
             assert_eq!(current(&store, "ses_one"), None, "{metadata}");
         }
     }
 
-    #[test]
-    fn only_user_messages_select_and_a_later_user_message_supersedes() {
+    #[compio::test]
+    async fn only_user_messages_select_and_a_later_user_message_supersedes() {
         let store = test_support::store();
         insert(
             &store,
@@ -225,9 +231,10 @@ mod tests {
             "synthetic",
             1,
             &format!(r#"{{"text":"work","metadata":{COORDINATION},"time":{{"created":1}}}}"#),
-        );
+        )
+        .await;
         assert_eq!(current(&store, "ses_one"), None);
-        user(&store, "msg_one", "ses_one", 2, COORDINATION);
+        user(&store, "msg_one", "ses_one", 2, COORDINATION).await;
         assert!(current(&store, "ses_one").is_some());
         user(
             &store,
@@ -235,14 +242,15 @@ mod tests {
             "ses_one",
             3,
             r#"{"syntheticLabel":"kept"}"#,
-        );
+        )
+        .await;
         assert_eq!(current(&store, "ses_one"), None);
-        user(&store, "msg_three", "ses_one", 4, COORDINATION);
+        user(&store, "msg_three", "ses_one", 4, COORDINATION).await;
         assert!(current(&store, "ses_one").is_some());
     }
 
-    #[test]
-    fn a_terminal_event_after_the_source_message_expires_the_override() {
+    #[compio::test]
+    async fn a_terminal_event_after_the_source_message_expires_the_override() {
         for (index, kind) in TERMINAL.into_iter().enumerate() {
             let store = test_support::store();
             event(
@@ -250,14 +258,15 @@ mod tests {
                 &format!("evt_pad_after_{index}"),
                 "ses_one",
                 "session.step.ended.1",
-            );
-            let terminal = event(&store, &format!("evt_after_{index}"), "ses_one", kind);
-            user(&store, "msg_one", "ses_one", terminal - 1, COORDINATION);
+            )
+            .await;
+            let terminal = event(&store, &format!("evt_after_{index}"), "ses_one", kind).await;
+            user(&store, "msg_one", "ses_one", terminal - 1, COORDINATION).await;
             assert_eq!(current(&store, "ses_one"), None, "{kind}");
 
             let store = test_support::store();
-            let terminal = event(&store, &format!("evt_before_{index}"), "ses_one", kind);
-            user(&store, "msg_one", "ses_one", terminal + 1, COORDINATION);
+            let terminal = event(&store, &format!("evt_before_{index}"), "ses_one", kind).await;
+            user(&store, "msg_one", "ses_one", terminal + 1, COORDINATION).await;
             assert_eq!(
                 current(&store, "ses_one"),
                 Some(requested_model()),
@@ -266,23 +275,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_terminal_and_other_session_events_leave_the_override_active() {
+    #[compio::test]
+    async fn non_terminal_and_other_session_events_leave_the_override_active() {
         let store = test_support::store();
         let started = event(
             &store,
             "evt_started",
             "ses_one",
             "session.execution.started.1",
-        );
-        user(&store, "msg_one", "ses_one", started + 1, COORDINATION);
-        event(&store, "evt_step", "ses_one", "session.step.ended.1");
+        )
+        .await;
+        user(&store, "msg_one", "ses_one", started + 1, COORDINATION).await;
+        event(&store, "evt_step", "ses_one", "session.step.ended.1").await;
         event(
             &store,
             "evt_other",
             "ses_two",
             "session.execution.succeeded.1",
-        );
+        )
+        .await;
         assert_eq!(current(&store, "ses_one"), Some(requested_model()));
     }
 }

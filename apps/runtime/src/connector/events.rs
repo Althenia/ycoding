@@ -402,7 +402,24 @@ impl Driver {
                 || !self.enqueue_observed(&session, &item)?
             {
                 if self.events.pending_count >= SUBSCRIBER_CAPACITY {
-                    return Err(Error::Transport);
+                    let victim = self
+                        .events
+                        .pending
+                        .iter()
+                        .max_by_key(|(_, queue)| queue.len())
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| session.clone());
+                    tracing::warn!(
+                        session = %victim,
+                        pending = self.events.pending_count,
+                        "retiring stalled remote event interest after pending queue reached capacity"
+                    );
+                    if !self.retire_interest(&victim)? {
+                        return Err(Error::Transport);
+                    }
+                    if victim == session {
+                        continue;
+                    }
                 }
                 self.events
                     .pending
@@ -1015,8 +1032,8 @@ mod tests {
     }
 
     #[test]
-    fn pending_overflow_returns_transport_error() {
-        if !isolated("pending_overflow_returns_transport_error") {
+    fn pending_overflow_retires_stalled_session_and_keeps_sibling_delivering() {
+        if !isolated("pending_overflow_retires_stalled_session_and_keeps_sibling_delivering") {
             return;
         }
         let mut fixture = fixture(budgets(), false);
@@ -1027,10 +1044,22 @@ mod tests {
             fixture.driver.feed_events().unwrap();
         }
         publish(&fixture.feed, "ses_a", "overflow", "x");
-        assert!(matches!(
-            fixture.driver.feed_events(),
-            Err(Error::Transport)
-        ));
+        publish(&fixture.feed, "ses_b", "b_still_live", "ok");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(fixture.driver.events.pending_count, 0);
+        assert!(!fixture.driver.events.pending.contains_key("ses_a"));
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert!(fixture.driver.events.identities.contains_key("ses_b"));
+        assert_eq!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: "sub_a".into(),
+            })
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_still_live".into()])
+        );
     }
 
     fn next_body(driver: &mut Driver) -> v5::frame::Body {

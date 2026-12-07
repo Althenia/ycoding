@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use ycoding_schema::{
@@ -35,6 +35,7 @@ use ycoding_store::{
 
 pub const CONSUMER: &str = "mcp_events";
 const STABLE_KEY_FILE: &str = "mcp-events.key";
+const UNMATCHED_FACT_WAKE_THRESHOLD: u64 = 64;
 
 pub type ResultFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Failure>> + Send + 'a>>;
 pub struct Grant {
@@ -773,13 +774,30 @@ impl Service {
                 let weak = weak.clone();
                 let stop = stop.clone();
                 async move {
-                    if durable
-                        && let Some(service) = weak.upgrade()
-                        && let Err(error) = service.drain_durable_facts().await
-                    {
-                        service.capture_failed.store(true, Ordering::Release);
-                        tracing::error!("MCP Events capture is unavailable");
-                        return Err(error);
+                    if durable && let Some(service) = weak.upgrade() {
+                        let unmatched_fact_commits = AtomicU64::new(0);
+                        let weak_notify = Arc::downgrade(&notify);
+                        let observer_stop = stop.clone();
+                        service.deps.store.observe_commits(move |tables| {
+                            if observer_stop.is_cancelled() {
+                                return false;
+                            }
+                            let Some(notify) = weak_notify.upgrade() else {
+                                return false;
+                            };
+                            if tables.contains(&facts::FactTable::NAME)
+                                && (unmatched_fact_commits.fetch_add(1, Ordering::AcqRel) + 1)
+                                    .is_multiple_of(UNMATCHED_FACT_WAKE_THRESHOLD)
+                            {
+                                notify.wake();
+                            }
+                            true
+                        });
+                        if let Err(error) = service.drain_durable_facts().await {
+                            service.capture_failed.store(true, Ordering::Release);
+                            tracing::error!("MCP Events capture is unavailable");
+                            return Err(error);
+                        }
                     }
                     loop {
                         let cancelled = stop.cancelled().fuse();

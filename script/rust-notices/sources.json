@@ -384,7 +384,6 @@
       "sha256": "386a2583a79c7f1381ea0ac18a3bf488d92ee71514535cdba3f0b6e2a1920aa2",
       "crates": [
         "compio 0.19.2",
-        "compio-dispatcher 0.11.1",
         "compio-driver 0.12.5",
         "compio-executor 0.1.4",
         "compio-fs 0.12.1",

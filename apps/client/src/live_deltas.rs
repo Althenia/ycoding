@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_SETTLED_MESSAGES_PER_SESSION: usize = 256;
 const MAX_SETTLED_PARTS_PER_SESSION: usize = 1024;
+const MAX_ACTIVE_DELTA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PART_DELTA_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeltaPart {
@@ -35,15 +37,32 @@ impl DeltaKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveOverlay {
     buffers: BTreeMap<DeltaKey, String>,
+    buffer_order: VecDeque<DeltaKey>,
+    active_bytes: usize,
     settled_parts: BTreeSet<DeltaKey>,
     settled_messages: BTreeMap<String, BTreeSet<String>>,
     settled_message_order: BTreeMap<String, VecDeque<String>>,
     settled_part_order: BTreeMap<String, VecDeque<DeltaKey>>,
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 impl LiveOverlay {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn active_bytes(&self) -> usize {
+        self.active_bytes
     }
 
     pub fn apply_delta(
@@ -58,14 +77,42 @@ impl LiveOverlay {
         if self.is_part_settled(&key) {
             return None;
         }
-        let buffer = self.buffers.entry(key).or_default();
+        let is_new = !self.buffers.contains_key(&key);
+        let buffer = self.buffers.entry(key.clone()).or_default();
+        let old_len = buffer.len();
         if replace {
             buffer.clear();
-            buffer.push_str(delta);
+            buffer.push_str(truncate_utf8(delta, MAX_PART_DELTA_BYTES));
         } else {
-            buffer.push_str(delta);
+            let room = MAX_PART_DELTA_BYTES.saturating_sub(buffer.len());
+            if room > 0 {
+                buffer.push_str(truncate_utf8(delta, room));
+            }
         }
-        Some(buffer.as_str())
+        let new_len = buffer.len();
+        self.active_bytes = self
+            .active_bytes
+            .saturating_sub(old_len)
+            .saturating_add(new_len);
+        if is_new {
+            self.buffer_order.push_back(key.clone());
+        }
+        while self.active_bytes > MAX_ACTIVE_DELTA_BYTES {
+            let Some(oldest) = self.buffer_order.pop_front() else {
+                break;
+            };
+            if oldest == key {
+                self.buffer_order.push_back(oldest);
+                if self.buffer_order.len() <= 1 {
+                    break;
+                }
+                continue;
+            }
+            if let Some(evicted) = self.buffers.remove(&oldest) {
+                self.active_bytes = self.active_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.buffers.get(&key).map(String::as_str)
     }
 
     pub fn settle_part(
@@ -76,6 +123,10 @@ impl LiveOverlay {
     ) -> Option<String> {
         let key = DeltaKey::new(session_id, message_id, part);
         let removed = self.buffers.remove(&key);
+        if let Some(ref text) = removed {
+            self.active_bytes = self.active_bytes.saturating_sub(text.len());
+            self.buffer_order.retain(|existing| existing != &key);
+        }
         if self.is_message_settled(&key.session_id, &key.message_id) {
             return removed;
         }
@@ -123,8 +174,15 @@ impl LiveOverlay {
     pub fn settle_message(&mut self, session_id: impl Into<String>, message_id: impl Into<String>) {
         let session_id = session_id.into();
         let message_id = message_id.into();
-        self.buffers
-            .retain(|key, _| key.session_id != session_id || key.message_id != message_id);
+        self.buffers.retain(|key, value| {
+            let keep = key.session_id != session_id || key.message_id != message_id;
+            if !keep {
+                self.active_bytes = self.active_bytes.saturating_sub(value.len());
+            }
+            keep
+        });
+        self.buffer_order
+            .retain(|key| key.session_id != session_id || key.message_id != message_id);
         self.settled_parts
             .retain(|key| key.session_id != session_id || key.message_id != message_id);
         if let Some(order) = self.settled_part_order.get_mut(&session_id) {
@@ -197,8 +255,15 @@ impl LiveOverlay {
     }
 
     pub fn clear_message(&mut self, session_id: &str, message_id: &str) {
-        self.buffers
-            .retain(|key, _| key.session_id != session_id || key.message_id != message_id);
+        self.buffers.retain(|key, value| {
+            let keep = key.session_id != session_id || key.message_id != message_id;
+            if !keep {
+                self.active_bytes = self.active_bytes.saturating_sub(value.len());
+            }
+            keep
+        });
+        self.buffer_order
+            .retain(|key| key.session_id != session_id || key.message_id != message_id);
         self.settled_parts
             .retain(|key| key.session_id != session_id || key.message_id != message_id);
         if let Some(order) = self.settled_part_order.get_mut(session_id) {
@@ -222,7 +287,14 @@ impl LiveOverlay {
     }
 
     pub fn clear_session(&mut self, session_id: &str) {
-        self.buffers.retain(|key, _| key.session_id != session_id);
+        self.buffers.retain(|key, value| {
+            let keep = key.session_id != session_id;
+            if !keep {
+                self.active_bytes = self.active_bytes.saturating_sub(value.len());
+            }
+            keep
+        });
+        self.buffer_order.retain(|key| key.session_id != session_id);
         self.settled_parts
             .retain(|key| key.session_id != session_id);
         self.settled_messages.remove(session_id);
@@ -232,6 +304,8 @@ impl LiveOverlay {
 
     pub fn clear_all(&mut self) {
         self.buffers.clear();
+        self.buffer_order.clear();
+        self.active_bytes = 0;
         self.settled_parts.clear();
         self.settled_messages.clear();
         self.settled_message_order.clear();
@@ -432,5 +506,43 @@ mod tests {
 
         overlay.clear_all();
         assert_eq!(overlay.buffer(&ses2_text0), None);
+        assert_eq!(overlay.active_bytes(), 0);
+    }
+
+    #[test]
+    fn active_deltas_enforce_per_part_cap_and_evict_oldest_on_total_cap() {
+        let mut overlay = LiveOverlay::new();
+        let half_meg = "a".repeat(512 * 1024);
+        let one_meg_plus = "é".repeat(600 * 1024);
+
+        let capped = overlay
+            .apply_delta(
+                "ses_cap",
+                "msg_cap",
+                DeltaPart::Text(0),
+                &one_meg_plus,
+                false,
+            )
+            .unwrap();
+        let capped_len = capped.len();
+        assert!(capped_len <= MAX_PART_DELTA_BYTES);
+        assert!(capped.is_char_boundary(capped_len));
+        assert_eq!(overlay.active_bytes(), capped_len);
+
+        overlay.clear_all();
+        let first_key = DeltaKey::new("ses_0", "msg_0", DeltaPart::Text(0));
+        for idx in 0..18 {
+            overlay.apply_delta(
+                format!("ses_{idx}"),
+                format!("msg_{idx}"),
+                DeltaPart::Text(0),
+                &half_meg,
+                false,
+            );
+        }
+        assert!(overlay.active_bytes() <= MAX_ACTIVE_DELTA_BYTES);
+        assert_eq!(overlay.buffer(&first_key), None);
+        let newest_key = DeltaKey::new("ses_17", "msg_17", DeltaPart::Text(0));
+        assert_eq!(overlay.buffer(&newest_key).map(str::len), Some(512 * 1024));
     }
 }

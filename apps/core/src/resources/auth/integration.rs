@@ -286,6 +286,7 @@ struct Inner {
     preparation: super::Preparation,
     claude: Option<crate::resources::model::ClaudeHost>,
     state: Mutex<State>,
+    scrubber_wake: Arc<maitake_sync::WaitQueue>,
     events: broadcast::Sender<Event>,
     _events_inactive: broadcast::InactiveReceiver<Event>,
 }
@@ -451,21 +452,54 @@ impl Registry {
                 attempts: BTreeMap::new(),
                 scrubber: None,
             }),
+            scrubber_wake: Arc::new(maitake_sync::WaitQueue::new()),
             events,
             _events_inactive: events_inactive,
         }));
         let inner = Arc::downgrade(&registry.0);
+        let wake = registry.0.scrubber_wake.clone();
         let task = crate::exec::spawn(async move {
+            use futures_util::FutureExt;
             loop {
-                crate::exec::sleep(Duration::from_secs(30)).await;
-                let Some(inner) = inner.upgrade() else {
-                    return;
+                let mut notified = std::pin::pin!(wake.wait());
+                let _ = notified.as_mut().subscribe();
+                let next_deadline = {
+                    let Some(inner) = inner.upgrade() else {
+                        return;
+                    };
+                    match Registry(inner).next_scrub_deadline() {
+                        Ok(deadline) => deadline,
+                        Err(_) => return,
+                    }
                 };
-                let Ok(time) = now() else {
-                    return;
-                };
-                if Registry(inner).scrub(time).await.is_err() {
-                    return;
+                match next_deadline {
+                    None => {
+                        let _ = notified.await;
+                    }
+                    Some(deadline_ms) => {
+                        let Ok(current) = now() else {
+                            return;
+                        };
+                        let delay_ms = deadline_ms.saturating_sub(current).max(0) as u64;
+                        if delay_ms > 0 {
+                            let due = std::time::Instant::now() + Duration::from_millis(delay_ms);
+                            let mut notified = notified.fuse();
+                            let mut timer = std::pin::pin!(crate::exec::sleep_until(due).fuse());
+                            futures_util::select! {
+                                _ = notified => continue,
+                                _ = timer => {}
+                            }
+                        }
+                        let Some(inner) = inner.upgrade() else {
+                            return;
+                        };
+                        let Ok(time) = now() else {
+                            return;
+                        };
+                        if Registry(inner).scrub(time).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -1125,6 +1159,8 @@ impl Registry {
             });
             state.attempts.get_mut(&id).expect("inserted attempt").task = Some(task);
         }
+        drop(state);
+        self.0.scrubber_wake.wake();
         Ok(info)
     }
     pub fn status(
@@ -1319,6 +1355,8 @@ impl Registry {
                     if let Some(task) = attempt.submission.as_mut() {
                         task.abort();
                     }
+                    drop(state);
+                    self.0.scrubber_wake.wake();
                     return Err(*error);
                 }
                 attempt.persisting = true;
@@ -1346,6 +1384,7 @@ impl Registry {
                 task.abort();
             }
         }
+        self.0.scrubber_wake.wake();
         result?;
         self.publish_connection(integration);
         Ok(())
@@ -1431,6 +1470,27 @@ impl Registry {
             },
         })
     }
+    fn next_scrub_deadline(&self) -> Result<Option<i64>, Error> {
+        let state = self.0.state.lock().map_err(|_| Error::Closed)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let mut earliest: Option<i64> = None;
+        for attempt in state.attempts.values() {
+            let deadline = if attempt.status == super::Status::Pending && !attempt.persisting {
+                Some(attempt.time.expires.ceil() as i64)
+            } else if attempt.status != super::Status::Pending {
+                attempt.remove_at
+            } else {
+                None
+            };
+            if let Some(deadline) = deadline {
+                earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        Ok(earliest)
+    }
+
     pub async fn scrub(&self, time: i64) -> Result<(), Error> {
         let tasks = {
             let mut state = self.0.state.lock().map_err(|_| Error::Closed)?;
@@ -1564,6 +1624,7 @@ impl Registry {
                 .collect::<Vec<_>>();
             (state.scrubber.take(), tasks)
         };
+        self.0.scrubber_wake.wake_all();
         if let Some(mut task) = scrubber {
             task.abort();
             if task.await.is_err_and(|error| !error.is_cancelled()) {

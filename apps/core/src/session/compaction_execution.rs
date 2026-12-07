@@ -18,8 +18,22 @@ use ycoding_store::{
 
 const LEASE_MILLISECONDS: i64 = 30_000;
 const HEARTBEAT_MILLISECONDS: u64 = 10_000;
-const POLL_MILLISECONDS: u64 = 100;
+const FALLBACK_WAIT_MILLISECONDS: u64 = 1_000;
 const ACTIVATION_ATTEMPTS: u32 = 3;
+
+static LEASE_RELEASED: std::sync::OnceLock<maitake_sync::WaitQueue> = std::sync::OnceLock::new();
+
+fn lease_released() -> &'static maitake_sync::WaitQueue {
+    LEASE_RELEASED.get_or_init(maitake_sync::WaitQueue::new)
+}
+
+struct ReleaseNotify;
+
+impl Drop for ReleaseNotify {
+    fn drop(&mut self) {
+        lease_released().wake_all();
+    }
+}
 
 type Failure = session_compaction::FailureCode;
 pub type ManifestFuture<'a> = Pin<Box<dyn Future<Output = Result<Manifest, Failure>> + Send + 'a>>;
@@ -56,19 +70,36 @@ pub async fn run(
                 .trim_start_matches("evt_")
         );
         let now = clock.now();
-        let claimed = store
-            .compaction_claim(
-                Target::Job(id.clone()),
-                Lease {
-                    owner: owner.clone(),
-                    now,
-                    expires_at: now + LEASE_MILLISECONDS,
-                },
-            )
-            .await?;
-        match claimed {
-            Some(claimed) => execute(store, clock, claimed, &owner, builder).await?,
-            None => clock.sleep(POLL_MILLISECONDS).await,
+        let claimed = {
+            let mut released = std::pin::pin!(lease_released().wait());
+            let _ = released.as_mut().subscribe();
+            let claimed = store
+                .compaction_claim(
+                    Target::Job(id.clone()),
+                    Lease {
+                        owner: owner.clone(),
+                        now,
+                        expires_at: now + LEASE_MILLISECONDS,
+                    },
+                )
+                .await?;
+            if claimed.is_none() {
+                let wait_ms = job
+                    .lease_expires_at
+                    .map(|expires| expires.saturating_sub(clock.now()).max(1) as u64)
+                    .unwrap_or(FALLBACK_WAIT_MILLISECONDS)
+                    .min(FALLBACK_WAIT_MILLISECONDS);
+                let mut sleep = std::pin::pin!(clock.sleep(wait_ms).fuse());
+                let mut released = released.fuse();
+                futures_util::select! {
+                    _ = released => {}
+                    _ = sleep => {}
+                }
+            }
+            claimed
+        };
+        if let Some(claimed) = claimed {
+            execute(store, clock, claimed, &owner, builder).await?;
         }
     }
 }
@@ -80,6 +111,7 @@ async fn execute(
     owner: &str,
     builder: Builder<'_>,
 ) -> Result<(), CompactionError> {
+    let _notify = ReleaseNotify;
     let id = job_id(&claimed.id)?;
     let work = async {
         let mut remaining = ACTIVATION_ATTEMPTS;

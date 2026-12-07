@@ -12,6 +12,127 @@ type ResolvedQuota = (
     Option<std::sync::Arc<ycoding_core::resources::model::quota::forecast::Publication>>,
 );
 
+fn loaded_usage_location(
+    invocation: &Invocation,
+    requested: Option<&v5::LocationQueryLocation>,
+) -> Result<Option<std::sync::Arc<crate::locations::LocationServices>>, Failure> {
+    let core = invocation.core()?;
+    let lookup =
+        |directory: &ycoding_core::ycoding_schema::LosslessString,
+         workspace: Option<&ycoding_core::ycoding_schema::LosslessString>| {
+            match core.locations.loaded_location(directory, workspace) {
+                Ok(services) => Ok(Some(services)),
+                Err(Failure::Unavailable(message))
+                    if message == "Location publication is unavailable" =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        };
+    if !invocation.remote
+        && !matches!(
+            &invocation.scope.target,
+            Some(v5::scope::Target::Machine(_))
+        )
+    {
+        let (directory, workspace) = invocation.location_key(requested)?;
+        return lookup(&directory, workspace.as_ref());
+    }
+    if invocation.remote
+        && requested.is_some_and(|query| query.directory.is_some() || query.workspace.is_some())
+    {
+        return Err(Failure::Forbidden(
+            "Remote input cannot select a Location".into(),
+        ));
+    }
+    match &invocation.scope.target {
+        Some(v5::scope::Target::Session(id)) => {
+            let id = invocation.session(&convert::text(id))?;
+            let info = crate::remote_derived::target::verify_recorded(core, &id)?;
+            match lookup(
+                info.location.directory.as_lossless(),
+                info.location
+                    .workspace_id
+                    .as_ref()
+                    .map(|id| id.as_lossless()),
+            )? {
+                Some(_) => crate::remote_derived::target::verify_loaded(core, &id)
+                    .map(|(_, services)| Some(services)),
+                None => Ok(None),
+            }
+        }
+        Some(v5::scope::Target::Form(owner)) => {
+            let id = invocation.form_session(&convert::text(owner))?;
+            let info = crate::remote_derived::target::verify_recorded(core, &id)?;
+            match lookup(
+                info.location.directory.as_lossless(),
+                info.location
+                    .workspace_id
+                    .as_ref()
+                    .map(|id| id.as_lossless()),
+            )? {
+                Some(_) => crate::remote_derived::target::verify_loaded(core, &id)
+                    .map(|(_, services)| Some(services)),
+                None => Ok(None),
+            }
+        }
+        Some(v5::scope::Target::Workspace(id)) => {
+            match crate::remote_derived::target::workspace_loaded(core, &id.as_str().into()) {
+                Ok(services) => Ok(Some(services)),
+                Err(Failure::Connector { code: 1, .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        Some(v5::scope::Target::Machine(_)) => {
+            let (directory, workspace) = if let Some(location) = &core.platform_default_location {
+                (
+                    location.directory.as_lossless().clone(),
+                    location
+                        .workspace_id
+                        .as_ref()
+                        .map(|id| id.as_lossless().clone()),
+                )
+            } else {
+                let directory = std::env::current_dir().map_err(|_| {
+                    Failure::Unavailable("Default machine placement unavailable".into())
+                })?;
+                let directory = directory.to_str().ok_or_else(|| {
+                    Failure::Unavailable("Default machine placement unavailable".into())
+                })?;
+                (directory.into(), None)
+            };
+            if let Some(requested) = requested {
+                let requested_directory = requested
+                    .directory
+                    .as_ref()
+                    .map(convert::domain)
+                    .transpose()?;
+                let requested_workspace = requested
+                    .workspace
+                    .as_ref()
+                    .map(convert::domain)
+                    .transpose()?;
+                if requested_directory
+                    .as_ref()
+                    .is_some_and(|value| value != &directory)
+                    || requested_workspace
+                        .as_ref()
+                        .is_some_and(|value| Some(value) != workspace.as_ref())
+                {
+                    return Err(Failure::Invalid(
+                        "Machine placement and request parameter disagree".into(),
+                    ));
+                }
+            }
+            lookup(&directory, workspace.as_ref())
+        }
+        _ => Err(Failure::Forbidden(
+            "Remote placement requires a backend scope".into(),
+        )),
+    }
+}
+
 fn resolve(
     invocation: &Invocation,
     query: &v5::ProviderUsageQuery,
@@ -28,9 +149,12 @@ fn resolve(
             directory: location.directory.clone(),
             workspace: location.workspace.clone(),
         });
-    let Some(location) =
-        invocation.usage_location(requested.as_ref(), query.refresh.unwrap_or(false))?
-    else {
+    let refresh = query.refresh.unwrap_or(false);
+    let Some(location) = (if refresh {
+        invocation.usage_location(requested.as_ref(), true)?
+    } else {
+        loaded_usage_location(invocation, requested.as_ref())?
+    }) else {
         return Ok(None);
     };
     let resolver = invocation
@@ -43,7 +167,7 @@ fn resolve(
         directory: location.info.directory.clone(),
         workspace_id: location.info.workspace_id.clone(),
     };
-    if query.refresh.unwrap_or(false) {
+    if refresh {
         usage
             .quota
             .request_refresh(&reference, usage.generation)
@@ -51,7 +175,7 @@ fn resolve(
     }
     let published = usage
         .quota
-        .prepared(&reference, usage.generation)
+        .read_prepared(&reference, usage.generation)
         .map_err(|_| unavailable())?;
     if !invocation.core()?.locations.is_current(&location) {
         return Err(unavailable());
@@ -89,24 +213,6 @@ pub(crate) fn dashboard(
             None,
         ),
     }
-}
-
-pub(crate) fn current(
-    invocation: &Invocation,
-    selected: &std::sync::Arc<ycoding_core::resources::model::quota::forecast::Publication>,
-) -> bool {
-    resolve(
-        invocation,
-        &v5::ProviderUsageQuery {
-            location: None,
-            refresh: None,
-        },
-    )
-    .is_ok_and(|value| {
-        value.is_some_and(|(_, current)| {
-            current.is_some_and(|current| std::sync::Arc::ptr_eq(&current, selected))
-        })
-    })
 }
 
 fn unavailable() -> Failure {

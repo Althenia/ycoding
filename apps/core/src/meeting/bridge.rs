@@ -156,6 +156,7 @@ struct Shared {
     assets: ViewAssets,
     handlers: Arc<dyn Handlers>,
     state: Mutex<Activity>,
+    activity_wake: Arc<maitake_sync::WaitQueue>,
 }
 
 pub struct Bridge {
@@ -198,6 +199,7 @@ impl Bridge {
                 delivering: false,
                 closed: false,
             }),
+            activity_wake: Arc::new(maitake_sync::WaitQueue::new()),
         });
         let (shutdown, stopped) = watch::channel(false);
         let app = Router::new().fallback(handle).with_state(shared.clone());
@@ -212,12 +214,7 @@ impl Bridge {
                 })
                 .await;
         });
-        let expiry = crate::exec::spawn(expire(
-            shared.clone(),
-            stopped,
-            options.capture_timeout,
-            options.expiry_interval,
-        ));
+        let expiry = crate::exec::spawn(expire(shared.clone(), stopped, options.capture_timeout));
         Ok(Self {
             url: format!("http://127.0.0.1:{port}"),
             shared,
@@ -262,22 +259,51 @@ impl Drop for Bridge {
     }
 }
 
-async fn expire(
-    shared: Arc<Shared>,
-    mut stopped: watch::Receiver<bool>,
-    timeout: Duration,
-    interval: Duration,
-) {
+async fn expire(shared: Arc<Shared>, mut stopped: watch::Receiver<bool>, timeout: Duration) {
     loop {
-        let stop = stopped.wait_for(|stopped| *stopped).fuse();
-        let sleep = crate::exec::sleep(interval).fuse();
-        futures_util::pin_mut!(stop, sleep);
-        futures_util::select! {
-            _ = stop => return,
-            _ = sleep => {
-                let stale = lock(&shared.state).active.as_ref().is_some_and(|(_, seen)| seen.elapsed() > timeout);
-                if stale {
-                    disconnect(&shared);
+        let mut woke = std::pin::pin!(shared.activity_wake.wait());
+        let _ = woke.as_mut().subscribe();
+        let deadline = lock(&shared.state)
+            .active
+            .as_ref()
+            .map(|(_, seen)| *seen + timeout);
+        match deadline {
+            None => {
+                let stop = stopped.wait_for(|stopped| *stopped).fuse();
+                let woke = woke.fuse();
+                futures_util::pin_mut!(stop, woke);
+                futures_util::select! {
+                    _ = stop => return,
+                    _ = woke => {}
+                }
+            }
+            Some(due) => {
+                if Instant::now() > due {
+                    let stale = lock(&shared.state)
+                        .active
+                        .as_ref()
+                        .is_some_and(|(_, seen)| seen.elapsed() > timeout);
+                    if stale {
+                        disconnect(&shared);
+                    }
+                    continue;
+                }
+                let stop = stopped.wait_for(|stopped| *stopped).fuse();
+                let woke = woke.fuse();
+                let sleep = crate::exec::sleep_until(due + Duration::from_millis(1)).fuse();
+                futures_util::pin_mut!(stop, woke, sleep);
+                futures_util::select! {
+                    _ = stop => return,
+                    _ = woke => {}
+                    _ = sleep => {
+                        let stale = lock(&shared.state)
+                            .active
+                            .as_ref()
+                            .is_some_and(|(_, seen)| seen.elapsed() > timeout);
+                        if stale {
+                            disconnect(&shared);
+                        }
+                    }
                 }
             }
         }
@@ -286,6 +312,7 @@ async fn expire(
 
 fn disconnect(shared: &Shared) {
     if lock(&shared.state).active.take().is_some() {
+        shared.activity_wake.wake();
         shared.handlers.disconnect();
     }
 }
@@ -577,19 +604,26 @@ async fn capture(shared: &Arc<Shared>, body: Value) -> Reply {
     if result.get("busy") == Some(&Value::Bool(true)) {
         return busy();
     }
-    let mut state = lock(&shared.state);
-    if !state.closed {
-        if starting {
-            state.active = Some((capture_id.clone(), Instant::now()));
-        }
-        if let Some((active, seen)) = &mut state.active
-            && *active == capture_id
-        {
-            *seen = Instant::now();
-            if stopping || result.get("stop") == Some(&Value::Bool(true)) {
-                state.active = None;
+    let wake_expiry = {
+        let mut state = lock(&shared.state);
+        let was_active = state.active.is_some();
+        if !state.closed {
+            if starting {
+                state.active = Some((capture_id.clone(), Instant::now()));
+            }
+            if let Some((active, seen)) = &mut state.active
+                && *active == capture_id
+            {
+                *seen = Instant::now();
+                if stopping || result.get("stop") == Some(&Value::Bool(true)) {
+                    state.active = None;
+                }
             }
         }
+        was_active != state.active.is_some()
+    };
+    if wake_expiry {
+        shared.activity_wake.wake();
     }
     reply(200, result)
 }

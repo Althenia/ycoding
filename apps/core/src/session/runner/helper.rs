@@ -207,11 +207,15 @@ impl Local {
             ]) {
                 *total += value;
             }
-            if let Some(priced) = usage::estimated_cost(
-                &helper.costs,
-                &tokens,
-                usage::one_hour_cache_writes(reported),
-            ) {
+            if let Some(report) = reported
+                && let Some(priced) = usage::estimated_cost_from_llm(
+                    &helper.costs,
+                    report,
+                    &tokens,
+                    &request.model.route.id,
+                    None,
+                )
+            {
                 cost = Some(cost.unwrap_or(0.0) + priced);
             }
             cache_read_reported |= cache_diagnostics::reported(
@@ -471,6 +475,36 @@ mod tests {
         assert_eq!(
             session_headers(&session, &project, Some(&parent), None)["x-parent-session-id"],
             "ses_parent"
+        );
+    }
+
+    #[test]
+    fn helper_cost_stays_unreported_when_billable_tokens_are_missing() {
+        use crate::session::usage;
+        use ycoding_ai::llm;
+        use ycoding_schema::{DomainDecode, model, parse_json};
+
+        let costs = vec![
+            model::Cost::decode(
+                &parse_json(r#"{"input":2,"output":6,"cache":{"read":0.5,"write":2.5}}"#).unwrap(),
+            )
+            .unwrap(),
+        ];
+        let missing_output = llm::Usage {
+            non_cached_input_tokens: Some(100.0),
+            output_tokens: None,
+            ..Default::default()
+        };
+        let tokens = usage::tokens(Some(&missing_output));
+        assert_eq!(
+            usage::estimated_cost_from_llm(
+                &costs,
+                &missing_output,
+                &tokens,
+                "openai-responses",
+                None
+            ),
+            None
         );
     }
 }

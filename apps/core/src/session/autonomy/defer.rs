@@ -284,17 +284,6 @@ impl Service {
         .await
     }
 
-    pub(super) fn family_deferred(&self, id: &session::Id) -> Result<bool, Error> {
-        deferred_in(&self.client.snapshot()?, id)
-    }
-
-    pub(super) fn family_execution(
-        &self,
-        id: &session::Id,
-    ) -> Result<Option<ExecutionMode>, Error> {
-        execution_in(&self.client.snapshot()?, id)
-    }
-
     async fn transition_execution(
         &self,
         root: &session::Id,

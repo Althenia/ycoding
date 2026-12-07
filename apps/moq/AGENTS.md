@@ -41,6 +41,7 @@ The wire contract is [`specs/moq-transport.md`](../../specs/moq-transport.md); t
 - Keep `MAX_REQUEST_ID` sliding as peer requests arrive and queue outgoing dynamic `SUBSCRIBE`s with `REQUESTS_BLOCKED` if the peer window is temporarily full.
 - Buffer unidirectional streams whose `SUBGROUP_HEADER` overtakes `SUBSCRIBE_OK` in a bounded pending-alias queue (`64` streams) and ignore late streams for recently closed aliases.
 - The QMux session config disables the idle timeout and RTT probing (`websocket.rs`); the v5 heartbeat owns liveness.
+- Control and object framing in `wire.rs` uses 4 KiB read-ahead buffering and single-buffer message encoding (no 1-byte varint syscalls), `QmuxSendStream::write_buf` forwards shared `Bytes` without copying, and `compio_webtransport` bounds pending handshakes (64) with 10s handshake and demux timeouts.
 - Do not retain the live group. The carrier streams objects off each subgroup and releases them after handoff; a library that caches the live group cannot carry a v5 connection.
 - Keep the TypeScript carrier in `apps/shared/src/protocol/v5/moq.ts` and the relay's wire in `infra/cloudflare/src/relay/moq-attachment-wire.ts` in step with every wire change here.
 - Authentication belongs to the caller: the WebSocket upgrade headers, or the SETUP authorization token on WebTransport. The carrier surfaces the token (`Request::token`) and never validates it.

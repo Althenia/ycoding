@@ -99,21 +99,45 @@ struct Accounting {
     revision: Option<LosslessString>,
 }
 
+fn accounting_tables(store: &ycoding_store::Client) -> Vec<&'static str> {
+    use ycoding_store::TableSpec;
+    let relevant = [
+        ycoding_store::resources::CredentialTable::NAME,
+        ycoding_store::resources::RequestTable::NAME,
+        ycoding_store::resources::UsageAnalyticsRequestTable::NAME,
+        ycoding_store::usage_cells::CellTable::NAME,
+        ycoding_store::usage_cells::SampleTable::NAME,
+        ycoding_store::usage_cells::UnpricedTable::NAME,
+        ycoding_store::usage_cells::BackfillTable::NAME,
+        ycoding_store::project::ProjectTable::NAME,
+        ycoding_store::session::SessionTable::NAME,
+        ycoding_store::session::TaskTable::NAME,
+    ];
+    store
+        .catalog()
+        .tables()
+        .iter()
+        .map(|table| table.name)
+        .filter(|name| relevant.contains(name))
+        .collect()
+}
+
 impl Accounting {
     fn capture(store: Option<&ycoding_store::Client>) -> Self {
         Self {
             versions: store.and_then(|store| {
                 let snapshot = store.snapshot().ok()?;
-                let tables = store
-                    .catalog()
-                    .tables()
-                    .iter()
-                    .map(|table| table.name)
-                    .collect::<Vec<_>>();
+                let tables = accounting_tables(store);
                 snapshot.versions(&tables)
             }),
-            revision: store
-                .and_then(|store| store.analytics().ok()?.prepared_revision().ok().flatten()),
+            revision: store.and_then(|store| {
+                store
+                    .analytics()
+                    .ok()?
+                    .prepared_revision_latest()
+                    .ok()
+                    .flatten()
+            }),
         }
     }
 
@@ -126,8 +150,14 @@ impl Accounting {
         };
         versions
             && self.revision
-                == store
-                    .and_then(|store| store.analytics().ok()?.prepared_revision().ok().flatten())
+                == store.and_then(|store| {
+                    store
+                        .analytics()
+                        .ok()?
+                        .prepared_revision_latest()
+                        .ok()
+                        .flatten()
+                })
     }
 }
 
@@ -467,7 +497,6 @@ impl Service {
                 .insert((key.0.clone(), key.1.clone(), generation));
         if refresh {
             state.requests = state.requests.wrapping_add(1);
-            state.values.remove(&key);
         }
         state.demands.insert(
             key,
@@ -497,11 +526,13 @@ impl Service {
         {
             return false;
         }
-        if state.closed
-            || state.demands.get(&key).is_none_or(|owner| {
-                owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300)
-            })
-        {
+        if state.closed {
+            return false;
+        }
+        let Some(owner) = state.demands.get(&key) else {
+            return false;
+        };
+        if owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300) {
             state.values.remove(&key);
             state.polled.remove(&key);
             state.demands.remove(&key);
@@ -512,6 +543,65 @@ impl Service {
 
     pub fn request_refresh(&self, location: &location::Ref, generation: u64) -> Result<(), Error> {
         self.request_publication(location, generation, true)
+    }
+
+    pub fn read_prepared(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+    ) -> Result<Option<Arc<Publication>>, Error> {
+        let key = publication_key(location);
+        let (candidate, observation) = {
+            let state = self.publication.lock().map_err(|_| Error::Worker)?;
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if state
+                .demands
+                .get(&key)
+                .is_some_and(|owner| owner.generation > generation)
+            {
+                return Ok(None);
+            }
+            let value = state
+                .values
+                .get(&key)
+                .filter(|value| {
+                    value.generation == generation
+                        && value.observation == state.revision
+                        && Instant::now() < value.expires
+                })
+                .cloned();
+            (value, state.revision)
+        };
+        let Some(value) = candidate else {
+            return Ok(None);
+        };
+        let current = *value.epoch.lock().map_err(|_| Error::Worker)? == value.expected_epoch
+            && value
+                .credentials
+                .as_ref()
+                .is_none_or(|versions| self.credentials.versions_current(versions))
+            && value.accounting.current(self.store.as_ref());
+        if !current {
+            return Ok(None);
+        }
+        let state = self.publication.lock().map_err(|_| Error::Worker)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        if state.revision == observation
+            && Instant::now() < value.expires
+            && state.values.get(&key).is_some_and(|stored| {
+                stored.generation == generation
+                    && stored.observation == value.observation
+                    && stored.expected_epoch == value.expected_epoch
+                    && stored.expires == value.expires
+            })
+        {
+            return value.value.clone().map(Some);
+        }
+        Ok(None)
     }
 
     pub fn prepared(
@@ -2129,4 +2219,104 @@ fn publish(events: Option<&crate::event_feed::Feed>, alert: &super::pace_alerts:
             None,
         )
         .is_ok()
+}
+
+#[cfg(test)]
+mod pure_read_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ycoding_schema::{DomainDecode, parse_json};
+    use ycoding_store::{Metadata, Options, Store, native};
+
+    #[compio::test]
+    async fn read_prepared_is_pure_survives_unrelated_commits_and_refresh_until_revocation() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([75; 16], 1),
+        )
+        .unwrap();
+        let credentials = crate::resources::credential::Service::new(store.client());
+        let service = Service::new(credentials, Endpoints::default())
+            .unwrap()
+            .with_store(store.client());
+        let views = crate::usage_view::Service::new(
+            crate::session::store::Service::new(store.client()),
+            None,
+        );
+        let location =
+            location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let observed = wakes.clone();
+        service.observe_changes(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+
+        assert!(service.read_prepared(&location, 3).unwrap().is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(!service.requested(&location, 3));
+
+        assert!(
+            service
+                .publish(&views, &location, 3, &[], NonNegativeInt::new(1).unwrap())
+                .await
+                .unwrap()
+        );
+        let first = service.read_prepared(&location, 3).unwrap().unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(!service.requested(&location, 3));
+
+        store
+            .submit(|tx| {
+                tx.put::<ycoding_store::resources::KvTable>(&ycoding_store::resources::Kv {
+                    key: "unrelated_key".into(),
+                    value: ycoding_store::session::Document::new(JsonValue::Bool(true))?,
+                    time_created: 1,
+                    time_updated: 1,
+                })
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let after_unrelated = service.read_prepared(&location, 3).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &after_unrelated));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        service.request_refresh(&location, 3).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let during_refresh = service.read_prepared(&location, 3).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &during_refresh));
+
+        let secret = ycoding_store::resources::Secret::new(
+            parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap(),
+        )
+        .unwrap();
+        store
+            .submit(move |tx| {
+                tx.put::<ycoding_store::resources::CredentialTable>(
+                    &ycoding_store::resources::Credential {
+                        id: "cred_quota_test".into(),
+                        integration_id: Some("openrouter".into()),
+                        label: "work".into(),
+                        value: secret,
+                        connector_id: None,
+                        method_id: None,
+                        active: Some(1),
+                        generation: 1,
+                        account_generation: 1,
+                        time_created: 1,
+                        time_updated: 1,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(service.read_prepared(&location, 3).unwrap().is_none());
+
+        service.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
 }

@@ -21,7 +21,7 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
@@ -214,8 +214,21 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                     shared: worker_shared,
                     events,
                 };
+                let mut log_deadline: Option<Instant> = None;
+                let mut span_deadline: Option<Instant> = None;
                 loop {
-                    let command = receiver.recv_timeout(Duration::from_secs(1));
+                    let deadline = match (log_deadline, span_deadline) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let command = match deadline {
+                        None => receiver
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                        Some(due) => {
+                            receiver.recv_timeout(due.saturating_duration_since(Instant::now()))
+                        }
+                    };
                     match command {
                         Ok(Command::Log(record)) => worker.log(record)?,
                         Ok(Command::Span(span)) => {
@@ -237,6 +250,21 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                     worker.events()?;
                     if let Some(exporter) = &mut worker.exporter {
                         runtime.block_on(exporter.flush(false));
+                        let now = Instant::now();
+                        if exporter.logs.is_empty() {
+                            log_deadline = None;
+                        } else if log_deadline.is_none() {
+                            log_deadline = Some(now + Duration::from_secs(1));
+                        } else if log_deadline.is_some_and(|due| now >= due) {
+                            log_deadline = Some(now + Duration::from_millis(50));
+                        }
+                        if exporter.spans.is_empty() {
+                            span_deadline = None;
+                        } else if span_deadline.is_none() {
+                            span_deadline = Some(now + Duration::from_secs(5));
+                        } else if span_deadline.is_some_and(|due| now >= due) {
+                            span_deadline = Some(now + Duration::from_millis(50));
+                        }
                     }
                 }
             })
@@ -441,7 +469,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use ycoding_store::{Catalog, Metadata, Store};
 
     fn full_shared() -> (Arc<Shared>, mpsc::Receiver<Command>) {

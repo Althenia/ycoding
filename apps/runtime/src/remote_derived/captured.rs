@@ -418,11 +418,16 @@ async fn read(core: &Core, id: &session::Id) -> Result<Vec<Input>, Failure> {
     let mut after = None;
     loop {
         ycoding_core::exec::yield_now().await;
-        tracing::debug!(session = %convert::readable(id.as_lossless()), "captured input page read");
-        let page = core
-            .sessions
-            .captured_inputs(id, after, 200)
-            .map_err(|_| target::error(10, "Captured change inputs unavailable"))?;
+        let sessions = core.sessions.clone();
+        let session_id = id.clone();
+        let page = ycoding_core::exec::spawn_blocking(move || {
+            tracing::debug!(session = %convert::readable(session_id.as_lossless()), "captured input page read");
+            sessions
+                .captured_inputs(&session_id, after, 200)
+                .map_err(|_| target::error(10, "Captured change inputs unavailable"))
+        })
+        .await
+        .map_err(|_| target::error(10, "Captured change inputs unavailable"))??;
         output.extend(page.data);
         let Some(next) = page.next else {
             return Ok(output);

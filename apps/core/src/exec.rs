@@ -1,10 +1,12 @@
 use futures_channel::oneshot;
 use futures_util::{
-    Stream, StreamExt,
+    FutureExt, Stream, StreamExt,
     future::{Either, select},
     stream::FuturesUnordered,
 };
 use maitake_sync::WaitQueue;
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashSet;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -15,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     pin::{Pin, pin},
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, LazyLock, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -23,17 +25,51 @@ use std::{
     time::{Duration, Instant},
 };
 
-thread_local! {
-    static CURRENT_CORE: Cell<Option<usize>> = const { Cell::new(None) };
-    static HTTP_CLIENTS: RefCell<HashMap<u64, cyper::Client>> = RefCell::new(HashMap::new());
+pub const CORE_JOB_QUEUE_CAPACITY: usize = 4096;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_HTTP_CLIENT_ID: u64 = 1;
+const NO_REDIRECT_HTTP_CLIENT_ID: u64 = 2;
+
+enum CachedHttpClient {
+    Singleton(cyper::Client),
+    Scoped(Weak<()>, cyper::Client),
 }
 
-static NEXT_HTTP_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static CURRENT_CORE: Cell<Option<usize>> = const { Cell::new(None) };
+    static HTTP_CLIENTS: RefCell<HashMap<u64, CachedHttpClient>> = RefCell::new(HashMap::new());
+}
+
+static NEXT_HTTP_CLIENT_ID: AtomicU64 = AtomicU64::new(3);
+
+static DEFAULT_HTTP_CLIENT: LazyLock<HttpClient> = LazyLock::new(|| HttpClient {
+    id: DEFAULT_HTTP_CLIENT_ID,
+    factory: Arc::new(|| http_client_builder().use_rustls_default().build()),
+    liveness: HttpClientLiveness::Singleton,
+});
+
+static NO_REDIRECT_HTTP_CLIENT: LazyLock<HttpClient> = LazyLock::new(|| HttpClient {
+    id: NO_REDIRECT_HTTP_CLIENT_ID,
+    factory: Arc::new(|| {
+        http_client_builder()
+            .use_rustls_default()
+            .redirect(cyper::redirect::Policy::none())
+            .build()
+    }),
+    liveness: HttpClientLiveness::Singleton,
+});
+
+#[derive(Clone)]
+enum HttpClientLiveness {
+    Singleton,
+    Scoped(Arc<()>),
+}
 
 #[derive(Clone)]
 pub struct HttpClient {
     id: u64,
     factory: Arc<dyn Fn() -> cyper::Result<cyper::Client> + Send + Sync>,
+    liveness: HttpClientLiveness,
 }
 
 impl fmt::Debug for HttpClient {
@@ -50,30 +86,49 @@ impl HttpClient {
         Self {
             id: NEXT_HTTP_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             factory: Arc::new(factory),
+            liveness: HttpClientLiveness::Scoped(Arc::new(())),
         }
     }
 
     pub fn default_client() -> Self {
-        Self::new(|| http_client_builder().use_rustls_default().build())
+        DEFAULT_HTTP_CLIENT.clone()
     }
 
     pub fn no_redirect() -> Self {
-        Self::new(|| {
-            http_client_builder()
-                .use_rustls_default()
-                .redirect(cyper::redirect::Policy::none())
-                .build()
-        })
+        NO_REDIRECT_HTTP_CLIENT.clone()
     }
 
     pub fn client(&self) -> cyper::Result<cyper::Client> {
-        if let Some(client) = HTTP_CLIENTS.with(|clients| clients.borrow().get(&self.id).cloned()) {
+        let cached = HTTP_CLIENTS.with(|clients| {
+            let mut map = clients.borrow_mut();
+            map.retain(|_, entry| match entry {
+                CachedHttpClient::Singleton(_) => true,
+                CachedHttpClient::Scoped(weak, _) => weak.strong_count() > 0,
+            });
+            map.get(&self.id).map(|entry| match entry {
+                CachedHttpClient::Singleton(client) | CachedHttpClient::Scoped(_, client) => {
+                    client.clone()
+                }
+            })
+        });
+        if let Some(client) = cached {
             return Ok(client);
         }
         install_crypto_provider();
         let client = (self.factory)()?;
         HTTP_CLIENTS.with(|clients| {
-            clients.borrow_mut().insert(self.id, client.clone());
+            let mut map = clients.borrow_mut();
+            map.retain(|_, entry| match entry {
+                CachedHttpClient::Singleton(_) => true,
+                CachedHttpClient::Scoped(weak, _) => weak.strong_count() > 0,
+            });
+            let entry = match &self.liveness {
+                HttpClientLiveness::Singleton => CachedHttpClient::Singleton(client.clone()),
+                HttpClientLiveness::Scoped(token) => {
+                    CachedHttpClient::Scoped(Arc::downgrade(token), client.clone())
+                }
+            };
+            map.insert(self.id, entry);
         });
         Ok(client)
     }
@@ -158,6 +213,7 @@ enum HandleKind<T> {
     Remote {
         result: oneshot::Receiver<Result<T, TaskError>>,
         cancel: Option<oneshot::Sender<()>>,
+        cancelled: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
     },
     Empty,
@@ -186,10 +242,15 @@ impl<T> TaskHandle<T> {
     }
 
     pub fn abort(&mut self) {
-        match std::mem::replace(&mut self.kind, HandleKind::Empty) {
-            HandleKind::Local(handle) => drop(handle),
-            HandleKind::Remote { cancel, .. } => {
-                if let Some(cancel) = cancel {
+        match &mut self.kind {
+            HandleKind::Local(_) => {
+                self.kind = HandleKind::Empty;
+            }
+            HandleKind::Remote {
+                cancel, cancelled, ..
+            } => {
+                cancelled.store(true, Ordering::Release);
+                if let Some(cancel) = cancel.take() {
                     let _ = cancel.send(());
                 }
             }
@@ -219,6 +280,7 @@ impl<T> TaskHandle<T> {
 impl<T> Drop for TaskHandle<T> {
     fn drop(&mut self) {
         self.abort();
+        self.kind = HandleKind::Empty;
     }
 }
 
@@ -252,16 +314,62 @@ impl<T> Future for TaskHandle<T> {
 
 type CoreJob = Box<dyn FnOnce() + Send + 'static>;
 
+struct CoreState {
+    active_tasks: AtomicUsize,
+    drain: WaitQueue,
+}
+
+impl CoreState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active_tasks: AtomicUsize::new(0),
+            drain: WaitQueue::new(),
+        })
+    }
+}
+
+struct ActiveTaskGuard {
+    state: Arc<CoreState>,
+}
+
+impl ActiveTaskGuard {
+    fn new(state: Arc<CoreState>) -> Self {
+        state.active_tasks.fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if self.state.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.drain.wake_all();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolDiagnostics {
+    pub cores: usize,
+    pub driver_name: &'static str,
+    pub active_tasks: usize,
+    pub queue_depths: Vec<usize>,
+    pub rejected_jobs: u64,
+}
+
 pub struct CorePool {
     senders: Vec<async_channel::Sender<CoreJob>>,
+    core_states: Vec<Arc<CoreState>>,
     threads: Mutex<Vec<ThreadHandle<()>>>,
     next_core: AtomicUsize,
+    driver_type: compio::driver::DriverType,
+    rejected_jobs: AtomicU64,
 }
 
 impl fmt::Debug for CorePool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CorePool")
             .field("cores", &self.senders.len())
+            .field("driver", &self.driver_name())
             .finish()
     }
 }
@@ -274,24 +382,51 @@ impl CorePool {
     }
 
     pub fn new(cores: usize) -> io::Result<Arc<Self>> {
+        Self::new_with_capacity(cores, CORE_JOB_QUEUE_CAPACITY)
+    }
+
+    fn new_with_capacity(cores: usize, queue_capacity: usize) -> io::Result<Arc<Self>> {
         let cores = cores.max(1);
+        let queue_capacity = queue_capacity.max(1);
+        let blocking_pool_limit = (cores * 4).clamp(16, 128);
+        let mut proactor_builder = compio::driver::ProactorBuilder::new();
+        proactor_builder
+            .thread_pool_limit(blocking_pool_limit)
+            .force_reuse_thread_pool();
+        #[cfg(not(target_os = "macos"))]
+        let available_cpus = Self::default_cores();
+
         let mut senders = Vec::with_capacity(cores);
+        let mut core_states = Vec::with_capacity(cores);
         let mut threads: Vec<ThreadHandle<()>> = Vec::with_capacity(cores);
+        let mut driver_type = compio::driver::DriverType::Poll;
+
         for core_id in 0..cores {
-            let (tx, rx) = async_channel::unbounded::<CoreJob>();
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
-            let handle = thread::Builder::new()
+            let (tx, rx) = async_channel::bounded::<CoreJob>(queue_capacity);
+            let (ready_tx, ready_rx) =
+                std::sync::mpsc::sync_channel::<io::Result<compio::driver::DriverType>>(1);
+            let worker_proactor = proactor_builder.clone();
+            let core_state = CoreState::new();
+            let worker_state = core_state.clone();
+            let handle = match thread::Builder::new()
                 .name(format!("ycoding-core-{core_id}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     CURRENT_CORE.set(Some(core_id));
-                    let runtime = match compio::runtime::Runtime::new() {
+                    let mut runtime_builder = compio::runtime::Runtime::builder();
+                    runtime_builder.with_proactor(worker_proactor);
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        runtime_builder.thread_affinity(HashSet::from([core_id % available_cpus]));
+                    }
+                    let runtime = match runtime_builder.build() {
                         Ok(runtime) => {
-                            let _ = ready_tx.send(Ok(()));
+                            let _ = ready_tx.send(Ok(runtime.driver_type()));
                             runtime
                         }
                         Err(error) => {
                             let _ = ready_tx.send(Err(error));
+                            CURRENT_CORE.set(None);
                             return;
                         }
                     };
@@ -299,12 +434,46 @@ impl CorePool {
                         while let Ok(job) = rx.recv().await {
                             job();
                         }
+                        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+                        while worker_state.active_tasks.load(Ordering::Acquire) > 0 {
+                            let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                            else {
+                                break;
+                            };
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let waiter = pin!(worker_state.drain.wait());
+                            if worker_state.active_tasks.load(Ordering::Acquire) == 0 {
+                                break;
+                            }
+                            let timer = pin!(compio::time::sleep(remaining));
+                            match select(waiter, timer).await {
+                                Either::Left(_) => {}
+                                Either::Right(_) => break,
+                            }
+                        }
                     });
                     CURRENT_CORE.set(None);
-                })?;
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    drop(tx);
+                    drop(senders);
+                    for thread in threads {
+                        let _ = thread.join();
+                    }
+                    return Err(error);
+                }
+            };
             match ready_rx.recv() {
-                Ok(Ok(())) => {}
+                Ok(Ok(detected)) => {
+                    if core_id == 0 {
+                        driver_type = detected;
+                    }
+                }
                 Ok(Err(error)) => {
+                    drop(tx);
                     drop(senders);
                     for thread in threads {
                         let _ = thread.join();
@@ -313,6 +482,7 @@ impl CorePool {
                     return Err(error);
                 }
                 Err(_) => {
+                    drop(tx);
                     drop(senders);
                     for thread in threads {
                         let _ = thread.join();
@@ -324,17 +494,53 @@ impl CorePool {
                 }
             }
             senders.push(tx);
+            core_states.push(core_state);
             threads.push(handle);
         }
         Ok(Arc::new(Self {
             senders,
+            core_states,
             threads: Mutex::new(threads),
             next_core: AtomicUsize::new(0),
+            driver_type,
+            rejected_jobs: AtomicU64::new(0),
         }))
     }
 
     pub fn cores(&self) -> usize {
         self.senders.len()
+    }
+
+    pub fn driver_type(&self) -> compio::driver::DriverType {
+        self.driver_type
+    }
+
+    pub fn driver_name(&self) -> &'static str {
+        match self.driver_type {
+            compio::driver::DriverType::IoUring => "io_uring",
+            compio::driver::DriverType::Poll => "polling",
+            compio::driver::DriverType::IOCP => "iocp",
+        }
+    }
+
+    pub fn diagnostics(&self) -> PoolDiagnostics {
+        let active_tasks = self
+            .core_states
+            .iter()
+            .map(|state| state.active_tasks.load(Ordering::Relaxed))
+            .sum();
+        let queue_depths = self
+            .senders
+            .iter()
+            .map(async_channel::Sender::len)
+            .collect();
+        PoolDiagnostics {
+            cores: self.senders.len(),
+            driver_name: self.driver_name(),
+            active_tasks,
+            queue_depths,
+            rejected_jobs: self.rejected_jobs.load(Ordering::Relaxed),
+        }
     }
 
     pub fn current_core_id() -> Option<usize> {
@@ -364,7 +570,114 @@ impl CorePool {
         session_core_index(session_id, self.senders.len())
     }
 
+    fn build_remote_job<F, Fut>(
+        &self,
+        core: usize,
+        make: F,
+    ) -> (CoreJob, TaskHandle<Fut::Output>, Arc<AtomicBool>)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let (result_tx, result_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = cancelled.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done_flag = finished.clone();
+        let core_state = self.core_states[core].clone();
+        let job: CoreJob = Box::new(move || {
+            if cancelled_worker.load(Ordering::Acquire) {
+                done_flag.store(true, Ordering::Release);
+                let _ = result_tx.send(Err(TaskError::Cancelled));
+                return;
+            }
+            let guard = ActiveTaskGuard::new(core_state);
+            compio::runtime::spawn(async move {
+                let _guard = guard;
+                if cancelled_worker.load(Ordering::Acquire) {
+                    done_flag.store(true, Ordering::Release);
+                    let _ = result_tx.send(Err(TaskError::Cancelled));
+                    return;
+                }
+                let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)) {
+                    Ok(future) => {
+                        let mut future = pin!(std::panic::AssertUnwindSafe(future).catch_unwind());
+                        let mut cancel_rx = cancel_rx;
+                        match select(Pin::new(&mut cancel_rx), future.as_mut()).await {
+                            Either::Left((Ok(()), _)) => Err(TaskError::Cancelled),
+                            Either::Left((Err(_), _)) => match future.await {
+                                Ok(output) => Ok(output),
+                                Err(_) => Err(TaskError::Panicked),
+                            },
+                            Either::Right((Ok(output), _)) => Ok(output),
+                            Either::Right((Err(_), _)) => Err(TaskError::Panicked),
+                        }
+                    }
+                    Err(_) => Err(TaskError::Panicked),
+                };
+                done_flag.store(true, Ordering::Release);
+                let _ = result_tx.send(outcome);
+            })
+            .detach();
+        });
+        let handle = TaskHandle {
+            kind: HandleKind::Remote {
+                result: result_rx,
+                cancel: Some(cancel_tx),
+                cancelled,
+                finished: finished.clone(),
+            },
+        };
+        (job, handle, finished)
+    }
+
+    fn try_dispatch(&self, core: usize, job: CoreJob, finished: &Arc<AtomicBool>) {
+        match self.senders[core].try_send(job) {
+            Ok(()) => {}
+            Err(async_channel::TrySendError::Full(_)) => {
+                let rejected = self.rejected_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+                if rejected == 1 || rejected.is_power_of_two() || rejected.is_multiple_of(1024) {
+                    tracing::warn!(
+                        core,
+                        capacity = CORE_JOB_QUEUE_CAPACITY,
+                        rejected_jobs = rejected,
+                        "core job queue full; rejecting task"
+                    );
+                }
+                finished.store(true, Ordering::Release);
+            }
+            Err(async_channel::TrySendError::Closed(_)) => {
+                finished.store(true, Ordering::Release);
+            }
+        }
+    }
+
     pub fn spawn_on_core<F>(&self, core: usize, future: F) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_on_core_local(core, move || future)
+    }
+
+    pub fn spawn_on_core_local<F, Fut>(&self, core: usize, make: F) -> TaskHandle<Fut::Output>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let core = core % self.senders.len();
+        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
+            return TaskHandle::from_local(compio::runtime::spawn(make()));
+        }
+        let (job, handle, finished) = self.build_remote_job(core, make);
+        self.try_dispatch(core, job, &finished);
+        handle
+    }
+
+    pub async fn spawn_on_core_bounded<F>(&self, core: usize, future: F) -> TaskHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -373,38 +686,11 @@ impl CorePool {
         if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
             return TaskHandle::from_local(compio::runtime::spawn(future));
         }
-        let (result_tx, result_rx) = oneshot::channel();
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        let finished = Arc::new(AtomicBool::new(false));
-        let done_flag = finished.clone();
-        let job: CoreJob = Box::new(move || {
-            let task = compio::runtime::spawn(future);
-            compio::runtime::spawn(async move {
-                let mut task = task;
-                let mut cancel_rx = cancel_rx;
-                let outcome = match select(Pin::new(&mut cancel_rx), Pin::new(&mut task)).await {
-                    Either::Left((Ok(()), _)) => {
-                        drop(task);
-                        Err(TaskError::Cancelled)
-                    }
-                    Either::Left((Err(_), _)) => task.await.map_err(TaskError::from),
-                    Either::Right((res, _)) => res.map_err(TaskError::from),
-                };
-                done_flag.store(true, Ordering::Release);
-                let _ = result_tx.send(outcome);
-            })
-            .detach();
-        });
-        if self.senders[core].try_send(job).is_err() {
+        let (job, handle, finished) = self.build_remote_job(core, move || future);
+        if self.senders[core].send(job).await.is_err() {
             finished.store(true, Ordering::Release);
         }
-        TaskHandle {
-            kind: HandleKind::Remote {
-                result: result_rx,
-                cancel: Some(cancel_tx),
-                finished,
-            },
-        }
+        handle
     }
 
     pub fn spawn_for_session<F>(&self, session_id: &str, future: F) -> TaskHandle<F::Output>
@@ -423,6 +709,64 @@ impl CorePool {
     {
         let core = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
         self.spawn_on_core(core, future)
+    }
+
+    pub fn spawn_blocking_round_robin<F, T>(&self, f: F) -> TaskHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let core = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
+            return TaskHandle::from_local(compio::runtime::spawn_blocking(f));
+        }
+        let (result_tx, result_rx) = oneshot::channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = cancelled.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let done_flag = finished.clone();
+        let core_state = self.core_states[core].clone();
+        let job: CoreJob = Box::new(move || {
+            if cancelled_worker.load(Ordering::Acquire) {
+                done_flag.store(true, Ordering::Release);
+                let _ = result_tx.send(Err(TaskError::Cancelled));
+                return;
+            }
+            let guard = ActiveTaskGuard::new(core_state);
+            compio::runtime::spawn(async move {
+                let _guard = guard;
+                if cancelled_worker.load(Ordering::Acquire) {
+                    done_flag.store(true, Ordering::Release);
+                    let _ = result_tx.send(Err(TaskError::Cancelled));
+                    return;
+                }
+                let mut blocking = compio::runtime::spawn_blocking(f);
+                let mut cancel_rx = cancel_rx;
+                let outcome = match select(Pin::new(&mut cancel_rx), Pin::new(&mut blocking)).await
+                {
+                    Either::Left((Ok(()), _)) => {
+                        drop(blocking);
+                        Err(TaskError::Cancelled)
+                    }
+                    Either::Left((Err(_), _)) => blocking.await.map_err(TaskError::from),
+                    Either::Right((res, _)) => res.map_err(TaskError::from),
+                };
+                done_flag.store(true, Ordering::Release);
+                let _ = result_tx.send(outcome);
+            })
+            .detach();
+        });
+        let handle = TaskHandle {
+            kind: HandleKind::Remote {
+                result: result_rx,
+                cancel: Some(cancel_tx),
+                cancelled,
+                finished: finished.clone(),
+            },
+        };
+        self.try_dispatch(core, job, &finished);
+        handle
     }
 
     pub fn shutdown(&self) {
@@ -544,11 +888,7 @@ where
     if compio::runtime::Runtime::try_current().is_some() {
         TaskHandle::from_local(compio::runtime::spawn_blocking(f))
     } else if let Some(pool) = CorePool::global() {
-        pool.spawn_round_robin(async move {
-            compio::runtime::spawn_blocking(f)
-                .await
-                .unwrap_or_else(|_| panic!("blocking task panicked"))
-        })
+        pool.spawn_blocking_round_robin(f)
     } else {
         TaskHandle::from_local(compio::runtime::spawn_blocking(f))
     }
@@ -612,11 +952,14 @@ impl<T> JoinSet<T> {
     }
 
     pub fn abort_all(&mut self) {
-        self.tasks = FuturesUnordered::new();
+        for handle in self.tasks.iter_mut() {
+            handle.abort();
+        }
     }
 
     pub async fn shutdown(&mut self) {
         self.abort_all();
+        while self.join_next().await.is_some() {}
     }
 
     pub fn len(&self) -> usize {
@@ -776,6 +1119,10 @@ pub async fn sleep(duration: Duration) {
     let _ = compio::runtime::spawn(compio::time::sleep(duration)).await;
 }
 
+pub async fn sleep_local(duration: Duration) {
+    compio::time::sleep(duration).await;
+}
+
 pub async fn sleep_until(deadline: Instant) {
     let _ = compio::runtime::spawn(compio::time::sleep_until(deadline)).await;
 }
@@ -783,6 +1130,15 @@ pub async fn sleep_until(deadline: Instant) {
 pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
     let future = pin!(future);
     let timer = pin!(sleep(duration));
+    match select(future, timer).await {
+        Either::Left((output, _)) => Ok(output),
+        Either::Right(((), _)) => Err(Elapsed),
+    }
+}
+
+pub async fn timeout_local<F: Future>(duration: Duration, future: F) -> Result<F::Output, Elapsed> {
+    let future = pin!(future);
+    let timer = pin!(sleep_local(duration));
     match select(future, timer).await {
         Either::Left((output, _)) => Ok(output),
         Either::Right(((), _)) => Err(Elapsed),
@@ -879,14 +1235,19 @@ pub mod fs {
 
     pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         let path = path.as_ref().to_path_buf();
-        if std::fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
-            return spawn_blocking(move || std::fs::read(&path))
+        compio::runtime::spawn(async move {
+            if compio::fs::metadata(&path)
                 .await
-                .map_err(io::Error::other)?;
-        }
-        compio::runtime::spawn(async move { compio::fs::read(&path).await })
-            .await
-            .map_err(io::Error::from)?
+                .is_ok_and(|meta| !meta.is_file())
+            {
+                return spawn_blocking(move || std::fs::read(&path))
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            compio::fs::read(&path).await
+        })
+        .await
+        .map_err(io::Error::from)?
     }
 
     pub async fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
@@ -894,12 +1255,18 @@ pub mod fs {
         String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
-    pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    pub async fn write_owned<B: compio::buf::IoBuf + Send + 'static>(
+        path: impl AsRef<Path>,
+        contents: B,
+    ) -> io::Result<()> {
         let path = path.as_ref().to_path_buf();
-        let data = contents.as_ref().to_vec();
-        compio::runtime::spawn(async move { compio::fs::write(&path, data).await.0 })
+        compio::runtime::spawn(async move { compio::fs::write(&path, contents).await.0 })
             .await
             .map_err(io::Error::from)?
+    }
+
+    pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+        write_owned(path, contents.as_ref().to_vec()).await
     }
 
     pub async fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
@@ -953,6 +1320,20 @@ pub mod fs {
             .map_err(io::Error::other)?
     }
 
+    pub async fn stat(path: impl AsRef<Path>) -> io::Result<compio::fs::Metadata> {
+        let path = path.as_ref().to_path_buf();
+        compio::runtime::spawn(async move { compio::fs::metadata(&path).await })
+            .await
+            .map_err(io::Error::from)?
+    }
+
+    pub async fn symlink_stat(path: impl AsRef<Path>) -> io::Result<compio::fs::Metadata> {
+        let path = path.as_ref().to_path_buf();
+        compio::runtime::spawn(async move { compio::fs::symlink_metadata(&path).await })
+            .await
+            .map_err(io::Error::from)?
+    }
+
     pub async fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
         let path = path.as_ref().to_path_buf();
         spawn_blocking(move || std::fs::metadata(&path))
@@ -986,6 +1367,19 @@ pub mod fs {
         perm: std::fs::Permissions,
     ) -> io::Result<()> {
         let path = path.as_ref().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = perm.mode();
+            if compio::runtime::Runtime::try_current().is_some() {
+                return compio::runtime::spawn(async move {
+                    let compio_perm = compio::fs::Permissions::from_mode(mode);
+                    compio::fs::set_permissions(&path, compio_perm).await
+                })
+                .await
+                .map_err(io::Error::from)?;
+            }
+        }
         spawn_blocking(move || std::fs::set_permissions(&path, perm))
             .await
             .map_err(io::Error::other)?
@@ -1076,5 +1470,151 @@ mod tests {
         let late_child = parent.child_token();
         assert!(late_child.is_cancelled());
         late_child.cancelled().await;
+    }
+
+    #[compio::test]
+    async fn pre_dispatch_cancellation_prevents_future_execution() {
+        let pool = CorePool::new(1).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = pool.spawn_on_core(0, async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let executed_flag = executed.clone();
+        let mut cancelled = pool.spawn_on_core_local(0, move || {
+            executed_flag.store(true, Ordering::SeqCst);
+            async { 42usize }
+        });
+        cancelled.abort();
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        assert_eq!(cancelled.await, Err(TaskError::Cancelled));
+        assert!(!executed.load(Ordering::SeqCst));
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn bounded_channel_saturation_rejects_and_bounded_waits() {
+        let pool = CorePool::new_with_capacity(1, 2).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = pool.spawn_on_core(0, async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+
+        let first = pool.spawn_on_core(0, async { 1usize });
+        let second = pool.spawn_on_core(0, async { 2usize });
+        let overflow = pool.spawn_on_core(0, async { 3usize });
+        assert!(overflow.is_finished());
+        assert_eq!(pool.diagnostics().rejected_jobs, 1);
+
+        let bounded_pool = pool.clone();
+        let bounded = spawn(async move {
+            bounded_pool
+                .spawn_on_core_bounded(0, async { 4usize })
+                .await
+                .await
+        });
+        yield_now().await;
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        assert_eq!(first.await, Ok(1));
+        assert_eq!(second.await, Ok(2));
+        assert_eq!(overflow.await, Err(TaskError::Cancelled));
+        assert_eq!(bounded.await.unwrap(), Ok(4));
+        assert_eq!(pool.diagnostics().queue_depths, vec![0]);
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn http_client_singleton_reuse_and_tls_pruning_on_drop() {
+        let default_a = HttpClient::default_client();
+        let default_b = HttpClient::default_client();
+        assert_eq!(default_a.id, DEFAULT_HTTP_CLIENT_ID);
+        assert_eq!(default_b.id, DEFAULT_HTTP_CLIENT_ID);
+        let _ = default_a.client().unwrap();
+        let len_after_default = HTTP_CLIENTS.with(|clients| clients.borrow().len());
+        let _ = default_b.client().unwrap();
+        assert_eq!(
+            HTTP_CLIENTS.with(|clients| clients.borrow().len()),
+            len_after_default
+        );
+
+        let no_redir_a = HttpClient::no_redirect();
+        let no_redir_b = HttpClient::no_redirect();
+        assert_eq!(no_redir_a.id, NO_REDIRECT_HTTP_CLIENT_ID);
+        assert_eq!(no_redir_b.id, NO_REDIRECT_HTTP_CLIENT_ID);
+        let _ = no_redir_a.client().unwrap();
+        let len_after_singletons = HTTP_CLIENTS.with(|clients| clients.borrow().len());
+        let _ = no_redir_b.client().unwrap();
+        assert_eq!(
+            HTTP_CLIENTS.with(|clients| clients.borrow().len()),
+            len_after_singletons
+        );
+
+        {
+            let scoped = HttpClient::new(|| http_client_builder().use_rustls_default().build());
+            let _ = scoped.client().unwrap();
+            assert_eq!(
+                HTTP_CLIENTS.with(|clients| clients.borrow().len()),
+                len_after_singletons + 1
+            );
+        }
+
+        let _ = default_a.client().unwrap();
+        assert_eq!(
+            HTTP_CLIENTS.with(|clients| clients.borrow().len()),
+            len_after_singletons
+        );
+    }
+
+    #[compio::test]
+    async fn core_pool_driver_name_diagnostics_and_local_future() {
+        let pool = CorePool::new(2).unwrap();
+        let name = pool.driver_name();
+        assert!(matches!(name, "io_uring" | "polling" | "iocp"));
+        let diag = pool.diagnostics();
+        assert_eq!(diag.cores, 2);
+        assert_eq!(diag.driver_name, name);
+        assert_eq!(diag.queue_depths.len(), 2);
+        assert_eq!(diag.rejected_jobs, 0);
+
+        let value = pool
+            .spawn_on_core_local(1, || {
+                let local = std::rc::Rc::new(7usize);
+                async move {
+                    sleep_local(Duration::from_millis(1)).await;
+                    *local
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(value, 7);
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn exec_fs_write_owned_and_read_round_trip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-exec-fs-{}-{nanos}.txt",
+            std::process::id()
+        ));
+        let payload = b"compio owned buffer round trip".to_vec();
+        fs::write_owned(&path, payload.clone()).await.unwrap();
+        assert!(fs::stat(&path).await.unwrap().is_file());
+        assert_eq!(fs::read(&path).await.unwrap(), payload);
+        fs::remove_file(&path).await.unwrap();
     }
 }

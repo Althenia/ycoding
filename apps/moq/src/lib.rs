@@ -38,6 +38,8 @@ pub const REQUEST_ERROR_DOES_NOT_EXIST: u64 = 0x10;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const SUBGROUP_QUEUE_CAP: usize = 64;
+const STATUS_QUEUE_CAP: usize = 64;
+const TRACK_CMDS_CAP: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mapping {
@@ -203,13 +205,15 @@ impl Carrier {
         self.mapping
     }
 
-    pub fn send(&self, frame: Vec<u8>) -> bool {
+    pub fn send(&self, frame: impl Into<Bytes>) -> bool {
         let Some(outgoing) = &self.outgoing else {
             return false;
         };
         // A terminated session reports its reason through `recv`, so sending stays accepted.
-        let _ = outgoing.try_send(Bytes::from(frame));
-        true
+        match outgoing.try_send(frame.into()) {
+            Ok(()) | Err(async_channel::TrySendError::Closed(_)) => true,
+            Err(async_channel::TrySendError::Full(_)) => false,
+        }
     }
 
     pub async fn recv(&mut self) -> Incoming {
@@ -233,7 +237,7 @@ impl Carrier {
         let local_id = self.next_local_sub.fetch_add(1, Ordering::Relaxed);
         let (durable_tx, durable_rx) = async_channel::bounded(64);
         let (delta_tx, delta_rx) = async_channel::bounded(64);
-        let (status_tx, status_rx) = async_channel::unbounded();
+        let (status_tx, status_rx) = async_channel::bounded(STATUS_QUEUE_CAP);
         commands
             .try_send(session::SessionCmd::Subscribe {
                 local_id,
@@ -294,7 +298,7 @@ impl TrackRequest {
     }
 
     pub fn accept(mut self, priority: u8) -> TrackPublisher {
-        let (cmds_tx, cmds_rx) = async_channel::unbounded();
+        let (cmds_tx, cmds_rx) = async_channel::bounded(TRACK_CMDS_CAP);
         let (abort_tx, abort_rx) = oneshot::channel();
         let (closed_tx, closed_rx) = see::sync::channel(false);
         let sent = self.decision.take().is_some_and(|decision| {
@@ -354,12 +358,12 @@ pub struct TrackPublisher {
 }
 
 impl TrackPublisher {
-    pub fn send(&self, frame: Vec<u8>) -> bool {
+    pub fn send(&self, frame: impl Into<Bytes>) -> bool {
         if self.is_closed() {
             return false;
         }
         self.cmds.as_ref().is_some_and(|cmds| {
-            cmds.try_send(session::PublishCmd::Frame(Bytes::from(frame)))
+            cmds.try_send(session::PublishCmd::Frame(frame.into()))
                 .is_ok()
         })
     }
@@ -440,13 +444,13 @@ impl SubgroupPublisher {
         self.id
     }
 
-    pub fn send(&self, frame: Vec<u8>) -> bool {
+    pub fn send(&self, frame: impl Into<Bytes>) -> bool {
         if *self.closed.borrow() {
             return false;
         }
         self.cmds
             .as_ref()
-            .is_some_and(|cmds| cmds.try_send(Bytes::from(frame)).is_ok())
+            .is_some_and(|cmds| cmds.try_send(frame.into()).is_ok())
     }
 
     pub fn finish(mut self) {

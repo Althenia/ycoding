@@ -4,11 +4,13 @@ use crate::{
     remote_derived::target,
 };
 use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    path::{Component, PathBuf},
+    cmp::{Ordering, Reverse},
+    collections::BTreeSet,
+    ops::Bound,
+    sync::Arc,
 };
 use ycoding_core::session::{
+    index::{SessionEntry, SessionIndexSnapshot},
     list::{Background, Order, Parent, Query, Scope},
     outstanding,
     prompt_cache::sha256,
@@ -26,7 +28,6 @@ const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
 const MAX_CURSOR_BYTES: usize = 1024;
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-type ClassifiedSessions = (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sort {
@@ -49,6 +50,158 @@ struct Anchor {
     key: Key,
     previous: bool,
     epoch: Option<String>,
+}
+
+#[derive(Default)]
+struct Classification {
+    running_ids: BTreeSet<LosslessString>,
+    running_roots: BTreeSet<LosslessString>,
+    waiting_roots: BTreeSet<LosslessString>,
+    lost_roots: BTreeSet<LosslessString>,
+}
+
+impl Classification {
+    fn is_running(&self, entry: &SessionEntry) -> bool {
+        if entry.info.parent_id.is_none() {
+            self.running_roots.contains(entry.info.id.as_lossless())
+        } else {
+            self.running_ids.contains(entry.info.id.as_lossless())
+        }
+    }
+
+    fn is_waiting(&self, entry: &SessionEntry) -> bool {
+        entry.info.parent_id.is_none() && self.waiting_roots.contains(entry.info.id.as_lossless())
+    }
+
+    fn key(&self, entry: &SessionEntry) -> Key {
+        let waiting = self.is_waiting(entry);
+        let running = entry.info.parent_id.is_none() && self.is_running(entry) && !waiting;
+        Key {
+            id: entry.id_text.clone(),
+            updated: entry.updated,
+            active: entry.active,
+            pinned: entry.pinned,
+            running,
+            waiting,
+        }
+    }
+}
+
+struct Page {
+    items: Vec<Arc<SessionEntry>>,
+    previous: Option<Key>,
+    next: Option<Key>,
+}
+
+enum WorkspaceFilter {
+    Any,
+    Missing,
+    Exact {
+        project: LosslessString,
+        directory: LosslessString,
+        workspace: Option<LosslessString>,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum ParentFilter {
+    Any,
+    Root,
+    Child(String),
+}
+
+struct Filter {
+    workspace: WorkspaceFilter,
+    directory: Option<LosslessString>,
+    project: Option<LosslessString>,
+    parent: ParentFilter,
+    background: Background,
+    status: Option<i32>,
+    needle: Option<String>,
+    summary: bool,
+}
+
+impl Filter {
+    fn matches_base(&self, entry: &SessionEntry) -> bool {
+        if self.background != Background::Include && entry.is_dots_unattributed {
+            return false;
+        }
+        match &self.workspace {
+            WorkspaceFilter::Any => {}
+            WorkspaceFilter::Missing => return false,
+            WorkspaceFilter::Exact {
+                project,
+                directory,
+                workspace,
+            } => {
+                if entry.info.project_id.as_lossless() != project
+                    || entry.normalized_directory.as_ref() != Some(directory)
+                    || entry
+                        .info
+                        .location
+                        .workspace_id
+                        .as_ref()
+                        .map(|id| id.as_lossless())
+                        != workspace.as_ref()
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(directory) = &self.directory
+            && entry.info.location.directory.as_lossless() != directory
+        {
+            return false;
+        }
+        if let Some(project) = &self.project
+            && entry.info.project_id.as_lossless() != project
+        {
+            return false;
+        }
+        match &self.parent {
+            ParentFilter::Any => {}
+            ParentFilter::Root => {
+                if entry.info.parent_id.is_some() {
+                    return false;
+                }
+            }
+            ParentFilter::Child(expected) => {
+                if entry
+                    .info
+                    .parent_id
+                    .as_ref()
+                    .map(|id| convert::readable(id.as_lossless()))
+                    .as_deref()
+                    != Some(expected.as_str())
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(needle) = &self.needle
+            && !entry.matches_search(needle, self.summary)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn matches(&self, entry: &SessionEntry, classification: &Classification) -> bool {
+        if !self.matches_base(entry) {
+            return false;
+        }
+        match self.status {
+            None => true,
+            Some(1) => classification.is_running(entry) && !classification.is_waiting(entry),
+            Some(2) => {
+                !classification.is_running(entry)
+                    && !classification.is_waiting(entry)
+                    && !entry.archived
+            }
+            Some(3) => classification.is_waiting(entry),
+            Some(_) => false,
+        }
+    }
 }
 
 pub async fn list(
@@ -102,59 +255,18 @@ pub async fn list(
         .as_ref()
         .map(convert::identifier::<session::Id>)
         .transpose()?;
-    let sessions = core
-        .sessions
-        .list(&Query::default())
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
-    let by_id = sessions
-        .iter()
-        .map(|info| (text(info.id.as_lossless()), info))
-        .collect::<BTreeMap<_, _>>();
-    let classified = sort == Sort::Active || status.is_some();
-    let (running, waiting, lost) = if classified {
-        classify(core, &by_id)?
-    } else {
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new())
-    };
-    let running_roots = running
-        .iter()
-        .filter_map(|id| root(id, &by_id))
-        .collect::<BTreeSet<_>>();
-    let is_running = |info: &session::Info| {
-        if info.parent_id.is_none() {
-            running_roots.contains(&text(info.id.as_lossless()))
-        } else {
-            running.contains(&text(info.id.as_lossless()))
-        }
-    };
-    let is_waiting = |info: &session::Info| {
-        info.parent_id.is_none() && waiting.contains(&text(info.id.as_lossless()))
-    };
-    let key = |info: &session::Info| Key {
-        id: text(info.id.as_lossless()),
-        updated: info.time.updated.epoch_millis(),
-        active: info
-            .time
-            .active
-            .map_or(info.time.updated.epoch_millis(), |active| {
-                active.epoch_millis()
-            }),
-        pinned: info.time.pinned.map(|pinned| pinned.epoch_millis()),
-        running: info.parent_id.is_none() && is_running(info) && !is_waiting(info),
-        waiting: is_waiting(info),
-    };
     let workspace = match &query.workspace {
-        None => None,
+        None => WorkspaceFilter::Any,
         Some(token) => {
             let token = convert::domain(token)?;
-            Some(
-                target::inventory(core, true)?
-                    .into_iter()
-                    .find(|candidate| {
-                        convert::domain(&candidate.wire.id).is_ok_and(|key| key == token)
-                    })
-                    .map(|candidate| (candidate.project, candidate.directory, candidate.workspace)),
-            )
+            match target::workspace_lookup_async(core, &token, true).await? {
+                Some(candidate) => WorkspaceFilter::Exact {
+                    project: candidate.project,
+                    directory: candidate.directory,
+                    workspace: candidate.workspace,
+                },
+                None => WorkspaceFilter::Missing,
+            }
         }
     };
     let directory = query.directory.as_ref().map(convert::domain).transpose()?;
@@ -171,94 +283,33 @@ pub async fn list(
         .and_then(|parent| parent.kind.as_ref())
     {
         Some(v5::sessions_query_parent_id::Kind::Value1(id)) => {
-            Some(Some(convert::readable(&convert::domain(id)?)))
+            ParentFilter::Child(convert::readable(&convert::domain(id)?))
         }
-        Some(v5::sessions_query_parent_id::Kind::Clear(_)) => Some(None),
-        None => None,
+        Some(v5::sessions_query_parent_id::Kind::Clear(_)) => ParentFilter::Root,
+        None => ParentFilter::Any,
     };
-    let background = background(query)?;
-    let mut matching = sessions
-        .iter()
-        .filter(|info| {
-            background == Background::Include
-                || info.origin != Some(session::Origin::DotsUnattributed)
-        })
-        .filter(|info| match &workspace {
-            None => true,
-            Some(None) => false,
-            Some(Some((project, directory, workspace))) => {
-                info.project_id.as_lossless() == project
-                    && normalized(info.location.directory.as_lossless()) == Some(directory.clone())
-                    && info
-                        .location
-                        .workspace_id
-                        .as_ref()
-                        .map(|id| id.as_lossless())
-                        == workspace.as_ref()
-            }
-        })
-        .filter(|info| match &directory {
-            Some(directory) => info.location.directory.as_lossless() == directory,
-            None => true,
-        })
-        .filter(|info| match &project {
-            Some(project) => info.project_id.as_lossless() == project,
-            None => true,
-        })
-        .filter(|info| match &parent {
-            None => true,
-            Some(expected) => {
-                info.parent_id
-                    .as_ref()
-                    .map(|id| convert::readable(id.as_lossless()))
-                    == *expected
-            }
-        })
-        .filter(|info| match status {
-            None => true,
-            Some(1) => is_running(info) && !is_waiting(info),
-            Some(2) => !is_running(info) && !is_waiting(info) && info.time.archived.is_none(),
-            Some(3) => is_waiting(info),
-            Some(_) => false,
-        })
-        .filter(|info| match &needle {
-            None => true,
-            Some(needle) => search_values(info, summary)
-                .iter()
-                .any(|value| value.to_lowercase().contains(needle)),
-        })
-        .collect::<Vec<_>>();
-    matching.sort_by(|left, right| compare(&key(left), &key(right), sort));
-    let epoch = (sort == Sort::Active).then(|| {
-        let mut filters = query.clone();
-        filters.cursor = None;
-        filters.around = None;
-        filters.before = None;
-        filters.limit = None;
-        let mut fingerprint = JsonObject::new();
-        fingerprint.insert(
-            "filters".into(),
-            JsonValue::String(base64url(&prost::Message::encode_to_vec(&filters)).into()),
-        );
-        fingerprint.insert(
-            "keys".into(),
-            JsonValue::Array(
-                matching
-                    .iter()
-                    .map(|info| {
-                        let key = key(info);
-                        JsonValue::Array(vec![
-                            JsonValue::String(key.id.into()),
-                            JsonValue::Number(key.active as f64),
-                            JsonValue::Bool(key.waiting),
-                            JsonValue::Bool(key.running),
-                        ])
-                    })
-                    .collect(),
-            ),
-        );
-        sha256(&stringify_json(&JsonValue::Object(fingerprint)))
-    });
+    let filter = Filter {
+        workspace,
+        directory,
+        project,
+        parent,
+        background: background(query)?,
+        status,
+        needle,
+        summary,
+    };
+    let index = core
+        .sessions
+        .index_snapshot()
+        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
+    let classified = sort == Sort::Active || status.is_some();
+    let classification = if classified {
+        classify(core, &index)?
+    } else {
+        Classification::default()
+    };
+    let epoch =
+        (sort == Sort::Active).then(|| active_epoch(query, &index, &filter, &classification));
     if anchor
         .as_ref()
         .is_some_and(|anchor| sort == Sort::Active && anchor.epoch != epoch)
@@ -275,50 +326,60 @@ pub async fn list(
             },
         });
     }
-    let (page, previous, next) = if let Some(around) = around {
-        let start = matching
-            .iter()
-            .position(|info| info.id == around)
-            .unwrap_or_default()
-            .saturating_sub(query.before.unwrap_or_default() as usize);
-        let page = matching
-            .iter()
-            .skip(start)
-            .take(limit)
-            .copied()
-            .collect::<Vec<_>>();
-        let previous = (start > 0)
-            .then(|| page.first().map(|info| key(info)))
-            .flatten();
-        let next = (start + page.len() < matching.len())
-            .then(|| page.last().map(|info| key(info)))
-            .flatten();
-        (page, previous, next)
-    } else {
-        paginate(&matching, &key, sort, anchor.as_ref(), limit)
+    let Page {
+        items: page,
+        previous,
+        next,
+    } = match sort {
+        Sort::Ascending | Sort::Descending => paginate_updated(
+            &index,
+            &filter,
+            &classification,
+            sort,
+            anchor.as_ref(),
+            limit,
+        ),
+        Sort::Pinned => paginate_pinned(&index, &filter, &classification, anchor.as_ref(), limit),
+        Sort::Active => {
+            let buckets = ActiveBuckets::build(&index, &filter, &classification);
+            if let Some(around) = around {
+                buckets.paginate_around(
+                    &index,
+                    &filter,
+                    &classification,
+                    &around,
+                    query.before.unwrap_or_default() as usize,
+                    limit,
+                )
+            } else {
+                buckets.paginate(&index, &filter, &classification, anchor.as_ref(), limit)
+            }
+        }
     };
     let page_status = classified.then(|| {
         let loss_only = page
             .iter()
-            .filter(|info| {
-                info.parent_id.is_none()
-                    && lost.contains(&text(info.id.as_lossless()))
-                    && !key(info).waiting
+            .filter(|entry| {
+                entry.info.parent_id.is_none()
+                    && classification
+                        .lost_roots
+                        .contains(entry.info.id.as_lossless())
+                    && !classification.is_waiting(entry)
             })
-            .map(|info| text(info.id.as_lossless()))
+            .map(|entry| entry.id_text.clone())
             .collect::<Vec<_>>();
         v5::Status {
             running: page
                 .iter()
-                .filter(|info| is_running(info))
-                .map(|info| text(info.id.as_lossless()))
+                .filter(|entry| classification.is_running(entry))
+                .map(|entry| entry.id_text.clone())
                 .collect(),
             attention: page
                 .iter()
-                .filter(|info| {
-                    key(info).waiting || loss_only.contains(&text(info.id.as_lossless()))
+                .filter(|entry| {
+                    classification.is_waiting(entry) || loss_only.contains(&entry.id_text)
                 })
-                .map(|info| text(info.id.as_lossless()))
+                .map(|entry| entry.id_text.clone())
                 .collect(),
             lost: (!loss_only.is_empty()).then_some(v5::IdentifierList { items: loss_only }),
             outstanding: None,
@@ -341,7 +402,7 @@ pub async fn list(
             data: v5::SessionsResponseData {
                 items: page
                     .iter()
-                    .map(|info| convert::session_info(info))
+                    .map(|entry| convert::session_info(&entry.info))
                     .collect::<Result<_, _>>()
                     .map_err(|_| unrepresentable())?,
             },
@@ -351,10 +412,7 @@ pub async fn list(
     })
 }
 
-fn classify(
-    core: &crate::Core,
-    sessions: &BTreeMap<String, &session::Info>,
-) -> Result<ClassifiedSessions, Failure> {
+fn classify(core: &crate::Core, index: &SessionIndexSnapshot) -> Result<Classification, Failure> {
     let work = outstanding::read(
         &core.sessions,
         &core.orchestration,
@@ -363,58 +421,561 @@ fn classify(
         false,
     )
     .map_err(|_| Failure::Unavailable("Session work unavailable".into()))?;
-    let running = work.running.iter().map(text).collect();
-    let lost = work
+    let running_roots = work
+        .running
+        .iter()
+        .filter_map(|id| index.root_id_of(id).cloned())
+        .collect::<BTreeSet<_>>();
+    let lost_roots = work
         .lost
         .iter()
-        .filter_map(|id| root(&text(id), sessions))
-        .collect();
-    let mut waiting = BTreeSet::new();
-    for (directory, workspace) in core.locations.cached() {
-        let services = core.locations.location(&directory, workspace.as_ref())?;
-        for services in core.locations.policy_sets(&services.info) {
+        .filter_map(|id| index.root_id_of(id).cloned())
+        .collect::<BTreeSet<_>>();
+    let mut waiting_roots = BTreeSet::new();
+    for group in core.locations.loaded_groups() {
+        for services in group {
             for request in services.permissions.list() {
-                waiting.extend(root(&text(request.session_id.as_lossless()), sessions));
+                if let Some(root) = index.root_id_of(request.session_id.as_lossless()) {
+                    waiting_roots.insert(root.clone());
+                }
             }
             for request in services.questions.list() {
-                waiting.extend(root(&text(request.session_id.as_lossless()), sessions));
-            }
-            let mut reviewed = BTreeSet::new();
-            for info in sessions.values().filter(|info| {
-                info.location.directory == services.info.directory
-                    && info.location.workspace_id == services.info.workspace_id
-            }) {
-                if !root(&text(info.id.as_lossless()), sessions)
-                    .is_some_and(|id| reviewed.insert(id))
-                {
-                    continue;
+                if let Some(root) = index.root_id_of(request.session_id.as_lossless()) {
+                    waiting_roots.insert(root.clone());
                 }
-                for request in services
-                    .guardrails
-                    .for_session(&info.id)
-                    .map_err(|_| Failure::Unavailable("Session requests unavailable".into()))?
-                {
-                    waiting.extend(root(&text(request.session_id.as_lossless()), sessions));
+            }
+            for (_, request) in services.guardrails.list_ordered() {
+                if let Some(root) = index.root_id_of(request.session_id.as_lossless()) {
+                    waiting_roots.insert(root.clone());
                 }
             }
         }
     }
     for forms in core.locations.all_form_sets() {
         for form in forms.list(None) {
-            waiting.extend(root(&text(&form.session_id), sessions));
+            if let Some(root) = index.root_id_of(&form.session_id) {
+                waiting_roots.insert(root.clone());
+            }
         }
     }
-    for info in sessions.values().filter(|info| info.parent_id.is_none()) {
-        if !core
-            .reviews
-            .list(&info.id)
-            .map_err(|_| Failure::Unavailable("Session reviews unavailable".into()))?
-            .is_empty()
+    waiting_roots.extend(index.open_review_roots().iter().cloned());
+    Ok(Classification {
+        running_ids: work.running,
+        running_roots,
+        waiting_roots,
+        lost_roots,
+    })
+}
+
+fn active_epoch(
+    query: &v5::SessionsQuery,
+    index: &SessionIndexSnapshot,
+    filter: &Filter,
+    classification: &Classification,
+) -> String {
+    let mut filters = query.clone();
+    filters.cursor = None;
+    filters.around = None;
+    filters.before = None;
+    filters.limit = None;
+    let scope_revision = match (&filter.workspace, &filter.directory, &filter.project) {
+        (WorkspaceFilter::Missing, _, _) => 0,
+        (WorkspaceFilter::Exact { directory, .. }, _, _) => index
+            .normalized_directory_active_revision
+            .get(directory)
+            .copied()
+            .unwrap_or(0),
+        (_, Some(directory), _) => index
+            .directory_active_revision
+            .get(directory)
+            .copied()
+            .unwrap_or(0),
+        (_, None, Some(project)) => index
+            .project_active_revision
+            .get(project)
+            .copied()
+            .unwrap_or(0),
+        (WorkspaceFilter::Any, None, None) => index.active_order_revision,
+    };
+    let mut material = format!(
+        "v2\0{}\0{}\0",
+        base64url(&prost::Message::encode_to_vec(&filters)),
+        scope_revision
+    );
+    for id in &classification.waiting_roots {
+        if let Some(entry) = index.get(id)
+            && filter.matches_base(entry)
         {
-            waiting.insert(text(info.id.as_lossless()));
+            material.push_str("w:");
+            material.push_str(&entry.id_text);
+            material.push('\0');
         }
     }
-    Ok((running, waiting, lost))
+    for id in &classification.running_roots {
+        if !classification.waiting_roots.contains(id)
+            && let Some(entry) = index.get(id)
+            && filter.matches_base(entry)
+        {
+            material.push_str("r:");
+            material.push_str(&entry.id_text);
+            material.push('\0');
+        }
+    }
+    for id in &classification.running_ids {
+        if let Some(entry) = index.get(id)
+            && entry.info.parent_id.is_some()
+            && filter.matches_base(entry)
+        {
+            material.push_str("c:");
+            material.push_str(&entry.id_text);
+            material.push('\0');
+        }
+    }
+    sha256(&material)
+}
+
+fn paginate_updated(
+    index: &SessionIndexSnapshot,
+    filter: &Filter,
+    classification: &Classification,
+    sort: Sort,
+    anchor: Option<&Anchor>,
+    limit: usize,
+) -> Page {
+    let backward = anchor.is_some_and(|anchor| anchor.previous);
+    let ascending = (sort == Sort::Ascending) != backward;
+    let mut collected = Vec::with_capacity((limit + 1).min(256));
+    if ascending {
+        let lower = match anchor {
+            None => Bound::Unbounded,
+            Some(anchor) => Bound::Included((
+                anchor.key.updated,
+                anchor.key.id.clone(),
+                LosslessString::default(),
+            )),
+        };
+        for (updated, id_text, id) in index.by_updated.range((lower, Bound::Unbounded)) {
+            if let Some(anchor) = anchor
+                && (*updated, id_text.as_str()) <= (anchor.key.updated, anchor.key.id.as_str())
+            {
+                continue;
+            }
+            let Some(entry) = index.get(id) else {
+                continue;
+            };
+            if filter.matches(entry, classification) {
+                collected.push(Arc::clone(entry));
+                if collected.len() > limit {
+                    break;
+                }
+            }
+        }
+    } else {
+        let upper = match anchor {
+            None => Bound::Unbounded,
+            Some(anchor) => Bound::Excluded((
+                anchor.key.updated,
+                anchor.key.id.clone(),
+                LosslessString::default(),
+            )),
+        };
+        for (_, _, id) in index.by_updated.range((Bound::Unbounded, upper)).rev() {
+            let Some(entry) = index.get(id) else {
+                continue;
+            };
+            if filter.matches(entry, classification) {
+                collected.push(Arc::clone(entry));
+                if collected.len() > limit {
+                    break;
+                }
+            }
+        }
+    }
+    finalize_page(collected, anchor, limit, |entry| classification.key(entry))
+}
+
+fn paginate_pinned(
+    index: &SessionIndexSnapshot,
+    filter: &Filter,
+    classification: &Classification,
+    anchor: Option<&Anchor>,
+    limit: usize,
+) -> Page {
+    let backward = anchor.is_some_and(|anchor| anchor.previous);
+    let mut collected = Vec::with_capacity((limit + 1).min(256));
+    let anchor_tuple = anchor.map(|anchor| match anchor.key.pinned {
+        Some(pinned) => (
+            0u8,
+            pinned,
+            Reverse(anchor.key.updated),
+            Reverse(anchor.key.id.clone()),
+            LosslessString::default(),
+        ),
+        None => (
+            1u8,
+            0i64,
+            Reverse(anchor.key.updated),
+            Reverse(anchor.key.id.clone()),
+            LosslessString::default(),
+        ),
+    });
+    if !backward {
+        let lower = match &anchor_tuple {
+            None => Bound::Unbounded,
+            Some(key) => Bound::Included(key.clone()),
+        };
+        for (bucket, pinned, updated, id_text, id) in
+            index.by_pinned.range((lower, Bound::Unbounded))
+        {
+            if let Some(anchor_key) = &anchor_tuple
+                && (*bucket, *pinned, *updated, id_text)
+                    <= (anchor_key.0, anchor_key.1, anchor_key.2, &anchor_key.3)
+            {
+                continue;
+            }
+            let Some(entry) = index.get(id) else {
+                continue;
+            };
+            if filter.matches(entry, classification) {
+                collected.push(Arc::clone(entry));
+                if collected.len() > limit {
+                    break;
+                }
+            }
+        }
+    } else {
+        let upper = match &anchor_tuple {
+            None => Bound::Unbounded,
+            Some(key) => Bound::Excluded(key.clone()),
+        };
+        for (_, _, _, _, id) in index.by_pinned.range((Bound::Unbounded, upper)).rev() {
+            let Some(entry) = index.get(id) else {
+                continue;
+            };
+            if filter.matches(entry, classification) {
+                collected.push(Arc::clone(entry));
+                if collected.len() > limit {
+                    break;
+                }
+            }
+        }
+    }
+    finalize_page(collected, anchor, limit, |entry| classification.key(entry))
+}
+
+struct ActiveBuckets {
+    waiting: Vec<Arc<SessionEntry>>,
+    running: Vec<Arc<SessionEntry>>,
+    include_idle_bucket: bool,
+}
+
+impl ActiveBuckets {
+    fn build(
+        index: &SessionIndexSnapshot,
+        filter: &Filter,
+        classification: &Classification,
+    ) -> Self {
+        let mut waiting = Vec::new();
+        if filter.status.is_none() || filter.status == Some(3) {
+            for id in &classification.waiting_roots {
+                if let Some(entry) = index.get(id)
+                    && entry.info.parent_id.is_none()
+                    && filter.matches(entry, classification)
+                {
+                    waiting.push(Arc::clone(entry));
+                }
+            }
+            waiting.sort_by(|left, right| {
+                right
+                    .active
+                    .cmp(&left.active)
+                    .then_with(|| left.id_text.cmp(&right.id_text))
+            });
+        }
+        let mut running = Vec::new();
+        if filter.status.is_none() || filter.status == Some(1) {
+            for id in &classification.running_roots {
+                if !classification.waiting_roots.contains(id)
+                    && let Some(entry) = index.get(id)
+                    && entry.info.parent_id.is_none()
+                    && filter.matches(entry, classification)
+                {
+                    running.push(Arc::clone(entry));
+                }
+            }
+            running.sort_by(|left, right| {
+                right
+                    .active
+                    .cmp(&left.active)
+                    .then_with(|| left.id_text.cmp(&right.id_text))
+            });
+        }
+        let include_idle_bucket = filter.status != Some(3)
+            && !(filter.status == Some(1) && filter.parent == ParentFilter::Root);
+        Self {
+            waiting,
+            running,
+            include_idle_bucket,
+        }
+    }
+
+    fn paginate(
+        &self,
+        index: &SessionIndexSnapshot,
+        filter: &Filter,
+        classification: &Classification,
+        anchor: Option<&Anchor>,
+        limit: usize,
+    ) -> Page {
+        let collected = match anchor {
+            None => self.collect_forward(index, filter, classification, None, limit + 1),
+            Some(anchor) if anchor.previous => {
+                self.collect_backward(index, filter, classification, &anchor.key, limit + 1)
+            }
+            Some(anchor) => {
+                self.collect_forward(index, filter, classification, Some(&anchor.key), limit + 1)
+            }
+        };
+        finalize_page(collected, anchor, limit, |entry| classification.key(entry))
+    }
+
+    fn paginate_around(
+        &self,
+        index: &SessionIndexSnapshot,
+        filter: &Filter,
+        classification: &Classification,
+        around: &session::Id,
+        before: usize,
+        limit: usize,
+    ) -> Page {
+        let Some(target) = index
+            .get(around.as_lossless())
+            .filter(|entry| filter.matches(entry, classification))
+        else {
+            return self.paginate(index, filter, classification, None, limit);
+        };
+        let target_key = classification.key(target);
+        let mut prefix =
+            self.collect_backward(index, filter, classification, &target_key, before + 1);
+        let has_previous = prefix.len() > before;
+        prefix.truncate(before);
+        prefix.reverse();
+        let after_limit = limit.saturating_sub(prefix.len() + 1);
+        let mut suffix = self.collect_forward(
+            index,
+            filter,
+            classification,
+            Some(&target_key),
+            after_limit + 1,
+        );
+        let has_next = suffix.len() > after_limit;
+        suffix.truncate(after_limit);
+        let mut items = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+        items.extend(prefix);
+        items.push(Arc::clone(target));
+        items.extend(suffix);
+        let previous = has_previous
+            .then(|| items.first().map(|entry| classification.key(entry)))
+            .flatten();
+        let next = has_next
+            .then(|| items.last().map(|entry| classification.key(entry)))
+            .flatten();
+        Page {
+            items,
+            previous,
+            next,
+        }
+    }
+
+    fn collect_forward(
+        &self,
+        index: &SessionIndexSnapshot,
+        filter: &Filter,
+        classification: &Classification,
+        after: Option<&Key>,
+        take: usize,
+    ) -> Vec<Arc<SessionEntry>> {
+        let mut out = Vec::with_capacity(take.min(256));
+        if take == 0 {
+            return out;
+        }
+        let start_bucket = after.map_or(0u8, active_bucket_of_key);
+        if start_bucket == 0 {
+            for entry in &self.waiting {
+                if after
+                    .is_none_or(|key| compare_active_within_bucket(entry, key) == Ordering::Greater)
+                {
+                    out.push(Arc::clone(entry));
+                    if out.len() >= take {
+                        return out;
+                    }
+                }
+            }
+        }
+        if start_bucket <= 1 {
+            for entry in &self.running {
+                if start_bucket < 1
+                    || after.is_none_or(|key| {
+                        compare_active_within_bucket(entry, key) == Ordering::Greater
+                    })
+                {
+                    out.push(Arc::clone(entry));
+                    if out.len() >= take {
+                        return out;
+                    }
+                }
+            }
+        }
+        if self.include_idle_bucket {
+            let lower = match after {
+                Some(key) if start_bucket == 2 => Bound::Included((
+                    Reverse(key.active),
+                    key.id.clone(),
+                    LosslessString::default(),
+                )),
+                _ => Bound::Unbounded,
+            };
+            for (active, id_text, id) in index.by_active_time.range((lower, Bound::Unbounded)) {
+                if start_bucket == 2
+                    && let Some(key) = after
+                    && (*active, id_text.as_str()) <= (Reverse(key.active), key.id.as_str())
+                {
+                    continue;
+                }
+                let Some(entry) = index.get(id) else {
+                    continue;
+                };
+                if entry.info.parent_id.is_none()
+                    && (classification.waiting_roots.contains(id)
+                        || classification.running_roots.contains(id))
+                {
+                    continue;
+                }
+                if filter.matches(entry, classification) {
+                    out.push(Arc::clone(entry));
+                    if out.len() >= take {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_backward(
+        &self,
+        index: &SessionIndexSnapshot,
+        filter: &Filter,
+        classification: &Classification,
+        before: &Key,
+        take: usize,
+    ) -> Vec<Arc<SessionEntry>> {
+        let mut out = Vec::with_capacity(take.min(256));
+        if take == 0 {
+            return out;
+        }
+        let start_bucket = active_bucket_of_key(before);
+        if start_bucket == 2 && self.include_idle_bucket {
+            let upper = Bound::Excluded((
+                Reverse(before.active),
+                before.id.clone(),
+                LosslessString::default(),
+            ));
+            for (_, _, id) in index.by_active_time.range((Bound::Unbounded, upper)).rev() {
+                let Some(entry) = index.get(id) else {
+                    continue;
+                };
+                if entry.info.parent_id.is_none()
+                    && (classification.waiting_roots.contains(id)
+                        || classification.running_roots.contains(id))
+                {
+                    continue;
+                }
+                if filter.matches(entry, classification) {
+                    out.push(Arc::clone(entry));
+                    if out.len() >= take {
+                        return out;
+                    }
+                }
+            }
+        }
+        if start_bucket >= 1 {
+            for entry in self.running.iter().rev() {
+                if start_bucket > 1 || compare_active_within_bucket(entry, before) == Ordering::Less
+                {
+                    out.push(Arc::clone(entry));
+                    if out.len() >= take {
+                        return out;
+                    }
+                }
+            }
+        }
+        for entry in self.waiting.iter().rev() {
+            if start_bucket > 0 || compare_active_within_bucket(entry, before) == Ordering::Less {
+                out.push(Arc::clone(entry));
+                if out.len() >= take {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+}
+
+fn active_bucket_of_key(key: &Key) -> u8 {
+    if key.waiting {
+        0
+    } else if key.running {
+        1
+    } else {
+        2
+    }
+}
+
+fn compare_active_within_bucket(entry: &SessionEntry, key: &Key) -> Ordering {
+    key.active
+        .cmp(&entry.active)
+        .then_with(|| entry.id_text.cmp(&key.id))
+}
+
+fn finalize_page(
+    mut collected: Vec<Arc<SessionEntry>>,
+    anchor: Option<&Anchor>,
+    limit: usize,
+    key: impl Fn(&SessionEntry) -> Key,
+) -> Page {
+    let has_more = collected.len() > limit;
+    collected.truncate(limit);
+    let key_of = |entry: &Arc<SessionEntry>| key(entry.as_ref());
+    match anchor {
+        None => {
+            let next = has_more.then(|| collected.last().map(key_of)).flatten();
+            Page {
+                items: collected,
+                previous: None,
+                next,
+            }
+        }
+        Some(anchor) if anchor.previous => {
+            collected.reverse();
+            let previous = has_more.then(|| collected.first().map(key_of)).flatten();
+            let next = collected.last().map(key_of);
+            Page {
+                items: collected,
+                previous,
+                next,
+            }
+        }
+        Some(_) => {
+            let previous = collected.first().map(key_of);
+            let next = has_more.then(|| collected.last().map(key_of)).flatten();
+            Page {
+                items: collected,
+                previous,
+                next,
+            }
+        }
+    }
 }
 
 fn local(
@@ -532,129 +1093,6 @@ fn background(query: &v5::SessionsQuery) -> Result<Background, Failure> {
         }
         Some(_) => Err(Failure::Invalid("invalid background".into())),
     }
-}
-
-fn paginate<'a>(
-    matching: &[&'a session::Info],
-    key: &impl Fn(&session::Info) -> Key,
-    sort: Sort,
-    anchor: Option<&Anchor>,
-    limit: usize,
-) -> (Vec<&'a session::Info>, Option<Key>, Option<Key>) {
-    let Some(anchor) = anchor else {
-        let page = matching.iter().take(limit).copied().collect::<Vec<_>>();
-        let next = (matching.len() > limit)
-            .then(|| page.last().map(|info| key(info)))
-            .flatten();
-        return (page, None, next);
-    };
-    if anchor.previous {
-        let before = matching
-            .iter()
-            .filter(|info| compare(&key(info), &anchor.key, sort) == Ordering::Less)
-            .copied()
-            .collect::<Vec<_>>();
-        let page = before[before.len().saturating_sub(limit)..].to_vec();
-        let previous = (before.len() > limit)
-            .then(|| page.first().map(|info| key(info)))
-            .flatten();
-        let next = page.last().map(|info| key(info));
-        return (page, previous, next);
-    }
-    let after = matching
-        .iter()
-        .filter(|info| compare(&key(info), &anchor.key, sort) == Ordering::Greater)
-        .copied()
-        .collect::<Vec<_>>();
-    let page = after.iter().take(limit).copied().collect::<Vec<_>>();
-    let previous = page.first().map(|info| key(info));
-    let next = (after.len() > limit)
-        .then(|| page.last().map(|info| key(info)))
-        .flatten();
-    (page, previous, next)
-}
-
-fn compare(left: &Key, right: &Key, sort: Sort) -> Ordering {
-    match sort {
-        Sort::Ascending => by_updated(left, right),
-        Sort::Descending => by_updated(left, right).reverse(),
-        Sort::Pinned => match (left.pinned, right.pinned) {
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(a), Some(b)) if a != b => a.cmp(&b),
-            _ => by_updated(left, right).reverse(),
-        },
-        Sort::Active => right
-            .waiting
-            .cmp(&left.waiting)
-            .then_with(|| right.running.cmp(&left.running))
-            .then_with(|| right.active.cmp(&left.active))
-            .then_with(|| left.id.cmp(&right.id)),
-    }
-}
-
-fn by_updated(left: &Key, right: &Key) -> Ordering {
-    left.updated
-        .cmp(&right.updated)
-        .then_with(|| left.id.cmp(&right.id))
-}
-
-fn root(id: &str, by_id: &BTreeMap<String, &session::Info>) -> Option<String> {
-    let mut current = id.to_owned();
-    let mut seen = BTreeSet::new();
-    while seen.insert(current.clone()) {
-        match by_id.get(&current)?.parent_id.as_ref() {
-            Some(parent) => current = text(parent.as_lossless()),
-            None => return Some(current),
-        }
-    }
-    None
-}
-
-fn search_values(info: &session::Info, summary: bool) -> Vec<String> {
-    let mut values = vec![convert::readable(&info.title)];
-    if summary {
-        values.push(
-            info.agent
-                .as_ref()
-                .map(convert::readable)
-                .unwrap_or_default(),
-        );
-        if let Some(model) = &info.model {
-            values.push(format!(
-                "{}/{}{}{}",
-                convert::readable(&model.provider_id.0),
-                convert::readable(&model.id),
-                model
-                    .variant
-                    .as_ref()
-                    .map(|variant| format!("#{}", convert::readable(variant)))
-                    .unwrap_or_default(),
-                model
-                    .profile
-                    .as_ref()
-                    .map(|profile| format!(" profile {}", convert::readable(&profile.0)))
-                    .unwrap_or_default(),
-            ));
-        }
-    }
-    values
-}
-
-fn normalized(directory: &LosslessString) -> Option<LosslessString> {
-    let scalar = directory.to_utf8().ok()?;
-    let absolute = std::path::absolute(&scalar).ok()?;
-    let mut path = PathBuf::new();
-    for part in absolute.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                path.pop();
-            }
-            part => path.push(part.as_os_str()),
-        }
-    }
-    path.to_str().map(LosslessString::from)
 }
 
 fn encode_anchor(
@@ -802,10 +1240,6 @@ fn unbase64url(value: &str) -> Option<Vec<u8>> {
         }
     }
     (base64url(&bytes) == value).then_some(bytes)
-}
-
-fn text(value: &LosslessString) -> String {
-    convert::readable(value)
 }
 
 fn invalid_cursor<E>(_: E) -> Failure {

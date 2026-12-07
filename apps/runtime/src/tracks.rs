@@ -1,15 +1,12 @@
 use crate::{
     Core,
-    connection::event_streams::{event_record, item_type},
+    connection::event_streams::{event_record_async, item_type},
     convert, log,
 };
 use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use see::sync as watch;
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
     ycoding_schema::{
@@ -395,29 +392,17 @@ fn populate_session_context(
 }
 
 fn resolve_root_id(core: &Core, start: &session::Id) -> Option<String> {
-    let mut current = start.clone();
-    let mut seen = BTreeSet::new();
-    for _ in 0..32 {
-        let current_str = convert::readable(current.as_lossless());
-        if !seen.insert(current_str.clone()) {
-            return None;
-        }
-        match core.sessions.get(&current) {
-            Ok(Some(info)) => match info.parent_id {
-                Some(parent) => current = parent,
-                None => return bounded_string(&current_str, 128),
-            },
-            _ => return bounded_string(&current_str, 128),
-        }
+    if let Ok(Some(root)) = core.sessions.root_id_of(start.as_lossless()) {
+        return bounded_string(&convert::readable(&root), 128);
     }
-    None
+    bounded_string(&convert::readable(start.as_lossless()), 128)
 }
 
-pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5::EventRecord> {
+fn build_index_notice(item: &Item) -> Option<(String, i64, v5::IndexNotice, Option<String>)> {
     use v5::IndexNoticeKind as Kind;
     use v5::IndexSessionState as State;
 
-    let (event_id, created_ms, notice) = match &item.payload {
+    let (event_id, created_ms, notice, session_id) = match &item.payload {
         Payload::Durable(event) => {
             let type_ = event.type_.as_str()?;
             let session_id = convert::readable(&event.aggregate_id);
@@ -519,8 +504,12 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
                 }
                 _ => return None,
             }
-            populate_session_context(&mut notice, core, &session_id, remote);
-            (convert::readable(&event.id), event.created, notice)
+            (
+                convert::readable(&event.id),
+                event.created,
+                notice,
+                Some(session_id),
+            )
         }
         Payload::Ephemeral(event) => {
             let type_ = event.data.name();
@@ -841,14 +830,23 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
                 }
                 _ => return None,
             }
-            if let Some(session_id) = session_id {
-                populate_session_context(&mut notice, core, &session_id, remote);
-            }
-            (convert::readable(&event.id), event.created, notice)
+            (
+                convert::readable(&event.id),
+                event.created,
+                notice,
+                session_id,
+            )
         }
     };
+    Some((event_id, created_ms, notice, session_id))
+}
 
-    Some(v5::EventRecord {
+fn encode_index_notice(
+    event_id: String,
+    created_ms: i64,
+    notice: v5::IndexNotice,
+) -> v5::EventRecord {
+    v5::EventRecord {
         event_id,
         created_ms,
         durable: None,
@@ -856,7 +854,28 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
             type_name: v5::IndexNotice::full_name(),
             payload: notice.encode_to_vec(),
         },
-    })
+    }
+}
+
+pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5::EventRecord> {
+    let (event_id, created_ms, mut notice, session_id) = build_index_notice(item)?;
+    if let Some(session_id) = session_id {
+        populate_session_context(&mut notice, core, &session_id, remote);
+    }
+    Some(encode_index_notice(event_id, created_ms, notice))
+}
+
+async fn index_notice_async(item: Arc<Item>, core: Core, remote: bool) -> Option<v5::EventRecord> {
+    let (event_id, created_ms, mut notice, session_id) = build_index_notice(&item)?;
+    if let Some(session_id) = session_id {
+        notice = ycoding_core::exec::spawn_blocking(move || {
+            populate_session_context(&mut notice, &core, &session_id, remote);
+            notice
+        })
+        .await
+        .ok()?;
+    }
+    Some(encode_index_notice(event_id, created_ms, notice))
 }
 
 fn event_batch_frame(
@@ -948,12 +967,11 @@ pub(crate) async fn run_session_live_track(
     let source_epoch_lossless = LosslessString::from(source_epoch.as_str());
     let wake = Arc::new(WaitQueue::new());
     let notify = wake.clone();
-    let Ok((subscriber, _)) =
-        core.events
-            .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
-                notify.wake()
-            })
-    else {
+    let Ok((subscriber, _)) = core.events.subscribe_with_watermark_lossy(
+        Scope::Session(session_id.clone()),
+        None,
+        move || notify.wake(),
+    ) else {
         publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
         return;
     };
@@ -988,7 +1006,13 @@ pub(crate) async fn run_session_live_track(
                     let Some(lane) = classify_live(&item) else {
                         continue;
                     };
-                    let record = match event_record(&item, &source_epoch_lossless, Some(&core)) {
+                    let record = match event_record_async(
+                        item.clone(),
+                        source_epoch_lossless.clone(),
+                        Some(core.clone()),
+                    )
+                    .await
+                    {
                         Ok(Some(record)) => record,
                         Ok(None) => continue,
                         Err(error) => {
@@ -1021,6 +1045,16 @@ pub(crate) async fn run_session_live_track(
                                 record,
                             );
                             if !publisher.send(bytes) {
+                                tracing::info!(
+                                    connection = %connection_epoch,
+                                    track = %track_name,
+                                    cause = "track_backpressure",
+                                    "session live track ended because outbound queue rejected a durable frame"
+                                );
+                                for (_, delta) in subgroups.drain() {
+                                    delta.finish();
+                                }
+                                publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                                 return;
                             }
                             if let Some(reason) = terminal_lifecycle(&item) {
@@ -1137,7 +1171,7 @@ pub(crate) async fn run_index_track(
         loop {
             match subscriber.next() {
                 Ok(Some(item)) => {
-                    let Some(record) = index_notice(&item, &core, remote) else {
+                    let Some(record) = index_notice_async(item, core.clone(), remote).await else {
                         continue;
                     };
                     let ordinal = next_ordinal;
@@ -1151,6 +1185,13 @@ pub(crate) async fn run_index_track(
                         record,
                     );
                     if !publisher.send(bytes) {
+                        tracing::info!(
+                            connection = %connection_epoch,
+                            track = "index",
+                            cause = "track_backpressure",
+                            "index track ended because outbound queue rejected a frame"
+                        );
+                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                         return;
                     }
                 }
@@ -1218,11 +1259,11 @@ pub(crate) async fn run_session_log_track(
         remote_owner,
         stop,
         |core, session_id, notify| {
-            core.events
-                .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
-                    notify.wake()
-                })
-                .map(|(sub, _)| sub)
+            core.events.subscribe_durable_only(
+                Scope::Session(session_id.clone()),
+                None,
+                move || notify.wake(),
+            )
         },
     )
     .await;
@@ -1364,6 +1405,13 @@ async fn run_session_log_track_with_subscribe<S>(
                         event_record,
                     );
                     if !publisher.send(bytes) {
+                        tracing::info!(
+                            connection = %connection_epoch,
+                            track = %track_name,
+                            cause = "track_backpressure",
+                            "session log track ended because outbound queue rejected a frame"
+                        );
+                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                         return;
                     }
                     next = Some(entry.seq);
@@ -1399,6 +1447,13 @@ async fn run_session_log_track_with_subscribe<S>(
                         synced_record,
                     );
                     if !publisher.send(bytes) {
+                        tracing::info!(
+                            connection = %connection_epoch,
+                            track = %track_name,
+                            cause = "track_backpressure",
+                            "session log track ended because outbound queue rejected a synced frame"
+                        );
+                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
                         return;
                     }
                     hydrated = true;

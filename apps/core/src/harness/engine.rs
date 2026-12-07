@@ -121,7 +121,7 @@ impl Engine {
         self
     }
 
-    fn record_comparison(
+    async fn record_comparison(
         &self,
         run: &Run,
         phase: &str,
@@ -129,18 +129,27 @@ impl Engine {
         probes: Vec<(String, Result<Execution, &'static str>)>,
         empty_reason: &'static str,
     ) {
-        if let (Some(directory), Some(task)) = (&self.comparisons, &run.comparison_task)
-            && super::comparison::write(
-                directory,
-                task,
-                run.round,
-                phase,
-                baseline,
+        let (Some(directory), Some(task)) = (&self.comparisons, &run.comparison_task) else {
+            return;
+        };
+        let directory = directory.clone();
+        let task = task.clone();
+        let round = run.round;
+        let phase = phase.to_owned();
+        let baseline = baseline.clone();
+        let write = crate::exec::spawn_blocking(move || {
+            super::comparison::write(
+                &directory,
+                &task,
+                round,
+                &phase,
+                &baseline,
                 probes,
                 empty_reason,
             )
-            .is_err()
-        {
+        })
+        .await;
+        if !matches!(write, Ok(Ok(()))) {
             tracing::warn!("Harness comparison record could not be written");
         }
     }
@@ -192,7 +201,10 @@ impl Engine {
             return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", head, &[]));
         }
         if let Some(state) = &self.operator_state {
-            super::approvals::Approvals::read(state)?;
+            let state = state.clone();
+            crate::exec::spawn_blocking(move || super::approvals::Approvals::read(&state))
+                .await
+                .map_err(|error| Error::Unavailable(error.to_string()))??;
         }
         // Carry forward additive safety guidance without inheriting prior task edits.
         let mut origin = rules::genesis();
@@ -238,16 +250,28 @@ impl Engine {
             1
         };
         #[cfg(target_os = "linux")]
-        let canonical = self.canonical.as_ref().and_then(|(roots, repository)| {
-            let bytes = super::resources::snapshot_global_agents(roots).ok()?;
-            let content = String::from_utf8(bytes).ok()?;
-            if content.len() > run.ceiling.max_item_bytes
-                || content.len() > crate::resources::instruction_discovery::DEFAULT_MAX_BYTES
-            {
-                return None;
+        let canonical = match &self.canonical {
+            Some((roots, repository)) => {
+                let roots_owned = roots.clone();
+                let max_item_bytes = run.ceiling.max_item_bytes;
+                let content = crate::exec::spawn_blocking(move || {
+                    let bytes = super::resources::snapshot_global_agents(&roots_owned).ok()?;
+                    let content = String::from_utf8(bytes).ok()?;
+                    if content.len() > max_item_bytes
+                        || content.len()
+                            > crate::resources::instruction_discovery::DEFAULT_MAX_BYTES
+                    {
+                        return None;
+                    }
+                    Some(content)
+                })
+                .await
+                .ok()
+                .flatten();
+                content.map(|content| (roots, repository, content))
             }
-            Some((roots, repository, content))
-        });
+            None => None,
+        };
         let mut working = origin.clone();
         #[cfg(target_os = "linux")]
         if let Some((_, _, content)) = &canonical {
@@ -282,16 +306,24 @@ impl Engine {
                             && let super::Op::Set(after) = &edit.op
                             && let Some((roots, repository, before)) = &canonical
                         {
-                            let result = super::resources::validate(
-                                roots,
-                                super::resources::Proposal {
-                                    repository,
-                                    scope: super::approvals::Scope::User,
-                                    path: "AGENTS.md",
-                                    before: before.as_bytes(),
-                                    after: after.as_bytes(),
-                                },
-                            );
+                            let roots_owned = (*roots).clone();
+                            let repository_owned = (*repository).clone();
+                            let before_bytes = before.as_bytes().to_vec();
+                            let after_bytes = after.as_bytes().to_vec();
+                            let result = crate::exec::spawn_blocking(move || {
+                                super::resources::validate(
+                                    &roots_owned,
+                                    super::resources::Proposal {
+                                        repository: &repository_owned,
+                                        scope: super::approvals::Scope::User,
+                                        path: "AGENTS.md",
+                                        before: &before_bytes,
+                                        after: &after_bytes,
+                                    },
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err(Error::Unavailable(error.to_string())));
                             let reason = match result {
                                 Ok(()) => "canonical-awaiting-operator",
                                 Err(Error::Denied(_)) => "canonical-approval-required",
@@ -414,7 +446,8 @@ impl Engine {
         );
         run.baseline.get_or_insert_with(|| baseline.clone());
         if self.settings.mode == Mode::Adaptive && !insufficient {
-            self.record_comparison(run, "candidate", &baseline, vec![], "baseline-sufficient");
+            self.record_comparison(run, "candidate", &baseline, vec![], "baseline-sufficient")
+                .await;
             return Ok(Round::Stopped(Stage::Baseline, "baseline-sufficient"));
         }
         let proposed = match self
@@ -429,7 +462,8 @@ impl Engine {
                     Error::Invalid(_) => "proposal-invalid",
                     _ => "proposal-unavailable",
                 };
-                self.record_comparison(run, "candidate", &baseline, vec![], reason);
+                self.record_comparison(run, "candidate", &baseline, vec![], reason)
+                    .await;
                 self.emit(
                     &run.task.session,
                     Stage::Propose,
@@ -447,7 +481,8 @@ impl Engine {
             },
         );
         if candidates.is_empty() {
-            self.record_comparison(run, "candidate", &baseline, vec![], "no-candidate");
+            self.record_comparison(run, "candidate", &baseline, vec![], "no-candidate")
+                .await;
             return Ok(Round::Stopped(Stage::Propose, "no-candidates"));
         }
         let (probed, executions) = self
@@ -632,7 +667,8 @@ impl Engine {
             }
             run.spent.latency_ms = run.spent.latency_ms.saturating_add(slowest);
         }
-        self.record_comparison(run, phase, baseline, receipts, "no-candidate");
+        self.record_comparison(run, phase, baseline, receipts, "no-candidate")
+            .await;
         (probed, executions)
     }
 

@@ -2969,7 +2969,7 @@ impl Factory {
         let mut wellknown = prepared.wellknown_updated.clone();
         let notify = Arc::new(maitake_sync::WaitQueue::new());
         let notified = notify.clone();
-        let connections = self
+        let mut connections = self
             .events
             .subscribe_types(
                 ycoding_core::event_feed::Scope::Global,
@@ -2977,6 +2977,7 @@ impl Factory {
                 move || notified.wake(),
             )
             .map_err(|_| unavailable("connection source subscription"))?;
+        let events = self.events.clone();
         Ok(Box::pin(async move {
             let Some(locations) = locations else { return };
             let (sender, updates) = async_channel::unbounded();
@@ -3034,7 +3035,36 @@ impl Factory {
                     WatchWake::Models(Err(_)) => break,
                     WatchWake::WellKnown(Ok(())) => wellknown.mark_unchanged(),
                     WatchWake::WellKnown(Err(_)) => break,
-                    WatchWake::Connections => while let Ok(Some(_)) = connections.next() {},
+                    WatchWake::Connections => {
+                        let mut overflowed = false;
+                        loop {
+                            match connections.next() {
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => {
+                                    overflowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if overflowed {
+                            tracing::warn!(
+                                "connection update subscription overflowed; resubscribing and reloading configuration"
+                            );
+                            let notified = notify.clone();
+                            match events.subscribe_types(
+                                ycoding_core::event_feed::Scope::Global,
+                                &["integration.connection.updated"],
+                                move || notified.wake(),
+                            ) {
+                                Ok(resubscribed) => connections = resubscribed,
+                                Err(_) => {
+                                    tracing::error!("connection source resubscription failed");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     WatchWake::Update(Err(_)) => continue,
                     WatchWake::Update(Ok(())) => {}
                 }
@@ -3496,9 +3526,11 @@ impl Maintenance {
         let notified = notify.clone();
         let subscriber = factory
             .events
-            .subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
-                notified.wake()
-            })
+            .subscribe_types(
+                ycoding_core::event_feed::Scope::Global,
+                &["session.task.updated.1"],
+                move || notified.wake(),
+            )
             .map_err(|_| unavailable("task notifications subscription"))?;
         *self
             .notifications
@@ -3506,6 +3538,7 @@ impl Maintenance {
             .unwrap_or_else(PoisonError::into_inner) =
             Some(ycoding_core::exec::spawn(notifications(
                 self.stop.subscribe(),
+                factory.client.clone(),
                 factory.events.clone(),
                 subscriber,
                 notify,
@@ -3865,33 +3898,54 @@ impl Maintenance {
     }
 }
 
-// Drains the subagent notification outbox after durable task updates. A failed drain leaves the
-// rows undelivered for the next update, and feed overflow resubscribes and drains once.
+// Drains the subagent notification outbox after durable task updates. Retryable rows and
+// transient errors arm a bounded exponential backoff timer, and feed overflow resubscribes and
+// drains once.
 async fn notifications(
     stopped: watch::Receiver<bool>,
+    client: Client,
     feed: Feed,
     mut subscriber: ycoding_core::event_feed::Subscriber,
     notify: Arc<maitake_sync::WaitQueue>,
     mut autonomy: autonomy::Changes,
     consumers: AutonomyConsumers,
 ) {
+    const RETRY_BACKOFF: [Duration; 4] = [
+        Duration::from_millis(100),
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    ];
+    let mut retry_step = 0usize;
+    let mut retry_deadline: Option<Instant> = None;
     loop {
         enum Event {
             Stop,
             Autonomy(Option<session::Id>),
             Wake,
+            Retry,
         }
         let event = {
             let mut stop = std::pin::pin!(stopped.changed().fuse());
             let mut changed = std::pin::pin!(autonomy.next().fuse());
             let mut woke = std::pin::pin!(notify.wait().fuse());
+            let mut retry = std::pin::pin!(
+                async {
+                    match retry_deadline {
+                        Some(due) => ycoding_core::exec::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
             futures_util::select! {
                 _ = stop => Event::Stop,
                 changed = changed => Event::Autonomy(changed),
                 _ = woke => Event::Wake,
+                _ = retry => Event::Retry,
             }
         };
-        match event {
+        let mut updated = match event {
             Event::Stop => return,
             Event::Autonomy(changed) => {
                 let Some(id) = changed else { return };
@@ -3907,9 +3961,12 @@ async fn notifications(
                 }
                 continue;
             }
-            Event::Wake => {}
-        }
-        let mut updated = false;
+            Event::Wake => false,
+            Event::Retry => {
+                retry_deadline = None;
+                true
+            }
+        };
         loop {
             match subscriber.next() {
                 Ok(Some(item)) => {
@@ -3919,9 +3976,11 @@ async fn notifications(
                 Err(_) => {
                     updated = true;
                     let notified = notify.clone();
-                    match feed.subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
-                        notified.wake()
-                    }) {
+                    match feed.subscribe_types(
+                        ycoding_core::event_feed::Scope::Global,
+                        &["session.task.updated.1"],
+                        move || notified.wake(),
+                    ) {
                         Ok(resubscribed) => subscriber = resubscribed,
                         Err(_) => {
                             tracing::error!("task notification subscription failed");
@@ -3932,16 +3991,74 @@ async fn notifications(
                 }
             }
         }
-        if updated
-            && consumers
-                .orchestration
-                .dispatch_notifications()
-                .await
-                .is_err()
-        {
-            tracing::error!(
-                "subagent notification outbox dispatch failed; retrying after the next task update"
-            );
+        if updated {
+            let needs_retry = match consumers.orchestration.dispatch_notifications().await {
+                Ok(_) => {
+                    let client = client.clone();
+                    match ycoding_core::exec::spawn_blocking(move || {
+                        has_pending_notifications(&client)
+                    })
+                    .await
+                    {
+                        Ok(Ok(pending)) => pending,
+                        Ok(Err(_)) | Err(_) => true,
+                    }
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "subagent notification outbox dispatch failed; scheduling bounded retry"
+                    );
+                    true
+                }
+            };
+            if needs_retry {
+                let delay = RETRY_BACKOFF[retry_step.min(RETRY_BACKOFF.len() - 1)];
+                retry_step = (retry_step + 1).min(RETRY_BACKOFF.len() - 1);
+                retry_deadline = Some(Instant::now() + delay);
+            } else {
+                retry_step = 0;
+                retry_deadline = None;
+            }
+        }
+    }
+}
+
+fn has_pending_notifications(client: &Client) -> Result<bool, ycoding_core::ycoding_store::Error> {
+    use std::ops::Bound;
+    use ycoding_core::ycoding_store::{
+        IndexOrder, IndexQuery, KeyPart,
+        session::{EventTable, NotificationTable},
+        tuple_key,
+    };
+    let snapshot = client.snapshot()?;
+    let prefix = tuple_key(&[KeyPart::I64(0)]);
+    let mut after = None;
+    loop {
+        let page = snapshot.index_range::<NotificationTable>(
+            "session_task_notification_delivery_idx",
+            IndexQuery {
+                lower: Bound::Unbounded,
+                upper: Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: after.as_ref(),
+                limit: 64,
+            },
+        )?;
+        if page.is_empty() {
+            return Ok(false);
+        }
+        after = page.last().map(|entry| entry.cursor.clone());
+        for entry in page {
+            let lost_id = LosslessString::from(format!(
+                "evt_task_restart_lost_{}_{}",
+                entry.record.task_session_id.as_str().unwrap_or_default(),
+                entry.record.revision,
+            ));
+            let lost_key = tuple_key(&[KeyPart::String(&lost_id)]);
+            if snapshot.get::<EventTable>(&lost_key)?.is_none() {
+                return Ok(true);
+            }
         }
     }
 }

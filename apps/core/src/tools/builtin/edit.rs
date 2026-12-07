@@ -66,10 +66,13 @@ impl Tool for Edit {
                     "oldString must not be empty. Use write to create or overwrite a file.",
                 ));
             }
-            let target = self
-                .paths
-                .resolve(&path, false)
-                .map_err(|_| Failure::message(format!("Unable to edit {path}")))?;
+            let paths = self.paths.clone();
+            let path_for_resolve = path.clone();
+            let target =
+                crate::exec::spawn_blocking(move || paths.resolve(&path_for_resolve, false))
+                    .await
+                    .map_err(|_| Failure::message(format!("Unable to edit {path}")))?
+                    .map_err(|_| Failure::message(format!("Unable to edit {path}")))?;
             target
                 .authorize_external(&self.policy, &context)
                 .await
@@ -84,57 +87,74 @@ impl Tool for Edit {
                 )
                 .await
                 .map_err(|error| unable_to_edit(error, &path))?;
-            let source = std::fs::read(&target.mutation.canonical)
+            let source = crate::exec::fs::read(&target.mutation.canonical)
+                .await
                 .map_err(|_| Failure::message(format!("Unable to edit {path}")))?;
-            let bom = source.starts_with(&[0xef, 0xbb, 0xbf]);
-            let body = if bom { &source[3..] } else { source.as_slice() };
-            let source_text = String::from_utf8_lossy(body).into_owned();
-            let line_ending = if source_text.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let old_string = convert_line_endings(&old_string, line_ending);
-            let new_string = convert_line_endings(&new_string, line_ending);
-            let replacements = source_text.match_indices(&old_string).count();
-            if replacements == 0 {
-                return Err(Failure::message(
-                    "Could not find oldString in the file. It must match exactly, including whitespace and indentation.",
-                ));
-            }
-            if replacements > 1 && !replace_all {
-                return Err(Failure::message(
-                    "Found multiple exact matches for oldString. Provide more surrounding context or set replaceAll to true.",
-                ));
-            }
-            let replaced = if replace_all {
-                source_text.replace(&old_string, &new_string)
-            } else {
-                source_text.replacen(&old_string, &new_string, 1)
-            };
-            let changes = diff_lines(&source_text, &replaced);
-            let additions = changes
-                .iter()
-                .filter(|change| change.added)
-                .map(|change| change.count)
-                .sum::<usize>();
-            let deletions = changes
-                .iter()
-                .filter(|change| change.removed)
-                .map(|change| change.count)
-                .sum::<usize>();
-            let patch = create_two_files_patch(
-                &target.mutation.resource,
-                &target.mutation.resource,
-                &source_text,
-                &replaced,
-            );
-            let mut bytes = if bom {
-                vec![0xef, 0xbb, 0xbf]
-            } else {
-                Vec::new()
-            };
-            bytes.extend_from_slice(replaced.as_bytes());
+            let resource_for_diff = target.mutation.resource.clone();
+            let (source, old_string, new_string, replacements, additions, deletions, patch, bytes) =
+                crate::exec::spawn_blocking(move || {
+                    let bom = source.starts_with(&[0xef, 0xbb, 0xbf]);
+                    let body = if bom { &source[3..] } else { source.as_slice() };
+                    let source_text = String::from_utf8_lossy(body).into_owned();
+                    let line_ending = if source_text.contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
+                    let old_string = convert_line_endings(&old_string, line_ending);
+                    let new_string = convert_line_endings(&new_string, line_ending);
+                    let replacements = source_text.match_indices(&old_string).count();
+                    if replacements == 0 {
+                        return Err(Failure::message(
+                            "Could not find oldString in the file. It must match exactly, including whitespace and indentation.",
+                        ));
+                    }
+                    if replacements > 1 && !replace_all {
+                        return Err(Failure::message(
+                            "Found multiple exact matches for oldString. Provide more surrounding context or set replaceAll to true.",
+                        ));
+                    }
+                    let replaced = if replace_all {
+                        source_text.replace(&old_string, &new_string)
+                    } else {
+                        source_text.replacen(&old_string, &new_string, 1)
+                    };
+                    let changes = diff_lines(&source_text, &replaced);
+                    let additions = changes
+                        .iter()
+                        .filter(|change| change.added)
+                        .map(|change| change.count)
+                        .sum::<usize>();
+                    let deletions = changes
+                        .iter()
+                        .filter(|change| change.removed)
+                        .map(|change| change.count)
+                        .sum::<usize>();
+                    let patch = create_two_files_patch(
+                        &resource_for_diff,
+                        &resource_for_diff,
+                        &source_text,
+                        &replaced,
+                    );
+                    let mut bytes = if bom {
+                        vec![0xef, 0xbb, 0xbf]
+                    } else {
+                        Vec::new()
+                    };
+                    bytes.extend_from_slice(replaced.as_bytes());
+                    Ok((
+                        source,
+                        old_string,
+                        new_string,
+                        replacements,
+                        additions,
+                        deletions,
+                        patch,
+                        bytes,
+                    ))
+                })
+                .await
+                .map_err(|_| Failure::message(format!("Unable to edit {path}")))??;
             let metadata = match ObjectEncoder::new().field("operation", "edit").finish() {
                 JsonValue::Object(value) => value,
                 _ => unreachable!(),
@@ -149,16 +169,21 @@ impl Tool for Edit {
                 )
                 .await
                 .map_err(|error| unable_to_edit(error, &path))?;
-            let result = self
-                .files
-                .write_if_unchanged(&target.mutation, &source, &bytes);
+            let files_service = self.files.clone();
+            let mutation_target = target.mutation.clone();
+            let result = crate::exec::spawn_blocking(move || {
+                files_service.write_if_unchanged(&mutation_target, &source, &bytes)
+            })
+            .await;
             reservation.release();
-            result.map_err(|error| match error {
-                mutation::Error::StaleContent(_) => Failure::message(
-                    "File changed after permission approval. Read it again before editing.",
-                ),
-                _ => Failure::message(format!("Unable to edit {path}")),
-            })?;
+            result
+                .map_err(|_| Failure::message(format!("Unable to edit {path}")))?
+                .map_err(|error| match error {
+                    mutation::Error::StaleContent(_) => Failure::message(
+                        "File changed after permission approval. Read it again before editing.",
+                    ),
+                    _ => Failure::message(format!("Unable to edit {path}")),
+                })?;
             let preview = |value: &str, prefix: char| {
                 let normalized = value.replace("\r\n", "\n");
                 let mut lines = normalized

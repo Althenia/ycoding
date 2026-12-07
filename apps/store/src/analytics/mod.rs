@@ -32,10 +32,31 @@ pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
 pub const REPORT_BYTES: usize = 8 * 1024 * 1024;
 pub const STORAGE_BYTES: u64 = 1024 * 1024 * 1024;
-const PRESENTATION_LIMIT: usize = 32;
+pub const STANDARD_PRESENTATION_LIMIT: usize = 24;
+pub const CUSTOM_PRESENTATION_LIMIT: usize = 32;
+const TOTAL_PRESENTATION_LIMIT: usize = STANDARD_PRESENTATION_LIMIT + CUSTOM_PRESENTATION_LIMIT;
 const PRESENTATION_CONCURRENCY: usize = 4;
 static INSTANCE: AtomicBool = AtomicBool::new(false);
 pub type ReportRows = Vec<Vec<Vec<Value>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationClass {
+    Standard,
+    Custom,
+}
+
+#[derive(Clone)]
+pub enum PresentationRead {
+    Ready(Arc<UsagePresentation>),
+    Missing { standard: bool },
+    Failed,
+}
+
+pub struct PresentationBatch {
+    pub revision: ycoding_schema::LosslessString,
+    pub items: Vec<PresentationRead>,
+    pub consistent: bool,
+}
 
 pub fn session_cell_prefix(
     bucket_prefix: &[u8],
@@ -59,6 +80,7 @@ pub enum PresentationChange {
 
 struct PresentationJob {
     key: String,
+    class: PresentationClass,
     queued: u64,
     publication: usage::Publication,
     producer: PresentationProducer,
@@ -66,9 +88,27 @@ struct PresentationJob {
 
 struct PresentationEntry {
     value: Option<Arc<UsagePresentation>>,
+    last_good: Option<Arc<UsagePresentation>>,
+    class: PresentationClass,
     touched: u64,
     bytes: usize,
+    last_good_bytes: usize,
     retry_at: Option<Instant>,
+}
+
+impl PresentationEntry {
+    fn total_bytes(&self) -> usize {
+        let same = self
+            .value
+            .as_ref()
+            .zip(self.last_good.as_ref())
+            .is_some_and(|(left, right)| Arc::ptr_eq(left, right));
+        if same {
+            self.bytes
+        } else {
+            self.bytes.saturating_add(self.last_good_bytes)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +116,7 @@ struct Presentations {
     publication: Option<usage::Publication>,
     ready: std::collections::BTreeMap<String, PresentationEntry>,
     pending: std::collections::BTreeMap<String, Option<PresentationJob>>,
+    standard_keys: std::collections::BTreeSet<String>,
     observers: Vec<PresentationObserver>,
     sequence: u64,
     closed: bool,
@@ -87,31 +128,103 @@ impl Presentations {
         if self.closed {
             return;
         }
-        if self.publication.as_ref().map(|value| &value.revision)
-            != publication.as_ref().map(|value| &value.revision)
-        {
+        let Some(current) = publication else {
+            return;
+        };
+        if self.publication.as_ref().map(|value| &value.revision) != Some(&current.revision) {
             let previous = self.publication.as_ref();
             self.ready.retain(|_, entry| {
-                let (Some(previous), Some(current), Some(value)) =
-                    (previous, publication.as_ref(), entry.value.as_mut())
-                else {
-                    return false;
+                let Some(previous) = previous else {
+                    if let Some(value) = entry.value.take() {
+                        entry.last_good = Some(value);
+                        entry.last_good_bytes = entry.bytes;
+                    }
+                    entry.bytes = 0;
+                    entry.retry_at = None;
+                    return entry.last_good.is_some();
                 };
-                if previous.data.source_revision != current.data.source_revision
-                    || value.price_refs.iter().any(|key| {
-                        usage::prices(&previous.data, key) != usage::prices(&current.data, key)
-                    })
-                {
-                    return false;
+                if let Some(value) = entry.value.as_mut() {
+                    let reusable = previous.data.source_revision == current.data.source_revision
+                        && !value.price_refs.iter().any(|key| {
+                            usage::prices(&previous.data, key) != usage::prices(&current.data, key)
+                        });
+                    if reusable {
+                        let mut next = (**value).clone();
+                        next.revision = current.revision.clone();
+                        let updated = Arc::new(next);
+                        *value = updated.clone();
+                        entry.last_good = Some(updated);
+                        entry.last_good_bytes = entry.bytes;
+                        return true;
+                    }
+                    let previous_value = entry.value.take();
+                    if let Some(previous_value) = previous_value {
+                        entry.last_good = Some(previous_value);
+                        entry.last_good_bytes = entry.bytes;
+                    }
                 }
-                let mut next = (**value).clone();
-                next.revision = current.revision.clone();
-                *value = Arc::new(next);
-                true
+                entry.bytes = 0;
+                entry.retry_at = None;
+                entry.last_good.is_some()
             });
             self.pending.clear();
         }
-        self.publication = publication;
+        self.publication = Some(current);
+    }
+
+    fn class_count(&self, class: PresentationClass, exclude_key: &str) -> usize {
+        self.ready
+            .iter()
+            .filter(|(key, entry)| key.as_str() != exclude_key && entry.class == class)
+            .count()
+    }
+
+    fn total_bytes(&self, exclude_key: &str) -> usize {
+        self.ready
+            .iter()
+            .filter(|(key, _)| key.as_str() != exclude_key)
+            .map(|(_, entry)| entry.total_bytes())
+            .sum()
+    }
+
+    fn oldest_key(&self, class: PresentationClass, exclude_key: &str) -> Option<String> {
+        self.ready
+            .iter()
+            .filter(|(key, entry)| key.as_str() != exclude_key && entry.class == class)
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| key.clone())
+    }
+
+    fn evict_for(&mut self, class: PresentationClass, incoming_bytes: usize, key: &str) -> bool {
+        let limit = match class {
+            PresentationClass::Standard => STANDARD_PRESENTATION_LIMIT,
+            PresentationClass::Custom => CUSTOM_PRESENTATION_LIMIT,
+        };
+        while self.class_count(class, key) >= limit {
+            let Some(victim) = self.oldest_key(class, key) else {
+                break;
+            };
+            self.ready.remove(&victim);
+        }
+        while self.total_bytes(key).saturating_add(incoming_bytes) > REPORT_BYTES {
+            let victim = self.oldest_key(PresentationClass::Custom, key).or_else(|| {
+                (class == PresentationClass::Standard)
+                    .then(|| self.oldest_key(PresentationClass::Standard, key))
+                    .flatten()
+            });
+            let Some(victim) = victim else {
+                return false;
+            };
+            self.ready.remove(&victim);
+        }
+        true
+    }
+
+    fn pending_count(&self, class: PresentationClass) -> usize {
+        self.pending
+            .values()
+            .filter(|job| job.as_ref().is_some_and(|job| job.class == class))
+            .count()
     }
 
     fn close(&mut self) {
@@ -119,6 +232,7 @@ impl Presentations {
         self.publication = None;
         self.ready.clear();
         self.pending.clear();
+        self.standard_keys.clear();
         self.observers.clear();
     }
 }
@@ -561,10 +675,6 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        if state.failed {
-            self.check_storage()?;
-            return Err(Error::Preparation);
-        }
         let publication = state
             .publication
             .as_ref()
@@ -572,9 +682,62 @@ impl Handle {
             .map(|value| value.data.clone());
         if publication.is_none() {
             self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
         }
         Ok(publication)
     }
+
+    pub fn usage_data_latest(&self) -> Result<Option<Arc<UsageData>>, Error> {
+        let snapshot = self.0.store.snapshot()?;
+        self.usage_data_latest_in(&snapshot)
+    }
+
+    pub fn usage_data_latest_in(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<Option<Arc<UsageData>>, Error> {
+        worker::private_root(&self.0.root)?;
+        let state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let publication = state
+            .publication
+            .as_ref()
+            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+            .map(|value| value.data.clone());
+        if publication.is_none() {
+            self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
+        }
+        Ok(publication)
+    }
+
+    pub fn is_active_usage_data(&self, data: &Arc<UsageData>) -> Result<bool, Error> {
+        if self.0.store.is_fenced() {
+            return Ok(false);
+        }
+        let state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        Ok(state.publication.as_ref().is_some_and(|publication| {
+            Arc::ptr_eq(&publication.data, data) && publication.epoch_current()
+        }))
+    }
+
     pub fn observe_presentations(
         &self,
         observer: impl Fn(PresentationChange) + Send + Sync + 'static,
@@ -597,10 +760,6 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        if state.failed {
-            self.check_storage()?;
-            return Err(Error::Preparation);
-        }
         let revision = state
             .publication
             .as_ref()
@@ -608,8 +767,261 @@ impl Handle {
             .map(|value| value.revision.clone());
         if revision.is_none() {
             self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
         }
         Ok(revision)
+    }
+
+    pub fn prepared_revision_latest(
+        &self,
+    ) -> Result<Option<ycoding_schema::LosslessString>, Error> {
+        let snapshot = self.0.store.snapshot()?;
+        self.prepared_revision_latest_in(&snapshot)
+    }
+
+    pub fn prepared_revision_latest_in(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<Option<ycoding_schema::LosslessString>, Error> {
+        worker::private_root(&self.0.root)?;
+        let state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let revision = state
+            .publication
+            .as_ref()
+            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+            .map(|value| value.revision.clone());
+        if revision.is_none() {
+            self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
+        }
+        Ok(revision)
+    }
+
+    pub fn is_standard_presentation(&self, key: &str) -> Result<bool, Error> {
+        let state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        Ok(state.standard_keys.contains(key))
+    }
+
+    pub fn read_presentation(&self, key: &str) -> Result<Option<Arc<UsagePresentation>>, Error> {
+        let snapshot = self.0.store.snapshot()?;
+        self.read_presentation_in(key, &snapshot)
+    }
+
+    pub fn read_presentation_in(
+        &self,
+        key: &str,
+        snapshot: &Snapshot,
+    ) -> Result<Option<Arc<UsagePresentation>>, Error> {
+        worker::private_root(&self.0.root)?;
+        if key.len() > ROW_BYTES {
+            return Err(Error::Limit);
+        }
+        let state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let Some(publication) = state
+            .publication
+            .as_ref()
+            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+        else {
+            self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
+            return Ok(None);
+        };
+        let Some(entry) = state.ready.get(key) else {
+            return Ok(None);
+        };
+        if let Some(value) = &entry.value
+            && publication.verified(value)
+        {
+            return Ok(Some(value.clone()));
+        }
+        if let Some(last_good) = &entry.last_good
+            && publication.verified(last_good)
+        {
+            return Ok(Some(last_good.clone()));
+        }
+        if entry.value.is_none() && entry.retry_at.is_some_and(|retry| Instant::now() < retry) {
+            return Err(Error::Preparation);
+        }
+        Ok(None)
+    }
+
+    pub fn read_presentations_in(
+        &self,
+        keys: &[String],
+        snapshot: &Snapshot,
+    ) -> Result<Option<PresentationBatch>, Error> {
+        worker::private_root(&self.0.root)?;
+        if keys.iter().any(|key| key.len() > ROW_BYTES) {
+            return Err(Error::Limit);
+        }
+        let state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        let Some(publication) = state
+            .publication
+            .as_ref()
+            .filter(|value| value.privacy_current_in(snapshot, &self.0.store))
+        else {
+            self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let current_items = keys
+            .iter()
+            .map(|key| {
+                state.ready.get(key).and_then(|entry| {
+                    entry
+                        .value
+                        .as_ref()
+                        .filter(|value| {
+                            value.revision == publication.revision && publication.verified(value)
+                        })
+                        .cloned()
+                })
+            })
+            .collect::<Vec<_>>();
+        if !keys.is_empty() && current_items.iter().all(Option::is_some) {
+            return Ok(Some(PresentationBatch {
+                revision: publication.revision.clone(),
+                items: current_items
+                    .into_iter()
+                    .map(|value| PresentationRead::Ready(value.expect("checked some")))
+                    .collect(),
+                consistent: true,
+            }));
+        }
+        let fallback_revision = keys.first().and_then(|first| {
+            let entry = state.ready.get(first)?;
+            entry
+                .last_good
+                .as_ref()
+                .filter(|value| publication.verified(value))
+                .or_else(|| {
+                    entry
+                        .value
+                        .as_ref()
+                        .filter(|value| publication.verified(value))
+                })
+                .map(|value| value.revision.clone())
+        });
+        if let Some(target_revision) = &fallback_revision {
+            let fallback_items = keys
+                .iter()
+                .map(|key| {
+                    state.ready.get(key).and_then(|entry| {
+                        entry
+                            .value
+                            .as_ref()
+                            .filter(|value| {
+                                &value.revision == target_revision && publication.verified(value)
+                            })
+                            .or_else(|| {
+                                entry.last_good.as_ref().filter(|value| {
+                                    &value.revision == target_revision
+                                        && publication.verified(value)
+                                })
+                            })
+                            .cloned()
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !keys.is_empty() && fallback_items.iter().all(Option::is_some) {
+                return Ok(Some(PresentationBatch {
+                    revision: target_revision.clone(),
+                    items: fallback_items
+                        .into_iter()
+                        .map(|value| PresentationRead::Ready(value.expect("checked some")))
+                        .collect(),
+                    consistent: true,
+                }));
+            }
+        }
+        let anchor_revision = keys
+            .first()
+            .and_then(|first| {
+                let entry = state.ready.get(first)?;
+                entry
+                    .value
+                    .as_ref()
+                    .filter(|value| publication.verified(value))
+                    .or_else(|| {
+                        entry
+                            .last_good
+                            .as_ref()
+                            .filter(|value| publication.verified(value))
+                    })
+                    .map(|value| value.revision.clone())
+            })
+            .unwrap_or_else(|| publication.revision.clone());
+        let items = keys
+            .iter()
+            .map(|key| {
+                let Some(entry) = state.ready.get(key) else {
+                    return PresentationRead::Missing {
+                        standard: state.standard_keys.contains(key),
+                    };
+                };
+                if let Some(value) = entry.value.as_ref().filter(|value| {
+                    value.revision == anchor_revision && publication.verified(value)
+                }) {
+                    return PresentationRead::Ready(value.clone());
+                }
+                if let Some(last_good) = entry.last_good.as_ref().filter(|value| {
+                    value.revision == anchor_revision && publication.verified(value)
+                }) {
+                    return PresentationRead::Ready(last_good.clone());
+                }
+                if entry.value.is_none() && entry.retry_at.is_some_and(|retry| now < retry) {
+                    return PresentationRead::Failed;
+                }
+                PresentationRead::Missing {
+                    standard: state.standard_keys.contains(key),
+                }
+            })
+            .collect::<Vec<_>>();
+        let consistent = items
+            .iter()
+            .all(|item| matches!(item, PresentationRead::Ready(_)));
+        Ok(Some(PresentationBatch {
+            revision: anchor_revision,
+            items,
+            consistent,
+        }))
     }
 
     pub fn presentation(
@@ -627,6 +1039,16 @@ impl Handle {
         refresh: bool,
         producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
     ) -> Result<Option<Arc<UsagePresentation>>, Error> {
+        self.register_presentation(key, PresentationClass::Custom, refresh, producer)
+    }
+
+    pub fn register_presentation(
+        &self,
+        key: String,
+        class: PresentationClass,
+        refresh: bool,
+        producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
+    ) -> Result<Option<Arc<UsagePresentation>>, Error> {
         worker::private_root(&self.0.root)?;
         let mut state = self
             .0
@@ -636,13 +1058,17 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        if state.failed {
-            self.check_storage()?;
-            return Err(Error::Preparation);
-        }
         if key.len() > ROW_BYTES {
             return Err(Error::Limit);
         }
+        if class == PresentationClass::Standard {
+            state.standard_keys.insert(key.clone());
+        }
+        let effective_class = if state.standard_keys.contains(&key) {
+            PresentationClass::Standard
+        } else {
+            class
+        };
         let Some(publication) = state
             .publication
             .as_ref()
@@ -650,34 +1076,47 @@ impl Handle {
             .cloned()
         else {
             self.check_storage()?;
+            if state.failed {
+                return Err(Error::Preparation);
+            }
             return Ok(None);
         };
         state.sequence = state.sequence.wrapping_add(1);
         let sequence = state.sequence;
-        if (refresh
+        let retry_expired = state
+            .ready
+            .get(&key)
+            .and_then(|entry| entry.retry_at)
+            .is_some_and(|retry| Instant::now() >= retry);
+        let clear_failed = (refresh
             && state
                 .ready
                 .get(&key)
                 .is_some_and(|entry| entry.value.is_none()))
-            || state
-                .ready
-                .get(&key)
-                .and_then(|entry| entry.retry_at)
-                .is_some_and(|retry| Instant::now() >= retry)
-        {
-            state.ready.remove(&key);
+            || retry_expired;
+        if clear_failed && let Some(entry) = state.ready.get_mut(&key) {
+            entry.retry_at = None;
+            if entry.last_good.is_none() {
+                state.ready.remove(&key);
+            }
         }
         if let Some(entry) = state.ready.get_mut(&key) {
             entry.touched = sequence;
-            if entry
-                .value
-                .as_ref()
-                .is_some_and(|value| !publication.verified(value))
-                || (entry.value.is_none() && !publication.current(&self.0.store))
-            {
-                return Ok(None);
+            if effective_class == PresentationClass::Standard {
+                entry.class = PresentationClass::Standard;
             }
-            return entry.value.clone().map(Some).ok_or(Error::Preparation);
+            if let Some(value) = &entry.value {
+                if !publication.verified(value) {
+                    return Ok(None);
+                }
+                return Ok(Some(value.clone()));
+            }
+            if entry.retry_at.is_some() {
+                if !publication.current(&self.0.store) {
+                    return Ok(None);
+                }
+                return Err(Error::Preparation);
+            }
         }
         if !publication.current(&self.0.store) {
             return Ok(None);
@@ -685,13 +1124,18 @@ impl Handle {
         if state.pending.contains_key(&key) {
             return Ok(None);
         }
-        if state.pending.len() >= PRESENTATION_LIMIT {
+        let pending_limit = match effective_class {
+            PresentationClass::Standard => STANDARD_PRESENTATION_LIMIT,
+            PresentationClass::Custom => CUSTOM_PRESENTATION_LIMIT,
+        };
+        if state.pending_count(effective_class) >= pending_limit {
             return Ok(None);
         }
         state.pending.insert(
             key.clone(),
             Some(PresentationJob {
                 key: key.clone(),
+                class: effective_class,
                 queued: sequence,
                 publication,
                 producer: Box::new(producer),
@@ -741,7 +1185,7 @@ impl Handle {
 
     fn drain_presentations(&self, work: &AtomicUsize) -> Result<(), Error> {
         let mut failure = None;
-        while work.fetch_add(1, Ordering::Relaxed) < PRESENTATION_LIMIT {
+        while work.fetch_add(1, Ordering::Relaxed) < TOTAL_PRESENTATION_LIMIT {
             let job = {
                 let mut state = self
                     .0
@@ -755,10 +1199,11 @@ impl Handle {
                     .pending
                     .values_mut()
                     .filter_map(|entry| {
-                        let queued = entry.as_ref()?.queued;
-                        Some((queued, entry))
+                        let job = entry.as_ref()?;
+                        let priority = job.class != PresentationClass::Standard;
+                        Some(((priority, job.queued), entry))
                     })
-                    .min_by_key(|(queued, _)| *queued)
+                    .min_by_key(|(order, _)| *order)
                     .and_then(|(_, entry)| entry.take())
             };
             let Some(job) = job else {
@@ -807,25 +1252,33 @@ impl Handle {
             if bytes > REPORT_BYTES {
                 failure.get_or_insert(Error::Limit);
             }
+            let effective_class = if state.standard_keys.contains(&job.key) {
+                PresentationClass::Standard
+            } else {
+                job.class
+            };
             let bytes = if result.is_some() { bytes } else { 0 };
-            while state.ready.len() >= PRESENTATION_LIMIT
-                || state
-                    .ready
-                    .values()
-                    .map(|entry| entry.bytes)
-                    .sum::<usize>()
-                    .saturating_add(bytes)
-                    > REPORT_BYTES
-            {
-                let Some(key) = state
-                    .ready
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.touched)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                state.ready.remove(&key);
+            let (existing_last_good, existing_last_good_bytes) = state
+                .ready
+                .get(&job.key)
+                .map(|entry| (entry.last_good.clone(), entry.last_good_bytes))
+                .unwrap_or((None, 0));
+            let incoming_bytes = match &result {
+                Some(presentation) => {
+                    if existing_last_good
+                        .as_ref()
+                        .is_some_and(|previous| previous.revision != presentation.revision)
+                    {
+                        bytes.saturating_add(existing_last_good_bytes)
+                    } else {
+                        bytes
+                    }
+                }
+                None => existing_last_good_bytes,
+            };
+            if !state.evict_for(effective_class, incoming_bytes, &job.key) {
+                failure.get_or_insert(Error::Limit);
+                continue;
             }
             state.sequence = state.sequence.wrapping_add(1);
             let touched = state.sequence;
@@ -833,12 +1286,28 @@ impl Handle {
                 .is_none()
                 .then(|| Instant::now() + Duration::from_secs(30));
             let summary_ready = result.as_ref().is_some_and(|value| value.summary.is_some());
+            let (value, last_good, last_good_bytes) = match result {
+                Some(presentation) => {
+                    let arc = Arc::new(presentation);
+                    if let Some(previous) = existing_last_good
+                        && previous.revision != arc.revision
+                    {
+                        (Some(arc), Some(previous), existing_last_good_bytes)
+                    } else {
+                        (Some(arc.clone()), Some(arc), bytes)
+                    }
+                }
+                None => (None, existing_last_good, existing_last_good_bytes),
+            };
             state.ready.insert(
                 job.key,
                 PresentationEntry {
-                    value: result.map(Arc::new),
+                    value,
+                    last_good,
+                    class: effective_class,
                     touched,
                     bytes,
+                    last_good_bytes,
                     retry_at,
                 },
             );
@@ -928,7 +1397,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
-        state.failed = matches!(&publication, Err(Error::Preparation));
+        state.failed = stage.is_failed();
         state.replace(publication.ok().cloned());
         Ok(())
     }
@@ -1129,4 +1598,140 @@ fn identifier(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
         && value.as_bytes()[0].is_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use crate::{Metadata, Options, Store, TableSpec, native};
+
+    fn sample_publication(
+        client: &crate::Client,
+        revision: &str,
+        source_revision: &str,
+    ) -> usage::Publication {
+        let snapshot = client.snapshot().unwrap();
+        let versions = snapshot
+            .versions(&[crate::session::SessionTable::NAME])
+            .unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, client)
+                .unwrap()
+                .unwrap(),
+            source_versions: versions.clone(),
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+        };
+        let data = UsageData {
+            revision: revision.into(),
+            source_revision: source_revision.into(),
+            ..Default::default()
+        };
+        usage::Publication {
+            fence,
+            versions,
+            revision: revision.into(),
+            data: Arc::new(data),
+        }
+    }
+
+    fn sample_presentation(revision: &str) -> UsagePresentation {
+        UsagePresentation {
+            summary: None,
+            reports: vec![],
+            revision: revision.into(),
+            as_of: ycoding_schema::schema::NonNegativeInt::new(1).unwrap(),
+            price_refs: vec![],
+        }
+    }
+
+    #[test]
+    fn replace_preserves_last_good_across_revision_change_and_transient_none() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([72; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let mut presentations = Presentations::default();
+        let pub1 = sample_publication(&client, "rev-1", "src-1");
+        presentations.replace(Some(pub1));
+        let pres1 = Arc::new(sample_presentation("rev-1"));
+        presentations.ready.insert(
+            "summary".into(),
+            PresentationEntry {
+                value: Some(pres1.clone()),
+                last_good: Some(pres1.clone()),
+                class: PresentationClass::Standard,
+                touched: 1,
+                bytes: 64,
+                last_good_bytes: 64,
+                retry_at: None,
+            },
+        );
+        presentations.replace(None);
+        assert!(presentations.publication.is_some());
+        assert!(presentations.ready["summary"].value.is_some());
+
+        let pub2 = sample_publication(&client, "rev-2", "src-2");
+        presentations.replace(Some(pub2));
+        let entry = &presentations.ready["summary"];
+        assert!(entry.value.is_none());
+        assert_eq!(
+            entry.last_good.as_ref().map(|v| v.revision.clone()),
+            Some("rev-1".into())
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn custom_queries_cannot_evict_or_starve_standard_presentations() {
+        let mut presentations = Presentations::default();
+        for index in 0..STANDARD_PRESENTATION_LIMIT {
+            let key = format!("std-{index}");
+            presentations.standard_keys.insert(key.clone());
+            let pres = Arc::new(sample_presentation("rev-1"));
+            presentations.ready.insert(
+                key,
+                PresentationEntry {
+                    value: Some(pres.clone()),
+                    last_good: Some(pres),
+                    class: PresentationClass::Standard,
+                    touched: index as u64,
+                    bytes: 64,
+                    last_good_bytes: 64,
+                    retry_at: None,
+                },
+            );
+        }
+        for index in 0..(CUSTOM_PRESENTATION_LIMIT + 16) {
+            let key = format!("custom-{index}");
+            assert!(presentations.evict_for(PresentationClass::Custom, 64, &key));
+            let pres = Arc::new(sample_presentation("rev-1"));
+            presentations.ready.insert(
+                key,
+                PresentationEntry {
+                    value: Some(pres.clone()),
+                    last_good: Some(pres),
+                    class: PresentationClass::Custom,
+                    touched: (100 + index) as u64,
+                    bytes: 64,
+                    last_good_bytes: 64,
+                    retry_at: None,
+                },
+            );
+        }
+        for index in 0..STANDARD_PRESENTATION_LIMIT {
+            assert!(
+                presentations.ready.contains_key(&format!("std-{index}")),
+                "standard slot std-{index} was evicted by custom queries"
+            );
+        }
+        assert_eq!(
+            presentations.class_count(PresentationClass::Custom, ""),
+            CUSTOM_PRESENTATION_LIMIT
+        );
+    }
 }

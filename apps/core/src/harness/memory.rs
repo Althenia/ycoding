@@ -39,11 +39,18 @@ impl MemoryExperiences {
 
     async fn store(&self, experience: Experience) -> Result<(), Error> {
         let id = format!("{PREFIX}{}", experience.id);
-        let digest = self
-            .service
-            .read(self.scope, &id)
-            .ok()
-            .map(|read| read.digest);
+        let service = self.service.clone();
+        let scope = self.scope;
+        let id_for_read = id.clone();
+        let digest = crate::exec::spawn_blocking(move || {
+            service
+                .read(scope, &id_for_read)
+                .ok()
+                .map(|read| read.digest)
+        })
+        .await
+        .ok()
+        .flatten();
         self.service
             .record_experience(self.scope, &id, &to_memory(&experience), digest.as_deref())
             .await
@@ -58,7 +65,7 @@ impl MemoryExperiences {
     }
 
     fn find(
-        &self,
+        scope: Scope,
         service: &memory::Service,
         task: &Task,
         limit: usize,
@@ -73,7 +80,7 @@ impl MemoryExperiences {
             return Ok(Vec::new());
         }
         let found = match service.search(
-            self.scope,
+            scope,
             Search {
                 query: &query,
                 limit: Some(limit.min(50)),
@@ -92,7 +99,7 @@ impl MemoryExperiences {
             let Some(id) = hit.summary.id.strip_prefix(PREFIX) else {
                 continue;
             };
-            let Ok(read) = service.read(self.scope, &hit.summary.id) else {
+            let Ok(read) = service.read(scope, &hit.summary.id) else {
                 continue;
             };
             if let Some(experience) = from_memory(id, &read.content)
@@ -112,22 +119,29 @@ impl Experiences for MemoryExperiences {
 
     fn recall(&self, task: &Task, limit: usize) -> Pending<'_, Vec<Experience>> {
         let task = task.clone();
+        let service = self.service.clone();
+        let previous = self.previous_service.clone();
+        let scope = self.scope;
         Box::pin(async move {
-            let limit = limit.min(50);
-            let mut current = self.find(&self.service, &task, limit)?;
-            if current.len() < limit
-                && let Some(previous) = &self.previous_service
-            {
-                for entry in self.find(previous, &task, limit).unwrap_or_default() {
-                    if !current.iter().any(|existing| existing.id == entry.id) {
-                        current.push(entry);
-                        if current.len() == limit {
-                            break;
+            crate::exec::spawn_blocking(move || {
+                let limit = limit.min(50);
+                let mut current = Self::find(scope, &service, &task, limit)?;
+                if current.len() < limit
+                    && let Some(previous) = &previous
+                {
+                    for entry in Self::find(scope, previous, &task, limit).unwrap_or_default() {
+                        if !current.iter().any(|existing| existing.id == entry.id) {
+                            current.push(entry);
+                            if current.len() == limit {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            Ok(current)
+                Ok(current)
+            })
+            .await
+            .map_err(|error| Error::Unavailable(error.to_string()))?
         })
     }
 }

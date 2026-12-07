@@ -43,14 +43,18 @@ impl Tool for Worktree {
         Box::pin(async move {
             let input = object(&input)?;
             let action = utf8(input, "action")?;
-            let repository = self
-                .paths
-                .git
-                .discover(&self.paths.directory)
-                .map_err(|_| Failure::message("Unable to inspect the current Git repository"))?
-                .ok_or_else(|| {
-                    Failure::message("The current Location is not inside a Git repository")
-                })?;
+            let paths_for_discover = self.paths.clone();
+            let repository = crate::exec::spawn_blocking(move || {
+                paths_for_discover
+                    .git
+                    .discover(&paths_for_discover.directory)
+            })
+            .await
+            .map_err(|_| Failure::message("Unable to inspect the current Git repository"))?
+            .map_err(|_| Failure::message("Unable to inspect the current Git repository"))?
+            .ok_or_else(|| {
+                Failure::message("The current Location is not inside a Git repository")
+            })?;
             if action == "list" {
                 self.policy
                     .assert(
@@ -62,42 +66,47 @@ impl Tool for Worktree {
                     )
                     .await
                     .map_err(|_| Failure::message("Unable to list worktrees: permission denied"))?;
-                let entries = worktree::list(&self.paths.git, &repository)
-                    .map_err(|_| Failure::message("Unable to list repository worktrees"))?;
-                let current = std::fs::canonicalize(&self.paths.directory)
-                    .map_err(|_| Failure::message("Unable to inspect the current Location"))?;
-                let mut items = Vec::new();
-                let mut display = Vec::new();
-                for entry in entries {
-                    let branch = self
-                        .paths
-                        .git
-                        .checked(
-                            "branch",
-                            &entry.directory,
-                            &["branch", "--show-current"],
-                            None,
-                            None,
-                        )
-                        .map_err(|_| Failure::message("Unable to list repository worktrees"))?
-                        .text()
-                        .trim()
-                        .to_owned();
-                    let branch = (!branch.is_empty()).then_some(branch);
-                    let target = path_text(&entry.directory).replace('\\', "/");
-                    let is_current = filesystem::contains(&entry.directory, &current);
-                    display.push(format!(
-                        "{}: {} ({})",
-                        if is_current { "Current" } else { "Worktree" },
-                        target,
-                        branch.as_deref().unwrap_or("detached HEAD")
-                    ));
-                    let mut item = ObjectEncoder::new().field("path", target.as_str());
-                    if let Some(branch) = &branch {
-                        item = item.field("branch", branch.as_str());
+                let paths = self.paths.clone();
+                let (items, display) = crate::exec::spawn_blocking(move || {
+                    let entries = worktree::list(&paths.git, &repository)
+                        .map_err(|_| Failure::message("Unable to list repository worktrees"))?;
+                    let current = std::fs::canonicalize(&paths.directory)
+                        .map_err(|_| Failure::message("Unable to inspect the current Location"))?;
+                    let mut items = Vec::new();
+                    let mut display = Vec::new();
+                    for entry in entries {
+                        let branch = paths
+                            .git
+                            .checked(
+                                "branch",
+                                &entry.directory,
+                                &["branch", "--show-current"],
+                                None,
+                                None,
+                            )
+                            .map_err(|_| Failure::message("Unable to list repository worktrees"))?
+                            .text()
+                            .trim()
+                            .to_owned();
+                        let branch = (!branch.is_empty()).then_some(branch);
+                        let target = path_text(&entry.directory).replace('\\', "/");
+                        let is_current = filesystem::contains(&entry.directory, &current);
+                        display.push(format!(
+                            "{}: {} ({})",
+                            if is_current { "Current" } else { "Worktree" },
+                            target,
+                            branch.as_deref().unwrap_or("detached HEAD")
+                        ));
+                        let mut item = ObjectEncoder::new().field("path", target.as_str());
+                        if let Some(branch) = &branch {
+                            item = item.field("branch", branch.as_str());
+                        }
+                        items.push(item.field("current", &is_current).finish());
                     }
-                    items.push(item.field("current", &is_current).finish());
-                }
+                    Ok::<_, Failure>((items, display))
+                })
+                .await
+                .map_err(|_| Failure::message("Unable to list repository worktrees"))??;
                 let summary = if display.is_empty() {
                     "No worktrees found".to_owned()
                 } else {
@@ -159,7 +168,7 @@ pub async fn create_managed_worktree(
         )
         .await
         .map_err(|_| Failure::message("Unable to create worktree: permission denied"))?;
-    if target.exists() {
+    if crate::exec::fs::try_exists(&target).await.unwrap_or(false) {
         return Err(Failure::message(format!(
             "A worktree named {name} already exists"
         )));
@@ -187,19 +196,28 @@ pub async fn create_managed_worktree(
                 .review_message()
                 .map_or_else(rejected, Failure::message)
         })?;
-    let created = worktree::create_managed(&paths.git, repository, &paths.data, name);
+    let git = paths.git.clone();
+    let repo = repository.clone();
+    let data = paths.data.clone();
+    let name_owned = name.to_owned();
+    let created = crate::exec::spawn_blocking(move || {
+        worktree::create_managed(&git, &repo, &data, &name_owned)
+    })
+    .await;
     reservation.release();
-    let created = created.map_err(|error| {
-        let message = error.message.to_ascii_lowercase();
-        if message.contains("branch") && message.contains("already exists") {
-            return Failure::message(format!("A branch named {name} already exists"));
-        }
-        if message.contains("already exists") {
-            return Failure::message(format!(
-                "A worktree named {name} already exists at {target_text}"
-            ));
-        }
-        Failure::message(format!("Unable to create Git worktree: {error}"))
-    })?;
+    let created = created
+        .map_err(|error| Failure::message(format!("Unable to create Git worktree: {error}")))?
+        .map_err(|error| {
+            let message = error.message.to_ascii_lowercase();
+            if message.contains("branch") && message.contains("already exists") {
+                return Failure::message(format!("A branch named {name} already exists"));
+            }
+            if message.contains("already exists") {
+                return Failure::message(format!(
+                    "A worktree named {name} already exists at {target_text}"
+                ));
+            }
+            Failure::message(format!("Unable to create Git worktree: {error}"))
+        })?;
     Ok(path_text(&created.worktree).replace('\\', "/"))
 }

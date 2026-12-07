@@ -38,7 +38,6 @@ pub async fn read(
         let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh);
         if selected.is_none_or(|selected| {
             accounting_matches(&ready.revision, selected.accounting_revision.as_ref())
-                && crate::provider_usage::current(&invocation, &selected)
         }) {
             ready.quota = quota;
         }

@@ -69,17 +69,22 @@ pub(super) struct Publication {
 }
 
 impl Publication {
-    pub fn current(&self, store: &Client) -> bool {
+    pub fn epoch_current(&self) -> bool {
         *self
             .fence
             .epoch
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             == self.fence.expected_epoch
-            && self.source_current(store)
+    }
+    pub fn current(&self, store: &Client) -> bool {
+        self.epoch_current() && self.source_current(store)
     }
     pub fn source_current(&self, store: &Client) -> bool {
         store.versions_current(&self.versions) && self.fence.source_current(store)
+    }
+    pub fn privacy_current_in(&self, snapshot: &crate::Snapshot, store: &Client) -> bool {
+        self.fence.privacy_current_in(snapshot, store)
     }
     pub fn verified(&self, value: &UsagePresentation) -> bool {
         let epochs = self
@@ -131,6 +136,13 @@ impl UsageStageFence {
                                 && current.privacy == self.delivery.privacy
                         })
                     })
+            })
+    }
+
+    pub(super) fn privacy_current_in(&self, snapshot: &crate::Snapshot, store: &Client) -> bool {
+        !store.is_fenced()
+            && Self::capture_delivery(snapshot, store).is_ok_and(|delivery| {
+                delivery.is_some_and(|current| current.privacy == self.delivery.privacy)
             })
     }
 
@@ -383,8 +395,10 @@ pub(super) fn payload(data: &UsageData, value: &UsagePresentation) -> String {
 impl Stage {
     pub(super) fn failed(&mut self) {
         self.failed = true;
-        self.active = None;
         self.candidate = None;
+    }
+    pub(super) fn is_failed(&self) -> bool {
+        self.failed
     }
     pub(super) fn published(&self) -> Result<&Publication, Error> {
         self.active.as_ref().ok_or(if self.failed {
@@ -561,5 +575,50 @@ impl Stage {
             self.failed();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Metadata, Options, Store, TableSpec, native};
+
+    #[test]
+    fn stage_failed_preserves_last_valid_active_publication() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([71; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let mut stage = Stage::default();
+        assert!(matches!(stage.published(), Err(Error::Unavailable)));
+        stage.failed();
+        assert!(stage.is_failed());
+        assert!(matches!(stage.published(), Err(Error::Preparation)));
+
+        let snapshot = client.snapshot().unwrap();
+        let versions = snapshot
+            .versions(&[crate::session::SessionTable::NAME])
+            .unwrap();
+        let fence = UsageStageFence {
+            delivery: UsageStageFence::capture_delivery(&snapshot, &client)
+                .unwrap()
+                .unwrap(),
+            source_versions: versions.clone(),
+            epoch: Arc::new(Mutex::new(0)),
+            expected_epoch: 0,
+            price_epochs: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let build = stage.begin(fence).unwrap();
+        stage.publish(&client, build, versions).unwrap();
+        let published_rev = stage.published().unwrap().revision.clone();
+        assert!(!stage.is_failed());
+
+        stage.failed();
+        assert!(stage.is_failed());
+        assert_eq!(stage.published().unwrap().revision, published_rev);
+        store.shutdown().unwrap();
     }
 }

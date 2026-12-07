@@ -746,7 +746,6 @@ async fn connect(
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completed, results) =
         async_channel::bounded::<(String, Option<Settled>)>(limits::PENDING_REQUESTS as usize);
-    let mut next_send = Instant::now();
     let mut next_quota_refresh = Instant::now() + QUOTA_REFRESH;
     let mut invalidation_pending = false;
     let mut woken = false;
@@ -840,9 +839,7 @@ async fn connect(
         driver.feed_transfers()?;
         driver.feed_events()?;
         let mut sent = false;
-        if Instant::now() >= next_send
-            && let Some(prepared) = driver.machine.prepare_handoff(driver.now())
-        {
+        if let Some(prepared) = driver.machine.prepare_handoff(driver.now()) {
             let track_id = prepared.track_id().map(str::to_owned);
             let end_track = matches!(
                 prepared.frame().body,
@@ -899,7 +896,6 @@ async fn connect(
                 if let Some(id) = association {
                     driver.settle_subscription(&id)?;
                 }
-                next_send = Instant::now() + Duration::from_millis(25);
                 sent = true;
             }
         }
@@ -913,8 +909,7 @@ async fn connect(
                 _ => {}
             }
         }
-        let now = Instant::now();
-        if sent && next_send <= now {
+        if sent {
             continue;
         }
         let mut deadline = if driver.established {
@@ -927,9 +922,6 @@ async fn connect(
         } else {
             None
         };
-        if next_send > now {
-            deadline = Some(deadline.map_or(next_send, |value| value.min(next_send)));
-        }
         if let Some(due) = driver.machine.next_deadline() {
             let due = driver.started + Duration::from_millis(due);
             deadline = Some(deadline.map_or(due, |value| value.min(due)));

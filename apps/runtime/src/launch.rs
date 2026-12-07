@@ -926,28 +926,74 @@ fn run_bootstrap(
     };
     startup_stage("launch_admission", started);
     let prepare_started = Instant::now();
-    let existing_store = match prepare_store(config) {
-        Ok(existing) => existing,
-        Err(error) => {
-            let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
-            return launch_results([
-                body,
-                memory.close().map_err(message),
-                diagnostics.close().map_err(message),
-            ]);
+    let existing_store = if managed.is_some() {
+        let prepare_config = config.clone();
+        let prepared = runtime.block_on(async {
+            ycoding_core::exec::spawn_blocking(move || prepare_store(&prepare_config))
+                .await
+                .map_err(|error| BootFailure::Retained(message(error)))?
+        });
+        match prepared {
+            Ok(existing) => existing,
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
+        }
+    } else {
+        match prepare_store(config) {
+            Ok(existing) => existing,
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
         }
     };
     startup_stage("store_prepare", prepare_started);
+    if managed
+        .as_ref()
+        .is_some_and(|managed| *managed.stopped.borrow())
+    {
+        return launch_results([
+            memory.close().map_err(message),
+            diagnostics.close().map_err(message),
+        ]);
+    }
     let open_started = Instant::now();
-    let store = match open_store(config, existing_store) {
-        Ok(store) => store,
-        Err(error) => {
-            let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
-            return launch_results([
-                body,
-                memory.close().map_err(message),
-                diagnostics.close().map_err(message),
-            ]);
+    let store = if managed.is_some() {
+        match runtime.block_on(HostedStore::open_off_reactor(
+            config.clone(),
+            existing_store,
+        )) {
+            Ok(store) => store,
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
+        }
+    } else {
+        match open_store(config, existing_store) {
+            Ok(store) => HostedStore::Local(store),
+            Err(error) => {
+                let body = runtime.block_on(boot_failure(config, managed.as_mut(), error));
+                return launch_results([
+                    body,
+                    memory.close().map_err(message),
+                    diagnostics.close().map_err(message),
+                ]);
+            }
         }
     };
     startup_stage("store_open", open_started);
@@ -960,7 +1006,7 @@ fn run_bootstrap(
                 runtime.block_on(run_hosted(
                     &owner,
                     config,
-                    &store,
+                    store.client(),
                     managed.as_mut(),
                     started,
                 ))
@@ -986,7 +1032,7 @@ fn run_bootstrap(
     };
     let memory_result = memory.close().map_err(message);
     let diagnostics_result = diagnostics.close().map_err(message);
-    let store_result = store.shutdown().map_err(message);
+    let store_result = store.shutdown();
     launch_results([
         body,
         cleanup,
@@ -1013,7 +1059,7 @@ pub(crate) fn startup_stage(stage: &'static str, started: Instant) {
 async fn run_hosted(
     owner: &crate::Handle,
     config: &LaunchConfig,
-    store: &Store,
+    client: ycoding_core::ycoding_store::Client,
     managed: Option<&mut ManagedLaunch>,
     started: Instant,
 ) -> Result<(), LaunchError> {
@@ -1029,7 +1075,7 @@ async fn run_hosted(
         None => process_identity(config)?,
     };
     let (announce, ready) = see::sync::channel(false);
-    let built = build_services(owner, config, store.client(), identity, Some(ready)).await;
+    let built = build_services(owner, config, client, identity, Some(ready)).await;
     startup_stage("service_composition", composition_started);
     let services = match built {
         Ok(services) => services,
@@ -1658,7 +1704,11 @@ fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) ->
     ycoding_core::exec::spawn(async move {
         loop {
             ycoding_core::exec::sleep(Duration::from_secs(5)).await;
-            if !registration.owns() {
+            let check = registration.clone();
+            let owned = ycoding_core::exec::spawn_blocking(move || check.owns())
+                .await
+                .unwrap_or(false);
+            if !owned {
                 stop.wake();
                 return;
             }
@@ -1947,6 +1997,89 @@ fn metadata() -> Result<Metadata, LaunchError> {
         *byte = u8::from_str_radix(&id[index * 2..index * 2 + 2], 16).map_err(message)?;
     }
     Ok(Metadata::new(bytes, 1))
+}
+
+enum HostedStore {
+    Local(Store),
+    Threaded(ThreadedStore),
+}
+
+struct ThreadedStore {
+    client: ycoding_core::ycoding_store::Client,
+    shutdown: Option<std::sync::mpsc::SyncSender<()>>,
+    owner: Option<std::thread::JoinHandle<Result<(), LaunchError>>>,
+}
+
+impl Drop for ThreadedStore {
+    fn drop(&mut self) {
+        self.shutdown.take();
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
+        }
+    }
+}
+
+impl HostedStore {
+    async fn open_off_reactor(config: LaunchConfig, existing: bool) -> Result<Self, BootFailure> {
+        let (ready_tx, ready_rx) = futures_channel::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let owner = std::thread::Builder::new()
+            .name("ycoding-store-owner".into())
+            .spawn(move || {
+                let store = match open_store(&config, existing) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return Ok(());
+                    }
+                };
+                if ready_tx.send(Ok(store.client())).is_err() {
+                    return store.shutdown().map_err(message);
+                }
+                let _ = shutdown_rx.recv();
+                store.shutdown().map_err(message)
+            })
+            .map_err(BootFailure::from)?;
+        match ready_rx.await {
+            Ok(Ok(client)) => Ok(Self::Threaded(ThreadedStore {
+                client,
+                shutdown: Some(shutdown_tx),
+                owner: Some(owner),
+            })),
+            Ok(Err(error)) => {
+                let _ = owner.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = owner.join();
+                Err(BootFailure::Retained(LaunchError::Message(
+                    "store owner thread exited during startup".into(),
+                )))
+            }
+        }
+    }
+
+    fn client(&self) -> ycoding_core::ycoding_store::Client {
+        match self {
+            Self::Local(store) => store.client(),
+            Self::Threaded(store) => store.client.clone(),
+        }
+    }
+
+    fn shutdown(self) -> Result<(), LaunchError> {
+        match self {
+            Self::Local(store) => store.shutdown().map_err(message),
+            Self::Threaded(mut store) => {
+                store.shutdown.take();
+                match store.owner.take() {
+                    Some(owner) => owner.join().unwrap_or_else(|_| {
+                        Err(LaunchError::Message("store owner panicked".into()))
+                    }),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
 }
 
 fn prepare_store(config: &LaunchConfig) -> Result<bool, BootFailure> {

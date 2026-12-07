@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -69,6 +69,7 @@ pub(super) fn run(
         before_release: None,
         lease: None,
     };
+    let mut watchdog = Watchdog::start().ok();
     while let Ok(command) = receiver.recv() {
         let cancellation = &command.cancellation;
         let deadline = command.deadline;
@@ -81,9 +82,13 @@ pub(super) fn run(
                     &operation,
                     Operation::Wake | Operation::Rebuild | Operation::Purge | Operation::Report(..)
                 );
-                let result = serve(&mut worker, cancellation, deadline, |worker| {
-                    worker.execute(operation, cancellation, deadline)
-                });
+                let result = serve(
+                    &mut worker,
+                    &mut watchdog,
+                    cancellation,
+                    deadline,
+                    |worker| worker.execute(operation, cancellation, deadline),
+                );
                 let querying = cancellation
                     .0
                     .state
@@ -98,9 +103,13 @@ pub(super) fn run(
                 }
             }
             Request::Maintain(reply) => {
-                let result = serve(&mut worker, cancellation, deadline, |worker| {
-                    worker.maintain(cancellation, deadline)
-                });
+                let result = serve(
+                    &mut worker,
+                    &mut watchdog,
+                    cancellation,
+                    deadline,
+                    |worker| worker.maintain(cancellation, deadline),
+                );
                 if !matches!(result, Ok(Maintenance::Pending)) {
                     publish_storage(&storage_exhausted, &result);
                 }
@@ -120,6 +129,7 @@ fn publish_storage<T>(exhausted: &AtomicBool, result: &Result<T, Error>) {
 
 fn serve<T>(
     worker: &mut Worker,
+    watchdog: &mut Option<Watchdog>,
     cancellation: &Cancellation,
     deadline: Instant,
     work: impl FnOnce(&mut Worker) -> Result<T, Error>,
@@ -127,31 +137,36 @@ fn serve<T>(
     let result = cancellation
         .enter(Phase::Worker, None, deadline)
         .and_then(|_| {
-            DeadlineGuard::start(cancellation.clone(), deadline).and_then(|guard| {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let lease = worker
-                        .lease
-                        .is_none()
-                        .then(|| lock_root(&worker.root))
-                        .transpose()?;
-                    if worker.connection.is_none()
-                        && worker.progress.is_none()
-                        && worker.staged.is_none()
-                    {
-                        cleanup_spill(&worker.root)?;
-                    }
-                    if let Some(lease) = lease {
-                        worker.lease = Some(lease);
-                    }
-                    work(worker)
-                }))
-                .unwrap_or_else(|_| {
-                    worker.progress = None;
-                    Err(Error::Unavailable)
-                });
-                drop(guard);
-                cancellation.check(deadline).and(result)
-            })
+            if watchdog.is_none() {
+                *watchdog = Some(Watchdog::start()?);
+            }
+            let guard = watchdog
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .arm(cancellation.clone(), deadline);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let lease = worker
+                    .lease
+                    .is_none()
+                    .then(|| lock_root(&worker.root))
+                    .transpose()?;
+                if worker.connection.is_none()
+                    && worker.progress.is_none()
+                    && worker.staged.is_none()
+                {
+                    cleanup_spill(&worker.root)?;
+                }
+                if let Some(lease) = lease {
+                    worker.lease = Some(lease);
+                }
+                work(worker)
+            }))
+            .unwrap_or_else(|_| {
+                worker.progress = None;
+                Err(Error::Unavailable)
+            });
+            drop(guard);
+            cancellation.check(deadline).and(result)
         });
     if let Err(error) = &result
         && !matches!(
@@ -1534,48 +1549,202 @@ fn open(root: &Path, state: &Delivery, bytes: u64) -> Result<numeric::Native, Er
     numeric::open(root, Some(&filename(state)), bytes)
 }
 
-struct DeadlineGuard {
-    done: Option<mpsc::SyncSender<()>>,
-    worker: Option<JoinHandle<()>>,
+struct WatchdogState {
+    active: Option<(Cancellation, Instant)>,
+    generation: u64,
+    stopped: bool,
 }
-impl DeadlineGuard {
-    fn start(cancellation: Cancellation, deadline: Instant) -> Result<Self, Error> {
-        let (done, receipt) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
+
+struct Watchdog {
+    shared: Arc<(Mutex<WatchdogState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct WatchdogGuard<'a> {
+    watchdog: &'a Watchdog,
+    generation: u64,
+}
+
+fn trigger_deadline(cancellation: &Cancellation) {
+    let interrupt = {
+        let mut state = cancellation
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.expired = true;
+        state.interrupt.clone()
+    };
+    if let Some(interrupt) = interrupt {
+        interrupt.interrupt();
+    }
+}
+
+impl Watchdog {
+    fn start() -> Result<Self, Error> {
+        let shared = Arc::new((
+            Mutex::new(WatchdogState {
+                active: None,
+                generation: 0,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let thread = thread::Builder::new()
             .name("ycoding-analytics-deadline".to_owned())
             .spawn(move || {
-                if receipt
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .is_err()
-                {
-                    let interrupt = {
-                        let mut state = cancellation
-                            .0
-                            .state
-                            .lock()
+                let (lock, condvar) = &*worker_shared;
+                let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                loop {
+                    if state.stopped {
+                        break;
+                    }
+                    let Some((cancellation, deadline)) = state.active.clone() else {
+                        state = condvar
+                            .wait(state)
                             .unwrap_or_else(|error| error.into_inner());
-                        state.expired = true;
-                        state.interrupt.clone()
+                        continue;
                     };
-                    if let Some(interrupt) = interrupt {
-                        interrupt.interrupt();
+                    let expected = state.generation;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        state.active = None;
+                        drop(state);
+                        trigger_deadline(&cancellation);
+                        state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                        continue;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (guard, timeout) = condvar
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    state = guard;
+                    if state.stopped {
+                        break;
+                    }
+                    if timeout.timed_out()
+                        && state.generation == expected
+                        && state.active.is_some()
+                        && Instant::now() >= deadline
+                    {
+                        state.active = None;
+                        drop(state);
+                        trigger_deadline(&cancellation);
+                        state = lock.lock().unwrap_or_else(|error| error.into_inner());
                     }
                 }
             })?;
         Ok(Self {
-            done: Some(done),
-            worker: Some(worker),
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn arm(&self, cancellation: Cancellation, deadline: Instant) -> WatchdogGuard<'_> {
+        let generation = self.arm_raw(cancellation, deadline);
+        WatchdogGuard {
+            watchdog: self,
+            generation,
+        }
+    }
+
+    fn arm_raw(&self, cancellation: Cancellation, deadline: Instant) -> u64 {
+        let (lock, condvar) = &*self.shared;
+        let generation = {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.active = Some((cancellation, deadline));
+            state.generation
+        };
+        condvar.notify_one();
+        generation
+    }
+
+    fn disarm_raw(&self, generation: u64) {
+        let (lock, condvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if state.generation == generation {
+            state.active = None;
+            condvar.notify_one();
+        }
+    }
+}
+
+impl Drop for WatchdogGuard<'_> {
+    fn drop(&mut self) {
+        self.watchdog.disarm_raw(self.generation);
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            state.stopped = true;
+            state.active = None;
+        }
+        condvar.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+struct DeadlineGuard {
+    watchdog: Watchdog,
+    generation: u64,
+}
+#[cfg(test)]
+impl DeadlineGuard {
+    fn start(cancellation: Cancellation, deadline: Instant) -> Result<Self, Error> {
+        let watchdog = Watchdog::start()?;
+        let generation = watchdog.arm_raw(cancellation, deadline);
+        Ok(Self {
+            watchdog,
+            generation,
         })
     }
 }
+#[cfg(test)]
 impl Drop for DeadlineGuard {
     fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
+        self.watchdog.disarm_raw(self.generation);
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn single_persistent_watchdog_reuses_one_thread_and_fires_only_on_timeout() {
+        let watchdog = Watchdog::start().unwrap();
+        let thread_id = watchdog.thread.as_ref().unwrap().thread().id();
+
+        for _ in 0..8 {
+            let cancellation = Cancellation::default();
+            let guard = watchdog.arm(
+                cancellation.clone(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            drop(guard);
+            assert!(!cancellation.0.state.lock().unwrap().expired);
+            assert_eq!(watchdog.thread.as_ref().unwrap().thread().id(), thread_id);
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+
+        let expiring = Cancellation::default();
+        let _guard = watchdog.arm(expiring.clone(), Instant::now() + Duration::from_millis(20));
+        let start = Instant::now();
+        while !expiring.0.state.lock().unwrap().expired {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
         }
+        drop(_guard);
+        drop(watchdog);
     }
 }
 

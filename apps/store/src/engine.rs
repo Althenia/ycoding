@@ -69,6 +69,18 @@ pub struct Store {
 pub struct Client(Arc<Shared>, Option<Arc<ReadBudget>>);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageMetrics {
+    pub physical_bytes: u64,
+    pub logical_live_bytes: u64,
+    pub index_bytes: u64,
+    pub table_bytes: BTreeMap<&'static str, u64>,
+    pub active_snapshots: usize,
+    pub max_snapshots: usize,
+    pub committed_writes: u64,
+    pub estimated_reclaimable_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadUsage {
     pub work: usize,
     pub rows: usize,
@@ -197,6 +209,7 @@ impl Observers {
 struct Shared {
     usage_validation: Arc<crate::usage_cells::Validation>,
     storage_budget: Option<Budget>,
+    path: Option<std::path::PathBuf>,
     backup: Mutex<crate::backup::State>,
     analytics: Mutex<crate::analytics::Link>,
     observers: Arc<Observers>,
@@ -207,6 +220,7 @@ struct Shared {
     fenced: Arc<AtomicBool>,
     stamp: Arc<Stamp>,
     snapshots: Arc<AtomicUsize>,
+    committed_writes: Arc<AtomicU64>,
     options: Options,
     catalog: Catalog,
     metadata: Metadata,
@@ -336,6 +350,7 @@ impl Store {
                 Arc::new(Shared {
                     usage_validation,
                     storage_budget,
+                    path: path.clone(),
                     backup: Mutex::new(crate::backup::State::new(path)),
                     analytics: Mutex::default(),
                     observers: Arc::default(),
@@ -349,6 +364,7 @@ impl Store {
                         tables: TableVersions::new(catalog),
                     }),
                     snapshots: Arc::new(AtomicUsize::new(0)),
+                    committed_writes: Arc::new(AtomicU64::new(0)),
                     options,
                     catalog,
                     metadata,
@@ -405,6 +421,7 @@ impl Store {
             self.client.0.catalog,
             &self.client.0.fenced,
             &self.client.0.stamp,
+            &self.client.0.committed_writes,
             &self.client.0.metadata,
             &self.client.0.observers,
             operation,
@@ -497,6 +514,111 @@ impl Client {
             |_| {},
         )
     }
+
+    pub fn reclaim_compacted(&self) -> Result<Receipt<bool>, Error> {
+        let shared = Arc::downgrade(&self.0);
+        self.submit_operation(
+            false,
+            move |database, fenced, _| {
+                let shared = shared.upgrade().ok_or(Error::Closed)?;
+                try_compact(&shared, database, fenced)
+            },
+            true,
+            |_| {},
+        )
+    }
+
+    pub fn active_snapshots(&self) -> usize {
+        self.0.snapshots.load(Ordering::Acquire)
+    }
+
+    pub fn storage_metrics(&self) -> Result<StorageMetrics, Error> {
+        if self.0.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        if self.is_fenced() {
+            return Err(Error::WriterFenced);
+        }
+        let active_snapshots = self.active_snapshots();
+        let max_snapshots = self.0.options.max_snapshots;
+        let committed_writes = self.0.committed_writes.load(Ordering::Relaxed);
+        let database = {
+            let guard = self
+                .0
+                .database
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().cloned().ok_or(Error::Closed)?
+        };
+        let read = database.begin_read()?;
+        let mut logical_live_bytes = 0_u64;
+        let mut index_bytes = 0_u64;
+        let mut total_live_and_meta = 0_u64;
+        let mut fragmented_bytes = 0_u64;
+        let mut table_bytes = BTreeMap::new();
+        for table in self.0.catalog.tables() {
+            match read.open_table(definition(table.name)) {
+                Ok(opened) => {
+                    let stats = opened.stats()?;
+                    let stored = stats.stored_bytes();
+                    logical_live_bytes = logical_live_bytes.saturating_add(stored);
+                    table_bytes.insert(table.name, stored);
+                    total_live_and_meta = total_live_and_meta
+                        .saturating_add(stored)
+                        .saturating_add(stats.metadata_bytes());
+                    fragmented_bytes = fragmented_bytes.saturating_add(stats.fragmented_bytes());
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            for index in table.indexes {
+                match read.open_table(definition(index.name)) {
+                    Ok(opened) => {
+                        let stats = opened.stats()?;
+                        let stored = stats.stored_bytes();
+                        index_bytes = index_bytes.saturating_add(stored);
+                        total_live_and_meta = total_live_and_meta
+                            .saturating_add(stored)
+                            .saturating_add(stats.metadata_bytes());
+                        fragmented_bytes =
+                            fragmented_bytes.saturating_add(stats.fragmented_bytes());
+                    }
+                    Err(redb::TableError::TableDoesNotExist(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        match read.open_table(definition("storage_metadata")) {
+            Ok(opened) => {
+                let stats = opened.stats()?;
+                total_live_and_meta = total_live_and_meta
+                    .saturating_add(stats.stored_bytes())
+                    .saturating_add(stats.metadata_bytes());
+                fragmented_bytes = fragmented_bytes.saturating_add(stats.fragmented_bytes());
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        drop(read);
+        let physical_bytes = match &self.0.path {
+            Some(path) => std::fs::metadata(path)?.len(),
+            None => total_live_and_meta.saturating_add(fragmented_bytes),
+        };
+        let estimated_reclaimable_bytes = physical_bytes
+            .saturating_sub(total_live_and_meta)
+            .max(fragmented_bytes)
+            .min(physical_bytes);
+        Ok(StorageMetrics {
+            physical_bytes,
+            logical_live_bytes,
+            index_bytes,
+            table_bytes,
+            active_snapshots,
+            max_snapshots,
+            committed_writes,
+            estimated_reclaimable_bytes,
+        })
+    }
     pub(crate) fn attach_analytics(&self, link: crate::analytics::Link) {
         *self
             .0
@@ -538,12 +660,22 @@ impl Client {
         let catalog = self.0.catalog;
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
+        let committed_writes = Arc::clone(&self.0.committed_writes);
         let budget = self.1.clone();
         let validation = self.0.usage_validation.clone();
         self.submit_operation(
             true,
             move |db, fenced, metadata| {
-                let value = transact(db, catalog, fenced, &stamp, metadata, &observers, operation)?;
+                let value = transact(
+                    db,
+                    catalog,
+                    fenced,
+                    &stamp,
+                    &committed_writes,
+                    metadata,
+                    &observers,
+                    operation,
+                )?;
                 let usage_validated = validation.complete();
                 let (read, view) = stamped(&database, &stamp)?;
                 Ok((
@@ -601,11 +733,19 @@ impl Client {
         let catalog = self.0.catalog;
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
+        let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
             true,
             move |database, fenced, metadata| {
                 transact(
-                    database, catalog, fenced, &stamp, metadata, &observers, operation,
+                    database,
+                    catalog,
+                    fenced,
+                    &stamp,
+                    &committed_writes,
+                    metadata,
+                    &observers,
+                    operation,
                 )
             },
             true,
@@ -622,11 +762,19 @@ impl Client {
         let catalog = self.0.catalog;
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
+        let committed_writes = Arc::clone(&self.0.committed_writes);
         self.submit_operation(
             true,
             move |database, fenced, metadata| {
                 transact(
-                    database, catalog, fenced, &stamp, metadata, &observers, operation,
+                    database,
+                    catalog,
+                    fenced,
+                    &stamp,
+                    &committed_writes,
+                    metadata,
+                    &observers,
+                    operation,
                 )
             },
             false,
@@ -860,10 +1008,16 @@ fn try_compact(
     database: &mut Arc<Database>,
     fenced: &AtomicBool,
 ) -> Result<bool, Error> {
+    if shared.snapshots.load(Ordering::Acquire) > 0 {
+        return Ok(false);
+    }
     let mut slot = shared
         .database
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    if shared.snapshots.load(Ordering::Acquire) > 0 {
+        return Ok(false);
+    }
     slot.take();
     let compacted = Arc::get_mut(database).map(|exclusive| exclusive.compact().map(drop));
     *slot = Some(Arc::clone(database));
@@ -963,11 +1117,13 @@ fn stamped(
     Ok((read, view))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transact<R>(
     database: &Database,
     catalog: Catalog,
     fenced: &AtomicBool,
     stamp: &Stamp,
+    committed_writes: &AtomicU64,
     metadata: &Metadata,
     observers: &Observers,
     operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
@@ -1006,6 +1162,9 @@ fn transact<R>(
             }
             match committed {
                 Ok(()) => {
+                    if dirty {
+                        committed_writes.fetch_add(1, Ordering::Relaxed);
+                    }
                     observers.committed(&changed);
                     observers.notify(&events);
                     Ok(value)
@@ -3170,11 +3329,21 @@ mod tests {
             .unwrap();
 
         let held = store.snapshot().unwrap();
-        store.reclaim().unwrap().wait().unwrap();
+        assert_eq!(store.active_snapshots(), 1);
+        assert!(!store.reclaim_compacted().unwrap().wait().unwrap());
         let after_skipped_reclaim = std::fs::metadata(&path).unwrap().len();
         assert!(after_skipped_reclaim >= high_water);
 
+        let metrics_before = store.storage_metrics().unwrap();
+        assert_eq!(metrics_before.active_snapshots, 1);
+        assert_eq!(metrics_before.max_snapshots, Options::core().max_snapshots);
+        assert!(metrics_before.committed_writes >= 2);
+        assert_eq!(metrics_before.physical_bytes, after_skipped_reclaim);
+        assert!(metrics_before.estimated_reclaimable_bytes > 0);
+        assert!(metrics_before.table_bytes.contains_key(Blob::NAME));
+
         drop(held);
+        assert_eq!(store.active_snapshots(), 0);
 
         store
             .submit(|tx| tx.put::<Blob>(&(34, b"after-snapshot".to_vec())))
@@ -3184,9 +3353,13 @@ mod tests {
         let after_ordinary_write = std::fs::metadata(&path).unwrap().len();
         assert!(after_ordinary_write > high_water / 2);
 
-        store.reclaim().unwrap().wait().unwrap();
+        assert!(store.reclaim_compacted().unwrap().wait().unwrap());
         let after_explicit_reclaim = std::fs::metadata(&path).unwrap().len();
         assert!(after_explicit_reclaim < after_ordinary_write / 2);
+        let metrics_after = store.storage_metrics().unwrap();
+        assert_eq!(metrics_after.active_snapshots, 0);
+        assert_eq!(metrics_after.physical_bytes, after_explicit_reclaim);
+        assert!(metrics_after.physical_bytes < metrics_before.physical_bytes);
         assert_eq!(
             store
                 .snapshot()

@@ -41,6 +41,7 @@ const TOKEN_OUT_OF_BAND: u64 = 0x00;
 pub(crate) const PARAM_FORWARD: u64 = 0x10;
 pub(crate) const EXTENSION_BYTES: u64 = 64 * 1024;
 const CONTROL_BYTES: usize = 65_535;
+const READ_AHEAD: usize = 4096;
 
 #[derive(Debug)]
 pub(crate) struct Malformed;
@@ -73,117 +74,125 @@ fn namespace(buffer: &mut BytesMut, parts: &[&str]) {
     }
 }
 
-fn message(kind: u64, body: BytesMut) -> Bytes {
-    let mut buffer = BytesMut::with_capacity(body.len() + 10);
+fn encode_message(kind: u64, capacity: usize, write_body: impl FnOnce(&mut BytesMut)) -> Bytes {
+    let mut buffer = BytesMut::with_capacity(capacity + 10);
     varint(&mut buffer, kind);
-    buffer.put_u16(body.len() as u16);
-    buffer.put_slice(&body);
+    let len_offset = buffer.len();
+    buffer.put_u16(0);
+    let body_start = buffer.len();
+    write_body(&mut buffer);
+    let body_len = (buffer.len() - body_start) as u16;
+    buffer[len_offset..body_start].copy_from_slice(&body_len.to_be_bytes());
     buffer.freeze()
 }
 
 pub(crate) fn client_setup(token: Option<&[u8]>) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, if token.is_some() { 2 } else { 1 });
-    varint(&mut body, PARAM_MAX_REQUEST_ID);
-    varint(&mut body, REQUEST_LIMIT);
-    if let Some(token) = token {
-        let mut value = BytesMut::new();
-        varint(&mut value, TOKEN_USE_VALUE);
-        varint(&mut value, TOKEN_OUT_OF_BAND);
-        value.put_slice(token);
-        varint(&mut body, PARAM_AUTHORIZATION_TOKEN - PARAM_MAX_REQUEST_ID);
-        sized(&mut body, &value);
-    }
-    message(CLIENT_SETUP, body)
+    let extra = token.map_or(0, |token| token.len() + 12);
+    encode_message(CLIENT_SETUP, 16 + extra, |body| {
+        varint(body, if token.is_some() { 2 } else { 1 });
+        varint(body, PARAM_MAX_REQUEST_ID);
+        varint(body, REQUEST_LIMIT);
+        if let Some(token) = token {
+            let mut value = BytesMut::with_capacity(token.len() + 2);
+            varint(&mut value, TOKEN_USE_VALUE);
+            varint(&mut value, TOKEN_OUT_OF_BAND);
+            value.put_slice(token);
+            varint(body, PARAM_AUTHORIZATION_TOKEN - PARAM_MAX_REQUEST_ID);
+            sized(body, &value);
+        }
+    })
 }
 
 pub(crate) fn server_setup() -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, 1);
-    varint(&mut body, PARAM_MAX_REQUEST_ID);
-    varint(&mut body, REQUEST_LIMIT);
-    message(SERVER_SETUP, body)
+    encode_message(SERVER_SETUP, 16, |body| {
+        varint(body, 1);
+        varint(body, PARAM_MAX_REQUEST_ID);
+        varint(body, REQUEST_LIMIT);
+    })
 }
 
 pub(crate) fn subscribe(request: u64, parts: &[&str], track: &str) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    namespace(&mut body, parts);
-    sized(&mut body, track.as_bytes());
-    varint(&mut body, 1);
-    varint(&mut body, PARAM_FORWARD);
-    varint(&mut body, 1);
-    message(SUBSCRIBE, body)
+    let ns_len: usize = parts.iter().map(|part| part.len() + 2).sum();
+    encode_message(SUBSCRIBE, 24 + ns_len + track.len(), |body| {
+        varint(body, request);
+        namespace(body, parts);
+        sized(body, track.as_bytes());
+        varint(body, 1);
+        varint(body, PARAM_FORWARD);
+        varint(body, 1);
+    })
 }
 
 pub(crate) fn subscribe_ok(request: u64, alias: u64) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    varint(&mut body, alias);
-    varint(&mut body, 0);
-    message(SUBSCRIBE_OK, body)
+    encode_message(SUBSCRIBE_OK, 20, |body| {
+        varint(body, request);
+        varint(body, alias);
+        varint(body, 0);
+    })
 }
 
 pub(crate) fn unsubscribe(request: u64) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    message(UNSUBSCRIBE, body)
+    encode_message(UNSUBSCRIBE, 8, |body| {
+        varint(body, request);
+    })
 }
 
 pub(crate) fn publish_done(request: u64, code: u64, stream_count: u64, reason: &str) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    varint(&mut body, code);
-    varint(&mut body, stream_count);
-    sized(&mut body, reason.as_bytes());
-    message(PUBLISH_DONE, body)
+    encode_message(PUBLISH_DONE, 28 + reason.len(), |body| {
+        varint(body, request);
+        varint(body, code);
+        varint(body, stream_count);
+        sized(body, reason.as_bytes());
+    })
 }
 
 pub(crate) fn subscribe_namespace(request: u64, prefix: &[&str]) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    namespace(&mut body, prefix);
-    varint(&mut body, 1);
-    varint(&mut body, 0);
-    message(SUBSCRIBE_NAMESPACE, body)
+    let ns_len: usize = prefix.iter().map(|part| part.len() + 2).sum();
+    encode_message(SUBSCRIBE_NAMESPACE, 16 + ns_len, |body| {
+        varint(body, request);
+        namespace(body, prefix);
+        varint(body, 1);
+        varint(body, 0);
+    })
 }
 
 pub(crate) fn request_error(request: u64, code: u64, reason: &str) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    varint(&mut body, code);
-    varint(&mut body, 0);
-    sized(&mut body, reason.as_bytes());
-    message(REQUEST_ERROR, body)
+    encode_message(REQUEST_ERROR, 24 + reason.len(), |body| {
+        varint(body, request);
+        varint(body, code);
+        varint(body, 0);
+        sized(body, reason.as_bytes());
+    })
 }
 
 pub(crate) fn request_ok(request: u64) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, request);
-    varint(&mut body, 0);
-    message(REQUEST_OK, body)
+    encode_message(REQUEST_OK, 12, |body| {
+        varint(body, request);
+        varint(body, 0);
+    })
 }
 
 pub(crate) fn advertised(suffix: &[&str]) -> Bytes {
-    let mut body = BytesMut::new();
-    namespace(&mut body, suffix);
-    message(NAMESPACE, body)
+    let ns_len: usize = suffix.iter().map(|part| part.len() + 2).sum();
+    encode_message(NAMESPACE, 8 + ns_len, |body| {
+        namespace(body, suffix);
+    })
 }
 
 pub(crate) fn max_request_id(limit: u64) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, limit);
-    message(MAX_REQUEST_ID, body)
+    encode_message(MAX_REQUEST_ID, 8, |body| {
+        varint(body, limit);
+    })
 }
 
 pub(crate) fn requests_blocked(limit: u64) -> Bytes {
-    let mut body = BytesMut::new();
-    varint(&mut body, limit);
-    message(REQUESTS_BLOCKED, body)
+    encode_message(REQUESTS_BLOCKED, 8, |body| {
+        varint(body, limit);
+    })
 }
 
 pub(crate) fn subgroup_header(alias: u64, subgroup: u64, priority: u8) -> Bytes {
-    let mut buffer = BytesMut::new();
+    let mut buffer = BytesMut::with_capacity(32);
     if subgroup == 0 {
         varint(&mut buffer, SUBGROUP_HEADER_ZERO);
         varint(&mut buffer, alias);
@@ -404,13 +413,19 @@ impl<R: TransportRecvStream> Reader<R> {
 
     async fn fill(&mut self, length: usize) -> Result<(), ReadError<R::Error>> {
         while self.buffer.len() < length {
+            let need = length - self.buffer.len();
             match self
                 .stream
-                .read_chunk(length - self.buffer.len())
+                .read_chunk(need.max(READ_AHEAD))
                 .await
                 .map_err(ReadError::Transport)?
             {
-                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                Some(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buffer.extend_from_slice(&chunk);
+                }
                 None => return Err(ReadError::Finished),
             }
         }
@@ -425,14 +440,19 @@ impl<R: TransportRecvStream> Reader<R> {
     }
 
     pub(crate) async fn varint_or_eof(&mut self) -> Result<Option<u64>, ReadError<R::Error>> {
-        if self.buffer.is_empty() {
+        while self.buffer.is_empty() {
             match self
                 .stream
-                .read_chunk(1)
+                .read_chunk(READ_AHEAD)
                 .await
                 .map_err(ReadError::Transport)?
             {
-                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                Some(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buffer.extend_from_slice(&chunk);
+                }
                 None => return Ok(None),
             }
         }
@@ -444,8 +464,15 @@ impl<R: TransportRecvStream> Reader<R> {
     pub(crate) async fn skip(&mut self, length: u64) -> Result<(), ReadError<R::Error>> {
         let mut remaining = usize::try_from(length).map_err(|_| ReadError::Malformed)?;
         while remaining > 0 {
+            if !self.buffer.is_empty() {
+                let take = remaining.min(self.buffer.len());
+                self.buffer.advance(take);
+                remaining -= take;
+                continue;
+            }
             let step = remaining.min(8 * 1024);
-            self.exact(step).await?;
+            self.fill(step).await?;
+            self.buffer.advance(step);
             remaining -= step;
         }
         Ok(())
@@ -457,7 +484,13 @@ impl<R: TransportRecvStream> Reader<R> {
     }
 
     pub(crate) async fn exact(&mut self, length: usize) -> Result<Bytes, ReadError<R::Error>> {
-        if length > 0 && self.buffer.is_empty() {
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
+        if self.buffer.len() >= length {
+            return Ok(self.buffer.split_to(length).freeze());
+        }
+        if self.buffer.is_empty() && length >= READ_AHEAD {
             let chunk = self
                 .stream
                 .read_chunk(length)
@@ -639,5 +672,103 @@ mod tests {
             vec![&[] as &[&str]]
         );
         assert!(matching_namespaces(&p(&["other"]), true).is_empty());
+    }
+
+    #[compio::test]
+    async fn reader_read_ahead_coalesces_varints_and_handles_trickle_and_eof() {
+        use crate::transport::{TransportError, TransportRecvStream};
+        use std::collections::VecDeque;
+
+        #[derive(Debug)]
+        struct DummyError;
+        impl std::fmt::Display for DummyError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("dummy")
+            }
+        }
+        impl std::error::Error for DummyError {}
+        impl TransportError for DummyError {
+            fn session_error(&self) -> Option<(u32, String)> {
+                None
+            }
+            fn stream_error(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        struct ChunkStream {
+            chunks: VecDeque<Bytes>,
+            reads: usize,
+        }
+
+        impl TransportRecvStream for ChunkStream {
+            type Error = DummyError;
+
+            async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, Self::Error> {
+                self.reads += 1;
+                let Some(mut front) = self.chunks.pop_front() else {
+                    return Ok(None);
+                };
+                if front.len() > max {
+                    let rest = front.split_off(max);
+                    self.chunks.push_front(rest);
+                }
+                Ok(Some(front))
+            }
+
+            fn stop(&mut self, _code: u32) {}
+
+            async fn closed(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        let mut encoded = BytesMut::new();
+        super::object_header(&mut encoded, 5);
+        encoded.extend_from_slice(b"hello");
+        super::object_header(&mut encoded, 5);
+        encoded.extend_from_slice(b"world");
+        let combined = encoded.freeze();
+
+        let mut reader = super::Reader::new(ChunkStream {
+            chunks: VecDeque::from([combined.clone()]),
+            reads: 0,
+        });
+        assert_eq!(reader.varint_or_eof().await.ok(), Some(Some(0)));
+        assert_eq!(reader.varint().await.ok(), Some(5));
+        assert_eq!(
+            reader.exact(5).await.ok(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        assert_eq!(reader.varint_or_eof().await.ok(), Some(Some(0)));
+        assert_eq!(reader.varint().await.ok(), Some(5));
+        assert_eq!(
+            reader.exact(5).await.ok(),
+            Some(Bytes::from_static(b"world"))
+        );
+        assert_eq!(reader.varint_or_eof().await.ok(), Some(None));
+        assert_eq!(reader.into_inner().reads, 2);
+
+        let trickle_chunks: VecDeque<Bytes> = combined
+            .iter()
+            .map(|byte| Bytes::copy_from_slice(&[*byte]))
+            .collect();
+        let mut trickle = super::Reader::new(ChunkStream {
+            chunks: trickle_chunks,
+            reads: 0,
+        });
+        assert_eq!(trickle.varint_or_eof().await.ok(), Some(Some(0)));
+        assert_eq!(trickle.varint().await.ok(), Some(5));
+        assert_eq!(
+            trickle.exact(5).await.ok(),
+            Some(Bytes::from_static(b"hello"))
+        );
+        assert_eq!(trickle.varint_or_eof().await.ok(), Some(Some(0)));
+        assert_eq!(trickle.varint().await.ok(), Some(5));
+        assert_eq!(
+            trickle.exact(5).await.ok(),
+            Some(Bytes::from_static(b"world"))
+        );
+        assert_eq!(trickle.varint_or_eof().await.ok(), Some(None));
     }
 }

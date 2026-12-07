@@ -28,7 +28,7 @@ Provider usage is a read-only Location-scoped service that normalizes quota, cre
 
 Clients read provider usage through the v5 operations `providerUsage.list` and `providerUsage.get`, which take the provider ID for a single read.[^guardrail-ops]
 
-Both operations accept the query field `refresh: true` and an optional Location, and they return normalized snapshots only.[^guardrail-ops]
+Both operations accept the query field `refresh: true` and an optional Location, and they return normalized snapshots only; standard reads without `refresh: true` serve the prepared publication without initiating provider refreshes.[^guardrail-ops]
 
 A provider authentication or refresh failure appears in that provider's snapshot status instead of discarding other providers or failing coding Sessions.[^guardrail-ops]
 
@@ -76,7 +76,7 @@ Percentage windows render ten-cell progress bars with warning styling from 70 to
 
 The quota view hides unsupported snapshots, while unauthorized and failed providers remain visible with their status and safe message.[^guardrail-ops]
 
-Displayed report costs are estimates and not provider bills.[^spec-v2]
+Displayed report costs are estimates and not provider bills, and missing prices remain unreported rather than `$0.00`.[^spec-v2][^guardrail-ops]
 
 ## Related Concepts
 

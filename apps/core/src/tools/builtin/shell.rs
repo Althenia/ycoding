@@ -486,6 +486,7 @@ impl ShellTool {
             Duration::from_secs(1),
         );
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_progress: Option<(usize, u64, bool)> = None;
         let exit = loop {
             enum Step {
                 Settled(io::Result<()>),
@@ -508,7 +509,11 @@ impl ShellTool {
                 Step::Deadline => break Exit::Deadline,
                 Step::Tick => {
                     if let Ok((text, truncated)) = capture(&self.shell, &id, &watch.file).await {
-                        context.report(progress(text, truncated)).await;
+                        let current = (text.len(), output_digest(&text), truncated);
+                        if last_progress != Some(current) {
+                            last_progress = Some(current);
+                            context.report(progress(text, truncated)).await;
+                        }
                     }
                 }
             }
@@ -823,6 +828,15 @@ async fn capture(
         page.output.as_str()
     };
     Ok((format!("{output}{notice}"), truncated))
+}
+
+fn output_digest(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 fn progress(text: String, truncated: bool) -> Progress {

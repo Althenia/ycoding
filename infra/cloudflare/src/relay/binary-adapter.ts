@@ -41,6 +41,9 @@ export class BinaryRelayAdapter {
   readonly #saved = new Map<string, RelayState>()
   readonly #closing = new WeakSet<WebSocket>()
   readonly #attachments = new Map<string, { wire: ReturnType<typeof createMoqAttachmentWire>; abort: AbortController }>()
+  readonly #dirty = new Set<string>()
+  #deferPersist = 0
+  #settlePending = false
   #protocolTimer?: ReturnType<typeof setTimeout>
   #protocolDeadline?: number
   #alarmAt?: number | null
@@ -204,6 +207,7 @@ export class BinaryRelayAdapter {
     this.#attached.set(identity.connectionID, identity)
     this.#carriers.set(identity.connectionID, carrier)
     this.#saved.set(identity.connectionID, { identity })
+    this.#beginBatch()
     try {
       this.#transmit(pair[1], identity.connectionID, carrier.start())
       await this.#relay.attach(identity)
@@ -212,6 +216,8 @@ export class BinaryRelayAdapter {
     } catch (error) {
       this.#failSocket(pair[1], identity.connectionID)
       throw error
+    } finally {
+      this.#endBatch()
     }
     return new Response(null, { status: 101, webSocket: pair[0], headers: { "sec-websocket-protocol": MOQ_SUBPROTOCOL } })
   }
@@ -232,6 +238,7 @@ export class BinaryRelayAdapter {
       return
     }
     const connectionID = identity.connectionID
+    this.#beginBatch()
     try {
       const received: MoqReceiveResult = typeof message === "string"
         ? { send: [], frames: [], trackFrames: [], events: [], ready: carrier.ready, failure: "protocol" }
@@ -271,10 +278,12 @@ export class BinaryRelayAdapter {
       }
     } catch {
       this.#failSocket(socket, connectionID)
+    } finally {
+      await this.#armAlarm()
+      await this.#relay.settleDeliveries()
+      this.#settle()
+      this.#endBatch()
     }
-    await this.#armAlarm()
-    await this.#relay.settleDeliveries()
-    this.#settle()
   }
 
   async webSocketClose(socket: WebSocket, code = 1005): Promise<void> {
@@ -301,17 +310,23 @@ export class BinaryRelayAdapter {
     if (!this.#attached.delete(identity.connectionID)) return
     this.#carriers.delete(identity.connectionID)
     this.#saved.delete(identity.connectionID)
+    this.#dirty.delete(identity.connectionID)
     if (identity.role === "agent") await this.#relay.agentClosed(identity, code)
     else this.#relay.detach(identity.connectionID, code)
   }
 
   async alarm(): Promise<void> {
     this.#alarmAt = undefined
-    this.#relay.sweep()
-    await this.#relay.confirmOffline()
-    await this.#armAlarm()
-    await this.#relay.settleDeliveries()
-    this.#settle()
+    this.#beginBatch()
+    try {
+      this.#relay.sweep()
+      await this.#relay.confirmOffline()
+      await this.#armAlarm()
+      await this.#relay.settleDeliveries()
+      this.#settle()
+    } finally {
+      this.#endBatch()
+    }
   }
 
   async #internal(pathname: string, request: Request): Promise<Response> {
@@ -432,6 +447,7 @@ export class BinaryRelayAdapter {
     this.#attached.delete(connectionID)
     this.#carriers.delete(connectionID)
     this.#saved.delete(connectionID)
+    this.#dirty.delete(connectionID)
     this.#relay.detach(connectionID)
   }
 
@@ -451,7 +467,30 @@ export class BinaryRelayAdapter {
 
   #transmit(socket: WebSocket, connectionID: string, messages: readonly Uint8Array[]): void {
     for (const message of messages) socket.send(message)
-    if (messages.length) this.#store(socket, connectionID)
+    if (!messages.length || this.#closing.has(socket)) return
+    if (this.#deferPersist > 0) this.#dirty.add(connectionID)
+    else this.#store(socket, connectionID)
+  }
+
+  #beginBatch(): void {
+    this.#deferPersist += 1
+  }
+
+  #endBatch(): void {
+    this.#deferPersist = Math.max(0, this.#deferPersist - 1)
+    if (this.#deferPersist > 0) return
+    if (this.#settlePending) {
+      this.#settlePending = false
+      this.#settle()
+      return
+    }
+    if (!this.#dirty.size) return
+    const dirty = [...this.#dirty]
+    this.#dirty.clear()
+    for (const connectionID of dirty) {
+      const socket = this.#socketFor(connectionID)
+      if (socket?.readyState === WebSocket.OPEN) this.#store(socket, connectionID)
+    }
   }
 
   /**
@@ -495,11 +534,16 @@ export class BinaryRelayAdapter {
   }
 
   #settle(): void {
+    if (this.#deferPersist > 0) {
+      this.#settlePending = true
+      return
+    }
     this.#persist()
     this.#armProtocolTimer()
   }
 
   #persist(): void {
+    this.#dirty.clear()
     const sockets = this.ctx
       .getWebSockets(binaryRelaySocketTag)
       .filter((socket) => socket.readyState === WebSocket.OPEN)

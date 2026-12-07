@@ -75,29 +75,82 @@ impl ServiceOptions {
     }
 }
 
+struct CaptureActivity {
+    last_seen: Mutex<Option<Instant>>,
+    wake: maitake_sync::WaitQueue,
+}
+
+impl CaptureActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            last_seen: Mutex::new(None),
+            wake: maitake_sync::WaitQueue::new(),
+        })
+    }
+
+    fn note_active(&self) {
+        let mut state = self
+            .last_seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let was_idle = state.is_none();
+        *state = Some(Instant::now());
+        drop(state);
+        if was_idle {
+            self.wake.wake();
+        }
+    }
+
+    fn note_inactive(&self) {
+        let mut state = self
+            .last_seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.take().is_some() {
+            drop(state);
+            self.wake.wake();
+        }
+    }
+}
+
 struct RuntimeHandlers {
     runtime: Arc<MeetingRuntime>,
     questions: Option<Arc<Questions>>,
     owner: Option<OwnerSettings>,
+    activity: Arc<CaptureActivity>,
 }
 
 impl Handlers for RuntimeHandlers {
     fn control(&self, input: Value) -> BoxFuture<'_, Result<Value, CallbackFailed>> {
         Box::pin(async move {
-            Ok(self
-                .runtime
-                .control(input)
-                .await
-                .unwrap_or_else(|error| json!({ "error": truncate(&error.0) })))
+            let stopping = input.get("action").and_then(Value::as_str) == Some("stop");
+            let outcome = self.runtime.control(input).await;
+            if stopping && outcome.is_ok() {
+                self.activity.note_inactive();
+            }
+            Ok(outcome.unwrap_or_else(|error| json!({ "error": truncate(&error.0) })))
         })
     }
 
     fn capture(&self, input: CaptureMessage) -> BoxFuture<'_, Result<Value, CallbackFailed>> {
         Box::pin(async move {
-            self.runtime
+            let starting = matches!(input, CaptureMessage::Start { .. });
+            let stopping = matches!(input, CaptureMessage::Stop { .. });
+            let result = self
+                .runtime
                 .capture(input)
                 .await
-                .map_err(|_| CallbackFailed)
+                .map_err(|_| CallbackFailed)?;
+            if stopping || result.get("stop") == Some(&Value::Bool(true)) {
+                self.activity.note_inactive();
+            } else if starting {
+                if result.get("accepted") == Some(&Value::Bool(true)) {
+                    self.activity.note_active();
+                }
+            } else {
+                self.activity.note_active();
+            }
+            Ok(result)
         })
     }
 
@@ -218,10 +271,12 @@ impl MeetingService {
         let owner = options
             .catalog
             .map(|catalog| OwnerSettings::new(runtime.clone(), catalog, options.mcp));
+        let activity = CaptureActivity::new();
         let bridge = match start_bridge(
             &runtime,
             questions.clone(),
             owner,
+            activity.clone(),
             options.assets,
             &options.directory,
         )
@@ -234,7 +289,13 @@ impl MeetingService {
             }
         };
         let (stop_expiry, stopped) = watch::channel(false);
-        let expiry = crate::exec::spawn(expire(runtime.clone(), stopped, options.expiry_interval));
+        let expiry = crate::exec::spawn(expire(
+            runtime.clone(),
+            activity,
+            stopped,
+            options.heartbeat_timeout,
+            options.expiry_interval,
+        ));
         Ok(Parts {
             runtime,
             questions,
@@ -283,6 +344,7 @@ async fn start_bridge(
     runtime: &Arc<MeetingRuntime>,
     questions: Option<Arc<Questions>>,
     owner: Option<OwnerSettings>,
+    activity: Arc<CaptureActivity>,
     assets: ViewAssets,
     directory: &Path,
 ) -> Result<Bridge, ServiceError> {
@@ -299,6 +361,7 @@ async fn start_bridge(
             runtime: runtime.clone(),
             questions,
             owner,
+            activity,
         }),
     )
     .await
@@ -315,23 +378,86 @@ async fn start_bridge(
     Ok(bridge)
 }
 
+fn is_capturing(runtime: &MeetingRuntime) -> bool {
+    runtime.status(None).ok().is_some_and(|view| {
+        view.get("audio")
+            .and_then(|audio| audio.get("sources"))
+            .and_then(|sources| sources.get("remote"))
+            .and_then(Value::as_str)
+            == Some("capturing")
+    })
+}
+
 async fn expire(
     runtime: Arc<MeetingRuntime>,
+    activity: Arc<CaptureActivity>,
     mut stopped: watch::Receiver<bool>,
+    heartbeat_timeout: Duration,
     interval: Duration,
 ) {
     loop {
+        let mut woke = std::pin::pin!(activity.wake.wait());
+        let _ = woke.as_mut().subscribe();
+        let last_seen = *activity
+            .last_seen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(seen) = last_seen else {
+            let stop = stopped.wait_for(|stopped| *stopped).fuse();
+            let woke = woke.fuse();
+            futures_util::pin_mut!(stop, woke);
+            let finished = futures_util::select! {
+                _ = stop => true,
+                _ = woke => false,
+            };
+            if finished {
+                return;
+            }
+            continue;
+        };
+        let due = seen + heartbeat_timeout;
+        let now = Instant::now();
+        if now < due {
+            let stop = stopped.wait_for(|stopped| *stopped).fuse();
+            let woke = woke.fuse();
+            let sleep = crate::exec::sleep_until(due + Duration::from_millis(1)).fuse();
+            futures_util::pin_mut!(stop, woke, sleep);
+            let finished = futures_util::select! {
+                _ = stop => true,
+                _ = woke => false,
+                _ = sleep => false,
+            };
+            if finished {
+                return;
+            }
+            continue;
+        }
+        let _ = runtime.expire_capture(Instant::now()).await;
+        if !is_capturing(&runtime) {
+            let mut state = activity
+                .last_seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *state == Some(seen) {
+                *state = None;
+            }
+            continue;
+        }
+        let retry = interval
+            .min(heartbeat_timeout)
+            .max(Duration::from_millis(10));
         let stop = stopped.wait_for(|stopped| *stopped).fuse();
-        let sleep = crate::exec::sleep(interval).fuse();
-        futures_util::pin_mut!(stop, sleep);
+        let woke = woke.fuse();
+        let sleep = crate::exec::sleep(retry).fuse();
+        futures_util::pin_mut!(stop, woke, sleep);
         let finished = futures_util::select! {
             _ = stop => true,
+            _ = woke => false,
             _ = sleep => false,
         };
         if finished {
             return;
         }
-        let _ = runtime.expire_capture(Instant::now()).await;
     }
 }
 

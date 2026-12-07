@@ -3296,22 +3296,26 @@ impl Executor {
     pub(super) async fn directory_entries(
         resolved: &str,
     ) -> Result<Vec<FsDirectoryEntry>, ExecutorError> {
-        let dir_entries = crate::exec::fs::read_dir_entries(resolved)
-            .await
-            .map_err(|error| map_fs_error(&error))?;
-        let mut entries = vec![];
-        for entry in dir_entries {
-            if entries.len() >= MAX_FS_DIR_ENTRIES {
-                break;
+        let path = resolved.to_owned();
+        crate::exec::spawn_blocking(move || -> io::Result<Vec<FsDirectoryEntry>> {
+            let mut entries = vec![];
+            for entry in std::fs::read_dir(&path)? {
+                if entries.len() >= MAX_FS_DIR_ENTRIES {
+                    break;
+                }
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                entries.push(FsDirectoryEntry {
+                    file_name: entry.file_name().to_string_lossy().into_owned(),
+                    is_directory: kind.is_dir(),
+                    is_file: kind.is_file(),
+                });
             }
-            let kind = entry.file_type().map_err(|error| map_fs_error(&error))?;
-            entries.push(FsDirectoryEntry {
-                file_name: entry.file_name().to_string_lossy().into_owned(),
-                is_directory: kind.is_dir(),
-                is_file: kind.is_file(),
-            });
-        }
-        Ok(entries)
+            Ok(entries)
+        })
+        .await
+        .map_err(|error| map_fs_error(&io::Error::other(error)))?
+        .map_err(|error| map_fs_error(&error))
     }
     pub(super) async fn read_file_in(
         &self,

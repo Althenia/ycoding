@@ -37,7 +37,7 @@ impl Service {
             .collect::<Vec<_>>();
         let prepared = match self
             .views
-            .dashboard(&inputs, input.refresh.unwrap_or(false))
+            .dashboard_isolated(&inputs, input.refresh.unwrap_or(false))
         {
             Ok(Some(prepared)) => prepared,
             Ok(None) => return domain::Info::Preparing,
@@ -45,7 +45,21 @@ impl Service {
         };
         let live = match domain::Live::decode(&self.activity.snapshot((self.clock)().1)) {
             Ok(live) => live,
-            Err(_) => return failure(None),
+            Err(_) => {
+                tracing::warn!(
+                    "Usage dashboard live activity decode failed; isolating live section"
+                );
+                domain::Live {
+                    as_of: prepared.as_of,
+                    active: ycoding_schema::schema::NonNegativeInt::new(0)
+                        .expect("zero is non-negative"),
+                    streaming: ycoding_schema::schema::NonNegativeInt::new(0)
+                        .expect("zero is non-negative"),
+                    output_tokens_per_second: None,
+                    models: Vec::new(),
+                    history: Vec::new(),
+                }
+            }
         };
         let mut reports = prepared.reports.into_iter();
         if self.closed.load(Ordering::Acquire) {
@@ -58,9 +72,15 @@ impl Service {
             summary: prepared.summary,
             quota,
             live,
-            daily: input.daily.as_ref().and_then(|_| reports.next()),
-            monthly: input.monthly.as_ref().and_then(|_| reports.next()),
-            breakdown: input.breakdown.as_ref().and_then(|_| reports.next()),
+            daily: input.daily.as_ref().and_then(|_| reports.next().flatten()),
+            monthly: input
+                .monthly
+                .as_ref()
+                .and_then(|_| reports.next().flatten()),
+            breakdown: input
+                .breakdown
+                .as_ref()
+                .and_then(|_| reports.next().flatten()),
         }))
     }
 
@@ -127,5 +147,67 @@ mod tests {
                 matches!(failure(Some(error)), domain::Info::Error { message } if message == expected.into())
             );
         }
+    }
+
+    #[test]
+    fn failed_optional_report_section_is_isolated_while_summary_stays_ready() {
+        use ycoding_schema::parse_json;
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let _serial = crate::usage_view::ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([74; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-dashboard-isolate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let views =
+            usage_view::Service::new(crate::session::store::Service::new(client.clone()), None);
+        assert!(views.publish().unwrap());
+        engine.prepare_presentations().unwrap();
+
+        let query = domain::Input::decode(&parse_json(r#"{"breakdown":{"group":"day"}}"#).unwrap())
+            .unwrap();
+        let key = ycoding_schema::stringify_json(&ycoding_schema::JsonValue::Array(vec![
+            ycoding_schema::JsonValue::Null,
+            parse_json(r#"{"group":"day","offset":0,"limit":100,"sort":"key","order":"asc"}"#)
+                .unwrap(),
+        ]));
+        assert!(
+            engine
+                .request_presentation(key, false, || {
+                    Err(ycoding_store::Error::Rejected("synthetic breakdown error"))
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(engine.prepare_presentations().is_err());
+
+        let service = Service::new(
+            views,
+            generation_activity::Service::new(0, 0),
+            Arc::new(|| (1_000, 0)),
+        );
+        let result = service.read(domain::Quota::Preparing, &query);
+        let domain::Info::Ready(ready) = result else {
+            panic!("expected ready dashboard with isolated failed breakdown, got {result:?}");
+        };
+        assert!(ready.breakdown.is_none());
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
     }
 }

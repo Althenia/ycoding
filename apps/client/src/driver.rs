@@ -588,8 +588,8 @@ impl Driver {
                 Event::Incoming(Incoming::Failed) => {
                     return Err(Error::Protocol(ProtocolError::Malformed));
                 }
-                Event::Incoming(Incoming::Closed { .. }) => {
-                    return Err(Error::Transport("MoQ session closed"));
+                Event::Incoming(Incoming::Closed { code, reason }) => {
+                    return Err(Error::Transport(closed_reason(code, &reason)));
                 }
                 Event::Wake | Event::Timer => {}
             }
@@ -679,6 +679,14 @@ impl Driver {
             Ok(receiver) => receiver,
             Err(ycoding_moq::Error::Closed(_)) => {
                 let _ = reply.send(Err(Error::Unsent));
+                return;
+            }
+            Err(ycoding_moq::Error::Timeout) => {
+                let _ = reply.send(Err(Error::Transport("MoQ track subscribe timed out")));
+                return;
+            }
+            Err(ycoding_moq::Error::Protocol) => {
+                let _ = reply.send(Err(Error::Protocol(ProtocolError::Malformed)));
                 return;
             }
             Err(_) => {
@@ -1240,9 +1248,11 @@ impl Driver {
         };
         let _ = self.apply(decisions, 0);
         if let Some(ready) = self.ready.take() {
-            let _ = ready.send(Err(
-                error.unwrap_or(Error::Transport("MoQ session closed before Ready"))
-            ));
+            let fallback = match &self.close {
+                Some(close) => Error::Transport(closed_reason(Some(close.code), &close.reason())),
+                None => Error::Transport("MoQ session closed before Ready"),
+            };
+            let _ = ready.send(Err(error.unwrap_or(fallback)));
         }
         for command in self.backlog.drain(..) {
             command.reply.reject(send_disposition(&command.sent));
@@ -1436,12 +1446,16 @@ async fn run_track(mut task: TrackTask) {
                 }
                 return;
             }
-            TrackEvent::Done { code, .. } => {
-                finish(Err(Error::ResyncRequired(publish_done_reason(code))));
+            TrackEvent::Done { code, reason } => {
+                finish(Err(Error::ResyncRequired(publish_done_reason(
+                    code, &reason,
+                ))));
                 return;
             }
-            TrackEvent::Rejected { code, .. } => {
-                finish(Err(Error::ResyncRequired(track_rejected_reason(code))));
+            TrackEvent::Rejected { code, reason } => {
+                finish(Err(Error::ResyncRequired(track_rejected_reason(
+                    code, &reason,
+                ))));
                 return;
             }
             TrackEvent::Failed => {
@@ -1456,18 +1470,39 @@ async fn run_track(mut task: TrackTask) {
     }
 }
 
-fn publish_done_reason(code: PublishDoneStatus) -> &'static str {
+fn closed_reason(code: Option<u16>, reason: &str) -> &'static str {
+    match (code, reason.trim()) {
+        (Some(1000), _) => "MoQ session closed (1000 normal)",
+        (Some(1001), _) => "MoQ session closed (1001 going away)",
+        (Some(1002), _) => "MoQ session closed (1002 malformed)",
+        (Some(1003), _) => "MoQ session closed (1003 unsupported)",
+        (Some(1008), _) => "MoQ session closed (1008 policy/limit)",
+        (Some(1009), _) => "MoQ session closed (1009 frame too large)",
+        (Some(1011), _) => "MoQ session closed (1011 internal error)",
+        (Some(1012), _) => "MoQ session closed (1012 epoch/restart)",
+        (Some(1013), _) => "MoQ session closed (1013 try again later)",
+        (Some(4000..=4999), _) => "MoQ session closed (application code)",
+        (Some(_), _) => "MoQ session closed (coded)",
+        (None, r) if !r.is_empty() => "MoQ session closed (peer reason)",
+        (None, _) => "MoQ session closed (transport lost)",
+    }
+}
+
+fn publish_done_reason(code: PublishDoneStatus, reason: &str) -> &'static str {
     match code {
         PublishDoneStatus::Known(PublishDoneCode::InternalError) => "track internal error",
         PublishDoneStatus::Known(PublishDoneCode::Unauthorized) => crate::TRACK_UNAUTHORIZED,
         PublishDoneStatus::Known(PublishDoneCode::TrackEnded) => "track ended",
         PublishDoneStatus::Known(PublishDoneCode::GoingAway) => "track unavailable",
         PublishDoneStatus::Known(PublishDoneCode::TooFarBehind) => "track fell behind",
+        PublishDoneStatus::Unknown(_) if !reason.trim().is_empty() => {
+            "track ended with unknown status and peer reason"
+        }
         PublishDoneStatus::Unknown(_) => "track ended unexpectedly",
     }
 }
 
-fn track_rejected_reason(code: u64) -> &'static str {
+fn track_rejected_reason(code: u64, _reason: &str) -> &'static str {
     match code {
         REQUEST_ERROR_UNAUTHORIZED => crate::TRACK_UNAUTHORIZED,
         REQUEST_ERROR_NOT_SUPPORTED => crate::TRACK_NOT_SUPPORTED,
@@ -1560,6 +1595,42 @@ mod budget_tests {
         assert!(
             slice.try_acquire(large_frame + 1).is_none(),
             "frame exceeding SERVER_FRAME_BYTES must never acquire"
+        );
+    }
+
+    #[test]
+    fn closed_reason_preserves_distinct_close_codes_and_peer_reason_presence() {
+        assert_eq!(
+            closed_reason(Some(1000), "done"),
+            "MoQ session closed (1000 normal)"
+        );
+        assert_eq!(
+            closed_reason(Some(1002), "bad frame"),
+            "MoQ session closed (1002 malformed)"
+        );
+        assert_eq!(
+            closed_reason(Some(1008), "limit"),
+            "MoQ session closed (1008 policy/limit)"
+        );
+        assert_eq!(
+            closed_reason(Some(1012), "restart"),
+            "MoQ session closed (1012 epoch/restart)"
+        );
+        assert_eq!(
+            closed_reason(Some(4409), "app"),
+            "MoQ session closed (application code)"
+        );
+        assert_eq!(
+            closed_reason(None, "peer gone"),
+            "MoQ session closed (peer reason)"
+        );
+        assert_eq!(
+            closed_reason(None, ""),
+            "MoQ session closed (transport lost)"
+        );
+        assert_eq!(
+            publish_done_reason(PublishDoneStatus::Unknown(99), "custom"),
+            "track ended with unknown status and peer reason"
         );
     }
 }

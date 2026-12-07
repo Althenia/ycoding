@@ -52,8 +52,10 @@ async fn read_line(
     output: &impl ChunkSource,
     max_bytes: usize,
 ) -> io::Result<Option<Vec<u8>>> {
+    let mut scan_offset = 0usize;
     loop {
-        if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+        if let Some(rel) = buffer[scan_offset..].iter().position(|byte| *byte == b'\n') {
+            let end = scan_offset + rel;
             if end >= max_bytes {
                 buffer.clear();
                 return Err(io::Error::new(
@@ -63,6 +65,7 @@ async fn read_line(
             }
             return Ok(Some(buffer.drain(..=end).collect()));
         }
+        scan_offset = buffer.len();
         if buffer.len() > max_bytes {
             buffer.clear();
             return Err(io::Error::new(
@@ -76,11 +79,8 @@ async fn read_line(
         if chunk.kind != StreamKind::Stdout {
             continue;
         }
-        let line_segment = chunk
-            .bytes
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(chunk.bytes.len(), |end| end + 1);
+        let newline_in_chunk = chunk.bytes.iter().position(|byte| *byte == b'\n');
+        let line_segment = newline_in_chunk.map_or(chunk.bytes.len(), |end| end + 1);
         if buffer.len().saturating_add(line_segment) > max_bytes {
             buffer.clear();
             return Err(io::Error::new(
@@ -88,7 +88,13 @@ async fn read_line(
                 format!("MCP stdio message exceeds {max_bytes} byte limit"),
             ));
         }
+        let prev_len = buffer.len();
         buffer.extend(chunk.bytes);
+        if let Some(rel) = newline_in_chunk {
+            let end = prev_len + rel;
+            return Ok(Some(buffer.drain(..=end).collect()));
+        }
+        scan_offset = buffer.len();
     }
 }
 
@@ -108,11 +114,16 @@ impl Transport for Stdio {
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
         loop {
             match read_line(&mut self.buffer, &self.output, MAX_LINE_BYTES).await {
-                Ok(Some(line)) => {
-                    if let Ok(message) = super::transport::server_message(&line) {
-                        return Some(message);
+                Ok(Some(line)) => match super::transport::server_message(&line) {
+                    Ok(message) => return Some(message),
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            bytes = line.len(),
+                            "ignoring malformed MCP stdio stdout line"
+                        );
                     }
-                }
+                },
                 Ok(None) => return None,
                 Err(error) => {
                     tracing::warn!(%error, "MCP stdio transport closed after oversized message");
@@ -185,5 +196,33 @@ mod tests {
         let error = read_line(&mut buffer, &rx, 128).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(buffer.is_empty());
+    }
+
+    #[compio::test]
+    async fn read_line_reassembles_fragmented_chunks_and_preserves_trailing_lines() {
+        let (tx, rx) = async_channel::bounded(8);
+        tx.send(Chunk {
+            kind: StreamKind::Stdout,
+            bytes: b"{\"a\":".to_vec(),
+        })
+        .await
+        .unwrap();
+        tx.send(Chunk {
+            kind: StreamKind::Stdout,
+            bytes: b"1}\n{\"b\":2}\n".to_vec(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let mut buffer = Vec::new();
+        assert_eq!(
+            read_line(&mut buffer, &rx, 128).await.unwrap(),
+            Some(b"{\"a\":1}\n".to_vec())
+        );
+        assert_eq!(
+            read_line(&mut buffer, &rx, 128).await.unwrap(),
+            Some(b"{\"b\":2}\n".to_vec())
+        );
+        assert_eq!(read_line(&mut buffer, &rx, 128).await.unwrap(), None);
     }
 }

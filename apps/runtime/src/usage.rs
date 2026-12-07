@@ -140,10 +140,23 @@ pub async fn report(
 
 fn failure(error: Error) -> Failure {
     match error {
-        Error::Rejected(message) => Failure::InvalidField {
-            message: message.into(),
-            field: "timeZone",
-        },
+        Error::Rejected(message @ ("Invalid IANA time zone" | "invalid calendar time zone")) => {
+            Failure::InvalidField {
+                message: message.into(),
+                field: "timeZone",
+            }
+        }
+        Error::Rejected(
+            message @ ("Invalid Usage grouping"
+            | "invalid calendar key"
+            | "invalid calendar date"
+            | "invalid calendar boundary"
+            | "calendar overflow"
+            | "Usage calendar overflow"
+            | "Usage identity is not representable"),
+        ) => Failure::Invalid(message.into()),
+        Error::Rejected(message) => Failure::Unavailable(message.into()),
+        Error::StorageBudgetExceeded => Failure::Unavailable("Storage budget exceeded".into()),
         _ => Failure::Unavailable("Usage store unavailable".into()),
     }
 }
@@ -231,5 +244,30 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn failure_maps_only_timezone_errors_to_timezone_field() {
+        assert!(matches!(
+            super::failure(ycoding_core::ycoding_store::Error::Rejected(
+                "Invalid IANA time zone"
+            )),
+            crate::dispatch::Failure::InvalidField {
+                field: "timeZone",
+                ..
+            }
+        ));
+        assert!(matches!(
+            super::failure(ycoding_core::ycoding_store::Error::Rejected(
+                "Invalid Usage grouping"
+            )),
+            crate::dispatch::Failure::Invalid(_)
+        ));
+        assert!(matches!(
+            super::failure(ycoding_core::ycoding_store::Error::Rejected(
+                "Usage count overflow"
+            )),
+            crate::dispatch::Failure::Unavailable(_)
+        ));
     }
 }

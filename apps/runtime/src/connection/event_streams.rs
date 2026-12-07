@@ -412,6 +412,24 @@ pub(crate) fn item_type(item: &Item) -> &str {
     }
 }
 
+pub(crate) async fn event_record_async(
+    item: Arc<Item>,
+    source_epoch: LosslessString,
+    core: Option<crate::Core>,
+) -> Result<Option<v5::EventRecord>, Unrepresentable> {
+    if matches!(
+        &item.payload,
+        Payload::Durable(event) if event.type_.as_str() == Some("session.shell.started.1")
+    ) {
+        return ycoding_core::exec::spawn_blocking(move || {
+            event_record(&item, &source_epoch, core.as_ref())
+        })
+        .await
+        .map_err(|_| Unrepresentable("shell metadata"))?;
+    }
+    event_record(&item, &source_epoch, core.as_ref())
+}
+
 pub(crate) fn event_record(
     item: &Item,
     source_epoch: &LosslessString,
@@ -501,7 +519,7 @@ impl Driver {
         let wake = self.wake.clone();
         self.follow = core
             .events
-            .subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
+            .subscribe_durable_only(ycoding_core::event_feed::Scope::Global, None, move || {
                 wake.wake()
             })
             .ok();
@@ -522,7 +540,10 @@ impl Driver {
                             .filter(|sub| {
                                 sub.follow && sub.session.as_lossless() == &event.aggregate_id
                             })
-                            .for_each(|sub| sub.dirty = true);
+                            .for_each(|sub| {
+                                sub.dirty = true;
+                                sub.prefetched = None;
+                            });
                     }
                 }
                 Ok(None) => break,
@@ -535,7 +556,10 @@ impl Driver {
         if overflowed {
             self.follow = None;
             self.ensure_follow_feed();
-            self.subs.iter_mut().for_each(|sub| sub.dirty = true);
+            self.subs.iter_mut().for_each(|sub| {
+                sub.dirty = true;
+                sub.prefetched = None;
+            });
         }
         if !self.subs.iter().any(|sub| sub.follow) {
             self.follow = None;

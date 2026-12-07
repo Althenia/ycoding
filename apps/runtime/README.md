@@ -35,7 +35,7 @@ Production shutdown closes its bootstrap group's native admission, retires autho
 
 The retention worker runs whole-family cleanup followed by the bounded local compacted-history sweep at startup and hourly after settlement. Cleanup/configuration failures do not suppress history pruning; individual pruning failures are logged. Shutdown signals the worker, lets an active sweep settle, and joins it with the other cleanup owners before closing the Store. Remote manifests never qualify for pruning.
 
-Production catalogs include the Location runner and transient Session generator. Destination resolution records the backend-resolved Project; invalidation retires the cached generation without revoking held calls. The executable owns the remote connector, starts it with the same Core owners and an independent connection-scoped subscription/upload environment, and joins it before Core and Store shutdown. Remote access remains off until the persisted machine preference enables it. Core starts one analytics report Engine on the composition owner thread; telemetry and usage report reads share that Engine. Startup does not wait for the analytics purge/rebuild: a background maintainer runs them and retries failures with a diagnostic log, report reads return the analytics unavailable error until the rebuild succeeds, and Session admission and canonical redb reads never wait on DuckDB.
+Production catalogs include the Location runner and transient Session generator. Destination resolution records the backend-resolved Project; invalidation retires the cached generation without revoking held calls. The executable owns the remote connector, starts it with the same Core owners and an independent connection-scoped subscription/upload environment, and joins it before Core and Store shutdown. Remote access remains off until the persisted machine preference enables it. Managed startup opens the store off the HTTP reactor (`HostedStore::open_off_reactor` in `launch.rs`) so `/api/health` (`503 Starting`) and `/api/service/stop` stay responsive while the store initializes. Core starts one analytics report Engine on the composition owner thread; telemetry and usage report reads share that Engine. Startup does not wait for the analytics purge/rebuild: a background maintainer runs them and retries failures with a diagnostic log, standard usage reads retain the last valid prepared projection during refresh (returning unavailable only when no valid projection exists or a purge/privacy fence is active), and Session admission and canonical redb reads never wait on DuckDB.
 
 Session movement resolves the destination's filesystem Project identity and records that Project. An unchanged Location publishes nothing. A move to another Project retires the cached destination generation. Active execution is interrupted before `session.moved` publishes, and the selected agent is unchanged. Failures are reported to the request rather than replayed.
 
@@ -222,11 +222,7 @@ requires a stable root ID and advertised workspace; reuse must match that
 workspace's current placement. Local scopes, path selection, result Locations,
 and filesystem entries remain unchanged.
 
-Local Session lists execute the Core query and use its opaque query-bearing
-cursors; every nonempty page returns previous and next anchors. Remote Session
-lists retain connector paging: pinned/active ordering, status and summary
-search, advertised workspace tokens, limits of 1–200, and cursors only where
-another page exists. Both use the dispatcher's remote-caller distinction.
+Local Session lists query the lock-free `SessionIndex` (`apps/core/src/session/index.rs`) in O(log N + limit) and use opaque query-bearing cursors; every nonempty page returns previous and next anchors. Remote Session lists use the same indexed projection with connector paging: pinned/active ordering (with per-project and per-directory active revisions so unrelated workspace activity does not invalidate cursors), status and summary search, advertised workspace tokens, limits of 1–200, and cursors only where another page exists. Both use the dispatcher's remote-caller distinction without scanning the full session inventory or cold-booting Locations.
 
 `tests/remote_placement.rs` exercises these boundaries with the real Session
 store, Location services, filesystem search, shell and quota services through

@@ -229,6 +229,31 @@ pub fn snippets(
         .collect()
 }
 
+pub async fn snippets_async(
+    dependencies: &Dependencies,
+    session: &session::Id,
+    acting_agent: Option<&LosslessString>,
+    scopes: &[Scope],
+    query: &str,
+) -> Vec<JsonValue> {
+    let dependencies = dependencies.clone();
+    let session = session.clone();
+    let acting_agent = acting_agent.cloned();
+    let scopes = scopes.to_vec();
+    let query = query.to_owned();
+    crate::exec::spawn_blocking(move || {
+        snippets(
+            &dependencies,
+            &session,
+            acting_agent.as_ref(),
+            &scopes,
+            &query,
+        )
+    })
+    .await
+    .unwrap_or_default()
+}
+
 fn scope_snippets(
     dependencies: &Dependencies,
     session: &session::Id,

@@ -27,10 +27,13 @@ use std::{
     future::Future,
     ops::Bound,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use ycoding_schema::{LosslessString, session};
-use ycoding_store::{Client, analytics::facts, session::SessionTable};
+use ycoding_store::{Client, TableSpec, analytics::facts, session::SessionTable};
 
 pub const CONSUMER: &str = "goal_decisions";
 
@@ -67,6 +70,7 @@ const SCAN_PAGES: usize = 64;
 const PAGE: usize = 128;
 const TEXT_LIMIT: usize = 1000;
 const RECEIPT_PREFIX: &str = "msg_goaldec_";
+const UNMATCHED_FACT_WAKE_THRESHOLD: u64 = 64;
 
 pub(crate) type Fallible<T> = Result<T, ycoding_store::Error>;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -522,6 +526,24 @@ impl GoalDecisions {
             crate::exec::spawn(async move {
                 let durable = this.ensure_durable_consumer().await;
                 if durable {
+                    let unmatched_fact_commits = AtomicU64::new(0);
+                    let weak_notify = Arc::downgrade(&notify);
+                    let observer_stopped = stopped.clone();
+                    this.0.client.observe_commits(move |tables| {
+                        if *observer_stopped.borrow() {
+                            return false;
+                        }
+                        let Some(notify) = weak_notify.upgrade() else {
+                            return false;
+                        };
+                        if tables.contains(&facts::FactTable::NAME)
+                            && (unmatched_fact_commits.fetch_add(1, Ordering::AcqRel) + 1)
+                                .is_multiple_of(UNMATCHED_FACT_WAKE_THRESHOLD)
+                        {
+                            notify.wake();
+                        }
+                        true
+                    });
                     this.drain_durable_facts(&stopped).await;
                 }
                 loop {

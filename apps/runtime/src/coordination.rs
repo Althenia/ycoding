@@ -7,7 +7,10 @@ use crate::{
 use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use see::sync as watch;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
 use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     coordination::{
@@ -497,6 +500,7 @@ fn validate_model(locations: WeakLocations) -> ValidateModel {
 }
 
 pub const CONSUMER: &str = "coordination";
+const UNMATCHED_FACT_WAKE_THRESHOLD: u64 = 64;
 
 pub(crate) struct Worker {
     stop: watch::Sender<bool>,
@@ -523,6 +527,25 @@ impl Worker {
         crate::launch::startup_stage("project_admitted_inputs", admission_started);
         let (stop, stopped) = watch::channel(false);
         if durable {
+            use ycoding_core::ycoding_store::{TableSpec as _, analytics::facts::FactTable};
+            let unmatched_fact_commits = AtomicU64::new(0);
+            let weak_notify = Arc::downgrade(&notify);
+            let observer_stopped = stopped.clone();
+            runtime.client().observe_commits(move |tables| {
+                if *observer_stopped.borrow() {
+                    return false;
+                }
+                let Some(notify) = weak_notify.upgrade() else {
+                    return false;
+                };
+                if tables.contains(&FactTable::NAME)
+                    && (unmatched_fact_commits.fetch_add(1, Ordering::AcqRel) + 1)
+                        .is_multiple_of(UNMATCHED_FACT_WAKE_THRESHOLD)
+                {
+                    notify.wake();
+                }
+                true
+            });
             drain_durable_facts(&runtime, &stopped).await;
         }
         let task =

@@ -166,10 +166,23 @@ fn failure(error: Error, id: &session::Id) -> Failure {
         Error::Domain {
             kind: "not_found", ..
         } => Failure::SessionNotFound(convert::readable(id.as_lossless())),
-        Error::Rejected(message) => Failure::InvalidField {
-            message: message.into(),
-            field: "timeZone",
-        },
+        Error::Rejected(message @ ("Invalid IANA time zone" | "invalid calendar time zone")) => {
+            Failure::InvalidField {
+                message: message.into(),
+                field: "timeZone",
+            }
+        }
+        Error::Rejected(
+            message @ ("Invalid Usage grouping"
+            | "invalid calendar key"
+            | "invalid calendar date"
+            | "invalid calendar boundary"
+            | "calendar overflow"
+            | "Usage calendar overflow"
+            | "Usage identity is not representable"),
+        ) => Failure::Invalid(message.into()),
+        Error::Rejected(message) => Failure::Unavailable(message.into()),
+        Error::StorageBudgetExceeded => Failure::Unavailable("Storage budget exceeded".into()),
         _ => Failure::Unavailable("Session store unavailable".into()),
     }
 }
@@ -584,5 +597,34 @@ mod usage_wire_tests {
         assert_eq!(speed.observed_samples, 1);
         assert_eq!(speed.generation_p50_tokens_per_second, Some(4.0));
         assert_eq!(speed.generation_p90_tokens_per_second, Some(8.0));
+    }
+
+    #[test]
+    fn failure_classifies_timezone_invalid_and_unavailable_distinctly() {
+        let id = ycoding_core::ycoding_schema::session::Id::new("ses_err").unwrap();
+        assert!(matches!(
+            super::failure(
+                ycoding_core::ycoding_store::Error::Rejected("Invalid IANA time zone"),
+                &id
+            ),
+            crate::dispatch::Failure::InvalidField {
+                field: "timeZone",
+                ..
+            }
+        ));
+        assert!(matches!(
+            super::failure(
+                ycoding_core::ycoding_store::Error::Rejected("Invalid Usage grouping"),
+                &id
+            ),
+            crate::dispatch::Failure::Invalid(_)
+        ));
+        assert!(matches!(
+            super::failure(
+                ycoding_core::ycoding_store::Error::Rejected("Usage Session is missing"),
+                &id
+            ),
+            crate::dispatch::Failure::Unavailable(_)
+        ));
     }
 }

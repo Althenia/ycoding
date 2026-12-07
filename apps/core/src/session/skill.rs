@@ -84,6 +84,22 @@ fn activation(metadata: &JsonObject) -> Option<Activation> {
     })
 }
 
+pub async fn ranked_implicit_async(
+    items: Vec<(skill::Info, JsonObject)>,
+    query: String,
+    semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
+) -> Vec<(usize, Method, Reason, f64)> {
+    crate::exec::spawn_blocking(move || {
+        let refs = items
+            .iter()
+            .map(|(info, metadata)| (info, metadata))
+            .collect::<Vec<_>>();
+        ranked_implicit(&refs, &query, semantic)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 pub(crate) fn ranked_implicit(
     items: &[(&skill::Info, &JsonObject)],
     query: &str,

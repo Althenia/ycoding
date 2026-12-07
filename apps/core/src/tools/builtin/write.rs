@@ -35,10 +35,13 @@ impl Tool for Write {
             let path = utf8(input, "path")?;
             let content = string(input, "content")?;
             let result = async {
-                let target = self
-                    .paths
-                    .resolve(&path, false)
-                    .map_err(|error| Failure::message(error.to_string()))?;
+                let paths = self.paths.clone();
+                let path_for_resolve = path.clone();
+                let target =
+                    crate::exec::spawn_blocking(move || paths.resolve(&path_for_resolve, false))
+                        .await
+                        .map_err(|error| Failure::message(error.to_string()))?
+                        .map_err(|error| Failure::message(error.to_string()))?;
                 target.authorize_external(&self.policy, &context).await?;
                 self.policy
                     .assert(
@@ -62,12 +65,15 @@ impl Tool for Write {
                         Some(metadata),
                     )
                     .await?;
-                self.files
-                    .write_text_preserving_bom(
-                        &target.mutation,
-                        &String::from_utf16_lossy(&content.code_units().collect::<Vec<_>>()),
-                    )
-                    .map_err(|error| Failure::message(error.to_string()))
+                let files = self.files.clone();
+                let mutation_target = target.mutation.clone();
+                let text = String::from_utf16_lossy(&content.code_units().collect::<Vec<_>>());
+                crate::exec::spawn_blocking(move || {
+                    files.write_text_preserving_bom(&mutation_target, &text)
+                })
+                .await
+                .map_err(|error| Failure::message(error.to_string()))?
+                .map_err(|error| Failure::message(error.to_string()))
             }
             .await
             .map_err(|error| match error {

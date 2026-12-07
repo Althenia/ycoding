@@ -560,6 +560,29 @@ impl Service {
     }
 
     pub fn list(&self, session_id: &session::Id) -> Result<Vec<Item>, Error> {
+        let index = self.sessions.index_snapshot()?;
+        if let Some(root) = index.root_id_of(session_id.as_lossless()) {
+            let open = index.open_reviews_for_root(root);
+            if open.is_empty() {
+                return Ok(Vec::new());
+            }
+            let snapshot = self.sessions.client.snapshot()?;
+            let mut items = Vec::with_capacity(open.len());
+            for folded in &open {
+                let Some(entry) = index.get(folded.session_id.as_lossless()) else {
+                    continue;
+                };
+                if entry.archived {
+                    continue;
+                }
+                let owner = key(folded.session_id.as_lossless());
+                let child = snapshot
+                    .get::<TaskTable>(&owner)?
+                    .map(|task| (task.agent, task.description));
+                items.push(item_of(folded, root, entry.info.title.clone(), child)?);
+            }
+            return Ok(items);
+        }
         let snapshot = self.sessions.client.snapshot()?;
         let view = view(&snapshot, session_id)?
             .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?;
@@ -671,6 +694,10 @@ impl Service {
     }
 
     pub fn has_open(&self, session_id: &session::Id) -> Result<bool, Error> {
+        let index = self.sessions.index_snapshot()?;
+        if let Some(root) = index.root_id_of(session_id.as_lossless()) {
+            return Ok(index.has_any_open_review_in_family(root));
+        }
         let snapshot = self.sessions.client.snapshot()?;
         Ok(view(&snapshot, session_id)?
             .ok_or_else(|| Error::SessionNotFound(session_id.clone()))?

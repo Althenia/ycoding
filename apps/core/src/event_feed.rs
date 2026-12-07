@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 use ycoding_schema::{JsonObject, LosslessString, location, session};
 use ycoding_store::{
@@ -16,6 +17,8 @@ use ycoding_store::{
 
 pub const RETAINED_ITEMS: usize = 4_096;
 pub const SUBSCRIBER_CAPACITY: usize = 4_096;
+pub const MAX_SUBSCRIBER_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_RING_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope {
@@ -116,11 +119,16 @@ impl EventSource {
 }
 
 const USAGE_QUEUE_CAPACITY: usize = 4_096;
+const USAGE_RESCAN_PAGE: usize = 128;
+const USAGE_RETRY_MIN: Duration = Duration::from_millis(100);
+const USAGE_RETRY_MAX: Duration = Duration::from_secs(1);
 
 struct Shared {
     client: Client,
     retained: usize,
     capacity: usize,
+    max_ring_bytes: usize,
+    max_subscriber_bytes: usize,
     publication: Mutex<()>,
     state: Mutex<State>,
     usage: Arc<UsagePublisher>,
@@ -133,6 +141,7 @@ impl Drop for Shared {
 }
 
 struct UsagePublisher {
+    capacity: usize,
     state: Mutex<UsageState>,
     wake: Condvar,
 }
@@ -141,13 +150,27 @@ struct UsagePublisher {
 struct UsageState {
     queue: VecDeque<session::Id>,
     pending: HashSet<session::Id>,
+    overflow_rescan: bool,
+    retry_after: Option<Instant>,
+    dropped_retries: u64,
     started: bool,
     stopped: bool,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+enum UsageWork {
+    Session(session::Id),
+    Rescan,
 }
 
 impl UsagePublisher {
     fn new() -> Arc<Self> {
+        Self::with_capacity(USAGE_QUEUE_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
+            capacity,
             state: Mutex::new(UsageState::default()),
             wake: Condvar::new(),
         })
@@ -159,13 +182,12 @@ impl UsagePublisher {
             if state.stopped || state.pending.contains(&id) {
                 return;
             }
-            if state.queue.len() >= USAGE_QUEUE_CAPACITY
-                && let Some(evicted) = state.queue.pop_front()
-            {
-                state.pending.remove(&evicted);
+            if state.queue.len() >= self.capacity {
+                state.overflow_rescan = true;
+            } else {
+                state.pending.insert(id.clone());
+                state.queue.push_back(id);
             }
-            state.pending.insert(id.clone());
-            state.queue.push_back(id);
             if !state.started {
                 state.started = true;
                 true
@@ -176,39 +198,92 @@ impl UsagePublisher {
         if should_spawn {
             let weak = Arc::downgrade(shared);
             let publisher = Arc::clone(self);
-            if thread::Builder::new()
+            match thread::Builder::new()
                 .name("ycoding-usage-feed".into())
                 .spawn(move || publisher.run(weak))
-                .is_err()
             {
-                let mut state = lock(&self.state);
-                state.started = false;
-                eprintln!("Session usage worker unavailable");
-                return;
+                Ok(handle) => {
+                    let join_now = {
+                        let mut state = lock(&self.state);
+                        if state.stopped {
+                            self.wake.notify_all();
+                            Some(handle)
+                        } else {
+                            state.worker = Some(handle);
+                            None
+                        }
+                    };
+                    if let Some(handle) = join_now
+                        && handle.thread().id() != thread::current().id()
+                    {
+                        let _ = handle.join();
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let mut state = lock(&self.state);
+                    state.started = false;
+                    eprintln!("Session usage worker unavailable");
+                    return;
+                }
             }
         }
         self.wake.notify_one();
     }
 
     fn stop(&self) {
-        let mut state = lock(&self.state);
-        state.stopped = true;
-        state.queue.clear();
-        state.pending.clear();
-        self.wake.notify_all();
+        let worker = {
+            let mut state = lock(&self.state);
+            state.stopped = true;
+            state.queue.clear();
+            state.pending.clear();
+            state.overflow_rescan = false;
+            state.retry_after = None;
+            self.wake.notify_all();
+            state.worker.take()
+        };
+        if let Some(worker) = worker
+            && worker.thread().id() != thread::current().id()
+        {
+            let _ = worker.join();
+        }
+    }
+
+    fn retry_delay(consecutive_errors: u32) -> Duration {
+        let shift = consecutive_errors.saturating_sub(1).min(4);
+        USAGE_RETRY_MIN
+            .saturating_mul(1u32 << shift)
+            .min(USAGE_RETRY_MAX)
     }
 
     fn run(self: Arc<Self>, shared: Weak<Shared>) {
+        let mut consecutive_errors = 0u32;
         loop {
-            let id = {
+            let work = {
                 let mut state = lock(&self.state);
                 loop {
                     if state.stopped {
                         return;
                     }
+                    if let Some(retry_at) = state.retry_after {
+                        let now = Instant::now();
+                        if now < retry_at {
+                            let (next, _) = self
+                                .wake
+                                .wait_timeout(state, retry_at - now)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            state = next;
+                            continue;
+                        }
+                        state.retry_after = None;
+                    }
                     if let Some(id) = state.queue.pop_front() {
                         state.pending.remove(&id);
-                        break id;
+                        break UsageWork::Session(id);
+                    }
+                    if state.overflow_rescan {
+                        state.overflow_rescan = false;
+                        break UsageWork::Rescan;
                     }
                     state = self
                         .wake
@@ -221,25 +296,133 @@ impl UsagePublisher {
             };
             let feed = Feed(strong);
             let service = crate::session::store::Service::new(feed.0.client.clone());
-            match service.get(&id) {
-                Ok(Some(session)) => {
-                    if feed
-                        .emit(
-                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
-                                session_id: id,
-                                cost: session.cost,
-                                tokens: session.tokens,
-                            })),
-                            Some(session.location),
-                        )
-                        .is_err()
-                    {
-                        eprintln!("Session usage publication failed");
+            match work {
+                UsageWork::Session(id) => match service.get(&id) {
+                    Ok(Some(session)) => {
+                        consecutive_errors = 0;
+                        if feed
+                            .emit(
+                                Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                    session_id: id,
+                                    cost: session.cost,
+                                    tokens: session.tokens,
+                                })),
+                                Some(session.location),
+                            )
+                            .is_err()
+                        {
+                            eprintln!("Session usage publication failed");
+                        }
+                    }
+                    Ok(None) => {
+                        consecutive_errors = 0;
+                    }
+                    Err(ycoding_store::Error::Closed) => return,
+                    Err(_) => {
+                        let retries = {
+                            let mut state = lock(&self.state);
+                            if state.stopped {
+                                return;
+                            }
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            state.dropped_retries = state.dropped_retries.saturating_add(1);
+                            state.retry_after =
+                                Some(Instant::now() + Self::retry_delay(consecutive_errors));
+                            if !state.pending.contains(&id) {
+                                if state.queue.len() < self.capacity {
+                                    state.pending.insert(id.clone());
+                                    state.queue.push_front(id);
+                                } else {
+                                    state.overflow_rescan = true;
+                                }
+                            }
+                            state.dropped_retries
+                        };
+                        tracing::warn!(retries, "Session usage projection unavailable; retrying");
+                    }
+                },
+                UsageWork::Rescan => {
+                    let mut after: Option<Vec<u8>> = None;
+                    let mut rescan_failed = false;
+                    loop {
+                        if lock(&self.state).stopped {
+                            return;
+                        }
+                        let rows = match feed.0.client.snapshot().and_then(|snapshot| {
+                            snapshot.scan::<tables::SessionTable>(
+                                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                                Bound::Unbounded,
+                                USAGE_RESCAN_PAGE,
+                            )
+                        }) {
+                            Ok(rows) => rows,
+                            Err(ycoding_store::Error::Closed) => return,
+                            Err(_) => {
+                                rescan_failed = true;
+                                break;
+                            }
+                        };
+                        let count = rows.len();
+                        let Some(last) = rows.last() else {
+                            break;
+                        };
+                        after = Some(tuple_key(&[KeyPart::String(&last.id)]));
+                        for row in rows {
+                            if lock(&self.state).stopped {
+                                return;
+                            }
+                            let Ok(id) = session::Id::new(row.id) else {
+                                continue;
+                            };
+                            match service.get(&id) {
+                                Ok(Some(session)) => {
+                                    consecutive_errors = 0;
+                                    if feed
+                                        .emit(
+                                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                                session_id: id,
+                                                cost: session.cost,
+                                                tokens: session.tokens,
+                                            })),
+                                            Some(session.location),
+                                        )
+                                        .is_err()
+                                    {
+                                        eprintln!("Session usage publication failed");
+                                    }
+                                }
+                                Ok(None) => {
+                                    consecutive_errors = 0;
+                                }
+                                Err(ycoding_store::Error::Closed) => return,
+                                Err(_) => {
+                                    rescan_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if rescan_failed || count < USAGE_RESCAN_PAGE {
+                            break;
+                        }
+                    }
+                    if rescan_failed {
+                        let retries = {
+                            let mut state = lock(&self.state);
+                            if state.stopped {
+                                return;
+                            }
+                            state.overflow_rescan = true;
+                            consecutive_errors = consecutive_errors.saturating_add(1);
+                            state.dropped_retries = state.dropped_retries.saturating_add(1);
+                            state.retry_after =
+                                Some(Instant::now() + Self::retry_delay(consecutive_errors));
+                            state.dropped_retries
+                        };
+                        tracing::warn!(retries, "Session usage rescan unavailable; retrying");
+                    } else {
+                        consecutive_errors = 0;
                     }
                 }
-                Ok(None) => {}
-                Err(ycoding_store::Error::Closed) => return,
-                Err(_) => eprintln!("Session usage projection unavailable"),
             }
         }
     }
@@ -248,12 +431,14 @@ impl UsagePublisher {
 struct State {
     latest: u64,
     ring: VecDeque<Arc<Item>>,
+    ring_bytes: usize,
     entries: routing::Registry,
     next_entry: u64,
 }
 
 struct Queue {
     capacity: usize,
+    max_bytes: usize,
     strict: bool,
     active: AtomicBool,
     state: Mutex<Backlog>,
@@ -262,6 +447,8 @@ struct Queue {
 
 struct Backlog {
     items: VecDeque<Arc<Item>>,
+    streaming_count: usize,
+    queued_bytes: usize,
     overflowed: bool,
     wake_position: Option<u64>,
 }
@@ -278,18 +465,39 @@ impl Feed {
     }
 
     pub fn attach_with(client: &Client, retained: usize, capacity: usize) -> Self {
+        Self::attach_internal(
+            client,
+            retained,
+            capacity,
+            MAX_RING_BYTES,
+            MAX_SUBSCRIBER_BYTES,
+            UsagePublisher::new(),
+        )
+    }
+
+    fn attach_internal(
+        client: &Client,
+        retained: usize,
+        capacity: usize,
+        max_ring_bytes: usize,
+        max_subscriber_bytes: usize,
+        usage: Arc<UsagePublisher>,
+    ) -> Self {
         let feed = Self(Arc::new(Shared {
             client: client.clone(),
             retained,
             capacity,
+            max_ring_bytes,
+            max_subscriber_bytes,
             publication: Mutex::new(()),
             state: Mutex::new(State {
                 latest: 0,
                 ring: VecDeque::new(),
+                ring_bytes: 0,
                 entries: routing::Registry::default(),
                 next_entry: 0,
             }),
-            usage: UsagePublisher::new(),
+            usage,
         }));
         let shared = Arc::downgrade(&feed.0);
         client.observe_events(move |events| {
@@ -362,7 +570,7 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Subscriber, ResumeError> {
-        self.subscribe_inner(scope, after, None, self.0.capacity, false, wake)
+        self.subscribe_inner(scope, after, None, false, self.0.capacity, false, wake)
             .map(|(subscriber, _)| subscriber)
     }
 
@@ -372,7 +580,26 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Subscriber, u64), ResumeError> {
-        self.subscribe_inner(scope, after, None, self.0.capacity, true, wake)
+        self.subscribe_inner(scope, after, None, false, self.0.capacity, true, wake)
+    }
+
+    pub fn subscribe_with_watermark_lossy(
+        &self,
+        scope: Scope,
+        after: Option<u64>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(Subscriber, u64), ResumeError> {
+        self.subscribe_inner(scope, after, None, false, self.0.capacity, false, wake)
+    }
+
+    pub fn subscribe_durable_only(
+        &self,
+        scope: Scope,
+        after: Option<u64>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Subscriber, ResumeError> {
+        self.subscribe_inner(scope, after, None, true, self.0.capacity, false, wake)
+            .map(|(subscriber, _)| subscriber)
     }
 
     pub fn subscribe_durable_session(
@@ -412,6 +639,7 @@ impl Feed {
             scope,
             None,
             Some(types.iter().map(|name| (*name).into()).collect()),
+            false,
             self.0.capacity,
             false,
             wake,
@@ -430,6 +658,7 @@ impl Feed {
             scope,
             None,
             Some(types.iter().map(|name| (*name).into()).collect()),
+            false,
             usize::MAX,
             false,
             wake,
@@ -437,19 +666,28 @@ impl Feed {
         .map(|(subscriber, _)| subscriber)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn subscribe_inner(
         &self,
         scope: Scope,
         after: Option<u64>,
         types: Option<Vec<String>>,
+        durable_only: bool,
         capacity: usize,
         strict: bool,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(Subscriber, u64), ResumeError> {
+        let max_bytes = if capacity == usize::MAX {
+            usize::MAX
+        } else {
+            self.0.max_subscriber_bytes
+        };
         let _publication = lock(&self.0.publication);
         let mut state = lock(&self.0.state);
         state.entries.prune();
         let mut items = VecDeque::new();
+        let mut streaming_count = 0usize;
+        let mut queued_bytes = 0usize;
         if let Some(after) = after {
             if after > state.latest {
                 return Err(ResumeError::Ahead {
@@ -468,21 +706,31 @@ impl Feed {
                 .iter()
                 .filter(|item| {
                     item.position > after
+                        && (!durable_only || matches!(item.payload, Payload::Durable(_)))
                         && matches(&scope, item)
                         && matches_types(types.as_deref(), item)
                 })
                 .cloned()
                 .collect();
-            if items.len() > capacity {
+            for item in &items {
+                if streaming(item) {
+                    streaming_count += 1;
+                }
+                queued_bytes = queued_bytes.saturating_add(estimate_item_bytes(item));
+            }
+            if items.len() > capacity || (items.len() > 1 && queued_bytes > max_bytes) {
                 return Err(ResumeError::Gap { oldest });
             }
         }
         let queue = Arc::new(Queue {
             capacity,
+            max_bytes,
             strict,
             active: AtomicBool::new(true),
             state: Mutex::new(Backlog {
                 items,
+                streaming_count,
+                queued_bytes,
                 overflowed: false,
                 wake_position: None,
             }),
@@ -490,7 +738,9 @@ impl Feed {
         });
         let id = state.next_entry;
         state.next_entry += 1;
-        state.entries.insert(id, scope, types, queue.clone());
+        state
+            .entries
+            .insert(id, scope, types, durable_only, queue.clone());
         Ok((
             Subscriber {
                 queue,
@@ -505,18 +755,27 @@ impl Feed {
         let _publication = lock(&self.0.publication);
         let mut woken = Vec::new();
         for payload in payloads {
-            let (item, queues) = {
+            let (item, item_bytes, item_is_streaming, queues) = {
                 let mut state = lock(&self.0.state);
                 state.latest += 1;
                 let item = Arc::new(Item {
                     position: state.latest,
                     payload,
                 });
-                if state.ring.len() == self.0.retained {
-                    state.ring.pop_front();
-                }
+                let item_bytes = estimate_item_bytes(&item);
+                let item_is_streaming = streaming(&item);
                 if self.0.retained > 0 {
                     state.ring.push_back(item.clone());
+                    state.ring_bytes = state.ring_bytes.saturating_add(item_bytes);
+                    while state.ring.len() > self.0.retained
+                        || (state.ring.len() > 1 && state.ring_bytes > self.0.max_ring_bytes)
+                    {
+                        if let Some(evicted) = state.ring.pop_front() {
+                            state.ring_bytes = state
+                                .ring_bytes
+                                .saturating_sub(estimate_item_bytes(&evicted));
+                        }
+                    }
                 }
                 let mut queues = Vec::new();
                 for id in state.entries.matching(&item) {
@@ -528,31 +787,56 @@ impl Feed {
                         }
                     }
                 }
-                (item, queues)
+                (item, item_bytes, item_is_streaming, queues)
             };
             for (id, queue) in queues {
                 if !queue.active.load(Ordering::Acquire) {
                     continue;
                 }
+                let over_limit = |backlog: &Backlog| -> bool {
+                    backlog.items.len() >= queue.capacity
+                        || (!backlog.items.is_empty()
+                            && backlog.queued_bytes.saturating_add(item_bytes) > queue.max_bytes)
+                };
                 let overflowed = {
                     let mut backlog = lock(&queue.state);
-                    if backlog.items.len() >= queue.capacity && !queue.strict {
-                        if streaming(&item) {
+                    if over_limit(&backlog) && !queue.strict {
+                        if item_is_streaming {
                             continue;
                         }
-                        if let Some(index) = backlog.items.iter().position(|item| streaming(item)) {
-                            backlog.items.remove(index);
+                        while over_limit(&backlog) && backlog.streaming_count > 0 {
+                            let Some(index) =
+                                backlog.items.iter().position(|queued| streaming(queued))
+                            else {
+                                backlog.streaming_count = 0;
+                                break;
+                            };
+                            if let Some(removed) = backlog.items.remove(index) {
+                                backlog.streaming_count -= 1;
+                                backlog.queued_bytes = backlog
+                                    .queued_bytes
+                                    .saturating_sub(estimate_item_bytes(&removed));
+                            }
                         }
                     }
-                    if backlog.items.len() < queue.capacity {
+                    let fits = backlog.items.len() < queue.capacity
+                        && (backlog.items.is_empty()
+                            || backlog.queued_bytes.saturating_add(item_bytes) <= queue.max_bytes);
+                    if fits {
                         if backlog.wake_position.is_none() {
                             backlog.wake_position = Some(item.position);
                             woken.push((id, queue.clone(), item.position));
                         }
                         backlog.items.push_back(item.clone());
+                        if item_is_streaming {
+                            backlog.streaming_count += 1;
+                        }
+                        backlog.queued_bytes = backlog.queued_bytes.saturating_add(item_bytes);
                         false
                     } else {
                         backlog.items.clear();
+                        backlog.streaming_count = 0;
+                        backlog.queued_bytes = 0;
                         backlog.overflowed = true;
                         backlog.wake_position = Some(item.position);
                         woken.push((id, queue.clone(), item.position));
@@ -637,6 +921,14 @@ impl Subscriber {
             });
         }
         let item = backlog.items.pop_front();
+        if let Some(ref item) = item {
+            if streaming(item) {
+                backlog.streaming_count = backlog.streaming_count.saturating_sub(1);
+            }
+            backlog.queued_bytes = backlog
+                .queued_bytes
+                .saturating_sub(estimate_item_bytes(item));
+        }
         if backlog.items.is_empty() {
             backlog.wake_position = None;
         }
@@ -654,9 +946,74 @@ impl Drop for Subscriber {
 }
 
 fn streaming(item: &Item) -> bool {
-    matches!(&item.payload, Payload::Ephemeral(event) if matches!(event.data,
-        Data::SessionTextDelta(_) | Data::SessionReasoningDelta(_) |
-        Data::SessionToolInputDelta(_) | Data::SessionCompactionDelta(_)))
+    matches!(
+        &item.payload,
+        Payload::Ephemeral(event)
+            if matches!(
+                event.data,
+                Data::SessionTextDelta(_)
+                    | Data::SessionReasoningDelta(_)
+                    | Data::SessionToolInputDelta(_)
+                    | Data::SessionToolProgress(_)
+                    | Data::SessionCompactionDelta(_)
+            )
+    )
+}
+
+fn json_bytes(value: &ycoding_schema::JsonValue) -> usize {
+    match value {
+        ycoding_schema::JsonValue::Null
+        | ycoding_schema::JsonValue::Bool(_)
+        | ycoding_schema::JsonValue::Number(_) => 8,
+        ycoding_schema::JsonValue::String(s) => s.len(),
+        ycoding_schema::JsonValue::Array(items) => items.iter().map(json_bytes).sum::<usize>() + 24,
+        ycoding_schema::JsonValue::Object(obj) => json_object_bytes(obj),
+    }
+}
+
+fn json_object_bytes(obj: &JsonObject) -> usize {
+    obj.iter()
+        .map(|(k, v)| k.len() + json_bytes(v) + 16)
+        .sum::<usize>()
+        + 24
+}
+
+fn estimate_item_bytes(item: &Item) -> usize {
+    let base = std::mem::size_of::<Item>();
+    match &item.payload {
+        Payload::Durable(event) => {
+            base + event.id.len()
+                + event.aggregate_id.len()
+                + event.type_.len()
+                + json_bytes(&event.data)
+        }
+        Payload::Ephemeral(event) => {
+            let meta = event.metadata.as_ref().map_or(0, json_object_bytes);
+            let data = match &event.data {
+                Data::SessionTextDelta(d) | Data::SessionReasoningDelta(d) => d.delta.len(),
+                Data::SessionToolInputDelta(d) => d.delta.len() + d.call_id.len(),
+                Data::SessionToolProgress(d) => {
+                    d.call_id.len()
+                        + json_object_bytes(&d.structured)
+                        + d.content
+                            .iter()
+                            .map(|c| match c {
+                                ycoding_schema::llm::ToolContent::Text(t) => t.text.len(),
+                                ycoding_schema::llm::ToolContent::File(f) => {
+                                    f.uri.len()
+                                        + f.mime.len()
+                                        + f.name.as_ref().map_or(0, LosslessString::len)
+                                }
+                            })
+                            .sum::<usize>()
+                }
+                Data::SessionCompactionDelta(d) => d.text.len(),
+                Data::SessionPredictionUpdated(d) => d.text.len(),
+                _ => 128,
+            };
+            base + event.id.len() + meta + data
+        }
+    }
 }
 
 fn matches(scope: &Scope, item: &Item) -> bool {
@@ -688,3 +1045,302 @@ mod wake;
 #[cfg(test)]
 #[path = "event_feed/unbounded_tests.rs"]
 mod unbounded_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use ycoding_schema::{
+        ObjectEncoder,
+        llm::{ToolContent, ToolTextContent},
+        project,
+        schema::{AbsolutePath, NonNegativeInt},
+        session_message,
+    };
+    use ycoding_store::{
+        Metadata, Options, Store, native,
+        project::{Project, ProjectTable},
+        session::NewEvent,
+    };
+
+    fn disposable_store() -> Store {
+        Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([23; 16], 1),
+        )
+        .unwrap()
+    }
+
+    #[compio::test]
+    async fn usage_publisher_overflow_rescan_delivers_all_sessions_without_silent_loss() {
+        let store = disposable_store();
+        store
+            .submit(|tx| {
+                ProjectTable::insert(
+                    tx,
+                    &Project {
+                        id: "prj_usage".into(),
+                        worktree: "/synthetic".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let service = crate::session::store::Service::new(store.client());
+        let project_id = project::Id::new("prj_usage").unwrap();
+        let loc = location::Ref {
+            directory: AbsolutePath::new("/synthetic").unwrap(),
+            workspace_id: None,
+        };
+        let mut expected = BTreeSet::new();
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            let id = session::Id::new(format!("ses_usage_{index}")).unwrap();
+            expected.insert(format!("ses_usage_{index}"));
+            service
+                .create(NewEvent {
+                    id: format!("evt_create_{index}").into(),
+                    aggregate_id: id.as_lossless().clone(),
+                    created: 1_000 + index as i64,
+                    type_: "session.created.2".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &id)
+                        .field("projectID", &project_id)
+                        .field("scope", &session::Scope::Bound)
+                        .field("location", &loc)
+                        .field("title", &LosslessString::from("Usage"))
+                        .field("created", &(1_000.0 + index as f64))
+                        .finish(),
+                })
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+
+        let feed = Feed::attach_internal(
+            &store.client(),
+            RETAINED_ITEMS,
+            SUBSCRIBER_CAPACITY,
+            MAX_RING_BYTES,
+            MAX_SUBSCRIBER_BYTES,
+            UsagePublisher::with_capacity(2),
+        );
+        let subscriber = feed
+            .subscribe_types(Scope::Global, &["session.usage.updated"], || {})
+            .unwrap();
+
+        // Fill past the small usage queue capacity (2) before the worker drains.
+        {
+            let mut state = lock(&feed.0.usage.state);
+            state.started = true;
+            for id in &ids {
+                if state.queue.len() >= feed.0.usage.capacity {
+                    state.overflow_rescan = true;
+                } else {
+                    state.pending.insert(id.clone());
+                    state.queue.push_back(id.clone());
+                }
+            }
+            assert!(state.overflow_rescan);
+            assert_eq!(state.queue.len(), 2);
+            state.started = false;
+        }
+        // Trigger worker start via enqueue of an already-overflowing session ID.
+        feed.0.usage.enqueue(&feed.0, ids[4].clone());
+
+        let mut received = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.len() < expected.len() && Instant::now() < deadline {
+            while let Some(item) = subscriber.next().unwrap() {
+                if let Payload::Ephemeral(event) = &item.payload
+                    && let Data::SessionUsageUpdated(usage) = &event.data
+                    && let Some(id) = usage.session_id.as_lossless().as_str()
+                {
+                    received.insert(id.to_owned());
+                }
+            }
+            if received.len() < expected.len() {
+                crate::exec::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(received, expected);
+        drop(subscriber);
+        drop(feed);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn tool_progress_is_shed_under_lossy_backpressure_while_durable_events_survive() {
+        let store = disposable_store();
+        let feed = Feed::attach_with(&store.client(), 16, 2);
+        let ses = session::Id::new("ses_progress").unwrap();
+        let msg = session_message::Id::new("msg_progress").unwrap();
+        let (lossy, _) = feed
+            .subscribe_with_watermark_lossy(Scope::Session(ses.clone()), None, || {})
+            .unwrap();
+        let durable_only = feed
+            .subscribe_durable_only(Scope::Session(ses.clone()), None, || {})
+            .unwrap();
+
+        for index in 0..5 {
+            feed.publish(Ephemeral {
+                id: format!("evt_prog_{index}").into(),
+                created: index,
+                session: Some(ses.clone()),
+                location: None,
+                metadata: None,
+                data: Data::SessionToolProgress(Box::new(ephemeral::ToolProgress {
+                    session_id: ses.clone(),
+                    assistant_message_id: msg.clone(),
+                    call_id: "call_1".into(),
+                    structured: JsonObject::default(),
+                    content: vec![ToolContent::Text(ToolTextContent {
+                        text: format!("chunk {index}").into(),
+                    })],
+                })),
+            });
+        }
+        store
+            .client()
+            .submit(|tx| {
+                ycoding_store::session::append(
+                    tx,
+                    &NewEvent {
+                        id: "evt_exec_1".into(),
+                        aggregate_id: "ses_progress".into(),
+                        created: 10,
+                        type_: "session.execution.started.1".into(),
+                        data: ycoding_schema::parse_json("{}").unwrap(),
+                    },
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let mut saw_durable = false;
+        while let Some(item) = lossy.next().unwrap() {
+            if matches!(
+                &item.payload,
+                Payload::Durable(ev) if ev.type_.as_str() == Some("session.execution.started.1")
+            ) {
+                saw_durable = true;
+            }
+        }
+        assert!(saw_durable);
+        assert_eq!(feed.subscribers(), 2);
+
+        let mut durable_items = Vec::new();
+        while let Some(item) = durable_only.next().unwrap() {
+            assert!(matches!(item.payload, Payload::Durable(_)));
+            durable_items.push(item);
+        }
+        assert_eq!(durable_items.len(), 1);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn byte_bounded_ring_and_subscriber_queues_enforce_memory_limits() {
+        let store = disposable_store();
+        let feed = Feed::attach_internal(
+            &store.client(),
+            100,
+            100,
+            2_048,
+            2_048,
+            UsagePublisher::new(),
+        );
+        let ses = session::Id::new("ses_bytes").unwrap();
+        let msg = session_message::Id::new("msg_bytes").unwrap();
+        let (lossy, _) = feed
+            .subscribe_with_watermark_lossy(Scope::Session(ses.clone()), None, || {})
+            .unwrap();
+        let (strict, _) = feed
+            .subscribe_with_watermark(Scope::Session(ses.clone()), None, || {})
+            .unwrap();
+
+        let chunk: LosslessString = "a".repeat(900).into();
+        for index in 0..8 {
+            feed.publish(Ephemeral {
+                id: format!("evt_big_{index}").into(),
+                created: index,
+                session: Some(ses.clone()),
+                location: None,
+                metadata: None,
+                data: Data::SessionTextDelta(Box::new(ephemeral::Fragment {
+                    session_id: ses.clone(),
+                    assistant_message_id: msg.clone(),
+                    ordinal: NonNegativeInt::new(0).unwrap(),
+                    delta: chunk.clone(),
+                })),
+            });
+        }
+        {
+            let state = lock(&feed.0.state);
+            assert!(state.ring.len() <= 2, "ring len was {}", state.ring.len());
+            assert!(
+                state.ring_bytes <= 2_048,
+                "ring bytes was {}",
+                state.ring_bytes
+            );
+        }
+        // Strict subscriber hit the byte cap well before item capacity (100).
+        assert!(strict.next().is_err());
+
+        // Lossy subscriber stayed within byte cap and still accepts a durable event.
+        {
+            let backlog = lock(&lossy.queue.state);
+            assert!(
+                backlog.queued_bytes <= 2_048,
+                "queued bytes was {}",
+                backlog.queued_bytes
+            );
+        }
+        store
+            .client()
+            .submit(|tx| {
+                ycoding_store::session::append(
+                    tx,
+                    &NewEvent {
+                        id: "evt_durable_bytes".into(),
+                        aggregate_id: "ses_bytes".into(),
+                        created: 100,
+                        type_: "session.execution.started.1".into(),
+                        data: ycoding_schema::parse_json("{}").unwrap(),
+                    },
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let mut saw_durable = false;
+        while let Some(item) = lossy.next().unwrap() {
+            if matches!(
+                &item.payload,
+                Payload::Durable(ev) if ev.type_.as_str() == Some("session.execution.started.1")
+            ) {
+                saw_durable = true;
+            }
+        }
+        assert!(saw_durable);
+        store.shutdown().unwrap();
+    }
+}

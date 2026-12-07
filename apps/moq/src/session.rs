@@ -34,6 +34,13 @@ const WRITE_BYTES: usize = 16 * 1024;
 const WRITE_OBJECTS: usize = 16;
 const MAX_PENDING_ALIASES: usize = 64;
 const MAX_CLOSED_HISTORY: usize = 256;
+const OUTGOING_QUEUE_CAP: usize = 16_384;
+const COMMAND_QUEUE_CAP: usize = 256;
+const TRACK_REQUEST_QUEUE_CAP: usize = 256;
+const CONTROL_WRITE_CAP: usize = 512;
+const DECISION_QUEUE_CAP: usize = 256;
+const INTERNAL_EVENT_CAP: usize = 512;
+const UNI_EVENT_CAP: usize = 256;
 
 pub(crate) struct Control<S: TransportSession> {
     send: S::SendStream,
@@ -275,10 +282,10 @@ fn spawn<S: TransportSession>(
     held_namespace: Option<(S::SendStream, S::RecvStream)>,
     ready: oneshot::Sender<Result<Mapping, Incoming>>,
 ) -> Carrier {
-    let (outgoing, queued) = async_channel::unbounded();
+    let (outgoing, queued) = async_channel::bounded(OUTGOING_QUEUE_CAP);
     let (deliver, incoming) = async_channel::bounded(2);
-    let (commands_tx, commands_rx) = async_channel::unbounded();
-    let (track_requests_tx, track_requests_rx) = async_channel::unbounded();
+    let (commands_tx, commands_rx) = async_channel::bounded(COMMAND_QUEUE_CAP);
+    let (track_requests_tx, track_requests_rx) = async_channel::bounded(TRACK_REQUEST_QUEUE_CAP);
     let (close, requested) = oneshot::channel();
     let task = compio::runtime::spawn(Box::pin(drive(Drive {
         session,
@@ -743,7 +750,7 @@ impl<S: TransportSession> Driver<S> {
                             reason: "does not exist".into(),
                         },
                     };
-                    let _ = forward_tx.try_send((id, decision));
+                    let _ = forward_tx.send((id, decision)).await;
                 });
                 Ok(())
             }
@@ -853,10 +860,12 @@ impl<S: TransportSession> Driver<S> {
         let internal_tx = self.internal_tx.clone();
         let timer = compio::runtime::spawn(async move {
             sleep(delay).await;
-            let _ = internal_tx.try_send(InternalEvent::FinalizeDone {
-                req_id,
-                observed_activity,
-            });
+            let _ = internal_tx
+                .send(InternalEvent::FinalizeDone {
+                    req_id,
+                    observed_activity,
+                })
+                .await;
         });
         if let Some(sub) = self.outgoing_subs.get_mut(&req_id) {
             sub.done_timer = Some(timer);
@@ -1106,7 +1115,7 @@ impl<S: TransportSession> Driver<S> {
         self.tasks.spawn(async move {
             let stop = read_control_stream(reader, hdr.extensions, cap, deliver).await;
             let _ = drain_tx.send(());
-            let _ = internal_tx.try_send(InternalEvent::ControlStop(stop));
+            let _ = internal_tx.send(InternalEvent::ControlStop(stop)).await;
         });
         Ok(())
     }
@@ -1138,11 +1147,13 @@ impl<S: TransportSession> Driver<S> {
             let outcome =
                 read_dynamic_subgroup(reader, hdr.subgroup, hdr.extensions, cap, target, activity)
                     .await;
-            let _ = internal_tx.try_send(InternalEvent::SubgroupDone {
-                req_id,
-                subgroup: hdr.subgroup,
-                outcome,
-            });
+            let _ = internal_tx
+                .send(InternalEvent::SubgroupDone {
+                    req_id,
+                    subgroup: hdr.subgroup,
+                    outcome,
+                })
+                .await;
         });
         if let Some(sub) = self.outgoing_subs.get_mut(&req_id) {
             sub.active_subgroups.insert(hdr.subgroup, handle);
@@ -1288,10 +1299,10 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     let (subscribed_tx, subscription) = oneshot::channel();
     let (closing, closed) = see::sync::channel(false);
     let (drained, flushed) = oneshot::channel();
-    let (writes, pending_writes) = async_channel::unbounded();
-    let (decision_tx, decisions) = async_channel::unbounded();
-    let (internal_tx, internals) = async_channel::unbounded();
-    let (uni_tx, unis) = async_channel::unbounded();
+    let (writes, pending_writes) = async_channel::bounded(CONTROL_WRITE_CAP);
+    let (decision_tx, decisions) = async_channel::bounded(DECISION_QUEUE_CAP);
+    let (internal_tx, internals) = async_channel::bounded(INTERNAL_EVENT_CAP);
+    let (uni_tx, unis) = async_channel::bounded(UNI_EVENT_CAP);
     let peer_requests = Arc::new(PeerRequests::new(side, writes.clone()));
 
     let mut driver = Driver {
@@ -1547,7 +1558,7 @@ async fn publish_control<S: TransportSession>(
         return transport_stop(error);
     }
     while let Ok(mut frame) = queued.recv().await {
-        let mut batch = BytesMut::new();
+        let mut batch = BytesMut::with_capacity((frame.len() + 10).min(WRITE_BYTES + 10));
         let mut objects = 0;
         let separate_payload = loop {
             wire::object_header(&mut batch, frame.len());
@@ -1732,7 +1743,7 @@ async fn run_track_publisher<S: TransportSession>(
                     stream = Some(s);
                 }
                 let s = stream.as_mut().unwrap();
-                let mut batch = BytesMut::new();
+                let mut batch = BytesMut::with_capacity((frame.len() + 10).min(WRITE_BYTES + 10));
                 let mut objects = 0;
                 let mut current = frame;
                 let mut trailing_cmd: Option<PublishCmd> = None;
@@ -1871,7 +1882,9 @@ async fn run_track_publisher<S: TransportSession>(
         subgroup_tasks.join_all().await;
     }
     let done = done.map(|(code, reason)| (code, stream_count.load(Ordering::Acquire), reason));
-    let _ = internal_tx.try_send(InternalEvent::PublishedEnded { req_id, done });
+    let _ = internal_tx
+        .send(InternalEvent::PublishedEnded { req_id, done })
+        .await;
 }
 
 enum SubWrite<E> {
@@ -2003,7 +2016,7 @@ async fn run_subgroup_publisher_with_timeout<S: TransportSession>(
                 }
             }
         };
-        let mut batch = BytesMut::new();
+        let mut batch = BytesMut::with_capacity((frame.len() + 10).min(WRITE_BYTES + 10));
         let mut objects = 0;
         let mut current = frame;
         let separate_payload = loop {
@@ -2100,16 +2113,16 @@ async fn accept_unis<S: TransportSession>(
             let mut reader = Reader::new(stream);
             match header(&mut reader).await {
                 Ok(hdr) => {
-                    let _ = unis.try_send(UniEvent::Header(hdr, reader));
+                    let _ = unis.send(UniEvent::Header(hdr, reader)).await;
                 }
                 Err(ReadError::Malformed | ReadError::Finished) => {
-                    let _ = unis.try_send(UniEvent::MalformedHeader);
+                    let _ = unis.send(UniEvent::MalformedHeader).await;
                 }
                 Err(ReadError::Transport(error)) => {
                     if error.stream_error().is_some() {
-                        let _ = unis.try_send(UniEvent::MalformedHeader);
+                        let _ = unis.send(UniEvent::MalformedHeader).await;
                     } else {
-                        let _ = unis.try_send(UniEvent::TransportLost);
+                        let _ = unis.send(UniEvent::TransportLost).await;
                     }
                 }
             }
@@ -2334,7 +2347,7 @@ fn subscribe_namespace_reply(
             false,
         ));
     }
-    let mut reply = BytesMut::new();
+    let mut reply = BytesMut::with_capacity(64);
     reply.extend_from_slice(&wire::request_ok(id));
     for suffix in suffixes {
         reply.extend_from_slice(&wire::advertised(suffix));

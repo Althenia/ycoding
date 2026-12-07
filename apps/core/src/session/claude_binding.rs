@@ -75,22 +75,22 @@ mod tests {
     use super::*;
     use ycoding_store::session::SessionTable as Sessions;
 
-    fn insert(store: &ycoding_store::Store, id: &session::Id) {
+    async fn insert(store: &ycoding_store::Store, id: &session::Id) {
         let mut row = crate::test_support::record("ses_fixture");
         row.id = id.as_lossless().clone();
         store
             .submit(move |tx| Sessions::insert(tx, &row))
             .unwrap()
-            .wait()
+            .await
             .unwrap();
     }
 
-    fn delete(store: &ycoding_store::Store, id: &session::Id) {
+    async fn delete(store: &ycoding_store::Store, id: &session::Id) {
         let id = id.as_lossless().clone();
         store
             .submit(move |tx| ycoding_store::session::delete(tx, &id))
             .unwrap()
-            .wait()
+            .await
             .unwrap();
     }
 
@@ -111,7 +111,7 @@ mod tests {
         let service = Service::new(store.client());
         let one = session::Id::new("ses_one").unwrap();
         let two = session::Id::new("ses_one:more").unwrap();
-        insert(&store, &two);
+        insert(&store, &two).await;
         let provider = "anthropic".into();
         let model = "claude-opus-5-5".into();
         let first = "account-one".into();
@@ -175,7 +175,7 @@ mod tests {
         let service = Service::new(store.client());
         let one = session::Id::new("ses_one").unwrap();
         let two = session::Id::new("ses_one:more").unwrap();
-        insert(&store, &two);
+        insert(&store, &two).await;
         let provider = "anthropic".into();
         let model = "claude-opus-5-5".into();
         let account = "account-one".into();
@@ -185,7 +185,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        delete(&store, &one);
+        delete(&store, &one).await;
         assert!(
             !service
                 .claude_binding(&one, &provider, &model, &account)
@@ -196,7 +196,7 @@ mod tests {
                 .claude_binding(&two, &provider, &model, &account)
                 .unwrap()
         );
-        insert(&store, &one);
+        insert(&store, &one).await;
         assert!(
             !service
                 .claude_binding(&one, &provider, &model, &account)

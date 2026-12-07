@@ -2129,6 +2129,16 @@ impl Guardrails {
         pending
     }
     pub fn for_session(&self, session: &SessionId) -> Result<Vec<guardrail::Request>, Error> {
+        {
+            let state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if state.pending.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
         let root = self.0.authority.session(session, None)?.root_session_id;
         Ok(self
             .0

@@ -239,7 +239,7 @@ impl QmuxSession {
             if state.driver_done {
                 return Poll::Ready(());
             }
-            state.driver_done_wakers.push(cx.waker().clone());
+            push_waker(&mut state.driver_done_wakers, cx.waker());
             Poll::Pending
         })
         .await;
@@ -404,11 +404,8 @@ impl TransportSendStream for QmuxSendStream {
                 return Poll::Pending;
             }
             let count = chunk.len().min(avail);
-            stream
-                .queue
-                .push_back(Bytes::copy_from_slice(&chunk[..count]));
+            stream.queue.push_back(buf.copy_to_bytes(count));
             stream.queued_bytes += count;
-            buf.advance(count);
             state.wake_driver();
             Poll::Ready(Ok(count))
         })
@@ -634,7 +631,7 @@ impl TransportSession for QmuxSession {
                         state.push_streams_blocked_bidi(limit);
                         state.wake_driver();
                     }
-                    state.open_bidi_wakers.push(cx.waker().clone());
+                    push_waker(&mut state.open_bidi_wakers, cx.waker());
                     return Poll::Pending;
                 }
                 let index = state.local_bidi_next;
@@ -681,7 +678,7 @@ impl TransportSession for QmuxSession {
                         state.push_streams_blocked_uni(limit);
                         state.wake_driver();
                     }
-                    state.open_uni_wakers.push(cx.waker().clone());
+                    push_waker(&mut state.open_uni_wakers, cx.waker());
                     return Poll::Pending;
                 }
                 let index = state.local_uni_next;
@@ -729,7 +726,7 @@ impl TransportSession for QmuxSession {
                 if let Some(error) = &state.closed_error {
                     return Poll::Ready(Err(error.clone()));
                 }
-                state.accept_bidi_wakers.push(cx.waker().clone());
+                push_waker(&mut state.accept_bidi_wakers, cx.waker());
                 Poll::Pending
             })
             .await
@@ -755,7 +752,7 @@ impl TransportSession for QmuxSession {
                 if let Some(error) = &state.closed_error {
                     return Poll::Ready(Err(error.clone()));
                 }
-                state.accept_uni_wakers.push(cx.waker().clone());
+                push_waker(&mut state.accept_uni_wakers, cx.waker());
                 Poll::Pending
             })
             .await
@@ -783,11 +780,17 @@ impl TransportSession for QmuxSession {
                 if let Some(error) = &state.closed_error {
                     return Poll::Ready(error.clone());
                 }
-                state.closed_wakers.push(cx.waker().clone());
+                push_waker(&mut state.closed_wakers, cx.waker());
                 Poll::Pending
             })
             .await
         }
+    }
+}
+
+fn push_waker(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|existing| existing.will_wake(waker)) {
+        wakers.push(waker.clone());
     }
 }
 
