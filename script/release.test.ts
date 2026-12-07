@@ -26,12 +26,7 @@ const fullSuites = ["types", "web", "cli", "tui-project", "tui-runtime"]
 const webOptIn = "needs.release-tui.outputs.web-deploy == 'true'"
 const targetIs = (target: string) => `needs.release-target.outputs.target == '${target}'`
 const buildsDesktop = `\${{ ${targetIs("full")} || ${targetIs("desktop")} }}`
-const buildsAppleRuntime = `\${{ ${targetIs("full")} || ${targetIs("desktop")} || ${targetIs("prepare")} }}`
-const skipsPreparation = "needs.release-target.outputs.target != 'prepare'"
-const packagesAppleRuntime = `${targetIs("full")} || ${targetIs("desktop")}`
-const completeNativeSet = `${targetIs("full")} || ${targetIs("prepare")}`
-const needsNativeCompile = "steps.prepared.outputs.usable != 'true'"
-const defaultBranchDispatch = "(github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+const buildsAppleRuntime = buildsDesktop
 const tuiPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} }}`
 const desktopPublication = `\${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/desktop-v') && ${targetIs("desktop")} }}`
 const webDeployment = `\${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && ${targetIs("full")} && needs.release-tui.result == 'success' && ${webOptIn} }}`
@@ -183,7 +178,7 @@ test("the Apple Silicon release compiles both native launchers from the checked-
   expect(compile).toContain('cargo build --locked --release --manifest-path Cargo.toml')
   expect(compile).toContain('-p ycoding-tui --bin ycoding-tui')
   expect(compile).toContain('-p ycoding-desktop --bin ycoding-desktop')
-  for (const step of [compile, verify]) expect(step).toContain('[[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]')
+  for (const step of [compile, verify]) expect(step).toContain('[[ "$RELEASE_TARGET" == full ]]')
   expect(verify).toContain('test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"')
   expect(verify).toContain('test "$(lipo -archs "$tui")" = arm64')
   expect(verify).toContain('test "$(lipo -archs "$desktop")" = arm64')
@@ -781,16 +776,16 @@ test("one release run gates publication and deployment on its own verification a
   const parsed: unknown = Bun.YAML.parse(workflow)
   expect(parsed).toHaveProperty("on.workflow_dispatch.inputs", {
     version: { description: expect.any(String), required: false, default: "" },
-    target: { description: expect.any(String), required: false, type: "choice", options: ["full", "desktop", "web", "prepare"], default: "full" },
+    target: { description: expect.any(String), required: false, type: "choice", options: ["full", "desktop", "web"], default: "full" },
   })
-  expect(parsed).toHaveProperty("on.push.tags", ["v*", "desktop-v*", "web-v*"])
+  expect(parsed).toHaveProperty("on.push", { tags: ["v*", "desktop-v*", "web-v*"] })
   expect(parsed).toHaveProperty("concurrency", { group: "release", "cancel-in-progress": false })
   expect(parsed).toHaveProperty("permissions", { contents: "read" })
   const jobs = workflow.split("\njobs:\n")[1]!.split(/(?:^|\n)  ([\w-]+):\n/).slice(1)
   const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
   const dependencies = [
-    ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag} || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}`],
-    ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", skipsPreparation],
+    ["release-target", "resolve release target", undefined, `\${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (${releaseTag})) }}`],
+    ["verify-source", "verify release source (${{ matrix.suite }})", "release-target", undefined],
     [darwinJob, "build Apple Silicon release packages", "release-target", buildsAppleRuntime],
     ["finalize-release", "finalize release archives and checksums", `[release-target, verify-source, ${darwinJob}]`, buildsDesktop],
     ["release-tui", "publish TUI release", "[release-target, finalize-release]", tuiPublication],
@@ -811,11 +806,7 @@ test("one release run gates publication and deployment on its own verification a
   expect(parsedWorkflow.jobs["deploy-web"]!.permissions).toEqual({ contents: "read" })
   expect(parsedWorkflow.jobs["finalize-release"]!.permissions).toEqual({ contents: "read" })
   expect(Object.entries(parsedWorkflow.jobs).flatMap(([job, definition]) => definition.steps
-    .filter((step) => step["continue-on-error"] === true).map((step) => [job, step.name]))).toEqual([
-    [darwinJob, "Resolve unsigned Apple Silicon build identity"],
-    [darwinJob, "Restore prepared Apple Silicon executables"],
-    [darwinJob, "Save prepared Apple Silicon executables"],
-  ])
+    .filter((step) => step["continue-on-error"] === true).map((step) => [job, step.name]))).toEqual([])
   expect(workflow).toContain("permissions:\n  contents: read\n")
   const verify = workflowJob(workflow, "verify-source")
   expect(verify.replace(/secrets\.SCCACHE_R2_(READ_)?(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toContain("secrets.")
@@ -886,40 +877,16 @@ test("Apple Silicon runtime compilation always embeds current identity and uploa
   expect(compile.id).toBe("compile-runtime")
   expect(compile.if).toBeUndefined()
   expect(compile.run).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
-  expect(jobStep(darwinJob, "Compile native release launchers").if).toBe(needsNativeCompile)
+  expect(jobStep(darwinJob, "Compile native release launchers").if).toBeUndefined()
   expect(jobStep(darwinJob, "Verify unsigned Apple Silicon executables").if).toBeUndefined()
   expect(darwinBuild).not.toMatch(/bin-ycoding-runtime\*/)
   const timings = jobStep(darwinJob, "Upload release build timings")
-  expect(timings.if).toBe(`steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`)
+  expect(timings.if).toBe("steps.compile-runtime.outcome == 'success'")
   expect(timings.uses).toMatch(/^actions\/upload-artifact@[a-f0-9]{40}$/)
   expect(timings.with).toEqual({
     name: 'release-runtime-timings-${{ github.run_attempt }}', path: "target/cargo-timings/",
     "if-no-files-found": "error", "retention-days": 1,
   })
-})
-
-test.each(["complete", "missing executable", "wrong architecture"] as const)("a restored native cache uses the warm path only for a complete arm64 set: %s", (state) => {
-  const probe = jobStep(darwinJob, "Check prepared Apple Silicon executables")
-  expect(probe.id).toBe("prepared")
-  expect(probe.if).toBe("steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'")
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "ycoding-prepared-executables-"))
-  try {
-    const output = path.join(directory, "output")
-    fs.writeFileSync(output, "")
-    fs.mkdirSync(path.join(directory, "launchers"))
-    for (const binary of ["ycoding-runtime", "ycoding-chrome-host", "launchers/ycoding-desktop", "launchers/ycoding-tui"]) {
-      if (state === "missing executable" && binary.endsWith("ycoding-tui")) continue
-      fs.writeFileSync(path.join(directory, binary), state === "wrong architecture" && binary.endsWith("ycoding-runtime") ? "x86_64\n" : "arm64\n", { mode: 0o755 })
-    }
-    const result = Bun.spawnSync(["bash", "-c", `lipo() { test "$1" = -archs && cat "$2"; }\n${probe.run}`], {
-      env: { PATH: process.env.PATH, RUNNER_TEMP: directory, GITHUB_OUTPUT: output }, stdout: "pipe", stderr: "pipe",
-    })
-    expect(result.exitCode, result.stderr.toString()).toBe(0)
-    expect(fs.readFileSync(output, "utf8")).toBe(state === "complete" ? "usable=true\n" : "")
-    expect(result.stdout.toString()).toContain(state === "complete" ? "reusing" : "compiling")
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true })
-  }
 })
 
 test("test workflow saves generic Rust dependency caches only after workspace artifacts are removed without poisoning primary keys", () => {
@@ -964,7 +931,7 @@ test("release workflow builds and archives the macOS Desktop app from its native
   const desktop = darwinBuild
   expect(desktop).toContain("timeout-minutes: 60")
   expect(desktop).toContain("runs-on: macos-26")
-  expect(desktop).toContain("      - name: Install Bun\n        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'\n        uses: ./.github/actions/install-bun\n")
+  expect(desktop).toContain("      - name: Install Bun\n        uses: ./.github/actions/install-bun\n")
   const build = '/bin/sh script/build-desktop-release.sh --outdir="$RUNNER_TEMP/desktop"'
   const archive = 'bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64'
   expect(darwinStep("Build desktop app")).toContain(build)
@@ -1027,7 +994,7 @@ test("release workflow signs the desktop app with the pinned self-signed identit
     "DESKTOP_LAUNCHER_SHA256", "RECEIPT_SHA256", "YCODING_RELEASE_RUNTIME_DIR",
   ])
   expect(verify).toContain(`codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"`)
-  expect(cleanup).toContain(`        if: always() && (${packagesAppleRuntime})\n`)
+  expect(cleanup).toContain("        if: always()\n")
   const archived = darwinStep("Verify archived Desktop signatures")
   expect(archived).toContain('certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"')
   expect(archived).toContain('codesign --verify --deep --strict -R "$requirement" "$app"')
@@ -1241,9 +1208,7 @@ test("release supplies Antigravity identity only to the runtime build", () => {
   expect(compile).not.toMatch(/^\s*if:/m)
   expect(compile).toContain("Missing or invalid Antigravity identity:")
   expect(compile).not.toContain('rm -f "$RUNNER_TEMP/launchers/')
-  const save = darwinStep("Save prepared Apple Silicon executables")
-  expect(save).toContain("needs.release-target.outputs.target == 'prepare'")
-  expect(save).not.toContain("needs.release-target.outputs.target == 'full'")
+  expect(darwinBuild).not.toContain("Save prepared Apple Silicon executables")
   expect(workflowJob(workflow, "verify-source")).not.toContain("YCODING_ANTIGRAVITY_")
   expect(workflow).not.toMatch(/YCODING_MUSE_/)
 })
@@ -1253,15 +1218,13 @@ test.each([
   ["a desktop-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/desktop-v0.14.0" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
   ["a web-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0" }, "web", ["types", "web"]],
   ["a tag push that ignores a stray target input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/web-v0.2.0", REQUESTED_RELEASE_TARGET: "desktop" }, "web", ["types", "web"]],
-  ["a tag push that ignores the preparation input", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v0.13.7", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main" }, "full", fullSuites],
-  ["a release-note push to the default branch", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main", RELEASE_DEFAULT_BRANCH: "main" }, "prepare", []],
   ["a manual run without a target", { GITHUB_EVENT_NAME: "workflow_dispatch" }, "full", fullSuites],
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "full", fullSuites],
   ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "desktop", fullSuites.filter((suite) => suite !== "web")],
   ["a manual Web run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web" }, "web", ["types", "web"]],
-  ["manual preparation on the configured default branch", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/trunk", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "trunk" }, "prepare", []],
   ["a tui-v tag push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/tui-v0.2.0" }, null, null],
   ["a branch push", { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/heads/main" }, null, null],
+  ["a manual run with retired prepare target", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "prepare" }, null, null],
   ["a manual run with an unknown target", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "tui" }, null, null],
 ] as const)("release target resolution for %s selects its target and source suites", (_, input, target, suites) => {
   const result = releaseTarget(input)
@@ -1269,17 +1232,6 @@ test.each([
   expect(result.stdout).toBe("")
   expect(result.stderr).toBe(target === null ? "Invalid release target\n" : "")
   expect(result.output).toBe(target === null ? "" : `target=${target}\nsuites=${JSON.stringify(suites)}\n`)
-})
-
-test.each([
-  ["a non-default branch", "refs/heads/feature", "main"],
-  ["a tag with the default branch's name", "refs/tags/main", "main"],
-  ["a missing default branch", "refs/heads/main", ""],
-] as const)("manual preparation refuses %s before selecting any jobs", (_, ref, branch) => {
-  const result = releaseTarget({ GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: ref, REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: branch })
-  expect(result.exitCode).toBe(1)
-  expect(result.stderr).toBe("Release cache preparation requires a run on the default branch\n")
-  expect(result.output).toBe("")
 })
 
 test.each([
@@ -1292,10 +1244,6 @@ test.each([
   ["a manual full run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "full" }, "0.13.2", ""],
   ["a manual Desktop run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop" }, "0.13.2", ""],
   ["a manual Web run", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web" }, "0.13.2", ""],
-  ["manual preparation", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main" }, "0.13.2", ""],
-  ["manual preparation explicitly selecting a Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main", REQUESTED_RELEASE_VERSION: "0.14.1" }, "0.14.1", ""],
-  ["manual preparation explicitly selecting an empty Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main", REQUESTED_RELEASE_VERSION: "0.14.2" }, null, "Missing or empty release notes: docs/releases/v0.14.2.md\n"],
-  ["manual preparation explicitly selecting a Web-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", REQUESTED_RELEASE_TARGET: "prepare", RELEASE_DEFAULT_BRANCH: "main", REQUESTED_RELEASE_VERSION: "0.2.0" }, null, "Missing or empty release notes: docs/releases/v0.2.0.md\n"],
   ["a manual Desktop run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
   ["a manual Web run for an older shared note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "web", REQUESTED_RELEASE_VERSION: "0.13.1" }, "0.13.1", ""],
   ["a manual Desktop run for a Desktop-only note", { GITHUB_EVENT_NAME: "workflow_dispatch", REQUESTED_RELEASE_TARGET: "desktop", REQUESTED_RELEASE_VERSION: "0.14.1" }, null, "Missing or empty release notes: docs/releases/v0.14.1.md\n"],
@@ -1388,41 +1336,30 @@ test("a Web-only release builds no Desktop runtime or archive and publishes no G
   for (const step of shared) expect(JSON.stringify(step), step.name).not.toMatch(/release-runtime|packages\/desktop|release-archive\.ts|codesign|secrets\./)
 })
 
-test("preparation builds the full unsigned native set without running Desktop packaging checks", () => {
-  expect(parsedWorkflow).toHaveProperty("env.RELEASE_DEFAULT_BRANCH", "${{ github.event.repository.default_branch }}")
+test("Apple Silicon release build runs without prepare warmup caching and gates target-specific packagers", () => {
+  expect(parsedWorkflow).not.toHaveProperty("env.RELEASE_DEFAULT_BRANCH")
   const steps = parsedWorkflow.jobs[darwinJob]!.steps
   expect(steps.filter((step) => step.if === undefined).map((step) => step.name)).toEqual([
     "Checkout repository", "Resolve release version", "Verify native build host", "Setup Rust",
-    "Resolve unsigned Apple Silicon build identity", "Compile Apple Silicon release runtime",
-    "Verify unsigned Apple Silicon executables",
+    "Compile Apple Silicon release runtime", "Compile native release launchers",
+    "Verify unsigned Apple Silicon executables", "Install Bun", "Import macOS signing identity",
+    "Sign and stage Apple Silicon release runtime", "Upload Apple Silicon release runtime",
   ])
   const conditional = Object.fromEntries(steps.filter((step) => step.if !== undefined).map((step) => [step.name, step.if]))
   expect(conditional).toEqual({
-    "Verify release tag provenance": "github.event_name == 'push' && needs.release-target.outputs.target != 'prepare'",
-    "Restore prepared Apple Silicon executables": "steps.native-key.outcome == 'success'",
-    "Check prepared Apple Silicon executables": "steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'",
-    "Compile native release launchers": needsNativeCompile,
-    "Upload release build timings": `steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`,
+    "Verify release tag provenance": "github.event_name == 'push'",
+    "Upload release build timings": "steps.compile-runtime.outcome == 'success'",
     "Report sccache statistics": "${{ always() }}",
-    "Sign and stage Apple Silicon release runtime": packagesAppleRuntime,
-    "Upload Apple Silicon release runtime": packagesAppleRuntime,
     "Stage native executables": targetIs("full"),
     "Create and validate native archive": targetIs("full"),
     "Verify packaged macOS signatures": targetIs("full"),
     "Upload native archive": targetIs("full"),
-    "Save prepared Apple Silicon executables": `${defaultBranchDispatch} && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && ${targetIs("prepare")}`,
-    "Remove macOS signing keychain": `always() && (${packagesAppleRuntime})`,
-    ...Object.fromEntries(["Install Bun", "Import macOS signing identity"].map((name) => [name, packagesAppleRuntime])),
+    "Remove macOS signing keychain": "always()",
     ...Object.fromEntries([
       "Build desktop app", "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive",
       "Verify archived Desktop signatures", "Upload desktop archive",
     ].map((name) => [name, targetIs("desktop")])),
   })
-  const preparation = steps.filter((step) => step.name !== "Verify release tag provenance" &&
-    step.if !== targetIs("full") && !step.if?.includes(targetIs("desktop")))
-  for (const step of preparation) {
-    expect(JSON.stringify(step), step.name).not.toMatch(/secrets\.YCODING_MACOS_SIGNING_|codesign|security import|stage-release|upload-artifact/)
-  }
   expect(jobStep(darwinJob, "Compile Apple Silicon release runtime").run).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
 })
 

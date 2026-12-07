@@ -94,37 +94,19 @@ test("the Apple Silicon runtime producer installs checksum-verified native Rust 
   expect(build.steps.filter((step) => step.uses === "./.github/actions/setup-rust").map((step) => step.name)).toEqual(["Setup Rust"])
 })
 
-test("only the default-branch Apple Silicon producer can seed unsigned executables for an exact build identity", () => {
+test("the Apple Silicon producer compiles directly without unsigned executable caching and isolates Antigravity and signing secrets", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const workflow = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")
   const build = workflow.split("\n  build-desktop-runtime:\n")[1]?.split("\n  finalize-release:\n")[0] ?? ""
   const [producer, packagers] = build.split("\n      - name: Import macOS signing identity\n")
   if (producer === undefined || packagers === undefined) throw new Error("Missing Apple Silicon runtime or signing steps")
   const step = (name: string) => producer.split(`- name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
-  const identity = step("Resolve unsigned Apple Silicon build identity")
-  const restore = step("Restore prepared Apple Silicon executables")
-  const save = step("Save prepared Apple Silicon executables")
   expect(step("Setup Rust")).toContain('cache-profile: release')
   expect(build).not.toContain('uses: ./.github/actions/setup-rust/save')
+  expect(build).not.toContain('actions/cache/restore@')
+  expect(build).not.toContain('actions/cache/save@')
   expect(action).not.toMatch(/release-cache:/i)
-  expect(identity).toContain('source="$(git rev-parse HEAD)"')
-  expect(identity).toContain('test "$source" = "$GITHUB_SHA"')
-  expect(identity).toContain('git diff --quiet HEAD --')
-  expect(identity).toContain('test "$YCODING_VERSION" = "$RELEASE_VERSION"')
-  expect(identity).toContain('RECEIPT_PROFILE=release bash script/runtime-receipt.sh identity')
-  expect(identity).not.toContain('bun --revision')
-  expect(identity).toContain('"$source" "$RELEASE_VERSION" "$YCODING_CHANNEL" "$toolchain"')
-  expect(restore).toMatch(/uses: actions\/cache\/restore@[a-f0-9]{40}/)
-  expect(restore).toContain("key: ${{ steps.native-key.outputs.key }}")
-  expect(restore).not.toContain("restore-keys:")
-  expect(save).toMatch(/uses: actions\/cache\/save@[a-f0-9]{40}/)
-  expect(save).toContain("(github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
-  expect(save).toContain("key: ${{ steps.native-cache.outputs.cache-primary-key }}")
-  for (const cache of [restore, save]) expect(cache.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual([
-    "${{ runner.temp }}/ycoding-runtime", "${{ runner.temp }}/ycoding-chrome-host", "${{ runner.temp }}/launchers/ycoding-desktop", "${{ runner.temp }}/launchers/ycoding-tui",
-  ])
-  const order = ["Resolve unsigned Apple Silicon build identity", "Restore prepared Apple Silicon executables", "Compile Apple Silicon release runtime",
-    "Compile native release launchers", "Verify unsigned Apple Silicon executables", "Save prepared Apple Silicon executables"].map((name) => producer.indexOf(`- name: ${name}\n`))
+  const order = ["Compile Apple Silicon release runtime", "Compile native release launchers", "Verify unsigned Apple Silicon executables"].map((name) => producer.indexOf(`- name: ${name}\n`))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect(order).toEqual([...order].sort((a, b) => a - b))
   const runtime = step("Compile Apple Silicon release runtime")
