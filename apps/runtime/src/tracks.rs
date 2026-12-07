@@ -966,7 +966,10 @@ pub(crate) async fn run_session_live_track(
         None,
         move || notify.wake(),
     ) else {
-        request.reject(ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST, "subscriber unavailable");
+        request.reject(
+            ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST,
+            "subscriber unavailable",
+        );
         return;
     };
     // The feed subscription exists before SUBSCRIBE_OK, so a snapshot read after the client sees

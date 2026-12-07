@@ -317,7 +317,9 @@ async fn document(response: cyper::Response) -> Result<Vec<u8>, Error> {
 fn handshake_error(error: ycoding_moq::Error) -> Error {
     match error {
         ycoding_moq::Error::Closed(Some(4401 | 4403)) => Error::Authentication,
-        ycoding_moq::Error::Closed(Some(1012)) => Error::Transport("MoQ handshake refused: starting"),
+        ycoding_moq::Error::Closed(Some(1012)) => {
+            Error::Transport("MoQ handshake refused: starting")
+        }
         ycoding_moq::Error::Closed(_) => Error::Transport("MoQ handshake closed by the runtime"),
         ycoding_moq::Error::Io(io::ErrorKind::ConnectionRefused) => {
             Error::Transport("MoQ handshake connection refused")

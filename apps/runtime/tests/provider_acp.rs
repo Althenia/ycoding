@@ -124,8 +124,7 @@ async fn antigravity_subscription_tools_route_configured_children_through_the_se
 }
 
 #[compio::test]
-async fn navigating_an_antigravity_family_with_running_children_keeps_one_connection_and_health()
-{
+async fn navigating_an_antigravity_family_with_running_children_keeps_one_connection_and_health() {
     timeout(Duration::from_secs(240), navigation_stress())
         .await
         .expect("navigation stress timed out");
