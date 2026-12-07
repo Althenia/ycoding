@@ -22,6 +22,23 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.15.1",
+    date: "2026-12-07",
+    title: "Indexed Session reads, prepared usage views, and Compio I/O hardening",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      { tag: "Changed", text: "Session listing, status, active ordering, and pending decision queries read from an incrementally maintained index updated at commit time instead of scanning the full Session inventory or cold-booting Locations." },
+      { tag: "Changed", text: "Usage dashboards, Session usage views, and provider quota reads serve prepared projections without triggering provider refreshes on ordinary reads, retain the last valid snapshot while newer data prepares, and isolate failures in optional dashboard sections." },
+      { tag: "Changed", text: "Antigravity removes the `headless` execution route, keeping `acp` (default) and `oauth` while reporting explicit configuration diagnostics for obsolete `\"headless\"` entries, and instructs downstream Antigravity agents to parallelize independent tool and subagent work." },
+      { tag: "Changed", text: "The `compio` runtime enables Linux `io_uring` with automatic `polling` fallback and runs blocking filesystem, Git, search, and managed-startup store initialization off reactor threads so health and stop endpoints stay responsive." },
+      { tag: "Changed", text: "Local WebTransport and QMux MoQ framing buffers control and object reads with shared payloads for lower tail latency." },
+      { tag: "Fixed", text: "Missing provider and catalog prices remain unreported across usage views and helper cost estimates instead of appearing as `$0.00`." },
+      { tag: "Fixed", text: "Active-order pagination cursors stay valid across unrelated project and workspace activity instead of expiring on activity in other workspaces." },
+      { tag: "Fixed", text: "Event-feed subscriptions bound buffered memory, separate lossy live tracks from durable-only log follow, recover usage updates after queue overflow, and keep type-filtered durable consumers advancing so fact retirement and snapshot-aware store compaction keep database size bounded." },
+      { tag: "Fixed", text: "Slow remote Sessions isolate without dropping the entire Remote connector, client live delta overlays cap buffered memory, and Desktop retries transient track failures with bounded exponential backoff." },
+    ],
+  },
+  {
     version: "0.15.0",
     date: "2026-12-07",
     title: "Thread-per-core compio runtime and durable event cursors",
