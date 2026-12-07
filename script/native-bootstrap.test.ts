@@ -122,8 +122,7 @@ test("warm-rust-cache seeds default-branch caches on schedule or manual dispatch
   expect(parsed.jobs.warm.strategy.matrix.target.map((entry) => `${entry.os}:${entry.cache_profile}`)).toEqual([
     "ubuntu-24.04:pr-release",
     "windows-2025:pr-release",
-    "ubuntu-24.04:clients",
-    "ubuntu-24.04:dev",
+    "ubuntu-24.04:linux-debug",
     "macos-26:desktop-macos-1.100.0",
     "macos-26:release",
   ])
@@ -177,10 +176,10 @@ test("only the default-branch Apple Silicon producer can seed unsigned executabl
   expect(restore).toContain("key: ${{ steps.native-key.outputs.key }}")
   expect(restore).not.toContain("restore-keys:")
   expect(save).toMatch(/uses: actions\/cache\/save@[a-f0-9]{40}/)
-  expect(save).toContain("github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+  expect(save).toContain("(github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
   expect(save).toContain("key: ${{ steps.native-cache.outputs.cache-primary-key }}")
   for (const cache of [restore, save]) expect(cache.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual([
-    "${{ runner.temp }}/ycoding-runtime", "${{ runner.temp }}/launchers/ycoding-desktop", "${{ runner.temp }}/launchers/ycoding-tui",
+    "${{ runner.temp }}/ycoding-runtime", "${{ runner.temp }}/ycoding-chrome-host", "${{ runner.temp }}/launchers/ycoding-desktop", "${{ runner.temp }}/launchers/ycoding-tui",
   ])
   const order = ["Resolve unsigned Apple Silicon build identity", "Restore prepared Apple Silicon executables", "Compile Apple Silicon release runtime",
     "Compile native release launchers", "Verify unsigned Apple Silicon executables", "Save prepared Apple Silicon executables"].map((name) => producer.indexOf(`- name: ${name}\n`))
