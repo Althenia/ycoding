@@ -65,7 +65,7 @@ impl Server {
             token_failure: None,
         }));
         let observed = state.clone();
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             let mut connections = JoinSet::new();
             loop {
                 let incoming = if connections.is_empty() {
@@ -73,8 +73,8 @@ impl Server {
                 } else {
                     let next = futures_util::select! {
                         incoming = listener.accept().fuse() => Some(incoming),
-                        complete = connections.join_next().fuse() => {
-                            complete.unwrap().unwrap();
+                        done = connections.join_next().fuse() => {
+                            done.unwrap().unwrap();
                             None
                         }
                     };
@@ -84,7 +84,7 @@ impl Server {
                     incoming
                 };
                 let (stream, _) = incoming.unwrap();
-                connections.spawn(serve(stream, observed.clone(), base.clone()));
+                connections.spawn_local(serve(stream, observed.clone(), base.clone()));
             }
         });
         Self { url, state, task }

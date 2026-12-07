@@ -13,7 +13,7 @@ mod dispatch {
 
 use compio::{
     BufResult,
-    io::{AsyncRead, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
 };
 use maitake_sync::Mutex;
@@ -670,7 +670,7 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
         seed(id).await;
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", provider.local_addr().unwrap());
-        let provider_task = ycoding_core::exec::spawn(async move {
+        let provider_task = ycoding_core::exec::spawn_local(async move {
             let (mut socket, _) = provider.accept().await.unwrap();
             let mut request = Vec::new();
             let mut buffer = Vec::with_capacity(4096);

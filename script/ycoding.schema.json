@@ -2307,13 +2307,12 @@
           ]
         },
         "route": {
-          "description": "Execution route for providers that support multiple transports: `antigravity` supports `\"acp\"` (default), `\"headless\"`, and `\"oauth\"`; `anthropic` managed Claude Code accounts support `\"oauth\"` (default) and `\"acp\"`.",
+          "description": "Execution route for providers that support multiple transports: `antigravity` supports `\"acp\"` (default) and `\"oauth\"`; `anthropic` managed Claude Code accounts support `\"oauth\"` (default) and `\"acp\"`.",
           "anyOf": [
             {
               "type": "string",
               "enum": [
                 "acp",
-                "headless",
                 "oauth"
               ]
             },

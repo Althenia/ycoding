@@ -401,7 +401,7 @@ async fn provider_server(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (send, receive) = async_channel::unbounded();
-    let task = ycoding_core::exec::spawn(async move {
+    let task = ycoding_core::exec::spawn_local(async move {
         for reply in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut raw = Vec::new();

@@ -1611,65 +1611,6 @@ async fn subagent_launch_is_background_runs_real_runner_and_records_child_ceilin
 }
 
 #[compio::test]
-async fn antigravity_headless_selection_reports_unavailability_without_launch_or_fallback() {
-    let h = Harness::new(TitleMode::Local, "{}").await;
-    h.models
-        .credentials
-        .create(
-            "cred_fixture".into(),
-            "antigravity".into(),
-            Some("Personal".into()),
-            ycoding_store::resources::Secret::new(
-                parse_json(r#"{"type":"key","key":"fixture"}"#).unwrap(),
-            )
-            .unwrap(),
-            1,
-        )
-        .await
-        .unwrap();
-    let events_before = h.unblocked_events().len();
-    for (call, profile, expected) in [
-        (
-            "call_agy_missing",
-            "",
-            "Antigravity headless requires an explicit saved profile.",
-        ),
-        (
-            "call_agy_other",
-            r#", "profile":"Other""#,
-            "The selected Antigravity profile is unavailable.",
-        ),
-        (
-            "call_agy_personal",
-            r#", "profile":"Personal""#,
-            "No verified official Antigravity CLI route is available for the selected profile.",
-        ),
-    ] {
-        let mut context = h.context();
-        set_call(&mut context, call);
-        let input = parse_json(&format!(
-            r#"{{"agent":"explore","description":"Review","prompt":"Review",
-                "model":{{"providerID":"antigravity","id":"headless"{profile}}}}}"#
-        ))
-        .unwrap();
-        let result = within(
-            h.registry
-                .materialize(&[])
-                .invoke("subagent", input, context),
-        )
-        .await
-        .unwrap();
-        assert!(result.output.is_none());
-        assert!(h.blocked().iter().any(|event| {
-            event.1 == "explore" && event.2 == "route-unavailable" && event.3 == expected
-        }));
-    }
-    assert_eq!(h.unblocked_events().len(), events_before);
-    assert!(h.server.seen.lock().unwrap().is_empty());
-    h.close().await;
-}
-
-#[compio::test]
 async fn blocked_subagent_requests_record_the_reason_and_never_create_a_child() {
     let h = Harness::limited(
         TitleMode::Local,

@@ -174,7 +174,6 @@ impl Catalog {
         let style_tag = match style {
             skills::ProviderStyle::Acp => 0u8,
             skills::ProviderStyle::Claude => 1u8,
-            skills::ProviderStyle::AntigravityHeadless => 2u8,
         };
         hasher.update(&[style_tag]);
         for (name, tool) in &tools {
@@ -1284,18 +1283,6 @@ impl Bridge {
     }
 
     #[cfg(unix)]
-    pub fn open_for_antigravity_headless_with_names(
-        definitions: &[(String, ToolDefinition)],
-        runtime: &Path,
-    ) -> io::Result<Self> {
-        let named = definitions
-            .iter()
-            .map(|(logical_name, definition)| (Some(logical_name.as_str()), definition))
-            .collect::<Vec<_>>();
-        Self::open_with_options(&named, runtime, skills::ProviderStyle::AntigravityHeadless)
-    }
-
-    #[cfg(unix)]
     pub fn open_with_names(
         definitions: &[(String, ToolDefinition)],
         runtime: &Path,
@@ -1447,14 +1434,6 @@ impl Bridge {
             task,
             directory,
         })
-    }
-
-    #[cfg(not(unix))]
-    pub fn open_for_antigravity_headless_with_names(
-        _: &[(String, ToolDefinition)],
-        runtime: &Path,
-    ) -> io::Result<Self> {
-        Self::open(&[], runtime)
     }
 
     #[cfg(not(unix))]

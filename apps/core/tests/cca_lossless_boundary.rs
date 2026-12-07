@@ -780,7 +780,7 @@ async fn http_stream_ids_have_independent_lifetimes_and_exact_error_text() {
     let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (release, released) = see::sync::channel(false);
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         let mut connections = Vec::new();
         for _ in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();

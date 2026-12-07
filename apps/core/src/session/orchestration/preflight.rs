@@ -98,14 +98,6 @@ impl Preflight {
             .resolve(request.caller.as_ref().or(parent.agent.as_ref()))
             .ok_or_else(|| missing("Parent agent is unavailable".into()))?;
         let explicit = request.model.as_ref().or(target.model.as_ref());
-        if let Some(selection) = explicit.filter(|selection| {
-            selection.provider_id.0.as_str() == Some("antigravity")
-                && selection.id.as_str() == Some("headless")
-        }) {
-            return Err(unroutable(invalid(
-                antigravity::unavailable_reason(&self.credentials, selection).to_string(),
-            )));
-        }
         let rebind = explicit.is_some_and(|selected| selected.profile.is_some());
         let (selection, binding) = self
             .select(&parent, explicit, rebind)
@@ -360,7 +352,6 @@ impl ModelSwitch {
             ));
         }
         let catalog = self.models.catalog();
-        let route = catalog.antigravity_route();
         if !catalog.uses_antigravity_cli(target)
             || !catalog.provider_policy_allows(&target.provider_id)
         {
@@ -409,11 +400,9 @@ impl ModelSwitch {
         } else {
             let capacity = host
                 .capacity_for(
-                    route,
                     &linked,
                     Some(authorized_executable.as_path()),
                     target,
-                    choice.id,
                     choice.slug,
                     &context,
                 )

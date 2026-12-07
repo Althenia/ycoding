@@ -146,12 +146,9 @@ async fn antigravity_catalog_is_shared_across_backend_locations_and_sessions() {
         );
         async move { call(client, "session.create", scope, &input).await }
     };
+    let project = directory.0.join("project");
     let (one, two) = futures_util::join!(
-        create(
-            &client,
-            first.clone(),
-            directory.0.join("project").to_str().unwrap()
-        ),
+        create(&client, first.clone(), project.to_str().unwrap()),
         create(&sibling, second.clone(), other.to_str().unwrap()),
     );
     assert_ne!(
@@ -273,7 +270,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
             .all(|provider| {
                 !matches!(
                     optional(provider, "package").and_then(string),
-                    Some("antigravity-acp" | "antigravity-headless")
+                    Some("antigravity-acp")
                 )
             })
     );
@@ -281,7 +278,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     assert!(array(field(&oauth_models, "data")).iter().all(|model| {
         !matches!(
             optional(model, "package").and_then(string),
-            Some("antigravity-acp" | "antigravity-headless")
+            Some("antigravity-acp")
         )
     }));
     let oauth_provider = call(
@@ -297,7 +294,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     );
     assert!(!matches!(
         optional(field(&oauth_provider, "data"), "package").and_then(string),
-        Some("antigravity-acp" | "antigravity-headless")
+        Some("antigravity-acp")
     ));
     let oauth_integrations = call(&client, "integration.list", oauth_scope.clone(), query).await;
     assert!(
@@ -307,10 +304,11 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     );
     assert!(!directory.0.join("bin/agy-model-listings").exists());
 
+    // The removed "headless" route value falls back to the default Acp route.
     for (scope, expected_package) in [
         (default_scope, "antigravity-acp"),
         (acp_scope.clone(), "antigravity-acp"),
-        (headless_scope.clone(), "antigravity-headless"),
+        (headless_scope.clone(), "antigravity-acp"),
     ] {
         let integrations = call(&client, "integration.list", scope.clone(), query).await;
         assert!(
@@ -356,7 +354,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     .await;
     assert_eq!(
         optional(field(&headless_provider, "data"), "package").and_then(string),
-        Some("antigravity-headless")
+        Some("antigravity-acp")
     );
 
     let oauth_providers = call(&client, "provider.list", oauth_scope.clone(), query).await;
@@ -366,7 +364,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
             .all(|provider| {
                 !matches!(
                     optional(provider, "package").and_then(string),
-                    Some("antigravity-acp" | "antigravity-headless")
+                    Some("antigravity-acp")
                 )
             })
     );
@@ -374,7 +372,7 @@ async fn antigravity_oauth_route_disables_acp_per_location() {
     assert!(array(field(&oauth_models, "data")).iter().all(|model| {
         !matches!(
             optional(model, "package").and_then(string),
-            Some("antigravity-acp" | "antigravity-headless")
+            Some("antigravity-acp")
         )
     }));
 
@@ -897,12 +895,12 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for the Antigravity tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
     phase.set("waiting for the Antigravity tool results gate");
     let mut held = wait_for_results_gate(&finish, &mut events).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for Antigravity settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let prompts = std::fs::read_to_string(directory.0.join("tmp/antigravity-prompts")).unwrap();
@@ -1029,12 +1027,12 @@ async fn exercise(directory: &launcher::Directory, phase: &Cell<&'static str>) {
     client.shutdown().await.unwrap();
     let client = connect().await.unwrap();
     let mut events = subscribe(&client, &session).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for the Claude tool input");
     next(&mut events, "session.tool.input.ended", None, true).await;
     phase.set("waiting for the Claude tool results gate");
     let mut held = wait_for_results_gate(&claude_finish, &mut events).await;
-    held.write_all([b'1']).await.0.unwrap();
+    held.write_all(*b"1").await.0.unwrap();
     phase.set("waiting for Claude settlement and replay");
     next(&mut events, "session.execution.succeeded", None, true).await;
     let replay = log(&client, &session, Some(cursor)).await;

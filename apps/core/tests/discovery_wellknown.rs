@@ -36,7 +36,7 @@ impl Server {
         let (stop, mut stopped) = oneshot::channel();
         let state = manifest.clone();
         let recorded = requests.clone();
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             loop {
                 let accepted = futures_util::select! { _ = &mut stopped => break, accepted = listener.accept().fuse() => accepted.unwrap() };
                 let (mut socket, _) = accepted;

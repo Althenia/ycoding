@@ -11,7 +11,7 @@ use ycoding_store::{Metadata, Options, Store, resources};
 async fn configured_openai_model_discovery_inherits_catalog_capabilities_and_keeps_overrides() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let worker = ycoding_core::exec::spawn(async move {
+    let worker = ycoding_core::exec::spawn_local(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let BufResult(res, bytes) = socket.read(Vec::with_capacity(4096)).await;
         let n = res.unwrap();

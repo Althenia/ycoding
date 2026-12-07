@@ -455,7 +455,7 @@ async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() 
         groups: Mutex::new(BTreeSet::new()),
     });
     let (stop, stopped) = futures_channel::oneshot::channel::<()>();
-    let server = ycoding_core::exec::spawn(async move {
+    let server = ycoding_core::exec::spawn_local(async move {
         cyper_axum::serve(
             listener,
             Router::new()

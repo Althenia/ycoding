@@ -285,7 +285,7 @@ mod tests {
             ..Default::default()
         };
         let encoded = tokens(Some(&report));
-        for route in ["antigravity-acp", "antigravity-headless", "claude-agent"] {
+        for route in ["antigravity-acp", "claude-agent"] {
             let low_context =
                 estimated_cost_from_llm(&costs, &report, &encoded, route, Some(50_000.0))
                     .expect("base tier cost");

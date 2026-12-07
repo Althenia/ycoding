@@ -18,16 +18,16 @@ It does not own admission or wakes (`../pending.rs`, `../run_coordinator.rs`), p
 | `messages.rs`, `compaction.rs` | Lowers history to model messages and replays provider state; runner side of compaction. |
 | `publisher.rs`, `publication.rs`, `notifier.rs` | Durable and live event publication, MCP notifier. |
 | `ingress.rs`, `stall.rs`, `title.rs`, `helper.rs` | Slash command and shell admission, stall clocks, title task, helper-model streams. |
-| `antigravity.rs`, `auth_refresh.rs` | Antigravity ACP and headless CLI selection and launch context; credential refresh retry. |
+| `antigravity.rs`, `auth_refresh.rs` | Antigravity ACP CLI selection and launch context; credential refresh retry. |
 | `react.rs`, `unfinished_ending.rs`, `max_steps.rs`, `harness_hooks.rs`, `diagnostics.rs` | Step decision, unfinished-ending detection, step-limit prompts, Harness² hooks, context diagnostics. |
 
 ## Rules
 
 - Each physical attempt makes one `services.executor.stream(request)` call; retries, compaction recovery and configured fallback add attempts inside the same Step.
 - Everything the runner needs arrives in `Services`. Do not read ambient configuration, environment variables or process-global state here.
-- The runner dispatches every tool except provider-executed parts and downstream CLI inner-loop actions (ACP and Antigravity headless), and a tool asks `LeafPolicy` first. Update the route table in [who performs inference](../../../../../docs/architecture.md#who-performs-inference-and-who-runs-tools) when a route changes.
-- Model fallback is skipped for recovery Steps, model overrides, Antigravity CLI (`acp` and `headless`) selections, managed Claude Code ACP selections, and named Anthropic profiles that match no saved credential (Anthropic API keys keep normal fallback). Subscription primaries (OpenAI Codex OAuth, Claude Code OAuth/ACP, Antigravity OAuth/ACP/Headless) skip fallback candidates that resolve to paid API-key routes. A standalone runner (`Local::standalone`) never falls back, takes no attachments and runs no stall watchdog.
-- Parked downstream ACP/headless runs are closed gracefully via `Local::shutdown`, `Local::prune_idle_acp`, and `Local::retire_session` (on Session deletion, archival, revert commit, idle sweep, and runtime shutdown).
+- The runner dispatches every tool except provider-executed parts and downstream CLI inner-loop actions (ACP), and a tool asks `LeafPolicy` first. Update the route table in [who performs inference](../../../../../docs/architecture.md#who-performs-inference-and-who-runs-tools) when a route changes.
+- Model fallback is skipped for recovery Steps, model overrides, Antigravity CLI (`acp`) selections, managed Claude Code ACP selections, and named Anthropic profiles that match no saved credential (Anthropic API keys keep normal fallback). Subscription primaries (OpenAI Codex OAuth, Claude Code OAuth/ACP, Antigravity OAuth/ACP) skip fallback candidates that resolve to paid API-key routes. A standalone runner (`Local::standalone`) never falls back, takes no attachments and runs no stall watchdog.
+- Parked downstream ACP runs are closed gracefully via `Local::shutdown`, `Local::prune_idle_acp`, and `Local::retire_session` (on Session deletion, archival, revert commit, idle sweep, and runtime shutdown).
 - For the Codex route the runner adds the latest user message ID to `prepared.current_input_ids`; `apps/ai` derives HTTP turn state from it. A synthetic update (TeamView, skill, shell result) must never replace that ID ([provider rules](../../../../../AGENTS.md#providers-and-usage)).
 - Interrupted work settles through `../execution/interrupted.rs`; never replay a provider attempt or tool call.
 

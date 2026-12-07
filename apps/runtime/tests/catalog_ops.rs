@@ -1069,7 +1069,7 @@ async fn http(response: &str) -> (String, ycoding_core::exec::TaskHandle<String>
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let response = response.to_owned();
-    let task = ycoding_core::exec::spawn(async move {
+    let task = ycoding_core::exec::spawn_local(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut data = Vec::new();
         let mut buffer = Vec::with_capacity(4096);

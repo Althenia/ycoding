@@ -253,19 +253,10 @@ fn manifest_references_counts_via_secondary_indexes_accurately() {
 }
 
 #[test]
-fn deleting_session_removes_antigravity_headless_kv_entry() {
+fn deleting_session_removes_claude_binding_kv_entry() {
     let store = new_store();
-    let utf8_id: LosslessString = "ses_headless_1".into();
-    let other_id: LosslessString = "ses_headless_keep".into();
-    let surrogate_id = LosslessString::from_utf16("ses_".encode_utf16().chain([0xd800]).collect());
-    assert_eq!(
-        resources::antigravity_headless_key(&utf8_id).as_str(),
-        Some("antigravity-headless:ses_headless_1")
-    );
-    assert_eq!(
-        resources::antigravity_headless_key(&surrogate_id).as_str(),
-        Some("antigravity-headless:\"ses_\\ud800\"")
-    );
+    let utf8_id: LosslessString = "ses_binding_1".into();
+    let other_id: LosslessString = "ses_binding_keep".into();
 
     let u = utf8_id.clone();
     let o = other_id.clone();
@@ -277,12 +268,6 @@ fn deleting_session_removes_antigravity_headless_kv_entry() {
                     tx,
                     &resources::claude_binding_key(id),
                     &json_doc("{\"c\":1}"),
-                    1,
-                )?;
-                resources::set_kv(
-                    tx,
-                    &resources::antigravity_headless_key(id),
-                    &json_doc("{\"conversationId\":\"conv-1\"}"),
                     1,
                 )?;
             }
@@ -304,19 +289,9 @@ fn deleting_session_removes_antigravity_headless_kv_entry() {
 
     let snapshot = store.snapshot().unwrap();
     assert!(
-        resources::get_kv(&snapshot, &resources::antigravity_headless_key(&utf8_id))
-            .unwrap()
-            .is_none()
-    );
-    assert!(
         resources::get_kv(&snapshot, &resources::claude_binding_key(&utf8_id))
             .unwrap()
             .is_none()
-    );
-    assert!(
-        resources::get_kv(&snapshot, &resources::antigravity_headless_key(&other_id))
-            .unwrap()
-            .is_some()
     );
     assert!(
         resources::get_kv(&snapshot, &resources::claude_binding_key(&other_id))

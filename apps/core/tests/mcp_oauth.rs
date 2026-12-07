@@ -49,7 +49,7 @@ impl Server {
         let base = url.clone();
         let state = Arc::new(Mutex::new(State::default()));
         let observed = state.clone();
-        let task = ycoding_core::exec::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             let mut connections = JoinSet::new();
             loop {
                 let incoming = if connections.is_empty() {
@@ -57,8 +57,8 @@ impl Server {
                 } else {
                     let next = futures_util::select! {
                         incoming = listener.accept().fuse() => Some(incoming),
-                        complete = connections.join_next().fuse() => {
-                            complete.unwrap().unwrap();
+                        done = connections.join_next().fuse() => {
+                            done.unwrap().unwrap();
                             None
                         }
                     };
@@ -70,7 +70,7 @@ impl Server {
                 let (mut stream, _) = incoming.unwrap();
                 let state = observed.clone();
                 let base = base.clone();
-                connections.spawn(async move {
+                connections.spawn_local(async move {
                     let mut request = Vec::new();
                     let end = loop {
                         let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;

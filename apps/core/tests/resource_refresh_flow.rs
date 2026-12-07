@@ -172,7 +172,7 @@ async fn current_models_dev_refresh_changes_real_models_and_failed_refresh_keeps
     let mut refreshed = discovery.refreshed();
     assert!(discovery.refresh(true).await.unwrap());
     assert!(refreshed.has_changed().unwrap());
-    refreshed.borrow_and_update();
+    let _ = refreshed.borrow_and_update();
     models
         .replace(
             Catalog::compose_current(&discovery, &config, &credentials, &mut accounts, 101, false)
@@ -339,7 +339,7 @@ async fn credential_bound_wellknown_sources_compose_between_project_and_content_
     let mut updated = owner.updated();
     owner.add(&origin.origin, 1).await.unwrap();
     assert!(updated.has_changed().unwrap());
-    updated.borrow_and_update();
+    let _ = updated.borrow_and_update();
     assert!(
         registry
             .get(&origin.origin.as_str().into())
@@ -432,7 +432,7 @@ async fn credential_bound_wellknown_sources_compose_between_project_and_content_
     );
     assert!(owner.refresh().await.unwrap());
     assert!(updated.has_changed().unwrap());
-    updated.borrow_and_update();
+    let _ = updated.borrow_and_update();
     owner.remove(&origin.origin, 4).await.unwrap();
     assert!(updated.has_changed().unwrap());
     assert!(

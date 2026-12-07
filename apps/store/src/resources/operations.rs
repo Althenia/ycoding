@@ -36,16 +36,7 @@ pub fn claude_binding_key(session: &LosslessString) -> LosslessString {
     )
     .into()
 }
-pub fn antigravity_headless_key(session: &LosslessString) -> LosslessString {
-    match session.as_str() {
-        Some(id) => format!("antigravity-headless:{id}").into(),
-        None => format!(
-            "antigravity-headless:{}",
-            ycoding_schema::stringify_json(&ycoding_schema::JsonValue::String(session.clone()))
-        )
-        .into(),
-    }
-}
+
 pub fn get_kv(
     snapshot: &Snapshot,
     key_: &LosslessString,
@@ -517,7 +508,6 @@ pub(crate) fn remove_session_children(
     tx.delete::<ContinuationGenerationTable>(&key(id))?;
     tx.delete::<ContinuationTable>(&key(id))?;
     remove_kv(tx, &claude_binding_key(id))?;
-    remove_kv(tx, &antigravity_headless_key(id))?;
     let prefix = key(id);
     loop {
         let requests = tx.index_range::<RequestTable>(

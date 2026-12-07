@@ -196,7 +196,7 @@ impl World {
         let server = {
             let provider = provider.clone();
             let shutdown = shutdown.clone();
-            ycoding_core::exec::spawn(async move {
+            ycoding_core::exec::spawn_local(async move {
                 let mut peers = JoinSet::new();
                 loop {
                     let accepted = if peers.is_empty() {
@@ -219,7 +219,7 @@ impl World {
                         accepted
                     };
                     let (socket, _) = accepted.unwrap();
-                    peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
+                    peers.spawn_local(serve(socket, provider.clone(), shutdown.clone()));
                 }
             })
         };

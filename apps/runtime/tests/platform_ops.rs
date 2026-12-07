@@ -1232,7 +1232,7 @@ async fn external(
 ) -> (Result<RawSocket, u16>, TaskHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
-    let task = ycoding_core::exec::spawn(async move {
+    let task = ycoding_core::exec::spawn_local(async move {
         let (mut input, _) = listener.accept().await.unwrap();
         let mut header = Vec::new();
         loop {

@@ -404,7 +404,7 @@ async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_par
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let openrouter_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let (stop, mut stopped) = futures_channel::oneshot::channel();
-        let worker = ycoding_core::exec::spawn({
+        let worker = ycoding_core::exec::spawn_local({
             let openrouter_mode = openrouter_mode.clone();
             async move {
                 loop {
