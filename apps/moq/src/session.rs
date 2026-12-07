@@ -55,6 +55,7 @@ pub(crate) enum SessionCmd {
         durable: async_channel::Sender<TrackEvent>,
         delta: async_channel::Sender<TrackEvent>,
         status: async_channel::Sender<TrackEvent>,
+        accepted: oneshot::Sender<()>,
     },
     Unsubscribe {
         local_id: u64,
@@ -435,6 +436,7 @@ struct QueuedSubscribe {
     durable: async_channel::Sender<TrackEvent>,
     delta: async_channel::Sender<TrackEvent>,
     status: async_channel::Sender<TrackEvent>,
+    accepted: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -466,6 +468,7 @@ struct OutgoingSub {
     durable: async_channel::Sender<TrackEvent>,
     delta: async_channel::Sender<TrackEvent>,
     status: async_channel::Sender<TrackEvent>,
+    accepted: Option<oneshot::Sender<()>>,
     active_subgroups: HashMap<u64, JoinHandle<()>>,
     finished_streams: u64,
     pending_done: Option<(PublishDoneStatus, String, u64)>,
@@ -787,6 +790,9 @@ impl<S: TransportSession> Driver<S> {
             return Ok(());
         }
         sub.alias = Some(alias);
+        if let Some(accepted) = sub.accepted.take() {
+            let _ = accepted.send(());
+        }
         self.alias_to_req.insert(alias, req_id);
         if let Some(pos) = self.closed_aliases.iter().position(|a| *a == alias) {
             self.closed_aliases.remove(pos);
@@ -892,6 +898,7 @@ impl<S: TransportSession> Driver<S> {
                 durable,
                 delta,
                 status,
+                accepted,
             } => {
                 self.queued_subscribes.push_back(QueuedSubscribe {
                     local_id,
@@ -899,6 +906,7 @@ impl<S: TransportSession> Driver<S> {
                     durable,
                     delta,
                     status,
+                    accepted,
                 });
                 self.drain_queued_subscribes()?;
             }
@@ -952,6 +960,7 @@ impl<S: TransportSession> Driver<S> {
                     durable: queued.durable,
                     delta: queued.delta,
                     status: queued.status,
+                    accepted: Some(queued.accepted),
                     active_subgroups: HashMap::new(),
                     finished_streams: 0,
                     pending_done: None,

@@ -238,6 +238,7 @@ impl Carrier {
         let (durable_tx, durable_rx) = async_channel::bounded(64);
         let (delta_tx, delta_rx) = async_channel::bounded(64);
         let (status_tx, status_rx) = async_channel::bounded(STATUS_QUEUE_CAP);
+        let (accepted_tx, accepted_rx) = oneshot::channel();
         commands
             .try_send(session::SessionCmd::Subscribe {
                 local_id,
@@ -245,13 +246,20 @@ impl Carrier {
                 durable: durable_tx,
                 delta: delta_tx,
                 status: status_tx,
+                accepted: accepted_tx,
             })
-            .map_err(|_| Error::Closed(None))?;
+            .map_err(|error| match error {
+                async_channel::TrySendError::Full(_) => {
+                    Error::Transport("track command queue is full".into())
+                }
+                async_channel::TrySendError::Closed(_) => Error::Closed(None),
+            })?;
         Ok(TrackReceiver {
             local_id,
             durable: durable_rx,
             delta: delta_rx,
             status: status_rx,
+            accepted: Some(accepted_rx),
             terminal: None,
             finished: false,
             durable_closed: false,
@@ -482,6 +490,7 @@ pub struct TrackReceiver {
     durable: async_channel::Receiver<TrackEvent>,
     delta: async_channel::Receiver<TrackEvent>,
     status: async_channel::Receiver<TrackEvent>,
+    accepted: Option<oneshot::Receiver<()>>,
     terminal: Option<TrackEvent>,
     finished: bool,
     durable_closed: bool,
@@ -491,6 +500,11 @@ pub struct TrackReceiver {
 }
 
 impl TrackReceiver {
+    /// Resolves once the publisher answered SUBSCRIBE_OK; fails if the subscription ended first.
+    pub fn take_accepted(&mut self) -> Option<oneshot::Receiver<()>> {
+        self.accepted.take()
+    }
+
     pub async fn recv(&mut self) -> Option<TrackEvent> {
         if self.finished {
             return None;

@@ -594,7 +594,8 @@ impl Driver {
                 };
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
-                ycoding_core::exec::spawn(Box::pin(async move {
+                let key = session_id.clone();
+                offload(&key, async move {
                     let sessions = core.sessions.clone();
                     let lookup = id.clone();
                     match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup)).await {
@@ -604,9 +605,8 @@ impl Driver {
                             return;
                         }
                     }
-                    let publisher = request.accept(1);
                     crate::tracks::run_session_live_track(
-                        publisher,
+                        request,
                         core,
                         id,
                         epoch,
@@ -615,7 +615,7 @@ impl Driver {
                         stop,
                     )
                     .await;
-                }))
+                })
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {

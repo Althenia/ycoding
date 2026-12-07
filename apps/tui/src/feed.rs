@@ -171,7 +171,9 @@ impl EventFeed {
                         return Feed::Lost("index event stream rejected");
                     }
                     Ok(None)
-                    | Err(Error::ResyncRequired(_) | Error::StreamInterrupted | Error::Transport(_)) => {
+                    | Err(
+                        Error::ResyncRequired(_) | Error::StreamInterrupted | Error::Transport(_),
+                    ) => {
                         let client = self.client.clone();
                         self.index = resubscribe(&self.index, || subscribe_index(client));
                     }
@@ -249,11 +251,15 @@ impl EventFeed {
                             reason,
                         };
                     }
-                    Err(Error::ResyncRequired(_) | Error::StreamInterrupted | Error::Transport(_)) => {
+                    Err(
+                        Error::ResyncRequired(_) | Error::StreamInterrupted | Error::Transport(_),
+                    ) => {
                         let client = self.client.clone();
                         let session = id.clone();
                         let next = match self.live.get(&id) {
-                            Some(state) => resubscribe(state, || subscribe_session(client, session)),
+                            Some(state) => {
+                                resubscribe(state, || subscribe_session(client, session))
+                            }
                             None => continue,
                         };
                         self.live.insert(id, next);
@@ -1233,7 +1239,10 @@ mod tests {
             Error::Protocol(ProtocolError::Closed),
             Error::RequestRejected(ProtocolError::Epoch),
         ] {
-            assert!(connection_retired(&error), "{error:?} retires the connection");
+            assert!(
+                connection_retired(&error),
+                "{error:?} retires the connection"
+            );
         }
     }
 

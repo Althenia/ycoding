@@ -458,7 +458,7 @@ pub async fn list(
     let index = core
         .sessions
         .index_snapshot()
-        .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
+        .map_err(crate::session_list::index_failure)?;
     let mut items = Vec::new();
     let mut seen_forms = BTreeSet::new();
     for group in core.locations.loaded_groups() {

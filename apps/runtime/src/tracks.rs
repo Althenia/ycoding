@@ -944,7 +944,7 @@ async fn owner_matches(core: &Core, session_id: &session::Id, owner: &session::I
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_session_live_track(
-    publisher: TrackPublisher,
+    request: ycoding_moq::TrackRequest,
     core: Core,
     session_id: session::Id,
     connection_epoch: String,
@@ -966,9 +966,12 @@ pub(crate) async fn run_session_live_track(
         None,
         move || notify.wake(),
     ) else {
-        publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
+        request.reject(ycoding_moq::REQUEST_ERROR_DOES_NOT_EXIST, "subscriber unavailable");
         return;
     };
+    // The feed subscription exists before SUBSCRIBE_OK, so a snapshot read after the client sees
+    // the track accepted covers every event the track does not deliver.
+    let publisher = request.accept(1);
     let mut next_ordinal = 1u64;
     let mut subgroups: HashMap<LiveLane, SubgroupPublisher> = HashMap::new();
 

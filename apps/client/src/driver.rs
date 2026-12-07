@@ -164,7 +164,14 @@ impl Owner {
             .send(DriverCommand::SubscribeTrack { track, kind, reply })
             .await
             .map_err(|_| Error::Unsent)?;
-        answer.await.unwrap_or(Err(Error::Unsent))
+        let mut subscription = answer.await.unwrap_or(Err(Error::Unsent))?;
+        if (&mut subscription.accepted).await.is_ok() {
+            return Ok(subscription);
+        }
+        Err(match (&mut subscription.terminal).await {
+            Ok(Err(error)) => error,
+            Ok(Ok(())) | Err(_) => Error::StreamInterrupted,
+        })
     }
 }
 
@@ -178,6 +185,7 @@ pub(crate) struct TrackSubscription {
     pub(crate) receive: async_channel::Receiver<Batch>,
     pub(crate) deltas: Option<async_channel::Receiver<Batch>>,
     pub(crate) terminal: oneshot::Receiver<Result<(), Error>>,
+    accepted: oneshot::Receiver<()>,
 }
 
 enum DriverCommand {
@@ -675,7 +683,7 @@ impl Driver {
             let _ = reply.send(Err(Error::RequestRejected(ProtocolError::Limit)));
             return;
         };
-        let receiver = match carrier.subscribe_track(track.clone()) {
+        let mut receiver = match carrier.subscribe_track(track.clone()) {
             Ok(receiver) => receiver,
             Err(ycoding_moq::Error::Closed(_)) => {
                 let _ = reply.send(Err(Error::Unsent));
@@ -704,10 +712,15 @@ impl Driver {
         };
         let (end, terminal) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel();
+        let Some(accepted) = receiver.take_accepted() else {
+            let _ = reply.send(Err(Error::Transport("MoQ track subscribe failed")));
+            return;
+        };
         let subscription = TrackSubscription {
             receive,
             deltas,
             terminal,
+            accepted,
         };
         if reply.send(Ok(subscription)).is_err() {
             receiver.unsubscribe();

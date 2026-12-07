@@ -1343,8 +1343,8 @@ mod unix {
 
         #[compio::test]
         async fn refused_registration_of_a_live_owner_waits_instead_of_starting() {
-            let root =
-                std::env::temp_dir().join(format!("ycoding-tui-retiring-{}", random_hex().unwrap()));
+            let root = std::env::temp_dir()
+                .join(format!("ycoding-tui-retiring-{}", random_hex().unwrap()));
             fs::create_dir(&root).unwrap();
             struct Cleanup(PathBuf);
             impl Drop for Cleanup {
@@ -1393,7 +1393,10 @@ mod unix {
 
             drop(lease);
             assert!(managed.connect_once().await.is_err());
-            assert!(marker.is_file(), "a stale registration did not start a runtime");
+            assert!(
+                marker.is_file(),
+                "a stale registration did not start a runtime"
+            );
         }
 
         #[compio::test]

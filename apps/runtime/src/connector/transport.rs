@@ -1542,7 +1542,7 @@ impl Driver {
                     match verify_track_owner(&core, &id).await {
                         Ok(owner) => {
                             crate::tracks::run_session_live_track(
-                                request.accept(1),
+                                request,
                                 core,
                                 id,
                                 epoch,
