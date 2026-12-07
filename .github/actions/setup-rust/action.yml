@@ -136,6 +136,8 @@ runs:
           echo "::notice::sccache is unavailable; compiling without the shared compiler cache."
           exit 0
         fi
+        basedirs="$CARGO_HOME/registry/src"
+        if [ "$RUNNER_OS" != Windows ]; then basedirs="$GITHUB_WORKSPACE:$basedirs:$HOME"; fi
         {
           echo "RUSTC_WRAPPER=sccache"
           echo "SCCACHE_BUCKET=ycoding-rust-cache"
@@ -143,7 +145,7 @@ runs:
           echo "SCCACHE_REGION=auto"
           echo "SCCACHE_S3_KEY_PREFIX=sccache"
           echo "SCCACHE_SKIP_CACHE_CHECK=1"
-          echo "SCCACHE_BASEDIRS=$CARGO_HOME/registry/src"
+          echo "SCCACHE_BASEDIRS=$basedirs"
           echo "AWS_ACCESS_KEY_ID=$SCCACHE_R2_ACCESS_KEY_ID"
           echo "AWS_SECRET_ACCESS_KEY=$SCCACHE_R2_SECRET_ACCESS_KEY"
         } >> "$GITHUB_ENV"

@@ -22,6 +22,7 @@ It does not own the workflows that call these scripts (`.github/workflows`), rel
 | `ci-build-inputs.ts` | Maps a PR's changed paths to the `web`, `native`, `clients`, `appkit`, `tui` and `rust-audit` build selections. |
 | `rust-workspace-check.py`, `rust_test_layout.py` | Dependency direction, license closure and Rust test registration checks. |
 | `rust-notices.ts`, `rust-notices/` | Generator and evidence for the generated section of `NOTICE` ([`rust-notices/README.md`](./rust-notices/README.md)). |
+| `sccache-setup.sh`, `sccache-warm.sh` | Configure local `sccache` against the R2 bucket; build the release binaries with the CI profile and base directories so a tag run reuses the entries. |
 | `chrome-for-testing.ts` | Provisions the pinned Chrome for Testing build for local browser checks. |
 | `ast-grep/` | Pattern rules (`no-import-alias`, `no-json-parse-cast`, `no-star-import`) with `rule-tests/` and snapshots. |
 | `ycoding-rebrand.ts`, `ycoding-residuals.ts` | Classification and scan of legacy product names ([migration identifiers](../docs/ycoding-migration.md)). |

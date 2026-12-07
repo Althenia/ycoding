@@ -138,6 +138,10 @@ bash script/sccache-setup.sh   # prompts for the secret access key
 
 The script is idempotent. It installs `sccache` with Homebrew when missing, writes the `sccache` configuration, replaces the `ycoding-r2` credentials profile, writes `~/.cargo/sccache.toml` (`rustc-wrapper = "sccache"`, `incremental = false`, `SCCACHE_SKIP_CACHE_CHECK=1`) and adds `include = ["sccache.toml"]` to `~/.cargo/config.toml`. Incremental compilation is off because `sccache` cannot cache it. To stop using the cache, remove that `include` line. Every local build then writes its compiled crates to R2, and the macOS runners read them.
 
+### Warm the cache before a release
+
+`sccache` hashes the compile's working directory and every `CARGO_*` variable, so a cache hit across machines needs the same release profile, `CARGO_INCREMENTAL`, `CARGO_HOME` and base directories. `bash script/sccache-warm.sh` builds the release runtime, Chrome host and TUI with the settings `release.yml` uses for packaging (`CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, `CARGO_PROFILE_RELEASE_LTO=false`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`, `SCCACHE_BASEDIRS` set to the checkout, the Cargo registry sources and `$HOME`) and prints the hit and miss counts. It writes to the shared Cargo target directory and installs nothing, so it never touches `~/.local/bin` or a running Session. Pass `--desktop` to also build the Desktop launcher. Run it on the commit you are about to tag, then push the tag. Rust hits in the release job's "Report sccache statistics" step confirm the keys match.
+
 ### CI behavior
 
 `.github/actions/setup-rust` enables `sccache` only when the job passes the R2 endpoint and a key pair, so forks and runs without secrets compile normally. Jobs that run test code (`test.yml`, release verification) use a bucket-scoped read-only token and `SCCACHE_S3_RW_MODE=READ_ONLY`. The Apple Silicon release build uses the read-write token. Actions caches hold only the Cargo registry, never `target`. A missing or unreachable bucket costs cache misses, not failed builds.

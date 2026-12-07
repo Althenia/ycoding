@@ -740,6 +740,16 @@ test("Chrome pin selector names an existing source case", async () => {
   expect([...source.matchAll(/^\s*test\("([^"]+)",/gm)].map((match) => match[1])).toContain(selected)
 })
 
+test("release packaging pins the release profile through the environment so local warm builds share compiler-cache keys", async () => {
+  const env = (parsedWorkflow.jobs["build-desktop-runtime"] as { env?: Record<string, string> }).env
+  expect(env).toEqual({ CARGO_PROFILE_RELEASE_OPT_LEVEL: "1", CARGO_PROFILE_RELEASE_LTO: "false", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256" })
+  const warm = await Bun.file(path.join(import.meta.dir, "sccache-warm.sh")).text()
+  for (const [name, value] of Object.entries(env!)) expect(warm).toContain(`export ${name}=${value}`)
+  expect(warm).toContain("export CARGO_INCREMENTAL=0")
+  expect(warm).toContain('export SCCACHE_BASEDIRS="$root:$cargo_home/registry/src:$HOME"')
+  expect(warm).toContain("-p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host -p ycoding-tui --bin ycoding-tui")
+})
+
 test("source verification legs start in parallel with the native builds", () => {
   const verify = workflowJob(workflow, "verify-source")
   const build = darwinBuild
