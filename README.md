@@ -122,6 +122,34 @@ cargo build --locked -p ycoding-tui -p ycoding-runtime
 
 The two executables land in `target/debug`. `ycoding-tui` starts the `ycoding-runtime` next to it. Build the web app with `bun run build:web`.
 
+## Shared Rust compile cache
+
+Local builds and GitHub Actions share compiled crates through [`sccache`](https://github.com/mozilla/sccache) 0.21.0 and the private Cloudflare R2 bucket `ycoding-rust-cache`. Objects expire 30 days after creation, and `warm-rust-cache.yml` rebuilds every four days to refresh them. Entries are keyed by compiler version, target, flags and sources, so only macOS ARM64 builds with the same Rust `1.100.0` toolchain reuse each other's output.
+
+### Local setup
+
+Ask the repository owner for the R2 endpoint and a read-write access key pair. Credentials stay in `~/.aws/credentials` (profile `ycoding-r2`, mode `0600`) and never enter the repository.
+
+```sh
+export SCCACHE_R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+export SCCACHE_R2_ACCESS_KEY_ID=<access key id>
+bash script/sccache-setup.sh   # prompts for the secret access key
+```
+
+The script is idempotent. It installs `sccache` with Homebrew when missing, writes the `sccache` configuration, replaces the `ycoding-r2` credentials profile, writes `~/.cargo/sccache.toml` (`rustc-wrapper = "sccache"`, `incremental = false`, `SCCACHE_SKIP_CACHE_CHECK=1`) and adds `include = ["sccache.toml"]` to `~/.cargo/config.toml`. Incremental compilation is off because `sccache` cannot cache it. To stop using the cache, remove that `include` line. Every local build then writes its compiled crates to R2, and the macOS runners read them.
+
+### CI behavior
+
+`.github/actions/setup-rust` enables `sccache` only when the job passes the R2 endpoint and a key pair, so forks and runs without secrets compile normally. Jobs that run test code (`test.yml`, release verification) use a bucket-scoped read-only token and `SCCACHE_S3_RW_MODE=READ_ONLY`. `warm-rust-cache.yml` and the Apple Silicon release build use the read-write token. Actions caches hold only the Cargo registry, never `target`. A missing or unreachable bucket costs cache misses, not failed builds.
+
+### Statistics and troubleshooting
+
+- `sccache --show-stats` prints requests, hits, misses, read and write errors, and the cache location (`s3, name: ycoding-rust-cache`). Each CI job appends the same output to its summary.
+- A `Cache location` of `Local disk` means the S3 configuration was not read. Check the `sccache` config path (`~/Library/Application Support/Mozilla.sccache/config`) and restart with `sccache --stop-server`.
+- Read and write errors that equal the miss count mean invalid credentials or an unreachable endpoint. Builds still succeed. Re-run the setup script with valid values.
+- Use `SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 sccache --start-server` for server diagnostics.
+- `cf r2 buckets metrics ycoding-rust-cache` reports stored bytes and operations. R2 Standard storage costs $0.015 per GB-month after the first 10 GB, and reads and writes within the free tier cost nothing.
+
 ## License
 
 YCoding is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for the upstream MIT notice it retains.

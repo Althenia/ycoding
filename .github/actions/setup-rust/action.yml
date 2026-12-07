@@ -1,5 +1,5 @@
 name: "Setup Rust"
-description: "Select the pinned Rust toolchain, optional components, checksum-verified protoc, and Cargo dependency cache"
+description: "Select the pinned Rust toolchain, optional components, checksum-verified protoc, the Cargo registry cache, and the shared sccache compiler cache on R2"
 inputs:
   cache-profile:
     description: "Cache key name for the Cargo dependency cache (release, pr-release, dev, clients, or a job name); empty disables it"
@@ -13,6 +13,22 @@ inputs:
     description: "Whether to install checksum-verified protoc"
     required: false
     default: "true"
+  sccache-endpoint:
+    description: "R2 S3 endpoint for the shared compiler cache; empty disables sccache"
+    required: false
+    default: ""
+  sccache-access-key-id:
+    description: "R2 access key ID for the shared compiler cache; empty disables sccache"
+    required: false
+    default: ""
+  sccache-secret-access-key:
+    description: "R2 secret access key for the shared compiler cache; empty disables sccache"
+    required: false
+    default: ""
+  sccache-read-only:
+    description: "Whether the compiler cache may only be read; use it for jobs that run untrusted or test code"
+    required: false
+    default: "false"
 outputs:
   cargo-cache-hit:
     description: "Whether the dependency cache was restored by its exact key"
@@ -100,6 +116,41 @@ runs:
           esac
         done
 
+    - name: Install sccache
+      id: sccache-install
+      if: inputs.sccache-endpoint != '' && inputs.sccache-access-key-id != '' && inputs.sccache-secret-access-key != ''
+      continue-on-error: true
+      uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      with:
+        version: v0.21.0
+
+    - name: Enable sccache
+      if: steps.sccache-install.outcome == 'success'
+      shell: bash
+      env:
+        SCCACHE_R2_ENDPOINT: ${{ inputs.sccache-endpoint }}
+        SCCACHE_R2_ACCESS_KEY_ID: ${{ inputs.sccache-access-key-id }}
+        SCCACHE_R2_SECRET_ACCESS_KEY: ${{ inputs.sccache-secret-access-key }}
+        SCCACHE_READ_ONLY: ${{ inputs.sccache-read-only }}
+      run: |
+        set -euo pipefail
+        if ! sccache --version; then
+          echo "::notice::sccache is unavailable; compiling without the shared compiler cache."
+          exit 0
+        fi
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_BUCKET=ycoding-rust-cache"
+          echo "SCCACHE_ENDPOINT=$SCCACHE_R2_ENDPOINT"
+          echo "SCCACHE_REGION=auto"
+          echo "SCCACHE_S3_KEY_PREFIX=sccache"
+          echo "SCCACHE_SKIP_CACHE_CHECK=1"
+          echo "SCCACHE_BASEDIRS=$CARGO_HOME/registry/src"
+          echo "AWS_ACCESS_KEY_ID=$SCCACHE_R2_ACCESS_KEY_ID"
+          echo "AWS_SECRET_ACCESS_KEY=$SCCACHE_R2_SECRET_ACCESS_KEY"
+        } >> "$GITHUB_ENV"
+        if [ "$SCCACHE_READ_ONLY" = true ]; then echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"; fi
+
     - name: Cache protoc archive
       if: inputs.install-protoc != 'false'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -152,7 +203,7 @@ runs:
         if [ "$RUNNER_OS" = "Windows" ]; then executable="$(cygpath -w "$executable")"; fi
         echo "PROTOC=$executable" >> "$GITHUB_ENV"
 
-    - name: Restore Rust dependencies and build artifacts
+    - name: Restore Cargo registry
       if: inputs.cache-profile != ''
       id: cargo-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -161,16 +212,9 @@ runs:
           ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
           ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
           ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
-          target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
         restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-
           ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-
-
-    - name: Normalize vendored source timestamps
-      if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.100.0-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))
-      shell: bash
-      run: find vendor -exec touch -t 200001010000 {} +
 
     - name: Verify Windows native build tools
       if: runner.os == 'Windows'

@@ -190,6 +190,10 @@ jobs:
         if: needs.build-inputs.outputs.native != 'false'
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           cache-profile: pr-release
           components: ""
 
@@ -261,6 +265,10 @@ jobs:
         if: needs.build-inputs.outputs.native != 'false'
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           cache-profile: pr-release
           components: ""
 
@@ -317,6 +325,10 @@ jobs:
         if: needs.build-inputs.outputs.clients != 'false'
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           cache-profile: linux-debug
 
       - name: Check native client formatting
@@ -375,6 +387,10 @@ jobs:
         if: needs.build-inputs.outputs.appkit != 'false'
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           cache-profile: desktop-macos-1.100.0
           components: ""
 
@@ -527,9 +543,16 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           components: ""
       - name: Build the candidate runtime
         run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
+      - name: Report sccache statistics
+        if: ${{ always() }}
+        uses: ./.github/actions/sccache-stats
       - name: Exercise the installed store through the candidate runtime
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then

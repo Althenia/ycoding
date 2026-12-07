@@ -164,6 +164,10 @@ jobs:
         if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           cache-profile: linux-debug
           components: ""
 
@@ -275,6 +279,9 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
           cache-profile: release
           components: ""
 
@@ -363,6 +370,10 @@ jobs:
           path: target/cargo-timings/
           if-no-files-found: error
           retention-days: 1
+
+      - name: Report sccache statistics
+        if: ${{ always() }}
+        uses: ./.github/actions/sccache-stats
 
       - name: Compile native release launchers
         if: steps.prepared.outputs.usable != 'true'
