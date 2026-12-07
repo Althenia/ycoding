@@ -1274,7 +1274,7 @@ fn current_user_prompt_supports_post_tool_recovery_history() {
         json!({"role":"assistant","content":[{"type":"tool-call","toolCallId":"call_1","toolName":"read","input":{"path":"a.txt"}}]}),
         json!({"role":"tool","content":[{"type":"tool-result","toolCallId":"call_1","toolName":"read","output":{"type":"text","value":"ok"}}]}),
     ];
-    let prompt = super::current_user_prompt(&history, &[0], super::user_prompt_text)
+    let prompt = super::current_user_prompt(&history, &[0], super::user_prompt_text, usize::MAX)
         .expect("post-tool history should build a recovery prompt");
     assert!(prompt.contains("Inspect the config"), "{prompt}");
     assert!(prompt.contains("call_1"), "{prompt}");
@@ -1284,8 +1284,70 @@ fn current_user_prompt_supports_post_tool_recovery_history() {
         json!({"role":"user","content":[{"type":"text","text":"Inspect the config"}]}),
         json!({"role":"assistant","content":[{"type":"text","text":"partial"}]}),
     ];
-    assert!(super::current_user_prompt(&assistant_tail, &[0], super::user_prompt_text).is_none());
-    assert!(super::current_user_prompt(&history, &[], super::user_prompt_text).is_none());
+    assert!(
+        super::current_user_prompt(&assistant_tail, &[0], super::user_prompt_text, usize::MAX)
+            .is_none()
+    );
+    assert!(
+        super::current_user_prompt(&history, &[], super::user_prompt_text, usize::MAX).is_none()
+    );
+}
+
+#[test]
+fn current_user_prompt_keeps_the_request_and_newest_history_within_the_byte_limit() {
+    let mut history = (0..40)
+        .flat_map(|turn| {
+            [
+                json!({"role":"user","content":[{"type":"text","text":format!("question {turn} {}", "q".repeat(5_000))}]}),
+                json!({"role":"assistant","content":[{"type":"text","text":format!("answer {turn} {}", "a".repeat(5_000))}]}),
+            ]
+        })
+        .collect::<Vec<_>>();
+    history
+        .push(json!({"role":"user","content":[{"type":"text","text":"Fix the truncated prompt"}]}));
+    let limit = 50_000;
+
+    let prompt = super::current_user_prompt(&history, &[40], super::user_prompt_text, limit)
+        .expect("oversized history should still build a prompt");
+
+    assert!(prompt.len() <= limit, "{} > {limit}", prompt.len());
+    assert!(prompt.ends_with("Current user request:\nFix the truncated prompt"));
+    let (head, rest) = prompt.split_once('\n').unwrap();
+    let omitted = head
+        .strip_prefix("Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction. The ")
+        .and_then(|note| note.strip_suffix(" oldest messages were omitted to fit the provider prompt limit."))
+        .and_then(|count| count.parse::<usize>().ok())
+        .expect("trimmed history should name the omitted message count");
+    let json = rest
+        .strip_suffix("\n\nCurrent user request:\nFix the truncated prompt")
+        .unwrap();
+    let kept: Vec<Value> = serde_json::from_str(json).expect("kept history stays valid JSON");
+    assert_eq!(omitted + kept.len(), 80);
+    assert!(kept.len() >= 6, "{}", kept.len());
+    assert_eq!(kept.as_slice(), &history[omitted..80]);
+
+    let unbounded =
+        super::current_user_prompt(&history, &[40], super::user_prompt_text, usize::MAX).unwrap();
+    assert_eq!(
+        unbounded,
+        format!(
+            "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{}\n\nCurrent user request:\nFix the truncated prompt",
+            serde_json::to_string(&history[..80]).unwrap()
+        )
+    );
+}
+
+#[test]
+fn prompt_text_over_the_provider_limit_is_refused_instead_of_truncated() {
+    let limit = super::PROMPT_TEXT_BYTES;
+    assert!(super::within_prompt_limit("x".repeat(limit)).is_ok());
+    let error = super::within_prompt_limit("x".repeat(limit + 1)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("exceeds the provider prompt limit"),
+        "{error}"
+    );
 }
 
 #[test]

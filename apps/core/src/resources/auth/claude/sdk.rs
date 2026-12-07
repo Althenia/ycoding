@@ -739,6 +739,7 @@ impl AgentAttempt {
                 &history,
                 &input.current_user_inputs,
                 |message| message["text"].as_str().map(str::to_owned),
+                usize::MAX,
             )
             .ok_or_else(incompatible)?;
             let mut native = {

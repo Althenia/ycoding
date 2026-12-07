@@ -36,6 +36,8 @@ export const RELEASES: readonly ReleaseEntry[] = [
       { tag: "Fixed", text: "Active-order pagination cursors stay valid across unrelated project and workspace activity instead of expiring on activity in other workspaces." },
       { tag: "Fixed", text: "Event-feed subscriptions bound buffered memory, separate lossy live tracks from durable-only log follow, recover usage updates after queue overflow, and keep type-filtered durable consumers advancing so fact retirement and snapshot-aware store compaction keep database size bounded." },
       { tag: "Fixed", text: "Slow remote Sessions isolate without dropping the entire Remote connector, client live delta overlays cap buffered memory, and Desktop retries transient track failures with bounded exponential backoff." },
+      { tag: "Fixed", text: "Antigravity keeps the current request intact when a new ACP session replays a long conversation, omitting the oldest history messages to stay within `agy`'s prompt limit instead of letting `agy` silently cut off the request." },
+      { tag: "Fixed", text: "Interrupting a Session while a tool is running settles the Step immediately instead of waiting for the tool to finish on its own." },
     ],
   },
   {

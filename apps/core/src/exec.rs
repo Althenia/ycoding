@@ -952,9 +952,14 @@ impl<T> JoinSet<T> {
     }
 
     pub fn abort_all(&mut self) {
-        for handle in self.tasks.iter_mut() {
-            handle.abort();
-        }
+        let tasks = std::mem::take(&mut self.tasks);
+        self.tasks = tasks
+            .into_iter()
+            .map(|mut handle| {
+                handle.abort();
+                handle
+            })
+            .collect();
     }
 
     pub async fn shutdown(&mut self) {
@@ -1397,6 +1402,24 @@ pub mod fs {
 mod tests {
     use super::*;
     use std::thread::ThreadId;
+
+    #[compio::test]
+    async fn join_set_abort_all_settles_pending_local_tasks() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn_local(std::future::pending::<()>());
+        assert!(tasks.try_join_next().is_none());
+        tasks.abort_all();
+        let joined = timeout(Duration::from_secs(1), async {
+            let mut results = Vec::new();
+            while let Some(result) = tasks.join_next().await {
+                results.push(result);
+            }
+            results
+        })
+        .await
+        .expect("aborted tasks must settle instead of waiting forever");
+        assert!(matches!(joined.as_slice(), [Err(TaskError::Cancelled)]));
+    }
 
     #[compio::test]
     async fn core_pool_pins_sessions_deterministically_and_runs_different_sessions_concurrently() {

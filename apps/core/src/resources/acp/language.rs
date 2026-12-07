@@ -553,6 +553,13 @@ async fn run(
                     *slot = Some(SessionSlot::Live(previous));
                     return Err(PromptRejectionBranch::ImagesNotNegotiated.error());
                 }
+                let text = match within_prompt_limit(text) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        *slot = Some(SessionSlot::Live(previous));
+                        return Err(error);
+                    }
+                };
                 previous.context = None;
                 previous.prompt = Some(prompt_blocks(
                     &previous.provider.connection.client,
@@ -965,16 +972,37 @@ fn send_prompt(
         tracing::warn!(%rejection, "ACP prompt rejected locally");
         return Err(rejection.branch.error());
     }
-    let text =
-        current_user_prompt(history, current_user_inputs, user_prompt_text).ok_or_else(|| {
-            ycoding_ai::Error::output("ACP provider session failed: invalid user message format")
-        })?;
+    let text = current_user_prompt(
+        history,
+        current_user_inputs,
+        user_prompt_text,
+        PROMPT_TEXT_BYTES,
+    )
+    .ok_or_else(|| {
+        ycoding_ai::Error::output("ACP provider session failed: invalid user message format")
+    })?;
+    let text = within_prompt_limit(text)?;
     let images = current_user_images(history, current_user_inputs);
     Ok(prompt_blocks(
         client,
         session,
         prompt_content_blocks(text, images),
     ))
+}
+
+/// Antigravity keeps only the first 192,000 bytes of a wrapped user input and silently
+/// replaces the rest with a truncation marker; the margin covers its request tags and metadata.
+#[cfg(unix)]
+const PROMPT_TEXT_BYTES: usize = 180_000;
+
+#[cfg(unix)]
+fn within_prompt_limit(text: String) -> Result<String, ycoding_ai::Error> {
+    if text.len() > PROMPT_TEXT_BYTES {
+        return Err(ycoding_ai::Error::output(
+            "ACP provider session failed: the user message exceeds the provider prompt limit",
+        ));
+    }
+    Ok(text)
 }
 
 #[cfg(unix)]
@@ -1453,6 +1481,7 @@ pub(crate) fn current_user_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
     read_text: impl Fn(&Value) -> Option<String>,
+    max_bytes: usize,
 ) -> Option<String> {
     let last_role = history.last()?["role"].as_str()?;
     if current_user_inputs.is_empty() || !matches!(last_role, "user" | "tool") {
@@ -1482,18 +1511,49 @@ pub(crate) fn current_user_prompt(
     if current.trim().is_empty() {
         return None;
     }
-    if last_role == "tool" {
-        let history = serde_json::to_string(&previous).ok()?;
-        return Some(format!(
-            "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{history}\n\nContinue from the latest tool results and answer the current user request directly:\n{current}"
-        ));
-    }
-    if previous.is_empty() {
+    let request = if last_role == "tool" {
+        "\n\nContinue from the latest tool results and answer the current user request directly:\n"
+    } else if previous.is_empty() {
         return Some(current);
-    }
-    let history = serde_json::to_string(&previous).ok()?;
+    } else {
+        "\n\nCurrent user request:\n"
+    };
+    const HEADER: &str = "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.";
+    let omitted_note = |count: usize| {
+        if count == 0 {
+            String::new()
+        } else {
+            format!(" The {count} oldest messages were omitted to fit the provider prompt limit.")
+        }
+    };
+    let encoded = previous
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let fixed = HEADER.len() + 3 + request.len() + current.len();
+    let available = max_bytes.saturating_sub(fixed);
+    let total = encoded.iter().map(String::len).sum::<usize>() + encoded.len().saturating_sub(1);
+    let start = if total <= available {
+        0
+    } else {
+        let available = available.saturating_sub(omitted_note(encoded.len()).len());
+        let mut kept = 0usize;
+        let mut start = encoded.len();
+        while let Some(message) = start.checked_sub(1).map(|index| &encoded[index]) {
+            let next = message.len() + usize::from(start < encoded.len());
+            if kept + next > available {
+                break;
+            }
+            kept += next;
+            start -= 1;
+        }
+        start
+    };
     Some(format!(
-        "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{history}\n\nCurrent user request:\n{current}"
+        "{HEADER}{}\n[{}]{request}{current}",
+        omitted_note(start),
+        encoded[start..].join(",")
     ))
 }
 
