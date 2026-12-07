@@ -58,6 +58,13 @@ impl Options {
 
 type Request = Box<dyn FnOnce(&mut Arc<Database>, &AtomicBool, &Metadata) + Send>;
 const TRANSACTION_WORK: usize = 65_536;
+const PROJECTION_KEY_TABLES: &[&str] = &[
+    crate::session::SessionTable::NAME,
+    crate::session::TaskTable::NAME,
+    crate::session::NotificationTable::NAME,
+    crate::session::PendingTable::NAME,
+    crate::resources::ShellTable::NAME,
+];
 
 pub struct Store {
     client: Client,
@@ -168,11 +175,39 @@ impl WeakClient {
 
 type EventObserver = Box<dyn Fn(&[Event]) -> bool + Send + Sync>;
 type CommitObserver = Box<dyn Fn(&[&'static str]) -> bool + Send + Sync>;
+type ProjectionObserver =
+    Box<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event]) -> bool + Send + Sync>;
 
 #[derive(Default)]
-struct Observers(Mutex<Vec<EventObserver>>, Mutex<Vec<CommitObserver>>);
+struct Observers(
+    Mutex<Vec<EventObserver>>,
+    Mutex<Vec<CommitObserver>>,
+    Mutex<Vec<ProjectionObserver>>,
+);
 
 impl Observers {
+    fn project(
+        &self,
+        changed: &[&'static str],
+        changed_keys: &[(&'static str, Vec<u8>)],
+        events: &[Event],
+    ) {
+        if changed.is_empty() && events.is_empty() {
+            return;
+        }
+        let mut observers = {
+            let mut registered = self.2.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        observers.retain(|observer| {
+            catch_unwind(AssertUnwindSafe(|| observer(changed, changed_keys, events)))
+                .unwrap_or(false)
+        });
+        let mut registered = self.2.lock().unwrap_or_else(|error| error.into_inner());
+        observers.append(&mut registered);
+        *registered = observers;
+    }
+
     fn committed(&self, changed: &[&'static str]) {
         if changed.is_empty() {
             return;
@@ -803,6 +838,21 @@ impl Client {
             .push(Box::new(observer));
     }
 
+    pub fn observe_projections(
+        &self,
+        observer: impl Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event]) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.0
+            .observers
+            .2
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::new(observer));
+    }
+
     fn submit_operation<R: Send + 'static>(
         &self,
         admission: bool,
@@ -1138,6 +1188,7 @@ fn transact<R>(
         catalog,
         dirty: false,
         changed: Vec::new(),
+        changed_keys: Vec::new(),
         failed: false,
         rejection: None,
         events: Vec::new(),
@@ -1148,6 +1199,7 @@ fn transact<R>(
     let rejection = write.rejection.take();
     let events = std::mem::take(&mut write.events);
     let changed = std::mem::take(&mut write.changed);
+    let changed_keys = std::mem::take(&mut write.changed_keys);
     let dirty = write.dirty || !events.is_empty();
     match result {
         Ok(Ok(value)) if !failed => {
@@ -1165,6 +1217,7 @@ fn transact<R>(
                     if dirty {
                         committed_writes.fetch_add(1, Ordering::Relaxed);
                     }
+                    observers.project(&changed, &changed_keys, &events);
                     observers.committed(&changed);
                     observers.notify(&events);
                     Ok(value)
@@ -1208,6 +1261,7 @@ pub struct Write<'a> {
     catalog: Catalog,
     dirty: bool,
     changed: Vec<&'static str>,
+    changed_keys: Vec<(&'static str, Vec<u8>)>,
     failed: bool,
     rejection: Option<Error>,
     events: Vec<Event>,
@@ -1461,6 +1515,9 @@ impl Write<'_> {
         self.transaction
             .open_table(definition(T::NAME))?
             .insert(key.as_slice(), encoded.as_slice())?;
+        if PROJECTION_KEY_TABLES.contains(&T::NAME) {
+            self.changed_keys.push((T::NAME, key));
+        }
         Ok(())
     }
 
@@ -1487,8 +1544,13 @@ impl Write<'_> {
             Ok(true)
         })();
         self.dirty |= matches!(result, Ok(true));
-        if matches!(result, Ok(true)) && !self.changed.contains(&T::NAME) {
-            self.changed.push(T::NAME);
+        if matches!(result, Ok(true)) {
+            if !self.changed.contains(&T::NAME) {
+                self.changed.push(T::NAME);
+            }
+            if PROJECTION_KEY_TABLES.contains(&T::NAME) {
+                self.changed_keys.push((T::NAME, key.to_vec()));
+            }
         }
         self.failed |= result.is_err();
         result
@@ -3373,5 +3435,123 @@ mod tests {
 
         store.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn projection_observer_runs_before_commit_and_event_observers_with_scoped_keys() {
+        const PROJ_CATALOG: Catalog = Catalog::new(
+            1,
+            &[
+                TableDeclaration::of::<crate::resources::ShellTable>(),
+                TableDeclaration::of::<Other>(),
+            ],
+        );
+        let store = Store::disposable(
+            Options {
+                cache_bytes: 1024 * 1024,
+                queue_capacity: 4,
+                max_snapshots: 8,
+            },
+            PROJ_CATALOG,
+            Metadata::new([8; 16], 1),
+        )
+        .unwrap();
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let observed_keys = Arc::new(std::sync::Mutex::new(Vec::<(
+            Vec<&'static str>,
+            Vec<(&'static str, Vec<u8>)>,
+            usize,
+        )>::new()));
+
+        let order_proj = Arc::clone(&order);
+        let keys_proj = Arc::clone(&observed_keys);
+        store.observe_projections(move |changed, changed_keys, events| {
+            order_proj.lock().unwrap().push("project");
+            keys_proj
+                .lock()
+                .unwrap()
+                .push((changed.to_vec(), changed_keys.to_vec(), events.len()));
+            true
+        });
+        let order_commit = Arc::clone(&order);
+        store.observe_commits(move |_| {
+            order_commit.lock().unwrap().push("committed");
+            true
+        });
+        let order_event = Arc::clone(&order);
+        store.observe_events(move |_| {
+            order_event.lock().unwrap().push("notify");
+            true
+        });
+
+        let shell = crate::resources::Shell {
+            id: "shl_proj_1".into(),
+            session_id: None,
+            pid: 1234,
+            process_started: None,
+            owner_pid: 1,
+            owner_started: "now".into(),
+            notice_pending: 0,
+            time_created: 10,
+            time_lost: None,
+            start_seq: -1,
+        };
+        let expected_shell_key = crate::resources::ShellTable::primary_key(&shell);
+        let shell_for_put = shell.clone();
+        store
+            .submit(move |tx| {
+                tx.put::<crate::resources::ShellTable>(&shell_for_put)?;
+                tx.put::<Other>(&42)?;
+                tx.record_event(crate::session::Event {
+                    id: "evt_proj_1".into(),
+                    aggregate_id: "ses_1".into(),
+                    seq: 1,
+                    created: 10,
+                    type_: "session.updated.1".into(),
+                    data: ycoding_schema::JsonValue::Null,
+                });
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["project", "committed", "notify"]
+        );
+
+        let delete_key = expected_shell_key.clone();
+        store
+            .submit(move |tx| {
+                assert!(tx.delete::<crate::resources::ShellTable>(&delete_key)?);
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["project", "committed", "notify", "project", "committed"]
+        );
+
+        let recorded = observed_keys.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].1,
+            vec![(
+                crate::resources::ShellTable::NAME,
+                expected_shell_key.clone()
+            )]
+        );
+        assert_eq!(recorded[0].2, 1);
+        assert_eq!(
+            recorded[1].1,
+            vec![(crate::resources::ShellTable::NAME, expected_shell_key)]
+        );
+        assert_eq!(recorded[1].2, 0);
+        drop(recorded);
+
+        store.shutdown().unwrap();
     }
 }

@@ -1,5 +1,5 @@
-use super::{orchestration, store::Service};
-use crate::{job, platform::shell::ledger::Ledger};
+use super::{index::SessionIndexSnapshot, orchestration, store::Service};
+use crate::job;
 use std::collections::{BTreeMap, BTreeSet};
 use ycoding_schema::{LosslessString, session};
 use ycoding_store::{
@@ -17,44 +17,67 @@ pub struct Outstanding {
     pub lost: BTreeSet<LosslessString>,
 }
 
+pub fn read_from_snapshot(
+    index: &SessionIndexSnapshot,
+    jobs: &job::Jobs,
+    active: &[session::Id],
+    include_failures: bool,
+) -> Outstanding {
+    let status = &index.status;
+    let mut owed: BTreeSet<LosslessString> = status.durable_owed.iter().cloned().collect();
+    let mut running: BTreeSet<LosslessString> = status.durable_running.iter().cloned().collect();
+    let waiting: BTreeSet<LosslessString> = status.durable_waiting.iter().cloned().collect();
+
+    let shell_jobs = jobs.outstanding_sessions();
+    let live_shells = jobs.shell_sessions(false);
+
+    let mut live_owed_seeds = Vec::with_capacity(shell_jobs.len() + active.len());
+    for id in &shell_jobs {
+        live_owed_seeds.push(id.as_lossless().clone());
+    }
+    for id in active {
+        live_owed_seeds.push(id.as_lossless().clone());
+    }
+    if !live_owed_seeds.is_empty() {
+        index.extend_ancestors_into(live_owed_seeds, &mut owed);
+    }
+
+    let mut live_running_seeds = Vec::with_capacity(live_shells.len() + active.len());
+    for id in &live_shells {
+        live_running_seeds.push(id.as_lossless().clone());
+    }
+    for id in active {
+        live_running_seeds.push(id.as_lossless().clone());
+    }
+    if !live_running_seeds.is_empty() {
+        index.extend_ancestors_into(live_running_seeds, &mut running);
+    }
+
+    let failed = if include_failures {
+        status.failed_roots.iter().cloned().collect()
+    } else {
+        BTreeSet::new()
+    };
+    let lost = status.lost_sessions.iter().cloned().collect();
+
+    Outstanding {
+        sessions: owed,
+        running,
+        waiting,
+        failed,
+        lost,
+    }
+}
+
 pub fn read(
     sessions: &Service,
-    orchestration: &orchestration::Service,
+    _orchestration: &orchestration::Service,
     jobs: &job::Jobs,
     active: &[session::Id],
     include_failures: bool,
 ) -> Result<Outstanding, Error> {
     let index = sessions.index_snapshot()?;
-    let shell_jobs = jobs.outstanding_sessions();
-    let durable = index.outstanding_durable(include_failures);
-    let mut owed = durable.owed;
-    let mut running = durable.running;
-    let waiting = durable.waiting;
-    owed.extend(shell_jobs.iter().map(|id| id.as_lossless().clone()));
-    owed.extend(active.iter().map(|id| id.as_lossless().clone()));
-    running.extend(active.iter().map(|id| id.as_lossless().clone()));
-    running.extend(
-        jobs.shell_sessions(false)
-            .into_iter()
-            .map(|id| id.as_lossless().clone()),
-    );
-    let owed = index.ancestors_of(owed);
-    let running = index.ancestors_of(running);
-    let waiting = index.ancestors_of(waiting);
-
-    let mut lost = Ledger::new(sessions.client.clone())
-        .lost_sessions()?
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    lost.extend(orchestration.lost_sessions()?);
-
-    Ok(Outstanding {
-        sessions: owed,
-        running,
-        waiting,
-        failed: durable.failed,
-        lost,
-    })
+    Ok(read_from_snapshot(&index, jobs, active, include_failures))
 }
 
 fn running_task(state: &LosslessString) -> bool {

@@ -25,19 +25,27 @@ impl Service {
     }
 
     pub fn index_snapshot(&self) -> Result<Arc<SessionIndexSnapshot>, Error> {
-        self.index.snapshot(&self.client)
+        self.index.snapshot()
+    }
+
+    pub fn recover_index_if_needed(&self) -> Result<bool, Error> {
+        self.index.recover_if_needed(&self.client)
+    }
+
+    pub fn index_is_degraded(&self) -> bool {
+        self.index.is_degraded()
     }
 
     pub fn get_cached(&self, id: &session::Id) -> Result<Option<Arc<SessionEntry>>, Error> {
-        self.index.get_cached(&self.client, id)
+        self.index.get_cached(id)
     }
 
     pub fn root_id_of(&self, id: &LosslessString) -> Result<Option<LosslessString>, Error> {
-        self.index.root_id_of(&self.client, id)
+        self.index.root_id_of(id)
     }
 
     pub fn children_of(&self, parent_id: &LosslessString) -> Result<Vec<Arc<SessionEntry>>, Error> {
-        self.index.children_of(&self.client, parent_id)
+        self.index.children_of(parent_id)
     }
 
     pub fn workspaces_when_ready(

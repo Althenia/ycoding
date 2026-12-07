@@ -290,10 +290,14 @@ async fn skill(
         )
         .await
         .map_err(failure)?;
-    if request.payload.resume != Some(false) {
-        let execution = core.execution;
-        // Like TS, the skill load resumes the Session in the background; drain outcomes are recorded durably by the runner.
-        ycoding_core::exec::spawn(async move { execution.resume(&id).await }).detach();
+    if request.payload.resume != Some(false)
+        && let Err(error) = core.execution.request_resume(&id).await
+    {
+        tracing::warn!(
+            session_id = convert::readable(id.as_lossless()),
+            error = %error,
+            "failed to schedule background resume after skill load"
+        );
     }
     Ok(v5::SessionSkillResult { data: v5::Empty {} })
 }

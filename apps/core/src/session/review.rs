@@ -562,13 +562,15 @@ impl Service {
     pub fn list(&self, session_id: &session::Id) -> Result<Vec<Item>, Error> {
         let index = self.sessions.index_snapshot()?;
         if let Some(root) = index.root_id_of(session_id.as_lossless()) {
-            let open = index.open_reviews_for_root(root);
+            let Some(open) = index.open_reviews_for_root_map(root) else {
+                return Ok(Vec::new());
+            };
             if open.is_empty() {
                 return Ok(Vec::new());
             }
             let snapshot = self.sessions.client.snapshot()?;
             let mut items = Vec::with_capacity(open.len());
-            for folded in &open {
+            for folded in open.values() {
                 let Some(entry) = index.get(folded.session_id.as_lossless()) else {
                     continue;
                 };

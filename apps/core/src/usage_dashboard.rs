@@ -210,4 +210,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         store.shutdown().unwrap();
     }
+
+    #[test]
+    fn missing_optional_report_section_is_isolated_without_enqueueing_custom_work() {
+        use std::sync::atomic::AtomicUsize;
+        use ycoding_schema::parse_json;
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let _serial = crate::usage_view::ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([75; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-dashboard-missing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let views =
+            usage_view::Service::new(crate::session::store::Service::new(client.clone()), None);
+        assert!(views.publish().unwrap());
+        let daily_input = ycoding_schema::provider_request::ReportInput::decode(
+            &parse_json(r#"{"group":"day"}"#).unwrap(),
+        )
+        .unwrap();
+        views
+            .refresh_prepared(std::slice::from_ref(&daily_input))
+            .unwrap();
+        engine.prepare_presentations().unwrap();
+
+        let queued = Arc::new(AtomicUsize::new(0));
+        let observed = queued.clone();
+        engine.observe_presentations(move |change| {
+            if matches!(change, analytics::PresentationChange::Queued) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let query = domain::Input::decode(
+            &parse_json(r#"{"daily":{"group":"day"},"breakdown":{"group":"model"}}"#).unwrap(),
+        )
+        .unwrap();
+        let service = Service::new(
+            views,
+            generation_activity::Service::new(0, 0),
+            Arc::new(|| (1_000, 0)),
+        );
+        let result = service.read(domain::Quota::Preparing, &query);
+        let domain::Info::Ready(ready) = result else {
+            panic!("expected ready dashboard with isolated missing breakdown, got {result:?}");
+        };
+        assert!(ready.daily.is_some());
+        assert!(ready.breakdown.is_none());
+        assert_eq!(queued.load(Ordering::SeqCst), 0);
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
+    }
 }

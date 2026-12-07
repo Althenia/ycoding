@@ -359,9 +359,13 @@ fn populate_session_context(
     let Ok(id) = session::Id::new(session_id) else {
         return;
     };
-    let Ok(Some(info)) = core.sessions.get(&id) else {
+    let Ok(snapshot) = core.sessions.index_snapshot() else {
         return;
     };
+    let Some(entry) = snapshot.get(id.as_lossless()) else {
+        return;
+    };
+    let info = &entry.info;
     if notice.title.is_none() {
         notice.title = sanitize_title(&convert::readable(&info.title)).map(|t| convert::text(&t));
     }
@@ -384,16 +388,19 @@ fn populate_session_context(
             notice.parent_id = bounded_string(&parent_str, 128);
         }
         if notice.root_session_id.is_none() {
-            notice.root_session_id = resolve_root_id(core, parent);
+            notice.root_session_id = resolve_root_id(&snapshot, parent);
         }
     } else if notice.root_session_id.is_none() {
         notice.root_session_id = bounded_string(session_id, 128);
     }
 }
 
-fn resolve_root_id(core: &Core, start: &session::Id) -> Option<String> {
-    if let Ok(Some(root)) = core.sessions.root_id_of(start.as_lossless()) {
-        return bounded_string(&convert::readable(&root), 128);
+fn resolve_root_id(
+    snapshot: &ycoding_core::session::index::SessionIndexSnapshot,
+    start: &session::Id,
+) -> Option<String> {
+    if let Some(root) = snapshot.root_id_of(start.as_lossless()) {
+        return bounded_string(&convert::readable(root), 128);
     }
     bounded_string(&convert::readable(start.as_lossless()), 128)
 }
@@ -865,19 +872,6 @@ pub(crate) fn index_notice(item: &Item, core: &Core, remote: bool) -> Option<v5:
     Some(encode_index_notice(event_id, created_ms, notice))
 }
 
-async fn index_notice_async(item: Arc<Item>, core: Core, remote: bool) -> Option<v5::EventRecord> {
-    let (event_id, created_ms, mut notice, session_id) = build_index_notice(&item)?;
-    if let Some(session_id) = session_id {
-        notice = ycoding_core::exec::spawn_blocking(move || {
-            populate_session_context(&mut notice, &core, &session_id, remote);
-            notice
-        })
-        .await
-        .ok()?;
-    }
-    Some(encode_index_notice(event_id, created_ms, notice))
-}
-
 fn event_batch_frame(
     connection_epoch: &str,
     subscription_id: &str,
@@ -1171,7 +1165,7 @@ pub(crate) async fn run_index_track(
         loop {
             match subscriber.next() {
                 Ok(Some(item)) => {
-                    let Some(record) = index_notice_async(item, core.clone(), remote).await else {
+                    let Some(record) = index_notice(&item, &core, remote) else {
                         continue;
                     };
                     let ordinal = next_ordinal;
@@ -1844,6 +1838,145 @@ mod tests {
                 "status={status}"
             );
         }
+    }
+
+    #[compio::test]
+    async fn index_notice_enriches_root_and_child_from_session_index_snapshot() {
+        use ycoding_core::{
+            ycoding_schema::{location, project, schema::AbsolutePath},
+            ycoding_store::{project as store_project, session::NewEvent},
+        };
+
+        let (core, store) = test_core();
+        store
+            .submit(|tx| {
+                store_project::ProjectTable::insert(
+                    tx,
+                    &store_project::Project {
+                        id: "prj_test".into(),
+                        worktree: "/synthetic".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let project = project::Id::new("prj_test").unwrap();
+        let location = location::Ref {
+            directory: AbsolutePath::new("/synthetic").unwrap(),
+            workspace_id: None,
+        };
+        let root_id = session::Id::new("ses_root_idx").unwrap();
+        let child_id = session::Id::new("ses_child_idx").unwrap();
+        core.sessions
+            .create(NewEvent {
+                id: "evt_root_create".into(),
+                aggregate_id: root_id.as_lossless().clone(),
+                created: 1_000,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &root_id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("title", &LosslessString::from("Root Title"))
+                    .field("created", &1_000.0)
+                    .finish(),
+            })
+            .await
+            .unwrap();
+        core.sessions
+            .create(NewEvent {
+                id: "evt_child_create".into(),
+                aggregate_id: child_id.as_lossless().clone(),
+                created: 2_000,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &child_id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("parentID", &root_id)
+                    .field("title", &LosslessString::from("Child Title"))
+                    .field("created", &2_000.0)
+                    .finish(),
+            })
+            .await
+            .unwrap();
+
+        let child_started = Item {
+            position: 10,
+            payload: Payload::Durable(Event {
+                id: "evt_child_started".into(),
+                aggregate_id: child_id.as_lossless().clone(),
+                seq: 2,
+                created: 3_000,
+                type_: "session.execution.started.1".into(),
+                data: JsonValue::Null,
+            }),
+        };
+        let local_record = index_notice(&child_started, &core, false).unwrap();
+        assert!(validate_binary("ycoding.v5.IndexNotice", &local_record.event.payload).is_ok());
+        let local = v5::IndexNotice::decode(local_record.event.payload.as_slice()).unwrap();
+        assert_eq!(local.session_id.as_deref(), Some("ses_child_idx"));
+        assert_eq!(local.title, Some(convert::text("Child Title")));
+        assert_eq!(local.directory, Some(convert::text("/synthetic")));
+        assert_eq!(local.parent_id.as_deref(), Some("ses_root_idx"));
+        assert_eq!(local.root_session_id.as_deref(), Some("ses_root_idx"));
+
+        let remote_record = index_notice(&child_started, &core, true).unwrap();
+        let remote = v5::IndexNotice::decode(remote_record.event.payload.as_slice()).unwrap();
+        assert!(remote.directory.is_none());
+        assert_eq!(remote.root_session_id.as_deref(), Some("ses_root_idx"));
+
+        let root_started = Item {
+            position: 11,
+            payload: Payload::Durable(Event {
+                id: "evt_root_started".into(),
+                aggregate_id: root_id.as_lossless().clone(),
+                seq: 2,
+                created: 3_100,
+                type_: "session.execution.started.1".into(),
+                data: JsonValue::Null,
+            }),
+        };
+        let root_record = index_notice(&root_started, &core, false).unwrap();
+        let root = v5::IndexNotice::decode(root_record.event.payload.as_slice()).unwrap();
+        assert!(root.parent_id.is_none());
+        assert_eq!(root.root_session_id.as_deref(), Some("ses_root_idx"));
+
+        let missing = Item {
+            position: 12,
+            payload: Payload::Durable(Event {
+                id: "evt_missing_del".into(),
+                aggregate_id: "ses_missing_idx".into(),
+                seq: 9,
+                created: 3_200,
+                type_: "session.deleted.2".into(),
+                data: JsonValue::Null,
+            }),
+        };
+        let missing_record = index_notice(&missing, &core, false).unwrap();
+        let missing_notice =
+            v5::IndexNotice::decode(missing_record.event.payload.as_slice()).unwrap();
+        assert_eq!(
+            missing_notice.session_id.as_deref(),
+            Some("ses_missing_idx")
+        );
+        assert!(missing_notice.title.is_none());
+        assert!(missing_notice.root_session_id.is_none());
+
+        store.shutdown().unwrap();
     }
 
     #[compio::test]

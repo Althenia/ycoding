@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 const REBUILD_COMMIT_SLICES: usize = 4;
 const REBUILD_COMMIT_BYTES: usize = 32 * 1024 * 1024;
@@ -177,7 +177,7 @@ fn serve<T>(
         worker.connection.take();
         worker.staged.take();
         worker.generation = None;
-        if !matches!(error, Error::Cancelled | Error::Deadline) {
+        if !matches!(error, Error::Cancelled) {
             worker.progress = None;
         }
     }
@@ -1409,28 +1409,139 @@ fn lock_root(root: &Path) -> Result<std::fs::File, Error> {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RootStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(not(unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RootStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+fn root_metadata_valid(metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o777) == 0o700
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn root_stamp(metadata: &std::fs::Metadata) -> Option<RootStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(RootStamp {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mode: metadata.mode(),
+            len: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(RootStamp {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}
+
+pub(super) fn verify_root_cached(
+    root: &Path,
+    cache: &Mutex<Option<RootStamp>>,
+) -> Result<(), Error> {
+    if let Ok(metadata) = std::fs::symlink_metadata(root)
+        && root_metadata_valid(&metadata)
+        && let Some(stamp) = root_stamp(&metadata)
+        && cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|cached| cached == stamp)
+    {
+        return Ok(());
+    }
+    *cache.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    private_root(root)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(root)
+        && root_metadata_valid(&metadata)
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= Duration::from_secs(1))
+        && let Some(stamp) = root_stamp(&metadata)
+    {
+        *cache.lock().unwrap_or_else(|error| error.into_inner()) = Some(stamp);
+    }
+    Ok(())
+}
+
 pub(super) fn private_root(root: &Path) -> Result<(), Error> {
-    match std::fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+    let needs_chmod = match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                (metadata.permissions().mode() & 0o777) != 0o700
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
         Ok(_) => return Err(Error::Configuration),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::create_dir(root) {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if !std::fs::symlink_metadata(root)?.is_dir() {
+                    let metadata = std::fs::symlink_metadata(root)?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
                         return Err(Error::Configuration);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        (metadata.permissions().mode() & 0o777) != 0o700
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
                     }
                 }
                 Err(error) => return Err(error.into()),
             }
         }
         Err(error) => return Err(error.into()),
-    }
+    };
     #[cfg(unix)]
-    {
+    if needs_chmod {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(not(unix))]
+    let _ = needs_chmod;
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry
@@ -1718,7 +1829,6 @@ impl Drop for DeadlineGuard {
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn single_persistent_watchdog_reuses_one_thread_and_fires_only_on_timeout() {
@@ -1745,6 +1855,104 @@ mod watchdog_tests {
         }
         drop(_guard);
         drop(watchdog);
+    }
+
+    #[test]
+    fn deadline_during_rebuild_releases_progress_snapshot_for_compaction() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-worker-deadline-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::Store::disposable(
+            crate::Options::core(),
+            crate::native::catalog(crate::native::DatabaseKind::Core),
+            crate::Metadata::new([91; 16], 1),
+        )
+        .unwrap();
+        let derived = root.join("derived");
+        let mut worker = Worker {
+            schema: schema(crate::analytics::reports::SOURCES),
+            store: store.client(),
+            root: derived,
+            sources: crate::analytics::reports::SOURCES,
+            connection: None,
+            generation: None,
+            progress: None,
+            exhausted: None,
+            staged: None,
+            storage_bytes: crate::analytics::STORAGE_BYTES,
+            before_release: None,
+            lease: None,
+        };
+        let mut watchdog = Some(Watchdog::start().unwrap());
+        let start_deadline = Instant::now() + REPORT_DEADLINE;
+        worker
+            .start_rebuild(&Cancellation::default(), start_deadline)
+            .unwrap();
+        assert!(worker.progress.is_some());
+        assert!(store.client().active_snapshots() >= 1);
+        assert!(!store.reclaim_compacted().unwrap().wait().unwrap());
+
+        let cancellation = Cancellation::default();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let result = serve(&mut worker, &mut watchdog, &cancellation, expired, |_| {
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Deadline)));
+        assert!(worker.progress.is_none());
+        assert_eq!(store.client().active_snapshots(), 0);
+        assert!(store.reclaim_compacted().unwrap().wait().unwrap());
+
+        drop(watchdog);
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_root_cached_rejects_foreign_entries_and_restores_permissions() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ycoding-root-cache-{}-{nanos}", std::process::id()));
+        let cache = Mutex::new(None);
+        verify_root_cached(&root, &cache).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            verify_root_cached(&root, &cache).unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(&root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        std::fs::write(root.join("foreign-file"), b"unowned").unwrap();
+        assert!(matches!(
+            verify_root_cached(&root, &cache),
+            Err(Error::Configuration)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

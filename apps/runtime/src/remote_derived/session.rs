@@ -4,10 +4,11 @@ use crate::{
     dispatch::{Failure, Invocation},
     ids,
 };
-use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
+use std::{cmp::Ordering, collections::BTreeSet, ops::Bound, sync::Arc};
 use ycoding_core::{
     regexp::{Budget, RegExp},
     session::{
+        index::UpdatedKey,
         list::{Background, Order, Parent, Query},
         prompt_cache::sha256,
     },
@@ -33,14 +34,12 @@ pub async fn status(
             .and_then(|root| session::Id::new(root.clone()).ok())
     };
     let active = core.execution.active();
-    let work = ycoding_core::session::outstanding::read(
-        &core.sessions,
-        &core.orchestration,
+    let work = ycoding_core::session::outstanding::read_from_snapshot(
+        &index,
         core.execution.jobs(),
         &active,
         true,
-    )
-    .map_err(|_| target::error(10, "Outstanding work unavailable"))?;
+    );
     let roots =
         |ids: &BTreeSet<LosslessString>| ids.iter().filter_map(root_of).collect::<BTreeSet<_>>();
     let running = roots(&work.running);
@@ -231,10 +230,9 @@ pub async fn side_list(
             convert::readable(anchor.id.as_lossless()),
         )
     });
-    let mut rows = index
-        .children_of(root.id.as_lossless())
-        .into_iter()
-        .filter(|entry| {
+    let mut rows = Vec::with_capacity(50);
+    if let Some(scope) = index.scope_orders_for_parent(Some(root.id.as_lossless())) {
+        let matches_side = |entry: &ycoding_core::session::index::SessionEntry| {
             entry.info.parent_id.as_ref() == Some(&root.id)
                 && entry
                     .info
@@ -242,29 +240,85 @@ pub async fn side_list(
                     .as_ref()
                     .is_some_and(|agent| agent.as_str() == Some("btw"))
                 && (query.background == Background::Include || !entry.is_dots_unattributed)
-        })
-        .filter(|entry| {
-            anchor.as_ref().is_none_or(|(time, id)| {
-                let position = (entry.updated as f64)
-                    .partial_cmp(time)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
-                if ascending {
-                    position == Ordering::Greater
-                } else {
-                    position == Ordering::Less
+        };
+        if ascending {
+            let lower = match &anchor {
+                None => Some(Bound::Unbounded),
+                Some((time, _)) => {
+                    if !time.is_finite() || *time <= i64::MIN as f64 {
+                        Some(Bound::Unbounded)
+                    } else if *time > i64::MAX as f64 {
+                        None
+                    } else {
+                        Some(Bound::Included(UpdatedKey::lower_bound(
+                            time.floor() as i64,
+                            "",
+                        )))
+                    }
                 }
-            })
-        })
-        .collect::<Vec<_>>();
-    rows.sort_by(|left, right| {
-        let order = (left.updated as f64)
-            .partial_cmp(&(right.updated as f64))
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| left.id_text.cmp(&right.id_text));
-        if ascending { order } else { order.reverse() }
-    });
-    rows.truncate(50);
+            };
+            if let Some(lower) = lower {
+                for key in scope.by_updated.range((lower, Bound::Unbounded)) {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if let Some((time, id)) = &anchor {
+                        let position = (entry.updated as f64)
+                            .partial_cmp(time)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
+                        if position != Ordering::Greater {
+                            continue;
+                        }
+                    }
+                    if matches_side(entry) {
+                        rows.push(Arc::clone(entry));
+                        if rows.len() >= 50 {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            let upper = match &anchor {
+                None => Some(Bound::Unbounded),
+                Some((time, _)) => {
+                    if !time.is_finite() || *time >= i64::MAX as f64 {
+                        Some(Bound::Unbounded)
+                    } else if *time < i64::MIN as f64 {
+                        None
+                    } else {
+                        Some(match (time.ceil() as i64).checked_add(1) {
+                            Some(next) => Bound::Excluded(UpdatedKey::lower_bound(next, "")),
+                            None => Bound::Unbounded,
+                        })
+                    }
+                }
+            };
+            if let Some(upper) = upper {
+                for key in scope.by_updated.range((Bound::Unbounded, upper)).rev() {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if let Some((time, id)) = &anchor {
+                        let position = (entry.updated as f64)
+                            .partial_cmp(time)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| entry.id_text.as_str().cmp(id.as_str()));
+                        if position != Ordering::Less {
+                            continue;
+                        }
+                    }
+                    if matches_side(entry) {
+                        rows.push(Arc::clone(entry));
+                        if rows.len() >= 50 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if backward {
         rows.reverse();
     }

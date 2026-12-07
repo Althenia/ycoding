@@ -241,15 +241,27 @@ impl AudioProcessor {
                 let (sender, receiver) = watch::channel(None);
                 state.running = Some(receiver.clone());
                 let inner = self.inner.clone();
-                crate::exec::spawn(async move {
-                    let result = match crate::exec::spawn(inner.clone().process()).await {
-                        Ok(result) => result,
-                        Err(_) => Err("Audio inference task failed".into()),
+                let task = async move {
+                    let result = match crate::exec::try_spawn(inner.clone().process()) {
+                        Ok(handle) => match handle.await {
+                            Ok(result) => result,
+                            Err(_) => Err("Audio inference task failed".into()),
+                        },
+                        Err(_) => Err("Audio inference task overloaded".into()),
                     };
                     inner.lock().running = None;
                     let _ = sender.send(Some(result));
-                })
-                .detach();
+                };
+                match crate::exec::try_spawn(task) {
+                    Ok(handle) => handle.detach(),
+                    Err(error) => {
+                        state.running = None;
+                        tracing::warn!(error = %error, "audio drain dispatch rejected");
+                        return Err(AudioError::Inference(
+                            "Audio inference task overloaded".into(),
+                        ));
+                    }
+                }
                 receiver
             }
         };

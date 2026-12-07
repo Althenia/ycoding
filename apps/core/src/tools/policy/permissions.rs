@@ -374,7 +374,9 @@ impl Permissions {
                 let service = self.clone();
                 let reviewer = reviewer.clone();
                 let session = session.clone();
-                crate::exec::spawn(async move {
+                let rollback_id = id.clone();
+                let rollback_session = session.clone();
+                let task = async move {
                     let Some(_claim) = Claim::acquire(&service.0.reconsidering, id.clone()) else {
                         return;
                     };
@@ -576,8 +578,26 @@ impl Permissions {
                             }
                         }
                     }
-                })
-                .detach();
+                };
+                match crate::exec::try_spawn(task) {
+                    Ok(handle) => handle.detach(),
+                    Err(error) => {
+                        let mut pending = self
+                            .0
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(item) = pending.get_mut(&rollback_id) {
+                            item.reviewed = false;
+                        }
+                        tracing::warn!(
+                            session_id = rollback_session.as_lossless().to_utf8().unwrap_or_default(),
+                            request_id = rollback_id.as_lossless().to_utf8().unwrap_or_default(),
+                            error = %error,
+                            "permission autonomy review dispatch rejected; reverted reviewed flag"
+                        );
+                    }
+                }
             }
             return Ok(());
         }

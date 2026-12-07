@@ -666,9 +666,9 @@ impl Guardrails {
                 sender,
             });
         let service = Arc::downgrade(&self.0);
-        let root = root.clone();
+        let timeout_root = root.clone();
         let wait = self.0.settings.limits.shell_wait;
-        crate::exec::spawn(async move {
+        let task = async move {
             crate::exec::sleep(wait).await;
             let Some(service) = service.upgrade() else {
                 return;
@@ -677,19 +677,39 @@ impl Guardrails {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let Some(waiter) = take_waiter(&mut state, &root, |waiter| waiter.id == id) else {
+            let Some(waiter) = take_waiter(&mut state, &timeout_root, |waiter| waiter.id == id)
+            else {
                 return;
             };
             let error = exceeded(
                 &state,
-                &root,
+                &timeout_root,
                 Kind::Shell,
                 service.settings.limits.shells,
                 wait.as_millis() as u64,
             );
             let _ = waiter.sender.send(Err(error));
-        })
-        .detach();
+        };
+        match crate::exec::try_spawn(task) {
+            Ok(handle) => handle.detach(),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = root.as_lossless().to_utf8().unwrap_or_default(),
+                    error = %error,
+                    "shell queue timeout dispatch rejected; failing waiter"
+                );
+                if let Some(waiter) = take_waiter(state, root, |waiter| waiter.id == id) {
+                    let error = exceeded(
+                        state,
+                        root,
+                        Kind::Shell,
+                        self.0.settings.limits.shells,
+                        wait.as_millis() as u64,
+                    );
+                    let _ = waiter.sender.send(Err(error));
+                }
+            }
+        }
         id
     }
 
@@ -1298,7 +1318,9 @@ impl Guardrails {
                 let service = self.clone();
                 let reviewer = reviewer.clone();
                 let session = session.clone();
-                crate::exec::spawn(async move {
+                let rollback_id = id.clone();
+                let rollback_session = session.clone();
+                let task = async move {
                     let Some(_claim) = Claim::acquire(&service.0.reconsidering, id.clone()) else {
                         return;
                     };
@@ -1438,8 +1460,26 @@ impl Guardrails {
                             reservation.release_unlocked(&mut state);
                         }
                     }
-                })
-                .detach();
+                };
+                match crate::exec::try_spawn(task) {
+                    Ok(handle) => handle.detach(),
+                    Err(error) => {
+                        let mut state = self
+                            .0
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        if let Some(item) = state.pending.get_mut(&rollback_id) {
+                            item.reviewed = false;
+                        }
+                        tracing::warn!(
+                            session_id = rollback_session.as_lossless().to_utf8().unwrap_or_default(),
+                            request_id = id_text(&rollback_id).to_utf8().unwrap_or_default(),
+                            error = %error,
+                            "guardrail autonomy review dispatch rejected; reverted reviewed flag"
+                        );
+                    }
+                }
             }
             return Ok(0);
         }

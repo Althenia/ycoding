@@ -21,6 +21,7 @@ pub mod context_manifest;
 pub mod context_pressure;
 pub mod continuation;
 pub(crate) mod coordination_model;
+pub mod cow_btree;
 pub mod diagnostics;
 pub(crate) mod effort;
 pub mod execution;

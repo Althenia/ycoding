@@ -357,9 +357,18 @@ impl Service {
     }
 
     pub(crate) async fn reclaim_history(&self) -> Result<(), Error> {
+        let mut compacted = false;
         for _ in 0..2 {
             crate::exec::yield_now().await;
-            self.client.reclaim()?.await?;
+            if self.client.reclaim_compacted()?.await? {
+                compacted = true;
+            }
+        }
+        if !compacted {
+            tracing::debug!(
+                active_snapshots = self.client.active_snapshots(),
+                "history pruning compaction deferred by active snapshot"
+            );
         }
         Ok(())
     }

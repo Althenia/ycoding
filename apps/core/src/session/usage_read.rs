@@ -588,7 +588,7 @@ pub(crate) fn prepared(
     presentation(client, id, inputs, false)
 }
 
-pub(crate) fn register_standard_summary(client: &ycoding_store::Client) -> Result<(), Error> {
+pub(crate) fn register_standard_summary(client: &ycoding_store::Client) -> Result<String, Error> {
     let handle = client.analytics().map_err(analytics_error)?;
     let key = presentation_key(None, None)?;
     enqueue_presentation(
@@ -596,17 +596,17 @@ pub(crate) fn register_standard_summary(client: &ycoding_store::Client) -> Resul
         client,
         None,
         None,
-        key,
+        key.clone(),
         analytics::PresentationClass::Standard,
         false,
     )?;
-    Ok(())
+    Ok(key)
 }
 
 pub(crate) fn register_standard_report(
     client: &ycoding_store::Client,
     input: &provider_request::ReportInput,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let handle = client.analytics().map_err(analytics_error)?;
     let key = presentation_key(None, Some(input))?;
     enqueue_presentation(
@@ -614,11 +614,21 @@ pub(crate) fn register_standard_report(
         client,
         None,
         Some(input),
-        key,
+        key.clone(),
         analytics::PresentationClass::Standard,
         false,
     )?;
-    Ok(())
+    Ok(key)
+}
+
+pub(crate) fn retain_standard_presentations(
+    client: &ycoding_store::Client,
+    active: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let handle = client.analytics().map_err(analytics_error)?;
+    handle
+        .retain_standard_presentations(active)
+        .map_err(analytics_error)
 }
 
 pub(crate) fn presentation(
@@ -771,18 +781,22 @@ fn presentation_inner(
                 }
             }
             analytics::PresentationRead::Missing { standard } => {
-                if !refresh && !standard {
-                    enqueue_presentation(
-                        &handle,
-                        client,
-                        id,
-                        inputs.get(index),
-                        keys[index + 1].clone(),
-                        analytics::PresentationClass::Custom,
-                        false,
-                    )?;
+                if isolate_reports && !refresh {
+                    reports.push(None);
+                } else {
+                    if !refresh && id.is_some() && !standard {
+                        enqueue_presentation(
+                            &handle,
+                            client,
+                            id,
+                            inputs.get(index),
+                            keys[index + 1].clone(),
+                            analytics::PresentationClass::Custom,
+                            false,
+                        )?;
+                    }
+                    any_missing = true;
                 }
-                any_missing = true;
             }
         }
     }
@@ -821,7 +835,7 @@ fn enqueue_presentation(
         .map_err(analytics_error)
 }
 
-fn presentation_key(
+pub(crate) fn presentation_key(
     id: Option<&session::Id>,
     input: Option<&provider_request::ReportInput>,
 ) -> Result<String, Error> {

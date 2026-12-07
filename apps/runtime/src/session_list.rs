@@ -3,14 +3,11 @@ use crate::{
     dispatch::{Failure, Invocation},
     remote_derived::target,
 };
-use std::{
-    cmp::{Ordering, Reverse},
-    collections::BTreeSet,
-    ops::Bound,
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::BTreeSet, iter::Peekable, ops::Bound, sync::Arc};
 use ycoding_core::session::{
-    index::{SessionEntry, SessionIndexSnapshot},
+    index::{
+        ActiveTimeKey, PinnedKey, ScopeOrders, SessionEntry, SessionIndexSnapshot, UpdatedKey,
+    },
     list::{Background, Order, Parent, Query, Scope},
     outstanding,
     prompt_cache::sha256,
@@ -55,27 +52,38 @@ struct Anchor {
 #[derive(Default)]
 struct Classification {
     running_ids: BTreeSet<LosslessString>,
-    running_roots: BTreeSet<LosslessString>,
-    waiting_roots: BTreeSet<LosslessString>,
+    live_running_roots: BTreeSet<LosslessString>,
+    live_running_roots_by_active: BTreeSet<ActiveTimeKey>,
+    live_waiting_roots: BTreeSet<LosslessString>,
+    live_waiting_roots_by_active: BTreeSet<ActiveTimeKey>,
     lost_roots: BTreeSet<LosslessString>,
 }
 
 impl Classification {
-    fn is_running(&self, entry: &SessionEntry) -> bool {
+    fn is_running_root(&self, id: &LosslessString, index: &SessionIndexSnapshot) -> bool {
+        index.status.durable_running_roots.contains(id) || self.live_running_roots.contains(id)
+    }
+
+    fn is_waiting_root(&self, id: &LosslessString, index: &SessionIndexSnapshot) -> bool {
+        index.reviews.roots_with_open_reviews.contains(id) || self.live_waiting_roots.contains(id)
+    }
+
+    fn is_running(&self, entry: &SessionEntry, index: &SessionIndexSnapshot) -> bool {
+        let id = entry.info.id.as_lossless();
         if entry.info.parent_id.is_none() {
-            self.running_roots.contains(entry.info.id.as_lossless())
+            self.is_running_root(id, index)
         } else {
-            self.running_ids.contains(entry.info.id.as_lossless())
+            self.running_ids.contains(id)
         }
     }
 
-    fn is_waiting(&self, entry: &SessionEntry) -> bool {
-        entry.info.parent_id.is_none() && self.waiting_roots.contains(entry.info.id.as_lossless())
+    fn is_waiting(&self, entry: &SessionEntry, index: &SessionIndexSnapshot) -> bool {
+        entry.info.parent_id.is_none() && self.is_waiting_root(entry.info.id.as_lossless(), index)
     }
 
-    fn key(&self, entry: &SessionEntry) -> Key {
-        let waiting = self.is_waiting(entry);
-        let running = entry.info.parent_id.is_none() && self.is_running(entry) && !waiting;
+    fn key(&self, entry: &SessionEntry, index: &SessionIndexSnapshot) -> Key {
+        let waiting = self.is_waiting(entry, index);
+        let running = entry.info.parent_id.is_none() && self.is_running(entry, index) && !waiting;
         Key {
             id: entry.id_text.clone(),
             updated: entry.updated,
@@ -93,6 +101,16 @@ struct Page {
     next: Option<Key>,
 }
 
+impl Page {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            previous: None,
+            next: None,
+        }
+    }
+}
+
 enum WorkspaceFilter {
     Any,
     Missing,
@@ -107,7 +125,10 @@ enum WorkspaceFilter {
 enum ParentFilter {
     Any,
     Root,
-    Child(String),
+    Child {
+        raw: LosslessString,
+        readable: String,
+    },
 }
 
 struct Filter {
@@ -165,14 +186,14 @@ impl Filter {
                     return false;
                 }
             }
-            ParentFilter::Child(expected) => {
+            ParentFilter::Child { readable, .. } => {
                 if entry
                     .info
                     .parent_id
                     .as_ref()
                     .map(|id| convert::readable(id.as_lossless()))
                     .as_deref()
-                    != Some(expected.as_str())
+                    != Some(readable.as_str())
                 {
                     return false;
                 }
@@ -186,19 +207,26 @@ impl Filter {
         true
     }
 
-    fn matches(&self, entry: &SessionEntry, classification: &Classification) -> bool {
+    fn matches(
+        &self,
+        entry: &SessionEntry,
+        index: &SessionIndexSnapshot,
+        classification: &Classification,
+    ) -> bool {
         if !self.matches_base(entry) {
             return false;
         }
         match self.status {
             None => true,
-            Some(1) => classification.is_running(entry) && !classification.is_waiting(entry),
+            Some(1) => {
+                classification.is_running(entry, index) && !classification.is_waiting(entry, index)
+            }
             Some(2) => {
-                !classification.is_running(entry)
-                    && !classification.is_waiting(entry)
+                !classification.is_running(entry, index)
+                    && !classification.is_waiting(entry, index)
                     && !entry.archived
             }
-            Some(3) => classification.is_waiting(entry),
+            Some(3) => classification.is_waiting(entry, index),
             Some(_) => false,
         }
     }
@@ -283,7 +311,9 @@ pub async fn list(
         .and_then(|parent| parent.kind.as_ref())
     {
         Some(v5::sessions_query_parent_id::Kind::Value1(id)) => {
-            ParentFilter::Child(convert::readable(&convert::domain(id)?))
+            let raw = convert::domain(id)?;
+            let readable = convert::readable(&raw);
+            ParentFilter::Child { raw, readable }
         }
         Some(v5::sessions_query_parent_id::Kind::Clear(_)) => ParentFilter::Root,
         None => ParentFilter::Any,
@@ -304,7 +334,7 @@ pub async fn list(
         .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?;
     let classified = sort == Sort::Active || status.is_some();
     let classification = if classified {
-        classify(core, &index)?
+        classify(core, &index)
     } else {
         Classification::default()
     };
@@ -341,18 +371,29 @@ pub async fn list(
         ),
         Sort::Pinned => paginate_pinned(&index, &filter, &classification, anchor.as_ref(), limit),
         Sort::Active => {
-            let buckets = ActiveBuckets::build(&index, &filter, &classification);
-            if let Some(around) = around {
-                buckets.paginate_around(
-                    &index,
-                    &filter,
-                    &classification,
-                    &around,
-                    query.before.unwrap_or_default() as usize,
-                    limit,
-                )
+            if let Some(scope) = select_scope_orders(&index, &filter) {
+                if let Some(around) = around {
+                    paginate_active_around(
+                        &index,
+                        scope,
+                        &filter,
+                        &classification,
+                        &around,
+                        query.before.unwrap_or_default() as usize,
+                        limit,
+                    )
+                } else {
+                    paginate_active(
+                        &index,
+                        scope,
+                        &filter,
+                        &classification,
+                        anchor.as_ref(),
+                        limit,
+                    )
+                }
             } else {
-                buckets.paginate(&index, &filter, &classification, anchor.as_ref(), limit)
+                Page::empty()
             }
         }
     };
@@ -364,20 +405,20 @@ pub async fn list(
                     && classification
                         .lost_roots
                         .contains(entry.info.id.as_lossless())
-                    && !classification.is_waiting(entry)
+                    && !classification.is_waiting(entry, &index)
             })
             .map(|entry| entry.id_text.clone())
             .collect::<Vec<_>>();
         v5::Status {
             running: page
                 .iter()
-                .filter(|entry| classification.is_running(entry))
+                .filter(|entry| classification.is_running(entry, &index))
                 .map(|entry| entry.id_text.clone())
                 .collect(),
             attention: page
                 .iter()
                 .filter(|entry| {
-                    classification.is_waiting(entry) || loss_only.contains(&entry.id_text)
+                    classification.is_waiting(entry, &index) || loss_only.contains(&entry.id_text)
                 })
                 .map(|entry| entry.id_text.clone())
                 .collect(),
@@ -412,59 +453,171 @@ pub async fn list(
     })
 }
 
-fn classify(core: &crate::Core, index: &SessionIndexSnapshot) -> Result<Classification, Failure> {
-    let work = outstanding::read(
-        &core.sessions,
-        &core.orchestration,
-        core.execution.jobs(),
-        &core.execution.active(),
-        false,
-    )
-    .map_err(|_| Failure::Unavailable("Session work unavailable".into()))?;
-    let running_roots = work
-        .running
-        .iter()
-        .filter_map(|id| index.root_id_of(id).cloned())
-        .collect::<BTreeSet<_>>();
+struct MergeSorted<A: Iterator, B: Iterator> {
+    a: Peekable<A>,
+    b: Peekable<B>,
+    reverse: bool,
+}
+
+impl<A: Iterator, B: Iterator> MergeSorted<A, B> {
+    fn new(a: A, b: B, reverse: bool) -> Self {
+        Self {
+            a: a.peekable(),
+            b: b.peekable(),
+            reverse,
+        }
+    }
+}
+
+impl<'a, T: Ord + 'a, A, B> Iterator for MergeSorted<A, B>
+where
+    A: Iterator<Item = &'a T>,
+    B: Iterator<Item = &'a T>,
+{
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.a.peek(), self.b.peek()) {
+            (Some(left), Some(right)) => {
+                let ord = if self.reverse {
+                    right.cmp(left)
+                } else {
+                    left.cmp(right)
+                };
+                match ord {
+                    Ordering::Less => self.a.next(),
+                    Ordering::Greater => self.b.next(),
+                    Ordering::Equal => {
+                        let _ = self.b.next();
+                        self.a.next()
+                    }
+                }
+            }
+            (Some(_), None) => self.a.next(),
+            (None, Some(_)) => self.b.next(),
+            (None, None) => None,
+        }
+    }
+}
+
+fn select_scope_orders<'a>(
+    index: &'a SessionIndexSnapshot,
+    filter: &Filter,
+) -> Option<&'a ScopeOrders> {
+    let mut best = &index.orders.global;
+    match &filter.workspace {
+        WorkspaceFilter::Any => {}
+        WorkspaceFilter::Missing => return None,
+        WorkspaceFilter::Exact {
+            project,
+            directory,
+            workspace,
+        } => {
+            let by_project = index.scope_orders_for_project(project)?;
+            if by_project.len() < best.len() {
+                best = by_project;
+            }
+            let by_dir = index.scope_orders_for_normalized_directory(directory)?;
+            if by_dir.len() < best.len() {
+                best = by_dir;
+            }
+            if let Some(workspace) = workspace {
+                let by_ws = index.scope_orders_for_workspace(workspace)?;
+                if by_ws.len() < best.len() {
+                    best = by_ws;
+                }
+            }
+        }
+    }
+    if let Some(directory) = &filter.directory {
+        let orders = index.scope_orders_for_directory(directory)?;
+        if orders.len() < best.len() {
+            best = orders;
+        }
+    }
+    if let Some(project) = &filter.project {
+        let orders = index.scope_orders_for_project(project)?;
+        if orders.len() < best.len() {
+            best = orders;
+        }
+    }
+    match &filter.parent {
+        ParentFilter::Any => {}
+        ParentFilter::Root => {
+            let orders = index.scope_orders_for_parent(None)?;
+            if orders.len() < best.len() {
+                best = orders;
+            }
+        }
+        ParentFilter::Child { raw, .. } => {
+            if raw.as_str().is_some() {
+                let orders = index.scope_orders_for_parent(Some(raw))?;
+                if orders.len() < best.len() {
+                    best = orders;
+                }
+            }
+        }
+    }
+    Some(best)
+}
+
+fn classify(core: &crate::Core, index: &SessionIndexSnapshot) -> Classification {
+    let active = core.execution.active();
+    let jobs = core.execution.jobs();
+    let work = outstanding::read_from_snapshot(index, jobs, &active, false);
+    let mut live_running_roots = BTreeSet::new();
+    let mut live_running_roots_by_active = BTreeSet::new();
+    for id in &work.running {
+        if let Some(root) = index.root_id_of(id)
+            && !index.status.durable_running_roots.contains(root)
+            && live_running_roots.insert(root.clone())
+            && let Some(entry) = index.get(root)
+        {
+            live_running_roots_by_active.insert(entry.active_time_key());
+        }
+    }
     let lost_roots = work
         .lost
         .iter()
         .filter_map(|id| index.root_id_of(id).cloned())
         .collect::<BTreeSet<_>>();
-    let mut waiting_roots = BTreeSet::new();
+    let mut live_waiting_roots = BTreeSet::new();
+    let mut live_waiting_roots_by_active = BTreeSet::new();
+    let mut add_waiting = |session_id: &LosslessString| {
+        if let Some(root) = index.root_id_of(session_id)
+            && !index.reviews.roots_with_open_reviews.contains(root)
+            && live_waiting_roots.insert(root.clone())
+            && let Some(entry) = index.get(root)
+        {
+            live_waiting_roots_by_active.insert(entry.active_time_key());
+        }
+    };
     for group in core.locations.loaded_groups() {
         for services in group {
             for request in services.permissions.list() {
-                if let Some(root) = index.root_id_of(request.session_id.as_lossless()) {
-                    waiting_roots.insert(root.clone());
-                }
+                add_waiting(request.session_id.as_lossless());
             }
             for request in services.questions.list() {
-                if let Some(root) = index.root_id_of(request.session_id.as_lossless()) {
-                    waiting_roots.insert(root.clone());
-                }
+                add_waiting(request.session_id.as_lossless());
             }
             for (_, request) in services.guardrails.list_ordered() {
-                if let Some(root) = index.root_id_of(request.session_id.as_lossless()) {
-                    waiting_roots.insert(root.clone());
-                }
+                add_waiting(request.session_id.as_lossless());
             }
         }
     }
     for forms in core.locations.all_form_sets() {
         for form in forms.list(None) {
-            if let Some(root) = index.root_id_of(&form.session_id) {
-                waiting_roots.insert(root.clone());
-            }
+            add_waiting(&form.session_id);
         }
     }
-    waiting_roots.extend(index.open_review_roots().iter().cloned());
-    Ok(Classification {
+    Classification {
         running_ids: work.running,
-        running_roots,
-        waiting_roots,
+        live_running_roots,
+        live_running_roots_by_active,
+        live_waiting_roots,
+        live_waiting_roots_by_active,
         lost_roots,
-    })
+    }
 }
 
 fn active_epoch(
@@ -480,29 +633,24 @@ fn active_epoch(
     filters.limit = None;
     let scope_revision = match (&filter.workspace, &filter.directory, &filter.project) {
         (WorkspaceFilter::Missing, _, _) => 0,
-        (WorkspaceFilter::Exact { directory, .. }, _, _) => index
-            .normalized_directory_active_revision
-            .get(directory)
-            .copied()
-            .unwrap_or(0),
-        (_, Some(directory), _) => index
-            .directory_active_revision
-            .get(directory)
-            .copied()
-            .unwrap_or(0),
-        (_, None, Some(project)) => index
-            .project_active_revision
-            .get(project)
-            .copied()
-            .unwrap_or(0),
+        (WorkspaceFilter::Exact { directory, .. }, _, _) => {
+            index.normalized_directory_active_revision(directory)
+        }
+        (_, Some(directory), _) => index.directory_active_revision(directory),
+        (_, None, Some(project)) => index.project_active_revision(project),
         (WorkspaceFilter::Any, None, None) => index.active_order_revision,
     };
     let mut material = format!(
-        "v2\0{}\0{}\0",
+        "v3\0{}\0{}\0{}\0",
+        index.boot_epoch,
         base64url(&prost::Message::encode_to_vec(&filters)),
         scope_revision
     );
-    for id in &classification.waiting_roots {
+    for id in MergeSorted::new(
+        index.reviews.roots_with_open_reviews.iter(),
+        classification.live_waiting_roots.iter(),
+        false,
+    ) {
         if let Some(entry) = index.get(id)
             && filter.matches_base(entry)
         {
@@ -511,8 +659,12 @@ fn active_epoch(
             material.push('\0');
         }
     }
-    for id in &classification.running_roots {
-        if !classification.waiting_roots.contains(id)
+    for id in MergeSorted::new(
+        index.status.durable_running_roots.iter(),
+        classification.live_running_roots.iter(),
+        false,
+    ) {
+        if !classification.is_waiting_root(id, index)
             && let Some(entry) = index.get(id)
             && filter.matches_base(entry)
         {
@@ -542,28 +694,29 @@ fn paginate_updated(
     anchor: Option<&Anchor>,
     limit: usize,
 ) -> Page {
+    let Some(scope) = select_scope_orders(index, filter) else {
+        return Page::empty();
+    };
     let backward = anchor.is_some_and(|anchor| anchor.previous);
     let ascending = (sort == Sort::Ascending) != backward;
     let mut collected = Vec::with_capacity((limit + 1).min(256));
     if ascending {
         let lower = match anchor {
             None => Bound::Unbounded,
-            Some(anchor) => Bound::Included((
-                anchor.key.updated,
-                anchor.key.id.clone(),
-                LosslessString::default(),
-            )),
+            Some(anchor) => {
+                Bound::Included(UpdatedKey::lower_bound(anchor.key.updated, &anchor.key.id))
+            }
         };
-        for (updated, id_text, id) in index.by_updated.range((lower, Bound::Unbounded)) {
+        for key in scope.by_updated.range((lower, Bound::Unbounded)) {
             if let Some(anchor) = anchor
-                && (*updated, id_text.as_str()) <= (anchor.key.updated, anchor.key.id.as_str())
+                && (key.updated, key.id_text()) <= (anchor.key.updated, anchor.key.id.as_str())
             {
                 continue;
             }
-            let Some(entry) = index.get(id) else {
+            let Some(entry) = index.get(key.id()) else {
                 continue;
             };
-            if filter.matches(entry, classification) {
+            if filter.matches(entry, index, classification) {
                 collected.push(Arc::clone(entry));
                 if collected.len() > limit {
                     break;
@@ -573,17 +726,15 @@ fn paginate_updated(
     } else {
         let upper = match anchor {
             None => Bound::Unbounded,
-            Some(anchor) => Bound::Excluded((
-                anchor.key.updated,
-                anchor.key.id.clone(),
-                LosslessString::default(),
-            )),
+            Some(anchor) => {
+                Bound::Excluded(UpdatedKey::lower_bound(anchor.key.updated, &anchor.key.id))
+            }
         };
-        for (_, _, id) in index.by_updated.range((Bound::Unbounded, upper)).rev() {
-            let Some(entry) = index.get(id) else {
+        for key in scope.by_updated.range((Bound::Unbounded, upper)).rev() {
+            let Some(entry) = index.get(key.id()) else {
                 continue;
             };
-            if filter.matches(entry, classification) {
+            if filter.matches(entry, index, classification) {
                 collected.push(Arc::clone(entry));
                 if collected.len() > limit {
                     break;
@@ -591,7 +742,17 @@ fn paginate_updated(
             }
         }
     }
-    finalize_page(collected, anchor, limit, |entry| classification.key(entry))
+    finalize_page(collected, anchor, limit, |entry| {
+        classification.key(entry, index)
+    })
+}
+
+fn cmp_pinned_position(left: &PinnedKey, right: &PinnedKey) -> Ordering {
+    left.bucket
+        .cmp(&right.bucket)
+        .then_with(|| left.pinned.cmp(&right.pinned))
+        .then_with(|| right.updated.cmp(&left.updated))
+        .then_with(|| right.id_text().cmp(left.id_text()))
 }
 
 fn paginate_pinned(
@@ -601,42 +762,28 @@ fn paginate_pinned(
     anchor: Option<&Anchor>,
     limit: usize,
 ) -> Page {
+    let Some(scope) = select_scope_orders(index, filter) else {
+        return Page::empty();
+    };
     let backward = anchor.is_some_and(|anchor| anchor.previous);
     let mut collected = Vec::with_capacity((limit + 1).min(256));
-    let anchor_tuple = anchor.map(|anchor| match anchor.key.pinned {
-        Some(pinned) => (
-            0u8,
-            pinned,
-            Reverse(anchor.key.updated),
-            Reverse(anchor.key.id.clone()),
-            LosslessString::default(),
-        ),
-        None => (
-            1u8,
-            0i64,
-            Reverse(anchor.key.updated),
-            Reverse(anchor.key.id.clone()),
-            LosslessString::default(),
-        ),
-    });
+    let anchor_key = anchor
+        .map(|anchor| PinnedKey::bound(anchor.key.pinned, anchor.key.updated, &anchor.key.id));
     if !backward {
-        let lower = match &anchor_tuple {
+        let lower = match &anchor_key {
             None => Bound::Unbounded,
             Some(key) => Bound::Included(key.clone()),
         };
-        for (bucket, pinned, updated, id_text, id) in
-            index.by_pinned.range((lower, Bound::Unbounded))
-        {
-            if let Some(anchor_key) = &anchor_tuple
-                && (*bucket, *pinned, *updated, id_text)
-                    <= (anchor_key.0, anchor_key.1, anchor_key.2, &anchor_key.3)
+        for key in scope.by_pinned.range((lower, Bound::Unbounded)) {
+            if let Some(anchor_key) = &anchor_key
+                && cmp_pinned_position(key, anchor_key) != Ordering::Greater
             {
                 continue;
             }
-            let Some(entry) = index.get(id) else {
+            let Some(entry) = index.get(key.id()) else {
                 continue;
             };
-            if filter.matches(entry, classification) {
+            if filter.matches(entry, index, classification) {
                 collected.push(Arc::clone(entry));
                 if collected.len() > limit {
                     break;
@@ -644,15 +791,15 @@ fn paginate_pinned(
             }
         }
     } else {
-        let upper = match &anchor_tuple {
+        let upper = match &anchor_key {
             None => Bound::Unbounded,
             Some(key) => Bound::Excluded(key.clone()),
         };
-        for (_, _, _, _, id) in index.by_pinned.range((Bound::Unbounded, upper)).rev() {
-            let Some(entry) = index.get(id) else {
+        for key in scope.by_pinned.range((Bound::Unbounded, upper)).rev() {
+            let Some(entry) = index.get(key.id()) else {
                 continue;
             };
-            if filter.matches(entry, classification) {
+            if filter.matches(entry, index, classification) {
                 collected.push(Arc::clone(entry));
                 if collected.len() > limit {
                     break;
@@ -660,266 +807,463 @@ fn paginate_pinned(
             }
         }
     }
-    finalize_page(collected, anchor, limit, |entry| classification.key(entry))
+    finalize_page(collected, anchor, limit, |entry| {
+        classification.key(entry, index)
+    })
 }
 
-struct ActiveBuckets {
-    waiting: Vec<Arc<SessionEntry>>,
-    running: Vec<Arc<SessionEntry>>,
-    include_idle_bucket: bool,
-}
-
-impl ActiveBuckets {
-    fn build(
-        index: &SessionIndexSnapshot,
-        filter: &Filter,
-        classification: &Classification,
-    ) -> Self {
-        let mut waiting = Vec::new();
-        if filter.status.is_none() || filter.status == Some(3) {
-            for id in &classification.waiting_roots {
-                if let Some(entry) = index.get(id)
-                    && entry.info.parent_id.is_none()
-                    && filter.matches(entry, classification)
-                {
-                    waiting.push(Arc::clone(entry));
-                }
-            }
-            waiting.sort_by(|left, right| {
-                right
-                    .active
-                    .cmp(&left.active)
-                    .then_with(|| left.id_text.cmp(&right.id_text))
-            });
+fn paginate_active(
+    index: &SessionIndexSnapshot,
+    scope: &ScopeOrders,
+    filter: &Filter,
+    classification: &Classification,
+    anchor: Option<&Anchor>,
+    limit: usize,
+) -> Page {
+    let collected = match anchor {
+        None => collect_active_forward(index, scope, filter, classification, None, limit + 1),
+        Some(anchor) if anchor.previous => {
+            collect_active_backward(index, scope, filter, classification, &anchor.key, limit + 1)
         }
-        let mut running = Vec::new();
-        if filter.status.is_none() || filter.status == Some(1) {
-            for id in &classification.running_roots {
-                if !classification.waiting_roots.contains(id)
-                    && let Some(entry) = index.get(id)
-                    && entry.info.parent_id.is_none()
-                    && filter.matches(entry, classification)
-                {
-                    running.push(Arc::clone(entry));
-                }
-            }
-            running.sort_by(|left, right| {
-                right
-                    .active
-                    .cmp(&left.active)
-                    .then_with(|| left.id_text.cmp(&right.id_text))
-            });
-        }
-        let include_idle_bucket = filter.status != Some(3)
-            && !(filter.status == Some(1) && filter.parent == ParentFilter::Root);
-        Self {
-            waiting,
-            running,
-            include_idle_bucket,
-        }
-    }
-
-    fn paginate(
-        &self,
-        index: &SessionIndexSnapshot,
-        filter: &Filter,
-        classification: &Classification,
-        anchor: Option<&Anchor>,
-        limit: usize,
-    ) -> Page {
-        let collected = match anchor {
-            None => self.collect_forward(index, filter, classification, None, limit + 1),
-            Some(anchor) if anchor.previous => {
-                self.collect_backward(index, filter, classification, &anchor.key, limit + 1)
-            }
-            Some(anchor) => {
-                self.collect_forward(index, filter, classification, Some(&anchor.key), limit + 1)
-            }
-        };
-        finalize_page(collected, anchor, limit, |entry| classification.key(entry))
-    }
-
-    fn paginate_around(
-        &self,
-        index: &SessionIndexSnapshot,
-        filter: &Filter,
-        classification: &Classification,
-        around: &session::Id,
-        before: usize,
-        limit: usize,
-    ) -> Page {
-        let Some(target) = index
-            .get(around.as_lossless())
-            .filter(|entry| filter.matches(entry, classification))
-        else {
-            return self.paginate(index, filter, classification, None, limit);
-        };
-        let target_key = classification.key(target);
-        let mut prefix =
-            self.collect_backward(index, filter, classification, &target_key, before + 1);
-        let has_previous = prefix.len() > before;
-        prefix.truncate(before);
-        prefix.reverse();
-        let after_limit = limit.saturating_sub(prefix.len() + 1);
-        let mut suffix = self.collect_forward(
+        Some(anchor) => collect_active_forward(
             index,
+            scope,
             filter,
             classification,
-            Some(&target_key),
-            after_limit + 1,
-        );
-        let has_next = suffix.len() > after_limit;
-        suffix.truncate(after_limit);
-        let mut items = Vec::with_capacity(prefix.len() + 1 + suffix.len());
-        items.extend(prefix);
-        items.push(Arc::clone(target));
-        items.extend(suffix);
-        let previous = has_previous
-            .then(|| items.first().map(|entry| classification.key(entry)))
-            .flatten();
-        let next = has_next
-            .then(|| items.last().map(|entry| classification.key(entry)))
-            .flatten();
-        Page {
-            items,
-            previous,
-            next,
+            Some(&anchor.key),
+            limit + 1,
+        ),
+    };
+    finalize_page(collected, anchor, limit, |entry| {
+        classification.key(entry, index)
+    })
+}
+
+fn paginate_active_around(
+    index: &SessionIndexSnapshot,
+    scope: &ScopeOrders,
+    filter: &Filter,
+    classification: &Classification,
+    around: &session::Id,
+    before: usize,
+    limit: usize,
+) -> Page {
+    let Some(target) = index
+        .get(around.as_lossless())
+        .filter(|entry| filter.matches(entry, index, classification))
+    else {
+        return paginate_active(index, scope, filter, classification, None, limit);
+    };
+    let target_key = classification.key(target, index);
+    let mut prefix = collect_active_backward(
+        index,
+        scope,
+        filter,
+        classification,
+        &target_key,
+        before + 1,
+    );
+    let has_previous = prefix.len() > before;
+    prefix.truncate(before);
+    prefix.reverse();
+    let after_limit = limit.saturating_sub(prefix.len() + 1);
+    let mut suffix = collect_active_forward(
+        index,
+        scope,
+        filter,
+        classification,
+        Some(&target_key),
+        after_limit + 1,
+    );
+    let has_next = suffix.len() > after_limit;
+    suffix.truncate(after_limit);
+    let mut items = Vec::with_capacity(prefix.len() + 1 + suffix.len());
+    items.extend(prefix);
+    items.push(Arc::clone(target));
+    items.extend(suffix);
+    let previous = has_previous
+        .then(|| items.first().map(|entry| classification.key(entry, index)))
+        .flatten();
+    let next = has_next
+        .then(|| items.last().map(|entry| classification.key(entry, index)))
+        .flatten();
+    Page {
+        items,
+        previous,
+        next,
+    }
+}
+
+fn forward_active_bounds(after: Option<&Key>) -> (Bound<ActiveTimeKey>, Bound<ActiveTimeKey>) {
+    match after {
+        None => (Bound::Unbounded, Bound::Unbounded),
+        Some(key) => (
+            Bound::Included(ActiveTimeKey::bound(key.active, &key.id)),
+            Bound::Unbounded,
+        ),
+    }
+}
+
+fn backward_active_bounds(before: Option<&Key>) -> (Bound<ActiveTimeKey>, Bound<ActiveTimeKey>) {
+    match before {
+        None => (Bound::Unbounded, Bound::Unbounded),
+        Some(key) => (
+            Bound::Unbounded,
+            Bound::Excluded(ActiveTimeKey::bound(key.active, &key.id)),
+        ),
+    }
+}
+
+fn collect_active_forward(
+    index: &SessionIndexSnapshot,
+    scope: &ScopeOrders,
+    filter: &Filter,
+    classification: &Classification,
+    after: Option<&Key>,
+    take: usize,
+) -> Vec<Arc<SessionEntry>> {
+    let mut out = Vec::with_capacity(take.min(256));
+    if take == 0 {
+        return out;
+    }
+    let start_bucket = after.map_or(0u8, active_bucket_of_key);
+    let child_only = matches!(filter.parent, ParentFilter::Child { .. });
+
+    if start_bucket == 0 && !child_only && (filter.status.is_none() || filter.status == Some(3)) {
+        let waiting_total = index.reviews.roots_with_open_reviews_by_active.len()
+            + classification.live_waiting_roots_by_active.len();
+        if waiting_total > 0 {
+            let bounds = forward_active_bounds(after);
+            if scope.len() < waiting_total {
+                for key in scope.by_active_time.range(bounds) {
+                    if let Some(cursor) = after
+                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
+                    {
+                        continue;
+                    }
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && classification.is_waiting(entry, index)
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            } else {
+                let iter = MergeSorted::new(
+                    index
+                        .reviews
+                        .roots_with_open_reviews_by_active
+                        .range(bounds.clone()),
+                    classification.live_waiting_roots_by_active.range(bounds),
+                    false,
+                );
+                for key in iter {
+                    if let Some(cursor) = after
+                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
+                    {
+                        continue;
+                    }
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            }
         }
     }
 
-    fn collect_forward(
-        &self,
-        index: &SessionIndexSnapshot,
-        filter: &Filter,
-        classification: &Classification,
-        after: Option<&Key>,
-        take: usize,
-    ) -> Vec<Arc<SessionEntry>> {
-        let mut out = Vec::with_capacity(take.min(256));
-        if take == 0 {
+    if start_bucket <= 1 && !child_only && (filter.status.is_none() || filter.status == Some(1)) {
+        let running_total = index.status.durable_running_roots_by_active.len()
+            + classification.live_running_roots_by_active.len();
+        if running_total > 0 {
+            let bucket_after = (start_bucket == 1).then_some(after).flatten();
+            let bounds = forward_active_bounds(bucket_after);
+            if scope.len() < running_total {
+                for key in scope.by_active_time.range(bounds) {
+                    if let Some(cursor) = bucket_after
+                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
+                    {
+                        continue;
+                    }
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && classification.is_running(entry, index)
+                        && !classification.is_waiting(entry, index)
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            } else {
+                let iter = MergeSorted::new(
+                    index
+                        .status
+                        .durable_running_roots_by_active
+                        .range(bounds.clone()),
+                    classification.live_running_roots_by_active.range(bounds),
+                    false,
+                );
+                for key in iter {
+                    if let Some(cursor) = bucket_after
+                        && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
+                    {
+                        continue;
+                    }
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && !classification.is_waiting(entry, index)
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let include_idle_bucket = filter.status != Some(3)
+        && !(filter.status == Some(1) && filter.parent == ParentFilter::Root);
+    if include_idle_bucket {
+        let bucket_after = (start_bucket == 2).then_some(after).flatten();
+        if filter.status == Some(1) && scope.len() > classification.running_ids.len() {
+            let mut running_children = classification
+                .running_ids
+                .iter()
+                .filter_map(|id| index.get(id))
+                .filter(|entry| {
+                    entry.info.parent_id.is_some()
+                        && filter.matches(entry, index, classification)
+                        && bucket_after.is_none_or(|cursor| {
+                            compare_active_within_bucket(entry, cursor) == Ordering::Greater
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            running_children.sort_by(|left, right| {
+                right
+                    .active
+                    .cmp(&left.active)
+                    .then_with(|| left.id_text.cmp(&right.id_text))
+            });
+            let remaining = take.saturating_sub(out.len());
+            out.extend(running_children.into_iter().take(remaining));
             return out;
         }
-        let start_bucket = after.map_or(0u8, active_bucket_of_key);
-        if start_bucket == 0 {
-            for entry in &self.waiting {
-                if after
-                    .is_none_or(|key| compare_active_within_bucket(entry, key) == Ordering::Greater)
-                {
-                    out.push(Arc::clone(entry));
-                    if out.len() >= take {
-                        return out;
-                    }
-                }
+        let bounds = forward_active_bounds(bucket_after);
+        for key in scope.by_active_time.range(bounds) {
+            if let Some(cursor) = bucket_after
+                && compare_active_key_to_cursor(key, cursor) != Ordering::Greater
+            {
+                continue;
             }
-        }
-        if start_bucket <= 1 {
-            for entry in &self.running {
-                if start_bucket < 1
-                    || after.is_none_or(|key| {
-                        compare_active_within_bucket(entry, key) == Ordering::Greater
-                    })
-                {
-                    out.push(Arc::clone(entry));
-                    if out.len() >= take {
-                        return out;
-                    }
-                }
-            }
-        }
-        if self.include_idle_bucket {
-            let lower = match after {
-                Some(key) if start_bucket == 2 => Bound::Included((
-                    Reverse(key.active),
-                    key.id.clone(),
-                    LosslessString::default(),
-                )),
-                _ => Bound::Unbounded,
+            let Some(entry) = index.get(key.id()) else {
+                continue;
             };
-            for (active, id_text, id) in index.by_active_time.range((lower, Bound::Unbounded)) {
-                if start_bucket == 2
-                    && let Some(key) = after
-                    && (*active, id_text.as_str()) <= (Reverse(key.active), key.id.as_str())
-                {
-                    continue;
-                }
-                let Some(entry) = index.get(id) else {
-                    continue;
-                };
-                if entry.info.parent_id.is_none()
-                    && (classification.waiting_roots.contains(id)
-                        || classification.running_roots.contains(id))
-                {
-                    continue;
-                }
-                if filter.matches(entry, classification) {
-                    out.push(Arc::clone(entry));
-                    if out.len() >= take {
-                        return out;
-                    }
-                }
+            if entry.info.parent_id.is_none()
+                && (classification.is_waiting(entry, index)
+                    || classification.is_running(entry, index))
+            {
+                continue;
             }
-        }
-        out
-    }
-
-    fn collect_backward(
-        &self,
-        index: &SessionIndexSnapshot,
-        filter: &Filter,
-        classification: &Classification,
-        before: &Key,
-        take: usize,
-    ) -> Vec<Arc<SessionEntry>> {
-        let mut out = Vec::with_capacity(take.min(256));
-        if take == 0 {
-            return out;
-        }
-        let start_bucket = active_bucket_of_key(before);
-        if start_bucket == 2 && self.include_idle_bucket {
-            let upper = Bound::Excluded((
-                Reverse(before.active),
-                before.id.clone(),
-                LosslessString::default(),
-            ));
-            for (_, _, id) in index.by_active_time.range((Bound::Unbounded, upper)).rev() {
-                let Some(entry) = index.get(id) else {
-                    continue;
-                };
-                if entry.info.parent_id.is_none()
-                    && (classification.waiting_roots.contains(id)
-                        || classification.running_roots.contains(id))
-                {
-                    continue;
-                }
-                if filter.matches(entry, classification) {
-                    out.push(Arc::clone(entry));
-                    if out.len() >= take {
-                        return out;
-                    }
-                }
-            }
-        }
-        if start_bucket >= 1 {
-            for entry in self.running.iter().rev() {
-                if start_bucket > 1 || compare_active_within_bucket(entry, before) == Ordering::Less
-                {
-                    out.push(Arc::clone(entry));
-                    if out.len() >= take {
-                        return out;
-                    }
-                }
-            }
-        }
-        for entry in self.waiting.iter().rev() {
-            if start_bucket > 0 || compare_active_within_bucket(entry, before) == Ordering::Less {
+            if filter.matches(entry, index, classification) {
                 out.push(Arc::clone(entry));
                 if out.len() >= take {
                     return out;
                 }
             }
         }
-        out
     }
+    out
+}
+
+fn collect_active_backward(
+    index: &SessionIndexSnapshot,
+    scope: &ScopeOrders,
+    filter: &Filter,
+    classification: &Classification,
+    before: &Key,
+    take: usize,
+) -> Vec<Arc<SessionEntry>> {
+    let mut out = Vec::with_capacity(take.min(256));
+    if take == 0 {
+        return out;
+    }
+    let start_bucket = active_bucket_of_key(before);
+    let child_only = matches!(filter.parent, ParentFilter::Child { .. });
+    let include_idle_bucket = filter.status != Some(3)
+        && !(filter.status == Some(1) && filter.parent == ParentFilter::Root);
+
+    if start_bucket == 2 && include_idle_bucket {
+        if filter.status == Some(1) && scope.len() > classification.running_ids.len() {
+            let mut running_children = classification
+                .running_ids
+                .iter()
+                .filter_map(|id| index.get(id))
+                .filter(|entry| {
+                    entry.info.parent_id.is_some()
+                        && filter.matches(entry, index, classification)
+                        && compare_active_within_bucket(entry, before) == Ordering::Less
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            running_children.sort_by(|left, right| {
+                left.active
+                    .cmp(&right.active)
+                    .then_with(|| right.id_text.cmp(&left.id_text))
+            });
+            out.extend(running_children.into_iter().take(take));
+            if out.len() >= take {
+                return out;
+            }
+        } else {
+            let bounds = backward_active_bounds(Some(before));
+            for key in scope.by_active_time.range(bounds).rev() {
+                let Some(entry) = index.get(key.id()) else {
+                    continue;
+                };
+                if entry.info.parent_id.is_none()
+                    && (classification.is_waiting(entry, index)
+                        || classification.is_running(entry, index))
+                {
+                    continue;
+                }
+                if filter.matches(entry, index, classification) {
+                    out.push(Arc::clone(entry));
+                    if out.len() >= take {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    if start_bucket >= 1 && !child_only && (filter.status.is_none() || filter.status == Some(1)) {
+        let running_total = index.status.durable_running_roots_by_active.len()
+            + classification.live_running_roots_by_active.len();
+        if running_total > 0 {
+            let bucket_before = (start_bucket == 1).then_some(before);
+            let bounds = backward_active_bounds(bucket_before);
+            if scope.len() < running_total {
+                for key in scope.by_active_time.range(bounds).rev() {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && classification.is_running(entry, index)
+                        && !classification.is_waiting(entry, index)
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            } else {
+                let iter = MergeSorted::new(
+                    index
+                        .status
+                        .durable_running_roots_by_active
+                        .range(bounds.clone())
+                        .rev(),
+                    classification
+                        .live_running_roots_by_active
+                        .range(bounds)
+                        .rev(),
+                    true,
+                );
+                for key in iter {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && !classification.is_waiting(entry, index)
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !child_only && (filter.status.is_none() || filter.status == Some(3)) {
+        let waiting_total = index.reviews.roots_with_open_reviews_by_active.len()
+            + classification.live_waiting_roots_by_active.len();
+        if waiting_total > 0 {
+            let bucket_before = (start_bucket == 0).then_some(before);
+            let bounds = backward_active_bounds(bucket_before);
+            if scope.len() < waiting_total {
+                for key in scope.by_active_time.range(bounds).rev() {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && classification.is_waiting(entry, index)
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            } else {
+                let iter = MergeSorted::new(
+                    index
+                        .reviews
+                        .roots_with_open_reviews_by_active
+                        .range(bounds.clone())
+                        .rev(),
+                    classification
+                        .live_waiting_roots_by_active
+                        .range(bounds)
+                        .rev(),
+                    true,
+                );
+                for key in iter {
+                    let Some(entry) = index.get(key.id()) else {
+                        continue;
+                    };
+                    if entry.info.parent_id.is_none()
+                        && filter.matches(entry, index, classification)
+                    {
+                        out.push(Arc::clone(entry));
+                        if out.len() >= take {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn active_bucket_of_key(key: &Key) -> u8 {
@@ -936,6 +1280,13 @@ fn compare_active_within_bucket(entry: &SessionEntry, key: &Key) -> Ordering {
     key.active
         .cmp(&entry.active)
         .then_with(|| entry.id_text.cmp(&key.id))
+}
+
+fn compare_active_key_to_cursor(active_key: &ActiveTimeKey, cursor: &Key) -> Ordering {
+    cursor
+        .active
+        .cmp(&active_key.active)
+        .then_with(|| active_key.id_text().cmp(cursor.id.as_str()))
 }
 
 fn finalize_page(

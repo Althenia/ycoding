@@ -5,7 +5,14 @@ mod connector_support {
 }
 
 use prost::{Message, Name};
-use std::{sync::Arc, time::Duration};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use support::{machine, operation, start, units};
 use ycoding_client::{Client, Domain, Endpoint, Scope, from_json, to_json};
 use ycoding_core::exec::timeout;
@@ -19,6 +26,56 @@ use ycoding_runtime::{
     connector::{Credential, Enrolled, Peer},
     standard,
 };
+
+struct CountingAllocator;
+static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let next = unsafe { System.realloc(ptr, layout, new_size) };
+        if !next.is_null() {
+            DEALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        next
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        DEALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn alloc_snapshot() -> (u64, u64, u64) {
+    let alloc = ALLOC_BYTES.load(Ordering::Relaxed);
+    let dealloc = DEALLOC_BYTES.load(Ordering::Relaxed);
+    let count = ALLOC_COUNT.load(Ordering::Relaxed);
+    (alloc, alloc.saturating_sub(dealloc), count)
+}
 
 const BURST: usize = 48;
 
@@ -635,6 +692,10 @@ async fn local_client_reconnect_recovery_reestablishes_session_snapshot_and_inde
 }
 
 fn summarize_us(label: &str, mut samples: Vec<u128>) {
+    if samples.is_empty() {
+        println!("bench_us metric={label} count=0");
+        return;
+    }
     samples.sort_unstable();
     let p = |pct: usize| samples[(samples.len() * pct).div_ceil(100) - 1];
     println!(
@@ -644,6 +705,26 @@ fn summarize_us(label: &str, mut samples: Vec<u128>) {
         p(95),
         p(99),
         samples[samples.len() - 1]
+    );
+}
+
+fn summarize_us_alloc(label: &str, mut samples: Vec<u128>, alloc_bytes: u64, alloc_count: u64) {
+    if samples.is_empty() {
+        println!("bench_us metric={label} count=0");
+        return;
+    }
+    let n = samples.len() as u64;
+    samples.sort_unstable();
+    let p = |pct: usize| samples[(samples.len() * pct).div_ceil(100) - 1];
+    println!(
+        "bench_us metric={label} count={} p50={} p95={} p99={} max={} alloc_bytes_per_op={} allocs_per_op={}",
+        samples.len(),
+        p(50),
+        p(95),
+        p(99),
+        samples[samples.len() - 1],
+        alloc_bytes / n,
+        alloc_count / n,
     );
 }
 
@@ -900,8 +981,9 @@ async fn cqrs_read_event_and_storage_benchmark() {
     }
     summarize_us("local_session_list_25", local_list);
 
-    let mut remote_active = Vec::with_capacity(60);
-    for _ in 0..60 {
+    let mut remote_active = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
         let t0 = Instant::now();
         let res: v5::SessionListResult = invoke_remote(
             &env,
@@ -919,10 +1001,45 @@ async fn cqrs_read_event_and_storage_benchmark() {
         assert_eq!(res.data.data.items.len(), 25);
         remote_active.push(t0.elapsed().as_micros());
     }
-    summarize_us("remote_session_list_active_25", remote_active);
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "remote_session_list_active_25",
+        remote_active,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
 
-    let mut remote_status = Vec::with_capacity(60);
-    for _ in 0..60 {
+    let mut remote_pinned = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let res: v5::SessionListResult = invoke_remote(
+            &env,
+            "session.list",
+            machine(),
+            v5::SessionListRequest {
+                query: v5::SessionsQuery {
+                    order: Some(v5::SessionsQueryOrder::SessionsqueryOrderPinned as i32),
+                    limit: Some(25),
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+        assert_eq!(res.data.data.items.len(), 25);
+        remote_pinned.push(t0.elapsed().as_micros());
+    }
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "remote_session_list_pinned_25",
+        remote_pinned,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
+
+    let mut remote_status = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
         let t0 = Instant::now();
         let _res: v5::SessionStatusResult = invoke_remote(
             &env,
@@ -933,7 +1050,13 @@ async fn cqrs_read_event_and_storage_benchmark() {
         .await;
         remote_status.push(t0.elapsed().as_micros());
     }
-    summarize_us("remote_session_status", remote_status);
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "remote_session_status",
+        remote_status,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
 
     let pool = ycoding_core::exec::CorePool::new(4).unwrap();
     let diag = pool.diagnostics();
@@ -941,8 +1064,8 @@ async fn cqrs_read_event_and_storage_benchmark() {
         "core_pool_info cores={} driver={}",
         diag.cores, diag.driver_name
     );
-    let mut dispatch_samples = Vec::with_capacity(200);
-    for i in 0..200 {
+    let mut dispatch_samples = Vec::with_capacity(400);
+    for i in 0..400 {
         let t0 = Instant::now();
         let out = pool
             .spawn_on_core(i % 4, async move { i + 1 })
@@ -959,8 +1082,9 @@ async fn cqrs_read_event_and_storage_benchmark() {
     let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
         .await
         .unwrap();
-    let mut decision_list = Vec::with_capacity(60);
-    for _ in 0..60 {
+    let mut decision_list = Vec::with_capacity(200);
+    let (a0, _, c0) = alloc_snapshot();
+    for _ in 0..200 {
         let t0 = Instant::now();
         let _res = client
             .call("decision.list", Scope::Machine, domain_json("{}"))
@@ -968,10 +1092,16 @@ async fn cqrs_read_event_and_storage_benchmark() {
             .unwrap();
         decision_list.push(t0.elapsed().as_micros());
     }
-    summarize_us("local_decision_list_e2e", decision_list);
+    let (a1, _, c1) = alloc_snapshot();
+    summarize_us_alloc(
+        "local_decision_list_e2e",
+        decision_list,
+        a1.saturating_sub(a0),
+        c1.saturating_sub(c0),
+    );
     let mut index_sub = client.subscribe_index().await.unwrap();
-    let mut commit_to_client = Vec::with_capacity(40);
-    for i in 0..40 {
+    let mut commit_to_client = Vec::with_capacity(200);
+    for i in 0..200 {
         let sid = created_ids[i % 10].clone();
         let eid = format!("evt_bench_c2c_{i}");
         let t0 = Instant::now();
@@ -996,4 +1126,600 @@ async fn cqrs_read_event_and_storage_benchmark() {
     remote_derived_support::stop(&created_ids[0]).await;
     remote_derived_support::stop(&created_ids[1]).await;
     fixture.close().await;
+}
+
+#[compio::test]
+#[ignore = "cqrs inventory scale benchmark across 250, 1000, 10000 and 100000 sessions"]
+async fn cqrs_scale_inventory_benchmark() {
+    use std::time::Instant;
+    use ycoding_core::{
+        session::{
+            list::{Order, Query, Scope as ListScope},
+            store::Service as SessionStore,
+        },
+        ycoding_schema::session as session_schema,
+        ycoding_store::{
+            KeyPart, Metadata, Options, Store, native,
+            project::{Project, ProjectTable},
+            session::{Session, SessionTable},
+            tuple_key,
+        },
+    };
+
+    let tiers: &[usize] = &[250, 1_000, 10_000, 100_000];
+    let project_count = 20_usize;
+
+    for &tier in tiers {
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-cqrs-scale-{tier}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("core.redb");
+        let store = Store::initialize(
+            &db_path,
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+
+        let seed_t0 = Instant::now();
+        client
+            .submit(move |tx| {
+                for p in 0..project_count {
+                    tx.put::<ProjectTable>(&Project {
+                        id: format!("proj_{p:02}").into(),
+                        worktree: format!("/tmp/scale/proj_{p:02}").into(),
+                        vcs: None,
+                        name: Some(format!("proj_{p:02}").into()),
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        commands: None,
+                        sandboxes: Vec::new(),
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                    })?;
+                }
+                tx.put::<ProjectTable>(&Project {
+                    id: "proj_rare".into(),
+                    worktree: "/tmp/scale/proj_rare".into(),
+                    vcs: None,
+                    name: Some("proj_rare".into()),
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    commands: None,
+                    sandboxes: Vec::new(),
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                })?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let batch_size = 1_000_usize;
+        let mut seeded = 0_usize;
+        while seeded < tier {
+            let start_idx = seeded;
+            let end_idx = (seeded + batch_size).min(tier);
+            client
+                .submit(move |tx| {
+                    for idx in start_idx..end_idx {
+                        let (project_id, directory) = if idx < 50 {
+                            (
+                                LosslessString::from("proj_rare"),
+                                LosslessString::from("/tmp/scale/proj_rare"),
+                            )
+                        } else {
+                            let p = idx % project_count;
+                            (
+                                format!("proj_{p:02}").into(),
+                                format!("/tmp/scale/proj_{p:02}").into(),
+                            )
+                        };
+                        let parent_id = if idx >= 100 && idx % 10 == 9 {
+                            Some(format!("ses_s_{:06}", idx % 100).into())
+                        } else {
+                            None
+                        };
+                        let ts = 10_000 + idx as i64;
+                        tx.put::<SessionTable>(&Session {
+                            id: format!("ses_s_{idx:06}").into(),
+                            project_id,
+                            workspace_id: None,
+                            parent_id,
+                            fork_session_id: None,
+                            fork_message_id: None,
+                            fork_seq: None,
+                            directory,
+                            path: None,
+                            title: format!("Scale session {idx}").into(),
+                            cost: 0.0,
+                            tokens_input: 0,
+                            tokens_output: 0,
+                            tokens_reasoning: 0,
+                            tokens_cache_read: 0,
+                            tokens_cache_write: 0,
+                            revert: None,
+                            permission: None,
+                            autonomy: None,
+                            autonomy_revision: 0,
+                            orchestration_revision: 0,
+                            agent: Some("build".into()),
+                            model: None,
+                            profile_binding: None,
+                            daybreak: None,
+                            time_created: ts,
+                            time_updated: ts,
+                            time_archived: None,
+                            time_active: Some(ts),
+                            time_pinned: if idx < 10 { Some(ts) } else { None },
+                            time_suspended: None,
+                            usage_pruned_through: None,
+                            origin: None,
+                            scope: "bound".into(),
+                        })?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            seeded = end_idx;
+        }
+        let seed_ms = seed_t0.elapsed().as_millis();
+
+        let (ha0, live0, hc0) = alloc_snapshot();
+        let h_t0 = Instant::now();
+        let sessions = SessionStore::new(client.clone());
+        let initial_snap = sessions.index_snapshot().unwrap();
+        let hydrate_us = h_t0.elapsed().as_micros();
+        let (ha1, live1, hc1) = alloc_snapshot();
+        assert_eq!(initial_snap.len(), tier);
+        drop(initial_snap);
+        println!(
+            "scale_tier={tier} seed_ms={seed_ms} hydrate_us={hydrate_us} hydrate_alloc_bytes={} hydrate_allocs={} retained_live_bytes={}",
+            ha1.saturating_sub(ha0),
+            hc1.saturating_sub(hc0),
+            live1.saturating_sub(live0),
+        );
+
+        let read_iters = 300_usize;
+
+        let mut lookup_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for i in 0..read_iters {
+            let sid = session_schema::Id::new(format!("ses_s_{:06}", (i * 997) % tier)).unwrap();
+            let t0 = Instant::now();
+            let found = sessions.get_cached(&sid).unwrap();
+            assert!(found.is_some());
+            lookup_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_hot_lookup"),
+            lookup_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut list_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let page = sessions
+                .list(&Query {
+                    order: Order::Descending,
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.len(), 25);
+            list_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_list_desc_25"),
+            list_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let scoped_project: LosslessString = "proj_19".into();
+        let mut scoped_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let page = sessions
+                .list(&Query {
+                    scope: ListScope::Project(scoped_project.clone()),
+                    order: Order::Descending,
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(!page.is_empty());
+            scoped_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_list_project_25"),
+            scoped_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let rare_project: LosslessString = "proj_rare".into();
+        let mut rare_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let page = sessions
+                .list(&Query {
+                    scope: ListScope::Project(rare_project.clone()),
+                    order: Order::Descending,
+                    limit: Some(25),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.len(), 25);
+            rare_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_list_rare_project_25"),
+            rare_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut out_samples = Vec::with_capacity(read_iters);
+        let (a0, _, c0) = alloc_snapshot();
+        for _ in 0..read_iters {
+            let t0 = Instant::now();
+            let snap = sessions.index_snapshot().unwrap();
+            let work = snap.outstanding_durable(true);
+            let reviews = snap.open_reviews_all_unarchived();
+            assert!(work.running.is_empty());
+            assert!(reviews.is_empty());
+            out_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_outstanding_and_reviews"),
+            out_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut publish_samples = Vec::with_capacity(200);
+        let (a0, _, c0) = alloc_snapshot();
+        let max_pub_iters = 200_usize;
+        let pub_budget = Duration::from_secs(12);
+        let pub_start = Instant::now();
+        for i in 0..max_pub_iters {
+            if i >= 20 && pub_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 50);
+            let eid = format!("evt_scale_pub_{tier}_{i}");
+            let ts = 1_000_000 + i as i64;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(sid.as_str()))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.title = format!("Mutated {i}").into();
+                    row.time_updated = ts;
+                    row.time_active = Some(ts);
+                    tx.put::<SessionTable>(&row)?;
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: eid.into(),
+                            aggregate_id: sid.clone().into(),
+                            created: ts,
+                            type_: "session.updated.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &LosslessString::from(sid.as_str()))
+                                .finish(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let _ = sessions.index_snapshot().unwrap();
+            publish_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_single_entity_publish"),
+            publish_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut suspend_samples = Vec::with_capacity(200);
+        let (a0, _, c0) = alloc_snapshot();
+        let suspend_start = Instant::now();
+        for i in 0..200_usize {
+            if i >= 20 && suspend_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 50);
+            let sid_check = LosslessString::from(sid.as_str());
+            let ts = 1_500_000 + i as i64;
+            let rev_before = sessions.index_snapshot().unwrap().revision;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(sid.as_str()))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.time_suspended = Some(ts);
+                    row.time_updated = ts;
+                    tx.put::<SessionTable>(&row)?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let snap = sessions.index_snapshot().unwrap();
+            assert!(snap.revision > rev_before);
+            assert_eq!(snap.get(&sid_check).unwrap().updated, ts);
+            suspend_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_eventless_suspend_publish"),
+            suspend_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let mut exec_samples = Vec::with_capacity(200);
+        let (a0, _, c0) = alloc_snapshot();
+        let exec_start = Instant::now();
+        for i in 0..200_usize {
+            if i >= 20 && exec_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 10);
+            let eid = format!("evt_scale_exec_{tier}_{i}");
+            let kind = if i.is_multiple_of(2) {
+                "session.execution.started.1"
+            } else {
+                "session.execution.interrupted.1"
+            };
+            let ts = 2_000_000 + i as i64;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: eid.into(),
+                            aggregate_id: sid.clone().into(),
+                            created: ts,
+                            type_: kind.into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &LosslessString::from(sid.as_str()))
+                                .finish(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let _ = sessions.index_snapshot().unwrap();
+            exec_samples.push(t0.elapsed().as_micros());
+        }
+        let (a1, _, c1) = alloc_snapshot();
+        summarize_us_alloc(
+            &format!("t{tier}_execution_marker_publish"),
+            exec_samples,
+            a1.saturating_sub(a0),
+            c1.saturating_sub(c0),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader_tasks = Vec::new();
+        for r in 0..4_usize {
+            let stop = Arc::clone(&stop);
+            let sessions = sessions.clone();
+            let scoped: LosslessString = format!("proj_{:02}", r % project_count).into();
+            reader_tasks.push(ycoding_core::exec::spawn(async move {
+                let mut lat = Vec::new();
+                let mut step = 0_usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    if step.is_multiple_of(2) {
+                        let page = sessions
+                            .list(&Query {
+                                scope: ListScope::Project(scoped.clone()),
+                                order: Order::Descending,
+                                limit: Some(25),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        assert!(!page.is_empty());
+                    } else {
+                        let snap = sessions.index_snapshot().unwrap();
+                        let _ = snap.outstanding_durable(false);
+                    }
+                    lat.push(t0.elapsed().as_micros());
+                    step += 1;
+                    ycoding_core::exec::yield_now().await;
+                }
+                lat
+            }));
+        }
+
+        let mut conc_write_samples = Vec::with_capacity(100);
+        let cw_start = Instant::now();
+        let (_, base_live, _) = alloc_snapshot();
+        let mut peak_live = base_live;
+        for i in 0..100_usize {
+            if i >= 15 && cw_start.elapsed() > pub_budget {
+                break;
+            }
+            let sid = format!("ses_s_{:06}", i % 25);
+            let eid = format!("evt_scale_cw_{tier}_{i}");
+            let ts = 3_000_000 + i as i64;
+            let t0 = Instant::now();
+            client
+                .submit(move |tx| {
+                    let key = tuple_key(&[KeyPart::String(&LosslessString::from(sid.as_str()))]);
+                    let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                    row.title = format!("Conc {i}").into();
+                    row.time_updated = ts;
+                    row.time_active = Some(ts);
+                    tx.put::<SessionTable>(&row)?;
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: eid.into(),
+                            aggregate_id: sid.clone().into(),
+                            created: ts,
+                            type_: "session.updated.1".into(),
+                            data: ObjectEncoder::new()
+                                .field("sessionID", &LosslessString::from(sid.as_str()))
+                                .finish(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            conc_write_samples.push(t0.elapsed().as_micros());
+            let (_, now_live, _) = alloc_snapshot();
+            peak_live = peak_live.max(now_live);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mut conc_read_samples = Vec::new();
+        for task in reader_tasks {
+            conc_read_samples.extend(task.await.unwrap());
+        }
+        summarize_us(&format!("t{tier}_concurrent_write"), conc_write_samples);
+        summarize_us(&format!("t{tier}_concurrent_read"), conc_read_samples);
+        let metrics = client.storage_metrics().unwrap();
+        assert_eq!(client.active_snapshots(), 0);
+        println!(
+            "scale_tier={tier} peak_concurrent_live_delta_bytes={} physical_bytes={} live_bytes={} active_snapshots={}",
+            peak_live.saturating_sub(base_live),
+            metrics.physical_bytes,
+            metrics.logical_live_bytes,
+            client.active_snapshots(),
+        );
+
+        drop(sessions);
+        store.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[compio::test]
+async fn core_pool_saturation_and_deferred_wake_benchmark() {
+    use std::time::Instant;
+    use ycoding_core::exec::{CORE_JOB_QUEUE_CAPACITY, CorePool, DispatchError, TaskError};
+
+    timeout(Duration::from_secs(30), async {
+        let pool = CorePool::new(1).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let blocker = pool.spawn_on_core(0, async move {
+            let _ = entered_tx.send(());
+            let _ = gate_rx.recv();
+        });
+        ycoding_core::exec::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("core 0 worker did not enter saturation gate")
+        })
+        .await
+        .unwrap();
+
+        let mut queued = Vec::with_capacity(CORE_JOB_QUEUE_CAPACITY);
+        let mut saw_full = false;
+        for idx in 0..(CORE_JOB_QUEUE_CAPACITY + 32) {
+            match pool.try_spawn_on_core(0, async move { idx }) {
+                Ok(handle) => queued.push(handle),
+                Err(DispatchError::Full) => {
+                    saw_full = true;
+                    break;
+                }
+                Err(DispatchError::Closed) => panic!("core pool closed unexpectedly"),
+            }
+        }
+        assert!(saw_full, "core 0 queue must saturate at bounded capacity");
+        assert!(
+            queued.len() >= CORE_JOB_QUEUE_CAPACITY.saturating_sub(1),
+            "expected near-capacity queued jobs, got {}",
+            queued.len()
+        );
+
+        let overload_t0 = Instant::now();
+        let overloaded = pool.spawn_on_core(0, async { 99_usize }).await;
+        let overload_detect_us = overload_t0.elapsed().as_micros();
+        assert_eq!(overloaded, Err(TaskError::Overloaded));
+        assert!(overloaded.unwrap_err().is_overloaded());
+
+        let mut cancelled_handle = queued.pop().unwrap();
+        cancelled_handle.abort();
+
+        let diag_saturated = pool.diagnostics();
+        assert!(
+            diag_saturated.rejected_jobs >= 2,
+            "expected rejected_jobs >= 2 under saturation, got {}",
+            diag_saturated.rejected_jobs
+        );
+
+        let pool_for_wake = Arc::clone(&pool);
+        let deferred_wake = ycoding_core::exec::spawn(async move {
+            let handle = pool_for_wake
+                .spawn_on_core_bounded(0, async { 42_usize })
+                .await;
+            handle.await.unwrap()
+        });
+        ycoding_core::exec::yield_now().await;
+
+        let recover_t0 = Instant::now();
+        gate_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        assert_eq!(deferred_wake.await.unwrap(), 42);
+        let recovery_us = recover_t0.elapsed().as_micros();
+
+        let cancelled = cancelled_handle.await;
+        assert_eq!(cancelled, Err(TaskError::Cancelled));
+        assert!(cancelled.unwrap_err().is_cancelled());
+
+        for handle in queued {
+            let _ = handle.await.unwrap();
+        }
+        println!(
+            "core_pool_saturation capacity={} rejected_jobs={} overload_detect_us={} recovery_us={}",
+            CORE_JOB_QUEUE_CAPACITY,
+            diag_saturated.rejected_jobs,
+            overload_detect_us,
+            recovery_us,
+        );
+        pool.shutdown();
+    })
+    .await
+    .unwrap();
 }

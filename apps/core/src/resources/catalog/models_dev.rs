@@ -642,7 +642,15 @@ impl RefreshWorker {
         match handle.await {
             Ok(()) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
-            Err(_) => Err(Error::Closed),
+            Err(error) => {
+                if error.is_overloaded() {
+                    tracing::warn!(
+                        error = %error,
+                        "models catalog refresh worker rejected due to core overload"
+                    );
+                }
+                Err(Error::Closed)
+            }
         }
     }
 }

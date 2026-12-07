@@ -133,6 +133,28 @@ impl Presentations {
         };
         if self.publication.as_ref().map(|value| &value.revision) != Some(&current.revision) {
             let previous = self.publication.as_ref();
+            let all_standard_current_at_previous = previous.is_some_and(|previous| {
+                self.ready.values().all(|entry| {
+                    entry.class != PresentationClass::Standard
+                        || entry
+                            .value
+                            .as_ref()
+                            .is_some_and(|value| value.revision == previous.revision)
+                })
+            });
+            let all_standard_reusable = previous.is_some_and(|previous| {
+                all_standard_current_at_previous
+                    && previous.data.source_revision == current.data.source_revision
+                    && self.ready.values().all(|entry| {
+                        entry.class != PresentationClass::Standard
+                            || entry.value.as_ref().is_some_and(|value| {
+                                !value.price_refs.iter().any(|key| {
+                                    usage::prices(&previous.data, key)
+                                        != usage::prices(&current.data, key)
+                                })
+                            })
+                    })
+            });
             self.ready.retain(|_, entry| {
                 let Some(previous) = previous else {
                     if let Some(value) = entry.value.take() {
@@ -149,16 +171,32 @@ impl Presentations {
                             usage::prices(&previous.data, key) != usage::prices(&current.data, key)
                         });
                     if reusable {
+                        let previous_value = value.clone();
                         let mut next = (**value).clone();
                         next.revision = current.revision.clone();
                         let updated = Arc::new(next);
-                        *value = updated.clone();
-                        entry.last_good = Some(updated);
-                        entry.last_good_bytes = entry.bytes;
+                        if all_standard_reusable {
+                            *value = updated.clone();
+                            entry.last_good = Some(updated);
+                            entry.last_good_bytes = entry.bytes;
+                        } else {
+                            if entry.last_good.is_none()
+                                || all_standard_current_at_previous
+                                || entry.class != PresentationClass::Standard
+                            {
+                                entry.last_good = Some(previous_value);
+                                entry.last_good_bytes = entry.bytes;
+                            }
+                            *value = updated;
+                        }
                         return true;
                     }
                     let previous_value = entry.value.take();
-                    if let Some(previous_value) = previous_value {
+                    if let Some(previous_value) = previous_value
+                        && (entry.last_good.is_none()
+                            || all_standard_current_at_previous
+                            || entry.class != PresentationClass::Standard)
+                    {
                         entry.last_good = Some(previous_value);
                         entry.last_good_bytes = entry.bytes;
                     }
@@ -569,6 +607,7 @@ impl Engine {
             presentations: Mutex::default(),
             usage: Mutex::default(),
             root: publication_root,
+            root_stamp: Mutex::default(),
             wake_pending,
             storage_exhausted,
         }));
@@ -641,6 +680,7 @@ struct Shared {
     presentations: Mutex<Presentations>,
     usage: Mutex<usage::Stage>,
     root: std::path::PathBuf,
+    root_stamp: Mutex<Option<worker::RootStamp>>,
     wake_pending: Arc<AtomicBool>,
     storage_exhausted: Arc<AtomicBool>,
 }
@@ -666,7 +706,7 @@ struct Command {
 }
 impl Handle {
     pub fn usage_data(&self) -> Result<Option<Arc<UsageData>>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
             .presentations
@@ -698,7 +738,7 @@ impl Handle {
         &self,
         snapshot: &Snapshot,
     ) -> Result<Option<Arc<UsageData>>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
             .presentations
@@ -751,7 +791,7 @@ impl Handle {
     }
 
     pub fn prepared_revision(&self) -> Result<Option<ycoding_schema::LosslessString>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
             .presentations
@@ -785,7 +825,7 @@ impl Handle {
         &self,
         snapshot: &Snapshot,
     ) -> Result<Option<ycoding_schema::LosslessString>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let state = self
             .0
             .presentations
@@ -820,6 +860,29 @@ impl Handle {
         Ok(state.standard_keys.contains(key))
     }
 
+    pub fn retain_standard_presentations(
+        &self,
+        active: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let mut state = self
+            .0
+            .presentations
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        if state.closed {
+            return Err(Error::Closed);
+        }
+        state.standard_keys.retain(|key| active.contains(key));
+        state.ready.retain(|key, entry| {
+            entry.class != PresentationClass::Standard || active.contains(key)
+        });
+        state.pending.retain(|key, job| {
+            job.as_ref()
+                .is_none_or(|job| job.class != PresentationClass::Standard || active.contains(key))
+        });
+        Ok(())
+    }
+
     pub fn read_presentation(&self, key: &str) -> Result<Option<Arc<UsagePresentation>>, Error> {
         let snapshot = self.0.store.snapshot()?;
         self.read_presentation_in(key, &snapshot)
@@ -830,7 +893,7 @@ impl Handle {
         key: &str,
         snapshot: &Snapshot,
     ) -> Result<Option<Arc<UsagePresentation>>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         if key.len() > ROW_BYTES {
             return Err(Error::Limit);
         }
@@ -877,7 +940,7 @@ impl Handle {
         keys: &[String],
         snapshot: &Snapshot,
     ) -> Result<Option<PresentationBatch>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         if keys.iter().any(|key| key.len() > ROW_BYTES) {
             return Err(Error::Limit);
         }
@@ -1049,7 +1112,7 @@ impl Handle {
         refresh: bool,
         producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
     ) -> Result<Option<Arc<UsagePresentation>>, Error> {
-        worker::private_root(&self.0.root)?;
+        worker::verify_root_cached(&self.0.root, &self.0.root_stamp)?;
         let mut state = self
             .0
             .presentations
@@ -1278,6 +1341,20 @@ impl Handle {
             };
             if !state.evict_for(effective_class, incoming_bytes, &job.key) {
                 failure.get_or_insert(Error::Limit);
+                state.sequence = state.sequence.wrapping_add(1);
+                let touched = state.sequence;
+                state.ready.insert(
+                    job.key,
+                    PresentationEntry {
+                        value: None,
+                        last_good: existing_last_good,
+                        class: effective_class,
+                        touched,
+                        bytes: 0,
+                        last_good_bytes: existing_last_good_bytes,
+                        retry_at: Some(Instant::now() + Duration::from_secs(30)),
+                    },
+                );
                 continue;
             }
             state.sequence = state.sequence.wrapping_add(1);
@@ -1733,5 +1810,267 @@ mod presentation_tests {
             presentations.class_count(PresentationClass::Custom, ""),
             CUSTOM_PRESENTATION_LIMIT
         );
+    }
+
+    fn sample_handle(store: crate::Client, root: std::path::PathBuf) -> Handle {
+        Handle(Arc::new(Shared {
+            store,
+            writer: thread::current().id(),
+            sender: Mutex::new(None),
+            presentations: Mutex::default(),
+            usage: Mutex::default(),
+            root,
+            root_stamp: Mutex::default(),
+            wake_pending: Arc::new(AtomicBool::new(false)),
+            storage_exhausted: Arc::new(AtomicBool::new(false)),
+        }))
+    }
+
+    #[test]
+    fn partial_reuse_preserves_coherent_last_good_revision_across_standard_entries() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([73; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let price_a: UsagePriceKey = ("/a".into(), None, "openai".into(), "gpt-a".into(), None);
+        let price_b: UsagePriceKey = ("/b".into(), None, "openai".into(), "gpt-b".into(), None);
+        let make_pub = |revision: &str, price_b_val: f64| {
+            let mut pub_value = sample_publication(&client, revision, "src-1");
+            let cost = |v: f64| -> ycoding_schema::model::Cost {
+                ycoding_schema::DomainDecode::decode(
+                    &ycoding_schema::parse_json(&format!(
+                        r#"{{"input":{v},"output":{v},"cache":{{"read":0,"write":0}}}}"#
+                    ))
+                    .unwrap(),
+                )
+                .unwrap()
+            };
+            let mut prices = std::collections::BTreeMap::new();
+            prices.insert(
+                price_a.clone(),
+                UsageCosts {
+                    provider: vec![cost(1.0)],
+                    router: vec![],
+                },
+            );
+            prices.insert(
+                price_b.clone(),
+                UsageCosts {
+                    provider: vec![cost(price_b_val)],
+                    router: vec![],
+                },
+            );
+            let data = UsageData {
+                revision: revision.into(),
+                source_revision: "src-1".into(),
+                prices,
+                ..Default::default()
+            };
+            pub_value.data = Arc::new(data);
+            pub_value
+        };
+
+        let mut presentations = Presentations::default();
+        presentations.replace(Some(make_pub("rev-1", 1.0)));
+        let summary_v1 = Arc::new(UsagePresentation {
+            price_refs: vec![price_a.clone()],
+            ..sample_presentation("rev-1")
+        });
+        let daily_v1 = Arc::new(UsagePresentation {
+            price_refs: vec![price_b.clone()],
+            ..sample_presentation("rev-1")
+        });
+        presentations.standard_keys.insert("summary".into());
+        presentations.standard_keys.insert("daily".into());
+        presentations.ready.insert(
+            "summary".into(),
+            PresentationEntry {
+                value: Some(summary_v1.clone()),
+                last_good: Some(summary_v1),
+                class: PresentationClass::Standard,
+                touched: 1,
+                bytes: 64,
+                last_good_bytes: 64,
+                retry_at: None,
+            },
+        );
+        presentations.ready.insert(
+            "daily".into(),
+            PresentationEntry {
+                value: Some(daily_v1.clone()),
+                last_good: Some(daily_v1),
+                class: PresentationClass::Standard,
+                touched: 2,
+                bytes: 64,
+                last_good_bytes: 64,
+                retry_at: None,
+            },
+        );
+
+        presentations.replace(Some(make_pub("rev-2", 2.0)));
+        assert_eq!(
+            presentations.ready["summary"]
+                .value
+                .as_ref()
+                .map(|v| v.revision.clone()),
+            Some("rev-2".into())
+        );
+        assert_eq!(
+            presentations.ready["summary"]
+                .last_good
+                .as_ref()
+                .map(|v| v.revision.clone()),
+            Some("rev-1".into())
+        );
+        assert!(presentations.ready["daily"].value.is_none());
+        assert_eq!(
+            presentations.ready["daily"]
+                .last_good
+                .as_ref()
+                .map(|v| v.revision.clone()),
+            Some("rev-1".into())
+        );
+
+        presentations.replace(Some(make_pub("rev-3", 3.0)));
+        assert_eq!(
+            presentations.ready["summary"]
+                .value
+                .as_ref()
+                .map(|v| v.revision.clone()),
+            Some("rev-3".into())
+        );
+        assert_eq!(
+            presentations.ready["summary"]
+                .last_good
+                .as_ref()
+                .map(|v| v.revision.clone()),
+            Some("rev-1".into())
+        );
+        assert_eq!(
+            presentations.ready["daily"]
+                .last_good
+                .as_ref()
+                .map(|v| v.revision.clone()),
+            Some("rev-1".into())
+        );
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn retain_standard_presentations_prunes_expired_day_rollover_keys() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([74; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-std-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let handle = sample_handle(client, root.clone());
+        {
+            let mut state = handle.0.presentations.lock().unwrap();
+            let pres = Arc::new(sample_presentation("rev-1"));
+            for (key, class) in [
+                ("std-old", PresentationClass::Standard),
+                ("std-now", PresentationClass::Standard),
+                ("custom-keep", PresentationClass::Custom),
+            ] {
+                if class == PresentationClass::Standard {
+                    state.standard_keys.insert(key.into());
+                }
+                state.ready.insert(
+                    key.into(),
+                    PresentationEntry {
+                        value: Some(pres.clone()),
+                        last_good: Some(pres.clone()),
+                        class,
+                        touched: 1,
+                        bytes: 64,
+                        last_good_bytes: 64,
+                        retry_at: None,
+                    },
+                );
+            }
+        }
+        let active = std::collections::BTreeSet::from(["std-now".to_owned()]);
+        handle.retain_standard_presentations(&active).unwrap();
+        assert!(!handle.is_standard_presentation("std-old").unwrap());
+        assert!(handle.is_standard_presentation("std-now").unwrap());
+        {
+            let state = handle.0.presentations.lock().unwrap();
+            assert!(!state.ready.contains_key("std-old"));
+            assert!(state.ready.contains_key("std-now"));
+            assert!(state.ready.contains_key("custom-keep"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn evict_for_failure_records_failed_entry_with_retry_instead_of_missing() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([75; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-evict-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let handle = sample_handle(client.clone(), root.clone());
+        let pub_value = sample_publication(&client, "rev-1", "src-1");
+        {
+            let mut state = handle.0.presentations.lock().unwrap();
+            state.replace(Some(pub_value.clone()));
+            let big = Arc::new(sample_presentation("rev-1"));
+            state.standard_keys.insert("std-full".into());
+            state.ready.insert(
+                "std-full".into(),
+                PresentationEntry {
+                    value: Some(big.clone()),
+                    last_good: Some(big),
+                    class: PresentationClass::Standard,
+                    touched: 1,
+                    bytes: REPORT_BYTES,
+                    last_good_bytes: REPORT_BYTES,
+                    retry_at: None,
+                },
+            );
+            state.pending.insert(
+                "custom-blocked".into(),
+                Some(PresentationJob {
+                    key: "custom-blocked".into(),
+                    class: PresentationClass::Custom,
+                    queued: 2,
+                    publication: pub_value,
+                    producer: Box::new(|| Ok(sample_presentation("rev-1"))),
+                }),
+            );
+        }
+        assert!(matches!(handle.prepare_presentations(), Err(Error::Limit)));
+        let snapshot = client.snapshot().unwrap();
+        let batch = handle
+            .read_presentations_in(&["custom-blocked".to_owned()], &snapshot)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(batch.items.as_slice(), [PresentationRead::Failed]));
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
     }
 }

@@ -189,7 +189,11 @@ impl Service {
         if wake && !held && kind != NotificationType::Handback {
             match self.resume_for_notice(&parent_id, &message_id).await {
                 Ok(()) => {}
-                Err(Error::Execution(crate::session::run_coordinator::Error::Closed)) => {
+                Err(Error::Execution(
+                    crate::session::run_coordinator::Error::Closed
+                    | crate::session::run_coordinator::Error::Overloaded
+                    | crate::session::run_coordinator::Error::Interrupted(_),
+                )) => {
                     return Ok(Delivery::Retry);
                 }
                 Err(error) => return Err(error),

@@ -123,6 +123,7 @@ fn run(
         (workspace_view::CONSUMER, workspace_view::consume),
         (usage_cells::CONSUMER, usage_cells::consume),
     ];
+    let session_index = ycoding_core::session::index::SessionIndex::for_client(&client);
     let mut maintenance = Instant::now();
     let mut blocked_until: Option<Instant> = None;
     let mut reclaimed_rows = false;
@@ -140,6 +141,18 @@ fn run(
                 Err(error) => {
                     failed = true;
                     tracing::error!("view consumer {name} failed ({error:?})");
+                }
+            }
+        }
+        if session_index.is_degraded() {
+            match session_index.recover_if_needed(&client) {
+                Ok(true) => {
+                    tracing::info!("session index projection recovered");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failed = true;
+                    tracing::error!(%error, "session index projection recovery failed");
                 }
             }
         }
@@ -167,8 +180,16 @@ fn run(
                         retired_since_log = 0;
                     }
                     if reclaimed_rows {
-                        match client.reclaim().and_then(|receipt| receipt.wait()) {
-                            Ok(()) => reclaimed_rows = false,
+                        match client
+                            .reclaim_compacted()
+                            .and_then(|receipt| receipt.wait())
+                        {
+                            Ok(true) => reclaimed_rows = false,
+                            Ok(false) => {
+                                tracing::debug!(
+                                    "change journal compaction deferred by active snapshot"
+                                );
+                            }
                             Err(error) => tracing::warn!(%error, "change journal reclaim failed"),
                         }
                     }

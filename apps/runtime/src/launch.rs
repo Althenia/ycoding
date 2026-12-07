@@ -1388,7 +1388,15 @@ impl ManagedLaunch {
                 match watcher.await {
                     Ok(()) => Ok(()),
                     Err(error) if error.is_cancelled() => Ok(()),
-                    Err(error) => Err(io::Error::other(error).into()),
+                    Err(error) => {
+                        if error.is_overloaded() {
+                            tracing::warn!(
+                                error = %error,
+                                "runtime watcher task rejected due to core overload"
+                            );
+                        }
+                        Err(io::Error::other(error).into())
+                    }
                 }
             }
             None => Ok(()),

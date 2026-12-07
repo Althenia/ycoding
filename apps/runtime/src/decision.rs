@@ -580,7 +580,7 @@ pub async fn list(
             )?);
         }
     }
-    for item in index.open_reviews_all_unarchived() {
+    for item in index.open_reviews_unarchived_map().values() {
         let (session, id) = (text(&item.session_id), text(&item.item_id));
         let payload = &item.deferral.payload;
         let directory = index

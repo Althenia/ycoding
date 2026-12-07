@@ -173,14 +173,36 @@ impl HttpClient {
 static GLOBAL_POOL: RwLock<Option<Arc<CorePool>>> = RwLock::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchError {
+    Full,
+    Closed,
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("core job queue is full"),
+            Self::Closed => f.write_str("core pool is closed"),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TaskError {
     Cancelled,
+    Overloaded,
     Panicked,
 }
 
 impl TaskError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
+    }
+
+    pub fn is_overloaded(&self) -> bool {
+        matches!(self, Self::Overloaded)
     }
 
     pub fn is_panic(&self) -> bool {
@@ -192,6 +214,7 @@ impl fmt::Display for TaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => f.write_str("task was cancelled"),
+            Self::Overloaded => f.write_str("core job queue is overloaded"),
             Self::Panicked => f.write_str("task panicked"),
         }
     }
@@ -216,6 +239,7 @@ enum HandleKind<T> {
         cancelled: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
     },
+    Failed(TaskError),
     Empty,
 }
 
@@ -241,6 +265,16 @@ impl<T> TaskHandle<T> {
         }
     }
 
+    fn from_dispatch_error(error: DispatchError) -> Self {
+        let task_error = match error {
+            DispatchError::Full => TaskError::Overloaded,
+            DispatchError::Closed => TaskError::Cancelled,
+        };
+        Self {
+            kind: HandleKind::Failed(task_error),
+        }
+    }
+
     pub fn abort(&mut self) {
         match &mut self.kind {
             HandleKind::Local(_) => {
@@ -254,7 +288,7 @@ impl<T> TaskHandle<T> {
                     let _ = cancel.send(());
                 }
             }
-            HandleKind::Empty => {}
+            HandleKind::Failed(_) | HandleKind::Empty => {}
         }
     }
 
@@ -264,7 +298,7 @@ impl<T> TaskHandle<T> {
             HandleKind::Remote { mut cancel, .. } => {
                 drop(cancel.take());
             }
-            HandleKind::Empty => {}
+            HandleKind::Failed(_) | HandleKind::Empty => {}
         }
     }
 
@@ -272,7 +306,7 @@ impl<T> TaskHandle<T> {
         match &self.kind {
             HandleKind::Local(handle) => handle.is_finished(),
             HandleKind::Remote { finished, .. } => finished.load(Ordering::Acquire),
-            HandleKind::Empty => true,
+            HandleKind::Failed(_) | HandleKind::Empty => true,
         }
     }
 }
@@ -307,12 +341,17 @@ impl<T> Future for TaskHandle<T> {
                     Poll::Ready(Err(TaskError::Cancelled))
                 }
             },
+            HandleKind::Failed(error) => {
+                let error = *error;
+                self.kind = HandleKind::Empty;
+                Poll::Ready(Err(error))
+            }
             HandleKind::Empty => Poll::Ready(Err(TaskError::Cancelled)),
         }
     }
 }
 
-type CoreJob = Box<dyn FnOnce() + Send + 'static>;
+type CoreJob = Box<dyn FnOnce(&Arc<CoreState>) + Send + 'static>;
 
 struct CoreState {
     active_tasks: AtomicUsize,
@@ -385,7 +424,7 @@ impl CorePool {
         Self::new_with_capacity(cores, CORE_JOB_QUEUE_CAPACITY)
     }
 
-    fn new_with_capacity(cores: usize, queue_capacity: usize) -> io::Result<Arc<Self>> {
+    pub(crate) fn new_with_capacity(cores: usize, queue_capacity: usize) -> io::Result<Arc<Self>> {
         let cores = cores.max(1);
         let queue_capacity = queue_capacity.max(1);
         let blocking_pool_limit = (cores * 4).clamp(16, 128);
@@ -432,7 +471,7 @@ impl CorePool {
                     };
                     runtime.block_on(async move {
                         while let Ok(job) = rx.recv().await {
-                            job();
+                            job(&worker_state);
                         }
                         let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
                         while worker_state.active_tasks.load(Ordering::Acquire) > 0 {
@@ -570,11 +609,7 @@ impl CorePool {
         session_core_index(session_id, self.senders.len())
     }
 
-    fn build_remote_job<F, Fut>(
-        &self,
-        core: usize,
-        make: F,
-    ) -> (CoreJob, TaskHandle<Fut::Output>, Arc<AtomicBool>)
+    fn build_remote_job<F, Fut>(&self, make: F) -> (CoreJob, TaskHandle<Fut::Output>)
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future + 'static,
@@ -586,14 +621,13 @@ impl CorePool {
         let cancelled_worker = cancelled.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let done_flag = finished.clone();
-        let core_state = self.core_states[core].clone();
-        let job: CoreJob = Box::new(move || {
+        let job: CoreJob = Box::new(move |core_state: &Arc<CoreState>| {
             if cancelled_worker.load(Ordering::Acquire) {
                 done_flag.store(true, Ordering::Release);
                 let _ = result_tx.send(Err(TaskError::Cancelled));
                 return;
             }
-            let guard = ActiveTaskGuard::new(core_state);
+            let guard = ActiveTaskGuard::new(core_state.clone());
             compio::runtime::spawn(async move {
                 let _guard = guard;
                 if cancelled_worker.load(Ordering::Acquire) {
@@ -627,113 +661,30 @@ impl CorePool {
                 result: result_rx,
                 cancel: Some(cancel_tx),
                 cancelled,
-                finished: finished.clone(),
+                finished,
             },
         };
-        (job, handle, finished)
+        (job, handle)
     }
 
-    fn try_dispatch(&self, core: usize, job: CoreJob, finished: &Arc<AtomicBool>) {
-        match self.senders[core].try_send(job) {
-            Ok(()) => {}
-            Err(async_channel::TrySendError::Full(_)) => {
-                let rejected = self.rejected_jobs.fetch_add(1, Ordering::Relaxed) + 1;
-                if rejected == 1 || rejected.is_power_of_two() || rejected.is_multiple_of(1024) {
-                    tracing::warn!(
-                        core,
-                        capacity = CORE_JOB_QUEUE_CAPACITY,
-                        rejected_jobs = rejected,
-                        "core job queue full; rejecting task"
-                    );
-                }
-                finished.store(true, Ordering::Release);
-            }
-            Err(async_channel::TrySendError::Closed(_)) => {
-                finished.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    pub fn spawn_on_core<F>(&self, core: usize, future: F) -> TaskHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        self.spawn_on_core_local(core, move || future)
-    }
-
-    pub fn spawn_on_core_local<F, Fut>(&self, core: usize, make: F) -> TaskHandle<Fut::Output>
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future + 'static,
-        Fut::Output: Send + 'static,
-    {
-        let core = core % self.senders.len();
-        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
-            return TaskHandle::from_local(compio::runtime::spawn(make()));
-        }
-        let (job, handle, finished) = self.build_remote_job(core, make);
-        self.try_dispatch(core, job, &finished);
-        handle
-    }
-
-    pub async fn spawn_on_core_bounded<F>(&self, core: usize, future: F) -> TaskHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let core = core % self.senders.len();
-        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
-            return TaskHandle::from_local(compio::runtime::spawn(future));
-        }
-        let (job, handle, finished) = self.build_remote_job(core, move || future);
-        if self.senders[core].send(job).await.is_err() {
-            finished.store(true, Ordering::Release);
-        }
-        handle
-    }
-
-    pub fn spawn_for_session<F>(&self, session_id: &str, future: F) -> TaskHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let core = self.core_for_session(session_id);
-        self.spawn_on_core(core, future)
-    }
-
-    pub fn spawn_round_robin<F>(&self, future: F) -> TaskHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let core = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        self.spawn_on_core(core, future)
-    }
-
-    pub fn spawn_blocking_round_robin<F, T>(&self, f: F) -> TaskHandle<T>
+    fn build_remote_blocking_job<F, T>(&self, f: F) -> (CoreJob, TaskHandle<T>)
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let core = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
-            return TaskHandle::from_local(compio::runtime::spawn_blocking(f));
-        }
         let (result_tx, result_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = cancelled.clone();
         let finished = Arc::new(AtomicBool::new(false));
         let done_flag = finished.clone();
-        let core_state = self.core_states[core].clone();
-        let job: CoreJob = Box::new(move || {
+        let job: CoreJob = Box::new(move |core_state: &Arc<CoreState>| {
             if cancelled_worker.load(Ordering::Acquire) {
                 done_flag.store(true, Ordering::Release);
                 let _ = result_tx.send(Err(TaskError::Cancelled));
                 return;
             }
-            let guard = ActiveTaskGuard::new(core_state);
+            let guard = ActiveTaskGuard::new(core_state.clone());
             compio::runtime::spawn(async move {
                 let _guard = guard;
                 if cancelled_worker.load(Ordering::Acquire) {
@@ -762,11 +713,222 @@ impl CorePool {
                 result: result_rx,
                 cancel: Some(cancel_tx),
                 cancelled,
-                finished: finished.clone(),
+                finished,
             },
         };
-        self.try_dispatch(core, job, &finished);
-        handle
+        (job, handle)
+    }
+
+    fn record_rejection(&self, core: usize) {
+        let rejected = self.rejected_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+        if rejected == 1 || rejected.is_power_of_two() || rejected.is_multiple_of(1024) {
+            tracing::warn!(
+                core,
+                capacity = self.senders[core]
+                    .capacity()
+                    .unwrap_or(CORE_JOB_QUEUE_CAPACITY),
+                rejected_jobs = rejected,
+                "core job queue full; rejecting task"
+            );
+        }
+    }
+
+    fn try_dispatch(&self, core: usize, job: CoreJob) -> Result<(), DispatchError> {
+        match self.senders[core].try_send(job) {
+            Ok(()) => Ok(()),
+            Err(async_channel::TrySendError::Full(_)) => {
+                self.record_rejection(core);
+                Err(DispatchError::Full)
+            }
+            Err(async_channel::TrySendError::Closed(_)) => Err(DispatchError::Closed),
+        }
+    }
+
+    fn try_dispatch_round_robin(
+        &self,
+        start: usize,
+        mut job: CoreJob,
+    ) -> Result<(), DispatchError> {
+        let len = self.senders.len();
+        let mut saw_full = false;
+        for offset in 0..len {
+            let core = (start + offset) % len;
+            match self.senders[core].try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(async_channel::TrySendError::Full(returned)) => {
+                    saw_full = true;
+                    job = returned;
+                }
+                Err(async_channel::TrySendError::Closed(returned)) => {
+                    job = returned;
+                }
+            }
+        }
+        drop(job);
+        if saw_full {
+            self.record_rejection(start);
+            Err(DispatchError::Full)
+        } else {
+            Err(DispatchError::Closed)
+        }
+    }
+
+    pub fn try_spawn_on_core<F>(
+        &self,
+        core: usize,
+        future: F,
+    ) -> Result<TaskHandle<F::Output>, DispatchError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.try_spawn_on_core_local(core, move || future)
+    }
+
+    pub fn try_spawn_on_core_local<F, Fut>(
+        &self,
+        core: usize,
+        make: F,
+    ) -> Result<TaskHandle<Fut::Output>, DispatchError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let core = core % self.senders.len();
+        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
+            return Ok(TaskHandle::from_local(compio::runtime::spawn(make())));
+        }
+        let (job, handle) = self.build_remote_job(make);
+        self.try_dispatch(core, job)?;
+        Ok(handle)
+    }
+
+    pub fn try_spawn_for_session<F>(
+        &self,
+        session_id: &str,
+        future: F,
+    ) -> Result<TaskHandle<F::Output>, DispatchError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let core = self.core_for_session(session_id);
+        self.try_spawn_on_core(core, future)
+    }
+
+    pub fn try_spawn_round_robin<F>(
+        &self,
+        future: F,
+    ) -> Result<TaskHandle<F::Output>, DispatchError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let start = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        if CURRENT_CORE.get() == Some(start) && compio::runtime::Runtime::try_current().is_some() {
+            return Ok(TaskHandle::from_local(compio::runtime::spawn(future)));
+        }
+        let (job, handle) = self.build_remote_job(move || future);
+        self.try_dispatch_round_robin(start, job)?;
+        Ok(handle)
+    }
+
+    pub fn try_spawn_blocking_round_robin<F, T>(&self, f: F) -> Result<TaskHandle<T>, DispatchError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let start = self.next_core.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        if CURRENT_CORE.get() == Some(start) && compio::runtime::Runtime::try_current().is_some() {
+            return Ok(TaskHandle::from_local(compio::runtime::spawn_blocking(f)));
+        }
+        let (job, handle) = self.build_remote_blocking_job(f);
+        self.try_dispatch_round_robin(start, job)?;
+        Ok(handle)
+    }
+
+    pub async fn spawn_for_session_bounded<F>(
+        &self,
+        session_id: &str,
+        future: F,
+    ) -> Result<TaskHandle<F::Output>, DispatchError>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let core = self.core_for_session(session_id);
+        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
+            return Ok(TaskHandle::from_local(compio::runtime::spawn(future)));
+        }
+        let (job, handle) = self.build_remote_job(move || future);
+        self.senders[core]
+            .send(job)
+            .await
+            .map_err(|_| DispatchError::Closed)?;
+        Ok(handle)
+    }
+
+    pub fn spawn_on_core<F>(&self, core: usize, future: F) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.try_spawn_on_core(core, future)
+            .unwrap_or_else(TaskHandle::from_dispatch_error)
+    }
+
+    pub fn spawn_on_core_local<F, Fut>(&self, core: usize, make: F) -> TaskHandle<Fut::Output>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        self.try_spawn_on_core_local(core, make)
+            .unwrap_or_else(TaskHandle::from_dispatch_error)
+    }
+
+    pub async fn spawn_on_core_bounded<F>(&self, core: usize, future: F) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let core = core % self.senders.len();
+        if CURRENT_CORE.get() == Some(core) && compio::runtime::Runtime::try_current().is_some() {
+            return TaskHandle::from_local(compio::runtime::spawn(future));
+        }
+        let (job, handle) = self.build_remote_job(move || future);
+        match self.senders[core].send(job).await {
+            Ok(()) => handle,
+            Err(_) => TaskHandle::from_dispatch_error(DispatchError::Closed),
+        }
+    }
+
+    pub fn spawn_for_session<F>(&self, session_id: &str, future: F) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.try_spawn_for_session(session_id, future)
+            .unwrap_or_else(TaskHandle::from_dispatch_error)
+    }
+
+    pub fn spawn_round_robin<F>(&self, future: F) -> TaskHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.try_spawn_round_robin(future)
+            .unwrap_or_else(TaskHandle::from_dispatch_error)
+    }
+
+    pub fn spawn_blocking_round_robin<F, T>(&self, f: F) -> TaskHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.try_spawn_blocking_round_robin(f)
+            .unwrap_or_else(TaskHandle::from_dispatch_error)
     }
 
     pub fn shutdown(&self) {
@@ -847,18 +1009,30 @@ pub fn session_core_index(session_id: &str, cores: usize) -> usize {
     (hash as usize) % cores
 }
 
-pub fn spawn<F>(future: F) -> TaskHandle<F::Output>
+pub fn try_spawn<F>(future: F) -> Result<TaskHandle<F::Output>, DispatchError>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     if compio::runtime::Runtime::try_current().is_some() {
-        TaskHandle::from_local(compio::runtime::spawn(Box::pin(future)))
+        Ok(TaskHandle::from_local(compio::runtime::spawn(Box::pin(
+            future,
+        ))))
     } else if let Some(pool) = CorePool::global() {
-        pool.spawn_round_robin(future)
+        pool.try_spawn_round_robin(future)
     } else {
-        TaskHandle::from_local(compio::runtime::spawn(Box::pin(future)))
+        Ok(TaskHandle::from_local(compio::runtime::spawn(Box::pin(
+            future,
+        ))))
     }
+}
+
+pub fn spawn<F>(future: F) -> TaskHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    try_spawn(future).unwrap_or_else(TaskHandle::from_dispatch_error)
 }
 
 pub fn spawn_local<F>(future: F) -> TaskHandle<F::Output>
@@ -868,15 +1042,59 @@ where
     TaskHandle::from_local(compio::runtime::spawn(Box::pin(future)))
 }
 
-pub fn spawn_pinned<F>(session_id: &str, future: F) -> TaskHandle<F::Output>
+pub fn try_spawn_pinned<F>(
+    session_id: &str,
+    future: F,
+) -> Result<TaskHandle<F::Output>, DispatchError>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     if let Some(pool) = CorePool::global() {
-        pool.spawn_for_session(session_id, future)
+        pool.try_spawn_for_session(session_id, future)
     } else {
-        TaskHandle::from_local(compio::runtime::spawn(Box::pin(future)))
+        Ok(TaskHandle::from_local(compio::runtime::spawn(Box::pin(
+            future,
+        ))))
+    }
+}
+
+pub async fn spawn_pinned_bounded<F>(
+    session_id: &str,
+    future: F,
+) -> Result<TaskHandle<F::Output>, DispatchError>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    if let Some(pool) = CorePool::global() {
+        pool.spawn_for_session_bounded(session_id, future).await
+    } else {
+        Ok(TaskHandle::from_local(compio::runtime::spawn(Box::pin(
+            future,
+        ))))
+    }
+}
+
+pub fn spawn_pinned<F>(session_id: &str, future: F) -> TaskHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    try_spawn_pinned(session_id, future).unwrap_or_else(TaskHandle::from_dispatch_error)
+}
+
+pub fn try_spawn_blocking<F, T>(f: F) -> Result<TaskHandle<T>, DispatchError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if compio::runtime::Runtime::try_current().is_some() {
+        Ok(TaskHandle::from_local(compio::runtime::spawn_blocking(f)))
+    } else if let Some(pool) = CorePool::global() {
+        pool.try_spawn_blocking_round_robin(f)
+    } else {
+        Ok(TaskHandle::from_local(compio::runtime::spawn_blocking(f)))
     }
 }
 
@@ -885,13 +1103,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    if compio::runtime::Runtime::try_current().is_some() {
-        TaskHandle::from_local(compio::runtime::spawn_blocking(f))
-    } else if let Some(pool) = CorePool::global() {
-        pool.spawn_blocking_round_robin(f)
-    } else {
-        TaskHandle::from_local(compio::runtime::spawn_blocking(f))
-    }
+    try_spawn_blocking(f).unwrap_or_else(TaskHandle::from_dispatch_error)
 }
 
 pub struct JoinSet<T> {
@@ -919,6 +1131,15 @@ impl<T> JoinSet<T> {
         self.tasks.push(spawn(future));
     }
 
+    pub fn try_spawn<F>(&mut self, future: F) -> Result<(), DispatchError>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.tasks.push(try_spawn(future)?);
+        Ok(())
+    }
+
     pub fn spawn_local<F>(&mut self, future: F)
     where
         F: Future<Output = T> + 'static,
@@ -932,6 +1153,15 @@ impl<T> JoinSet<T> {
         T: Send + 'static,
     {
         self.tasks.push(spawn_pinned(session_id, future));
+    }
+
+    pub fn try_spawn_pinned<F>(&mut self, session_id: &str, future: F) -> Result<(), DispatchError>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.tasks.push(try_spawn_pinned(session_id, future)?);
+        Ok(())
     }
 
     pub fn push(&mut self, handle: TaskHandle<T>) {
@@ -1551,9 +1781,100 @@ mod tests {
         blocker.await.unwrap();
         assert_eq!(first.await, Ok(1));
         assert_eq!(second.await, Ok(2));
-        assert_eq!(overflow.await, Err(TaskError::Cancelled));
+        assert_eq!(overflow.await, Err(TaskError::Overloaded));
         assert_eq!(bounded.await.unwrap(), Ok(4));
         assert_eq!(pool.diagnostics().queue_depths, vec![0]);
+        pool.shutdown();
+    }
+
+    #[compio::test]
+    async fn dispatch_error_distinguishes_overload_from_closed() {
+        let pool = CorePool::new_with_capacity(1, 1).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = pool.spawn_on_core(0, async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+
+        let queued = pool.try_spawn_on_core(0, async { 1usize }).unwrap();
+        assert_eq!(
+            pool.try_spawn_on_core(0, async { 2usize }).unwrap_err(),
+            DispatchError::Full
+        );
+        let mut legacy = pool.spawn_on_core(0, async { 3usize });
+        legacy.abort();
+        let legacy_err = legacy.await.unwrap_err();
+        assert_eq!(legacy_err, TaskError::Overloaded);
+        assert!(legacy_err.is_overloaded());
+        assert!(!legacy_err.is_cancelled());
+        assert_eq!(pool.diagnostics().rejected_jobs, 2);
+
+        release_tx.send(()).unwrap();
+        blocker.await.unwrap();
+        assert_eq!(queued.await, Ok(1));
+
+        pool.shutdown();
+        assert_eq!(
+            pool.try_spawn_on_core(0, async { 4usize }).unwrap_err(),
+            DispatchError::Closed
+        );
+        assert_eq!(
+            pool.spawn_for_session_bounded("ses_closed", async { 5usize })
+                .await
+                .unwrap_err(),
+            DispatchError::Closed
+        );
+        let closed_err = pool.spawn_on_core(0, async { 6usize }).await.unwrap_err();
+        assert_eq!(closed_err, TaskError::Cancelled);
+        assert!(closed_err.is_cancelled());
+        assert!(!closed_err.is_overloaded());
+    }
+
+    #[compio::test]
+    async fn round_robin_probes_sibling_cores_before_rejecting() {
+        let pool = CorePool::new_with_capacity(2, 1).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker0 = pool.spawn_on_core(0, async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+        let queued0 = pool.try_spawn_on_core(0, async { 10usize }).unwrap();
+
+        for value in 0..4usize {
+            let handle = pool
+                .try_spawn_round_robin(async move { (CorePool::current_core_id().unwrap(), value) })
+                .unwrap();
+            assert_eq!(handle.await, Ok((1, value)));
+        }
+        let blocking = pool.try_spawn_blocking_round_robin(|| 99usize).unwrap();
+        assert_eq!(blocking.await, Ok(99));
+        assert_eq!(pool.diagnostics().rejected_jobs, 0);
+
+        let (started1_tx, started1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        let blocker1 = pool.spawn_on_core(1, async move {
+            let _ = started1_tx.send(());
+            let _ = release1_rx.recv();
+        });
+        started1_rx.recv().unwrap();
+        let queued1 = pool.try_spawn_on_core(1, async { 20usize }).unwrap();
+
+        assert_eq!(
+            pool.try_spawn_round_robin(async { 30usize }).unwrap_err(),
+            DispatchError::Full
+        );
+        assert_eq!(pool.diagnostics().rejected_jobs, 1);
+
+        release_tx.send(()).unwrap();
+        release1_tx.send(()).unwrap();
+        blocker0.await.unwrap();
+        blocker1.await.unwrap();
+        assert_eq!(queued0.await, Ok(10));
+        assert_eq!(queued1.await, Ok(20));
         pool.shutdown();
     }
 

@@ -256,23 +256,24 @@ impl Service {
             std::fs::read_to_string("/etc/timezone")
                 .ok()
                 .map(|zone| zone.trim().to_owned())
+                .filter(|zone| !zone.is_empty())
         });
-        usage_read::register_standard_summary(&self.sessions.client)?;
+        let zones = standard_zones(server.as_deref());
+        let mut active = BTreeSet::new();
+        active.insert(usage_read::register_standard_summary(
+            &self.sessions.client,
+        )?);
         for time in [now, now.saturating_add(3_600_000)] {
-            for zone in [
-                None,
-                server
-                    .as_ref()
-                    .map(|zone| LosslessString::from(zone.trim_start_matches(':'))),
-            ] {
-                for input in usage_read::standard(time, zone)? {
-                    usage_read::register_standard_report(&self.sessions.client, &input)?;
+            for zone in &zones {
+                for input in usage_read::standard(time, zone.clone())? {
+                    active.insert(usage_read::register_standard_report(
+                        &self.sessions.client,
+                        &input,
+                    )?);
                 }
             }
         }
-        if server.is_none() {
-            return Err(Error::Rejected("Server time zone identity is unavailable"));
-        }
+        usage_read::retain_standard_presentations(&self.sessions.client, &active)?;
         Ok(())
     }
 
@@ -900,6 +901,17 @@ fn price_unpriced_row(
     Ok((amount, requests))
 }
 
+fn standard_zones(server: Option<&str>) -> Vec<Option<LosslessString>> {
+    let mut zones = vec![None];
+    if let Some(zone) = server
+        .map(|zone| zone.trim().trim_start_matches(':'))
+        .filter(|zone| !zone.is_empty())
+    {
+        zones.push(Some(LosslessString::from(zone)));
+    }
+    zones
+}
+
 fn namespace(value: &LosslessString) -> LosslessString {
     value
         .to_utf8()
@@ -962,5 +974,58 @@ mod tests {
                 "{excluded} should not invalidate UsageData"
             );
         }
+    }
+
+    #[test]
+    fn standard_zones_registers_utc_once_without_duplicating_missing_server_zone() {
+        assert_eq!(standard_zones(None), vec![None]);
+        assert_eq!(standard_zones(Some("")), vec![None]);
+        assert_eq!(standard_zones(Some(":")), vec![None]);
+        assert_eq!(
+            standard_zones(Some(":Asia/Bangkok")),
+            vec![None, Some("Asia/Bangkok".into())]
+        );
+    }
+
+    #[test]
+    fn register_standard_prunes_expired_day_rollover_keys() {
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let _serial = ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-register-standard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let views = Service::new(store::Service::new(client.clone()), None);
+        assert!(views.publish().unwrap());
+
+        let day_one = 1_789_000_000_000_i64;
+        let day_three = day_one + 2 * 86_400_000_i64;
+        views.register_standard(day_one).unwrap();
+        let old_input = usage_read::standard(day_one, None).unwrap().remove(0);
+        let old_key = usage_read::presentation_key(None, Some(&old_input)).unwrap();
+        assert!(engine.is_standard_presentation(&old_key).unwrap());
+
+        views.register_standard(day_three).unwrap();
+        assert!(!engine.is_standard_presentation(&old_key).unwrap());
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
     }
 }

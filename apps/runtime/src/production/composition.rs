@@ -724,8 +724,20 @@ fn maintain_usage(
                             directory: set.info.directory.clone(),
                             workspace_id: set.info.workspace_id.clone(),
                         };
-                        if !source.quota.requested(&reference, composed.generation) {
+                        if let Err(error) = source
+                            .quota
+                            .ensure_loaded_demand(&reference, composed.generation)
+                        {
+                            tracing::error!("Usage Location preparation failed ({error})");
                             continue;
+                        }
+                        match source.quota.needs_publish(&reference, composed.generation) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                tracing::error!("Quota publication check failed ({error})");
+                                continue;
+                            }
                         }
                         let providers = composed
                             .models
