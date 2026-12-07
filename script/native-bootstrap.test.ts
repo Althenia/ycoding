@@ -8,12 +8,12 @@ const json = (file: string) => JSON.parse(readFileSync(path.join(root, file), "u
 
 test("Rust setup pins tools, skips rustup caching, configures fast Windows Cargo home, and verifies protoc before extraction", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
-  expect(action).toContain('RUST_VERSION: "1.100.0"')
+  expect(action).toContain('RUST_VERSION: "1.100.1"')
   expect(action).toContain('PROTOC_VERSION: "36.2"')
   expect(action).toContain('test "$actual" = "$sha256"')
   expect(action).toContain('echo "PROTOC=$executable" >> "$GITHUB_ENV"')
   expect(action).not.toMatch(/actions\/cache(?:\/[a-z]+)?@(?![a-f0-9]{40}\b)/)
-  expect(action).not.toContain("-rustup-1.100.0")
+  expect(action).not.toContain("-rustup-1.100.1")
   expect(action).not.toContain("~/.rustup/toolchains")
   const before = action.split("- name: Install Rust toolchain")[0]
   expect(before).toContain("CARGO_HOME=$cargo_home")
@@ -29,8 +29,8 @@ test("Cargo registry cache keys on toolchain and lockfile, excludes build artifa
   expect(restore).toContain("if: inputs.cache-profile != ''")
   expect(restore).toContain("id: cargo-cache")
   expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
-  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-\n")
+  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
+  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-\n")
   expect(restore).not.toMatch(/^\s+target$/m)
   expect(action).not.toContain("Normalize vendored source timestamps")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-hit }}")

@@ -71,7 +71,7 @@ runs:
     - name: Install Rust toolchain
       shell: bash
       env:
-        RUST_VERSION: "1.100.0"
+        RUST_VERSION: "1.100.1"
         RUST_COMPONENTS: ${{ inputs.components }}
       run: |
         set -euo pipefail
@@ -100,8 +100,6 @@ runs:
         {
           echo "RUSTUP_TOOLCHAIN=$RUST_VERSION"
           echo "CARGO_INCREMENTAL=0"
-          echo "CARGO_PROFILE_DEV_DEBUG=0"
-          echo "CARGO_PROFILE_TEST_DEBUG=0"
         } >> "$GITHUB_ENV"
         export RUSTUP_TOOLCHAIN="$RUST_VERSION"
         test "$(rustc --version | cut -d' ' -f2)" = "$RUST_VERSION"
@@ -212,9 +210,9 @@ runs:
           ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
           ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
           ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
         restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-
 
     - name: Verify Windows native build tools
       if: runner.os == 'Windows'
